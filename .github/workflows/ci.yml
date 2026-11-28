@@ -1,6 +1,7 @@
 # A pull request outside a stack and the top level of a stack run the validation suite, as does every push to main; the release
 # workflow reuses it before publishing. A stack's lower levels run only the lint job, which compiles every target on macOS.
-# The core and host tests are built once on Linux and run in four shards. macOS jobs lint, run the desktop tests, the tests that
+# The core and host tests are built once on Linux and run in four shards, and the remote fuzz targets once more for longer. The
+# dependencies are audited on every run. macOS jobs lint, run the desktop tests, the tests that
 # only build on macOS (the `mac` nextest profile) and the communication tests. On main and in a release, the whole suite also runs
 # on macOS. The `check` job, which branch protection requires, passes only when every job that ran did. `github.event_name` is
 # `push` in a release too, because a reusable workflow sees its caller's event.
@@ -91,6 +92,50 @@ jobs:
           cargo nextest run --archive-file tests.tar.zst --workspace-remap . --extract-to . --extract-overwrite
           --partition count:${{ matrix.shard }}/4
 
+  # The remote fuzz targets for longer than the shards run them, with the tests the build job built. A target that fails prints
+  # the seed that replays it, so it is never retried.
+  fuzz:
+    needs: linux-build
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    env:
+      NEXTEST_RETRIES: 0
+      WIFFLETREE_FUZZ_SECONDS: 45
+    steps:
+      - uses: actions/checkout@v7
+      - name: Install the toolchain pinned in rust-toolchain.toml
+        run: rustup toolchain install
+      - uses: taiki-e/install-action@nextest
+      - uses: actions/download-artifact@v8
+        with:
+          name: linux-tests
+      - name: Fuzz the remote protocol
+        run: >-
+          cargo nextest run --archive-file tests.tar.zst --workspace-remap . --extract-to . --extract-overwrite
+          -E 'binary(fuzz_remote)' --no-fail-fast --success-output final
+
+  # Fails on a vulnerability RustSec lists in Cargo.lock, unless audit-exceptions.toml accepts it for now.
+  audit:
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v7
+      - name: Install cargo-audit
+        env:
+          VERSION: 0.23.0
+          SHA256: b77993532b253fcbf550996d7716465ec3d734d4e74e7f87bfb65a19add0fb59
+        run: |
+          name="cargo-audit-x86_64-unknown-linux-gnu-v${VERSION}"
+          curl -fsSLo "$RUNNER_TEMP/$name.tgz" "https://github.com/rustsec/rustsec/releases/download/cargo-audit/v${VERSION}/${name}.tgz"
+          echo "${SHA256}  $RUNNER_TEMP/$name.tgz" | sha256sum --check --strict
+          mkdir "$RUNNER_TEMP/cargo-audit"
+          tar -xzf "$RUNNER_TEMP/$name.tgz" -C "$RUNNER_TEMP/cargo-audit" --strip-components 1
+          echo "$RUNNER_TEMP/cargo-audit" >> "$GITHUB_PATH"
+      - name: Test the audit
+        run: python3 scripts/test_audit_dependencies.py
+      - name: Audit the dependencies
+        run: python3 scripts/audit_dependencies.py
+
   mac-lint:
     runs-on: macos-15
     timeout-minutes: 20
@@ -171,7 +216,7 @@ jobs:
         run: cargo nextest run --locked --workspace
 
   check:
-    needs: [linux-build, linux-tests, mac-lint, mac-tests, mac-full-suite]
+    needs: [linux-build, linux-tests, fuzz, audit, mac-lint, mac-tests, mac-full-suite]
     if: always()
     runs-on: ubuntu-latest
     steps:
