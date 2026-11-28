@@ -239,7 +239,8 @@ fn a_shell_that_obeys_sighup_ends_at_once_and_lets_go_of_who_waits_and_reads() {
 #[test]
 fn hang_up_ends_a_child_that_ignores_sighup_and_a_background_job() {
     let home = home();
-    // `set -m` gives each job a process group of its own.
+    // `set -m` gives each job a process group of its own. The last `sleep` replaces the
+    // shell, which with job control would exit itself on losing the terminal.
     let script = r#"set -m
 trap '' HUP
 sh -c 'echo stubborn=$$; exec sleep 600' &
@@ -248,7 +249,7 @@ sh -c 'trap "" HUP; echo stopped=$$; kill -STOP $$; exec sleep 600' &
 sleep 0.5
 echo pid=$$
 echo ready
-sleep 600"#;
+exec sleep 600"#;
     let session = start_script(&home, script);
     let output = read_until(&session, READY);
     let [leader, stubborn, job, stopped] =
@@ -293,6 +294,119 @@ fn hang_up_ends_a_flood_nobody_reads_and_a_write_nobody_takes() {
         deaf.hang_up().unwrap();
         writer.join().unwrap().unwrap_err();
     });
+}
+
+/// Runs in the shell as a child that leaves its session, ignores SIGHUP and keeps the terminal
+/// open. Told to by a file, it reads the terminal to its end and records how that ended. It lives
+/// a minute at most, for a test that is killed before it can clean up.
+const SURVIVOR: &str = r#"use POSIX; alarm 60; setsid() > 0 or die; $SIG{HUP} = "IGNORE"; $| = 1;
+print "survivor=$$\nready\n";
+select(undef, undef, undef, 0.02) until -e "go";
+my $got; 1 while $got = sysread(STDIN, my $bytes, 4096);
+open(my $end, ">", "end.part"); print $end defined $got ? "eof" : "error"; close $end;
+rename("end.part", "end"); sleep 600;"#;
+
+/// Kills the process when dropped, so a failed test leaves none.
+struct Survivor(i32);
+
+impl Drop for Survivor {
+    fn drop(&mut self) {
+        unsafe { libc::kill(self.0, libc::SIGKILL) };
+    }
+}
+
+#[test]
+fn hang_up_cuts_the_terminal_at_once_whatever_survives() {
+    let home = home();
+    std::fs::write(home.path().join("survivor.pl"), SURVIVOR).unwrap();
+    // The shell ignores SIGHUP too, so the cut must come before the grace period has passed.
+    let script = "trap '' HUP; stty raw -echo; exec 3<&0
+perl survivor.pl <&3 & exec sleep 600";
+    let session = start_script(&home, script);
+    let output = read_until(&session, READY);
+    let survivor = Survivor(number(&output, "survivor"));
+    std::thread::scope(|scope| {
+        let reader = scope.spawn(|| {
+            read_to_end(&session);
+            Instant::now()
+        });
+        let writer = scope.spawn(|| {
+            (&mut &session).write_all(&vec![b'x'; 4 << 20]).unwrap_err();
+            Instant::now()
+        });
+        let waiter = scope.spawn(|| session.wait().unwrap());
+        std::thread::sleep(Duration::from_millis(300));
+        assert!(!reader.is_finished() && !writer.is_finished());
+
+        let began = Instant::now();
+        let hang_ups = [(); 2].map(|()| scope.spawn(|| session.hang_up().unwrap()));
+        let prompt = began + Duration::from_secs(2);
+        assert!(reader.join().unwrap() < prompt);
+        assert!(writer.join().unwrap() < prompt);
+        let size = TerminalSize {
+            rows: 1,
+            columns: 1,
+        };
+        session.resize(size).unwrap_err();
+        // The survivor finds the terminal closed while the shell still runs.
+        std::fs::write(home.path().join("go"), "").unwrap();
+        let end = home.path().join("end");
+        while !end.exists() {
+            assert!(Instant::now() < began + Duration::from_secs(4));
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        assert!(!waiter.is_finished());
+        assert!(hang_ups.iter().all(|hang_up| !hang_up.is_finished()));
+
+        let status = waiter.join().unwrap();
+        for hang_up in hang_ups {
+            assert_eq!(hang_up.join().unwrap(), status);
+        }
+    });
+    assert!(exists(survivor.0));
+    let pid = survivor.0;
+    drop(survivor);
+    assert_gone(pid);
+}
+
+#[test]
+fn a_write_racing_hang_up_does_not_arrive_after_it() {
+    let home = home();
+    let script = "trap '' HUP; stty -echo; echo ready; while read line; do :; done; sleep 600";
+    let session = start_script(&home, script);
+    read_until(&session, READY);
+    std::thread::scope(|scope| {
+        let writer = scope.spawn(|| {
+            let mut last = Instant::now();
+            while (&mut &session).write(b"line\n").is_ok() {
+                last = Instant::now();
+            }
+            // Once one has failed, all do.
+            for _ in 0..100 {
+                (&mut &session).write(b"line\n").unwrap_err();
+            }
+            last
+        });
+        std::thread::sleep(Duration::from_millis(100));
+        assert!(!writer.is_finished());
+        let began = Instant::now();
+        let hang_up = scope.spawn(|| session.hang_up().unwrap());
+        let last = writer.join().unwrap();
+        assert!(last < began + Duration::from_secs(1));
+        assert!(!hang_up.is_finished());
+    });
+}
+
+#[test]
+fn hang_up_continues_a_stopped_shell_so_that_it_ends() {
+    let home = home();
+    let session = start_script(&home, "echo ready; kill -STOP $$");
+    read_until(&session, READY);
+    std::thread::sleep(Duration::from_millis(200));
+    let started = Instant::now();
+    let status = session.hang_up().unwrap();
+    assert!(started.elapsed() < Duration::from_secs(4));
+    assert_eq!(status.signal(), Some(libc::SIGHUP));
 }
 
 #[test]
