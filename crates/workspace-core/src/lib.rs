@@ -20,6 +20,7 @@ mod index;
 mod issues;
 pub mod job;
 mod launch;
+pub mod login_shell;
 mod merging;
 mod messages;
 mod models;

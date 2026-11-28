@@ -13,12 +13,13 @@ threads-required = "num-test-threads"
 # `--profile mac` runs the desktop tests, the Wiffletree Evaluator helper's tests, which
 # Linux does not build, and the core and host tests gated with
 # `#[cfg(target_os = "macos")]`, which CI otherwise runs on Linux. A newly gated test
-# goes here too; CI's `check` job names any it finds missing.
+# goes here too, as do tests whose subject differs on macOS, such as terminals; CI's `check` job names any it finds missing.
 [profile.mac]
 default-filter = '''
 package(workspace-desktop)
 | package(workspace-evaluator)
 | binary_id(workspace-host::leftover_processes)
+| binary_id(workspace-core::login_shell)
 | (binary_id(workspace-host) & (
     test(/^processes::tests::/)
     | test(/^provider::app_target::tests::/)
