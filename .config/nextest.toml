@@ -10,14 +10,15 @@ slow-timeout = { period = "60s", terminate-after = 3 }
 filter = 'test(=brain_index::tests::the_first_logs_and_search_pages_stay_within_budget_at_the_prds_fixture_size)'
 threads-required = "num-test-threads"
 
-# `--profile mac` runs the desktop tests, the Wiffletree Evaluator helper's tests, which
-# Linux does not build, and the core and host tests gated with
+# `--profile mac` runs the desktop tests, the Wiffletree Evaluator helper's and the terminal
+# engine's, which Linux does not build, and the core and host tests gated with
 # `#[cfg(target_os = "macos")]`, which CI otherwise runs on Linux. A newly gated test
 # goes here too; CI's `check` job names any it finds missing.
 [profile.mac]
 default-filter = '''
 package(workspace-desktop)
 | package(workspace-evaluator)
+| package(ghostty-vt)
 | binary_id(workspace-host::leftover_processes)
 | (binary_id(workspace-host) & (
     test(/^processes::tests::/)

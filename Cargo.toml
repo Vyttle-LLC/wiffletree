@@ -1,5 +1,5 @@
 [workspace]
-members = ["crates/workspace-core", "crates/workspace-host", "crates/workspace-desktop", "crates/workspace-evaluator"]
+members = ["crates/workspace-core", "crates/workspace-host", "crates/workspace-desktop", "crates/workspace-evaluator", "crates/ghostty-vt"]
 default-members = ["crates/workspace-core", "crates/workspace-host", "crates/workspace-evaluator"]
 resolver = "2"
 
