@@ -384,6 +384,28 @@ The desktop app starts the human's shells itself, with `workspace_core::login_sh
 - **Quitting.** No shell runs where it cannot be seen: closing the window, going to the menu bar and archiving a project end the shells too, its own in the last case. Those, quitting and Restart to update look at what runs right then and ask first if that is anything. A program that took the shell's place with `exec` counts; a background job does not, because a shell keeps helpers of its own among them. Once a quit has begun no shell starts. A logout or an installer's quit cannot ask; it hangs up and waits half a second, which a program that ignores the hang-up outlives.
 - **This Mac only.** While the window shows another Mac's host the pane and its button are off.
 
+## Fuzzing and auditing
+
+`crates/workspace-host/tests/fuzz_remote.rs` holds a fuzz target for each thing a peer reaches over the network. The `open_` targets are what it reaches before it is authenticated: TLS bytes, the WebSocket upgrade and paths, frames, pairing and challenge sequences, and the parsing and cryptography under them. The `paired_` targets are what a paired device reaches: `Hello` and the request envelope, every command at both access levels, path resolution and uploads. A new `Command` is fuzzed as soon as it exists; `every_command_has_a_sample` says when one of its fields needs a value in `fuzz_remote/samples.rs`.
+
+The targets use proptest, which was already in the lockfile through GPUI and runs on the pinned stable toolchain as ordinary tests. cargo-fuzz needs a nightly compiler for its instrumentation and a tool of its own. The price is that inputs are generated and mutated, not guided by coverage.
+
+A target fails on a wrong answer, on a panic in any thread of the host, on a wait longer than 25 seconds, and when the host no longer answers. It prints the smallest input it found and the seed that replays it:
+
+```sh
+WIFFLETREE_FUZZ_SEED=<seed> cargo test -p workspace-host --test fuzz_remote <target> -- --nocapture
+```
+
+Each target runs for 3 seconds with the other tests and for `WIFFLETREE_FUZZ_SECONDS` when that is set. Before a change to the remote code ships, run the longer one, which takes an hour for the `open_` targets at its default of 30 minutes each, four at once and at low priority. `scripts/fuzz_remote.sh 900 4 paired_` runs the others. It builds with the `fuzz` profile, optimized with overflow checks on:
+
+```sh
+scripts/fuzz_remote.sh
+```
+
+A target uses a host in its own process on a free port, with a temporary data folder, `HOME`, working folder and `PATH`, so a fuzzed command reaches nothing real. On macOS the script also sandboxes it. The commands that use the login Keychain are parsed and refused but never run. Never point a target at an installed host. This repository is public: report what a target finds privately, as `SECURITY.md` says, and put no exploit detail in a commit, test name or issue before the fix.
+
+`scripts/audit_dependencies.py` runs cargo-audit and fails on every vulnerability RustSec lists in `Cargo.lock` that `audit-exceptions.toml` does not accept. An exception names its advisory, package and reason, and the date it expires, at most 90 days ahead. The audit also fails on an expired exception and on one no longer needed. It lists unmaintained, unsound and yanked crates without failing. A new advisory can fail an unrelated pull request: update the crate with `cargo update -p <crate>`, or add an exception.
+
 ## Releases and updates
 
 `.github/workflows/ci.yml` runs on pull requests, on pushes to `main` and in releases. A pull request outside a stack and the top level of a stack run the validation suite: all Rust tests and the deterministic communication tests. A stack's lower levels run only formatting and warnings-as-errors Clippy on macOS, because the top level's tests include their changes. A newer push to a pull request cancels its run, and nothing else cancels a run.
@@ -393,6 +415,8 @@ Wiffletree publishes a stack bottom-first, so each level is a single pull reques
 The core and host tests are built once on Linux (`ubuntu-latest`) and run in four parallel shards. In parallel, macOS jobs (`macos-15`) run formatting and Clippy, and the desktop tests, the core and host tests that only build on macOS, and the communication tests. On a pull request a test that fails gets one retry, so a flaky test does not fail it; a retried pass shows as `FLAKY` in nextest's summary. A `check` job, the one branch protection requires, passes only when every job that ran did, and when the tests ran fails if a core or host test would run in neither the Linux shards nor the `mac` profile.
 
 Every push to `main` runs the suite again, without retries and with the whole suite also on macOS, and only those runs save the Rust build caches: pull requests restore the caches `main` saved but never save their own, so they start warm. Merging does not release anything. The Release workflow reruns the checks on the tagged commit, and there too the whole suite runs on macOS; it restores caches and saves none. Its signing and publishing run on `macos-15`.
+
+The `fuzz` job runs the remote fuzz targets for 45 seconds each with the same build, and `audit` checks `Cargo.lock` against RustSec. Both are part of `check`. [Fuzzing and auditing](#fuzzing-and-auditing) describes them.
 
 These repository settings belong to the workflow and are not in the repository. The `main` ruleset requires only `check` and does not require a pull request to be up to date with `main`.
 
