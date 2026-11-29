@@ -94,7 +94,7 @@ All need Control, from any network. None needs a check unless it says so. While 
 
 ## 5. The check
 
-1. `control_nonce` gives this connection 32 random bytes. They live 60 s, one at a time, and any `control_check` spends them, a malformed one too [E3].
+1. `control_nonce` gives this connection 32 random bytes. They live 60 s, one at a time, and any `control_check` that the host can read as a command spends them, whatever its fields hold [E3]. A message that does not parse never reaches the host's thread and spends nothing, as with Terminal [E9]; it proves nothing either.
 2. The phone signs the message of section 2 with ECDSA P-256 and SHA-256, raw `r ‖ s`, 64 bytes. Either `s` is accepted, as everywhere here: the nonce is spent, so a second form of one signature gains nothing.
 3. The host takes the key **from the store, with its tag checked**, and verifies. On success this connection is *checked* until 5 minutes after the host verified. `ends_in_ms` is what is left.
 4. Every failure is `face_id_needed`, the same for a wrong signature, a spent or expired nonce, no key, and a denied device. A failure ends nothing that was checked before, or anyone with a copy of the pairing key could end it.
@@ -168,6 +168,8 @@ Every one of these acts **on memory first, then on the store**, waits for no sto
 **When the store write fails.** The device stays denied **in memory** until the same change is saved or the host restarts: no check, resume, recovery, set-up or Allow, and no exemption. A denied level counts as View only for **every** command, and a denied row as unpaired, at sign-in too. The host tries again every 5 s, says in the answer that access is refused only until it restarts, and records and notes it once. This is Terminal's rule [E6] made to cover Control: today Terminal alone is denied, and such a device could reconnect and give every other Control command [E11].
 
 **What each denial denies.** A level or a row: everything, of both. A Control key or exemption: Control only. A Terminal key or network: Terminal only, or any Control device could take Control away from another with `terminal_turn_off` while the store fails. Today's `denies` asks only whether the device has any [E11], so it must not be reused as it is.
+
+**What drops a denial.** The same change saved, or the host restarting. Setting the level to Control, once stored, drops a denied level and row and **not** a denied key or exemption, as Terminal's code does with its key [E24]. Pairing again drops all of them, and only by having deleted them.
 
 **After a restart the stored row decides.** What was not saved is not known to the next host. A key still stored could then be checked again, with its face. **An exemption still stored needs no face.** The note says so; the person removes the device or repeats the change.
 

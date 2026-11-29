@@ -104,7 +104,7 @@ What stops each, and what is left, in plain words. "As the user" means a program
 
 The order in which things fail keeps these true: access that is **given** (Allow, recovery, exemption, the switch off) is written before it counts, so a failure leaves what was there; access that is **taken** counts before it is written. Recovery is one transaction. The switch goes on only with a key in force. Nothing on the phone deletes a key before the host has said which one it has.
 
-**What is not solved:** row 3. With no code, Screen Sharing is the only way back, and the approved screens allow the code to be skipped. (For Michael, 2.)
+**What is not solved.** Every row whose way back on the phone is "none" needs Screen Sharing, or someone at the Mac. Most are the human's own act (7, 8, 9, 14), a new phone (5), or so today (17, 18, 23). The ones Face ID for Control adds are 3, 6, 16, 19 and 20. A code required before the switch goes on would remove row 3's first case only: after the code is spent, the next change of faces needs Screen Sharing until a new code is made. (For Michael, 2.)
 
 ## Where the design did not match the code
 
@@ -142,7 +142,7 @@ The order in which things fail keeps these true: access that is **given** (Allow
 Nothing here stops H1. Each is built as recommended unless you say otherwise.
 
 1. **Where the switch is kept.** In the host key's Keychain item (decision 2), or as a tagged row. The row risks nothing in the Keychain, but anyone who can write the store can turn the switch off by putting an older row back. **Recommended: the Keychain item**, if H1's first test passes.
-2. **May the recovery code be skipped?** The approved screen has Skip, and then a change of faces leaves only Screen Sharing. **Recommended: let the switch go on only once a code was made for a device whose key is in force.** Until you answer, Skip stays.
+2. **May the recovery code be skipped?** The approved screen has Skip, and then a change of faces leaves only Screen Sharing. A code removes that case and no other. **Recommended: let the switch go on only once a code was made for a device whose key is in force.** Until you answer, Skip stays.
 3. **What a release needs before it has terminals.** That the check is in it, or that the check is switched on for that Mac. **Recommended: in it.** Terminal has its own face and its own networks, and tying it to the switch would make a Mac with no Control set-up unable to use it.
 4. **A note in the Inbox** when a key is allowed, a device is exempted, or the switch is turned off. Terminal notes a key allowed. The approved design has the recovery note only. **Recommended: yes, all three.** Until you answer, they are in the history alone.
 5. **A command held back for a checkout whose 5 minutes end meanwhile:** run it, or refuse it. **Recommended: run it,** since you tapped and were checked; refuse it only if the device was revoked meanwhile.
