@@ -337,7 +337,7 @@ fn paired(studio: &Studio, device: &KeyPair, level: AccessLevel) -> Device {
     let connection = studio.connect(device).unwrap();
     let Connection { socket, .. } = &connection;
     let sock = &socket.socket.get_ref().sock;
-    sock.set_read_timeout(Some(HANG * 4)).unwrap();
+    sock.set_read_timeout(Some(HANG)).unwrap();
     Device { connection, ids }
 }
 
@@ -477,6 +477,7 @@ fn paired_control_commands() {
 /// chance either.
 #[test]
 fn no_file_outside_the_roots_is_read() {
+    let _turn = turn();
     let Sandbox { folder, home } = sandbox();
     let studio = Studio::start(0);
     studio.on();
@@ -495,6 +496,7 @@ fn no_file_outside_the_roots_is_read() {
 /// edited, so each reply is to the command it names.
 #[test]
 fn every_command_is_allowed_or_refused_as_the_access_table_says() {
+    let _turn = turn();
     sandbox();
     let studio = Studio::start(0);
     studio.on();

@@ -92,8 +92,8 @@ jobs:
           cargo nextest run --archive-file tests.tar.zst --workspace-remap . --extract-to . --extract-overwrite
           --partition count:${{ matrix.shard }}/4
 
-  # The remote fuzz targets for longer than the shards run them, with the tests the build job built. A target that fails prints
-  # the seed that replays it, so it is never retried.
+  # The remote fuzz targets for longer than the shards run them, with the tests the build job built. However a target ends, a hang
+  # and a crash included, it prints the seed and the input that replay it, so this job never retries one.
   fuzz:
     needs: linux-build
     runs-on: ubuntu-latest

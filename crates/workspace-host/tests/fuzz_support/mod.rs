@@ -1,6 +1,8 @@
 //! What the remote fuzz targets share: the runner, mutated text and JSON, and a peer that speaks
 //! as little or as much of the protocol as a target needs.
 #![allow(dead_code)]
+mod replay;
+
 use crate::remote_support::Studio;
 use proptest::{
     prelude::*,
@@ -38,6 +40,15 @@ pub fn fuzz<S: Strategy>(
     fuzz_with(target, strategy, test, |message| panic!("{message}"));
 }
 
+/// Takes the process's turn. Panics are the process's, so its tests that watch for them or may
+/// fail take turns: each target has stopped its host, which its test holds, before the next one.
+pub fn turn() -> std::sync::MutexGuard<'static, ()> {
+    static TURN: Mutex<()> = Mutex::new(());
+    let turn = TURN.lock().unwrap_or_else(|e| e.into_inner());
+    FUZZING.with(|fuzzing| fuzzing.set(true));
+    turn
+}
+
 fn fuzz_with<S: Strategy>(
     target: &str,
     strategy: S,
@@ -46,10 +57,8 @@ fn fuzz_with<S: Strategy>(
 ) where
     S::Value: Debug,
 {
-    // Panics are the process's, so its targets take turns: each has stopped its host, which `test`
-    // holds, before the next one starts.
-    static TURN: Mutex<()> = Mutex::new(());
-    let _turn = TURN.lock().unwrap_or_else(|e| e.into_inner());
+    let _turn = turn();
+    let watched = replay::Watched::begin();
     let test = test;
     sandbox();
     let number = |name| std::env::var(name).ok().and_then(|v| v.parse::<u64>().ok());
@@ -71,10 +80,22 @@ fn fuzz_with<S: Strategy>(
         bytes[..8].copy_from_slice(&seed.to_le_bytes());
         let rng = TestRng::from_seed(RngAlgorithm::ChaCha, &bytes);
         let mut runner = TestRunner::new_with_rng(config, rng);
+        let failed = std::cell::Cell::new(false);
         let ran = runner.run(&strategy, |input| {
+            watched.case(target, seed, &input);
+            // A panic in the target's own code is a failure too, which proptest makes of it.
+            let says = SayUnlessOk(&watched, &failed);
             let result = test(input);
             let panics = take_panics();
-            prop_assert!(panics.is_empty(), "the host panicked: {panics:?}");
+            let result = match panics.is_empty() {
+                true => result,
+                false => Err(TestCaseError::fail(format!(
+                    "the host panicked: {panics:?}"
+                ))),
+            };
+            if result.is_ok() {
+                std::mem::forget(says);
+            }
             result
         });
         if let Err(error) = ran {
@@ -90,6 +111,17 @@ fn fuzz_with<S: Strategy>(
     }
     let seconds = started.elapsed().as_secs_f64();
     println!("fuzz {target}: {executions} executions in {seconds:.0} s, first seed {first}");
+}
+
+/// Says what replays a case dropped without having passed, for the first of a batch: those after
+/// it are smaller forms of the same failure.
+struct SayUnlessOk<'a>(&'a replay::Watched, &'a std::cell::Cell<bool>);
+impl Drop for SayUnlessOk<'_> {
+    fn drop(&mut self) {
+        if !self.1.replace(true) {
+            self.0.say();
+        }
+    }
 }
 
 fn random() -> u64 {
@@ -162,7 +194,6 @@ thread_local! {
 /// connection or a job would otherwise swallow.
 fn watch_panics() {
     static ONCE: OnceLock<ThreadId> = OnceLock::new();
-    FUZZING.with(|fuzzing| fuzzing.set(true));
     ONCE.get_or_init(|| {
         let before = std::panic::take_hook();
         std::panic::set_hook(Box::new(move |info| {
@@ -556,4 +587,143 @@ pub fn assert_the_runner_catches_planted_bugs() {
         let _ = std::thread::spawn(move || assert!(bytes[0] == b'{', "planted")).join();
         Ok(())
     });
+}
+
+/// Set in the process `assert_every_end_says_what_replays_it` runs: how the planted case ends.
+pub const PLANTED: &str = "WIFFLETREE_TEST_PLANTED_END";
+
+/// The target that process runs, which ends that way on its first input with an `[` in it.
+pub fn planted_end() {
+    let Ok(end) = std::env::var(PLANTED) else {
+        return;
+    };
+    let host = DropsLate(end == "hang after the last case");
+    if end.starts_with("hang") {
+        replay::LIMIT_MS.store(1500, std::sync::atomic::Ordering::Relaxed);
+    }
+    fuzz("planted_end", changes(), move |changes| {
+        let _ = &host;
+        let bytes = changed(br#"{"challenge":"AAAA"}"#, &changes);
+        if bytes.contains(&b'[') {
+            // In one write, so a signal finds all of it.
+            let said = format!("planted input {changes:?}\n");
+            std::io::Write::write_all(&mut std::io::stderr(), said.as_bytes()).unwrap();
+            match end.as_str() {
+                "failure" => return Err(TestCaseError::fail("planted")),
+                "panic" => panic!("planted"),
+                "host panic" => {
+                    let _ = std::thread::spawn(|| panic!("planted")).join();
+                }
+                "abort" => std::process::abort(),
+                "overflow" => println!("{}", deep(1)),
+                "fault" => {
+                    // SAFETY: none; this is the fault.
+                    unsafe { std::ptr::null_mut::<u8>().wrapping_add(8).write_volatile(1) }
+                }
+                "hang" | "stop" => std::thread::sleep(Duration::from_secs(600)),
+                _ => {}
+            }
+        }
+        Ok(())
+    });
+}
+/// A host that never ends.
+struct DropsLate(bool);
+impl Drop for DropsLate {
+    fn drop(&mut self) {
+        if self.0 {
+            std::thread::sleep(Duration::from_secs(600));
+        }
+    }
+}
+#[allow(unconditional_recursion)]
+fn deep(n: u64) -> u64 {
+    let held = std::hint::black_box([n; 64]);
+    deep(n + 1) + held[0]
+}
+
+/// However a case ends its target, what the target printed replays it: the same input under that
+/// seed.
+pub fn assert_every_end_says_what_replays_it() {
+    for end in [
+        "failure",
+        "panic",
+        "host panic",
+        "abort",
+        "overflow",
+        "fault",
+        "hang",
+        "stop",
+        "hang after the last case",
+    ] {
+        let (first, seed) = run_planted(end, None);
+        if end != "hang after the last case" {
+            let (again, replayed) = run_planted(end, Some(&seed));
+            assert_eq!(seed, replayed, "{end}");
+            assert_eq!(first, again, "{end}: another input under the same seed");
+        }
+    }
+}
+/// Runs `planted_end` in a process of its own; the input it ended on and the seed it printed.
+fn run_planted(end: &str, seed: Option<&str>) -> (String, String) {
+    let mut command = std::process::Command::new(std::env::current_exe().unwrap());
+    command
+        .args(["a_planted_end", "--exact", "--nocapture"])
+        .env(PLANTED, end)
+        .env("WIFFLETREE_FUZZ_SECONDS", "1")
+        .env_remove("WIFFLETREE_FUZZ_SEED")
+        .stdout(std::process::Stdio::null())
+        .stderr(std::process::Stdio::piped());
+    if let Some(seed) = seed {
+        command.env("WIFFLETREE_FUZZ_SEED", seed);
+    }
+    let mut child = command.spawn().unwrap();
+    let pid = child.id() as i32;
+    let mut output = child.stderr.take().unwrap();
+    let (sender, read) = std::sync::mpsc::channel();
+    std::thread::spawn(move || {
+        let mut text = vec![];
+        let mut buffer = [0u8; 4096];
+        while let Ok(count @ 1..) = output.read(&mut buffer) {
+            text.extend(&buffer[..count]);
+            let _ = sender.send(String::from_utf8_lossy(&text).into_owned());
+        }
+    });
+    // As nextest stops a test that ran too long.
+    let mut stopped = end != "stop";
+    let deadline = Instant::now() + Duration::from_secs(60);
+    let mut text = String::new();
+    loop {
+        match read.recv_timeout(Duration::from_millis(200)) {
+            Ok(more) => text = more,
+            Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => break,
+            Err(_) if Instant::now() > deadline => {
+                let _ = child.kill();
+                panic!("{end}: the process did not end\n{text}");
+            }
+            Err(_) => {}
+        }
+        let said = text.split_once("planted input ");
+        if !stopped && said.is_some_and(|(_, rest)| rest.contains('\n')) {
+            stopped = true;
+            // SAFETY: a signal to the child, which has not been waited for.
+            unsafe { libc::kill(pid, libc::SIGTERM) };
+        }
+    }
+    assert!(!child.wait().unwrap().success(), "{end} passed\n{text}");
+    let line = |before: &str| {
+        text.split_once(before)
+            .map(|(_, rest)| rest.lines().next().unwrap_or(""))
+    };
+    let seed = line("replay with WIFFLETREE_FUZZ_SEED=")
+        .unwrap_or_else(|| panic!("{end}: no seed\n{text}"));
+    let seed = seed.split('.').next().unwrap().to_owned();
+    let said = text
+        .split_once("The input was:\n")
+        .map(|(_, rest)| rest.lines().next().unwrap());
+    let said = said.unwrap_or_else(|| panic!("{end}: no input\n{text}"));
+    if end != "hang after the last case" {
+        assert_eq!(line("planted input "), Some(said), "{end}\n{text}");
+    }
+    (said.to_owned(), seed)
 }

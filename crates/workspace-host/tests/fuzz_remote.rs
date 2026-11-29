@@ -25,3 +25,15 @@ mod uploads;
 fn the_runner_catches_planted_bugs() {
     fuzz_support::assert_the_runner_catches_planted_bugs();
 }
+
+/// Does nothing but in the process the test below runs.
+#[test]
+fn a_planted_end() {
+    fuzz_support::planted_end();
+}
+
+#[test]
+fn every_end_says_what_replays_it() {
+    let _turn = fuzz_support::turn();
+    fuzz_support::assert_every_end_says_what_replays_it();
+}
