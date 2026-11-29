@@ -549,7 +549,7 @@ impl Session {
         )?;
         let outbox = self.outbox.clone();
         let wanted = move |event: &Event| {
-            if event.kind == EventKind::Terminal && !terminal_events {
+            if matches!(event.kind, EventKind::Terminal { .. }) && !terminal_events {
                 return false;
             }
             let kinds = wanted.lock().unwrap_or_else(|e| e.into_inner());

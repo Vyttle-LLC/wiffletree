@@ -1548,6 +1548,7 @@ impl WorkspaceNote {
             Self::Conflict(card) => card.projects.iter().any(|p| p == project),
             Self::HeldEntry(entry) => entry.project_id.as_deref() == Some(project),
             Self::Alert(alert) => alert.projects.iter().any(|p| p == project),
+            Self::Terminal(note) => note.kind != TerminalChangeKind::Unknown,
             _ => true,
         }
     }
@@ -1558,6 +1559,7 @@ impl WorkspaceNote {
             Self::Conflict(card) => card.state == ConflictState::Open && !card.projects.is_empty(),
             Self::HeldEntry(entry) => entry.project_id.is_some(),
             Self::Alert(alert) => !alert.projects.is_empty(),
+            Self::Terminal(note) => note.kind != TerminalChangeKind::Unknown,
             _ => true,
         }
     }
@@ -4894,6 +4896,10 @@ pub enum Command {
     TerminalDismissNote {
         note_id: String,
     },
+    /// Deletes what the store holds that this host did not allow, whatever it is.
+    TerminalRemoveNotAllowed {
+        id: String,
+    },
 }
 impl Command {
     /// Reads change nothing in the store, so the host signals no change for them and clients
@@ -5126,7 +5132,8 @@ impl Command {
             | Self::TerminalDisable { .. }
             | Self::TerminalStop { .. }
             | Self::TerminalSetNetwork { .. }
-            | Self::TerminalDismissNote { .. } => false,
+            | Self::TerminalDismissNote { .. }
+            | Self::TerminalRemoveNotAllowed { .. } => false,
         }
     }
     /// Commands only the human should give: on the host socket they need the app's client
@@ -5266,6 +5273,7 @@ impl Command {
                 | Self::TerminalStop { .. }
                 | Self::TerminalSetNetwork { .. }
                 | Self::TerminalDismissNote { .. }
+                | Self::TerminalRemoveNotAllowed { .. }
         ) || matches!(
             self,
             // Settling a paused issue file writes to its tracker, whichever repository names it:
@@ -5296,6 +5304,7 @@ impl Command {
                 | Self::TerminalStop { .. }
                 | Self::TerminalSetNetwork { .. }
                 | Self::TerminalDismissNote { .. }
+                | Self::TerminalRemoveNotAllowed { .. }
         )
     }
     /// The terminal commands a paired device gives, refused on the host's own socket.

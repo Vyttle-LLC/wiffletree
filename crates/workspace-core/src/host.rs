@@ -128,9 +128,12 @@ pub enum EventKind {
     /// How many things need the human on this host: its attention items and workspace notes,
     /// as the Inbox counts them. Sent when the count changes.
     Attention { count: usize },
-    /// Fetch `TerminalAccess`. Sent only to a connection with the app's credential whose
+    /// Fetch `TerminalAccess`, for the Inbox notes just raised, by kind, or with none for
+    /// anything else that changed. Sent only to a connection with the app's credential whose
     /// `Hello` lists the `terminal` capability.
-    Terminal,
+    Terminal {
+        noted: Vec<crate::TerminalChangeKind>,
+    },
     /// Events were lost: take a fresh snapshot, then continue from this event's cursor.
     Resync,
 }
@@ -143,7 +146,7 @@ impl EventKind {
             Self::Progress => Some(EventKindName::Progress),
             Self::Usage => Some(EventKindName::Usage),
             Self::Attention { .. } => Some(EventKindName::Attention),
-            Self::Terminal => Some(EventKindName::Terminal),
+            Self::Terminal { .. } => Some(EventKindName::Terminal),
             Self::Resync => None,
         }
     }

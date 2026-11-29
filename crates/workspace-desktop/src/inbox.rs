@@ -1171,11 +1171,24 @@ fn paired_text(device_name: &str) -> String {
 
 fn terminal_text(note: &TerminalNote) -> String {
     let device = &note.device_name;
-    match (note.change, &note.turned_off_by, &note.network) {
-        (_, Some(by), _) => format!("{by} turned off Terminal for {device}"),
-        (_, _, Some(network)) => format!("Terminal was allowed from the network {network}"),
-        (Some(_), ..) => format!("Terminal was allowed on {device}"),
-        (None, ..) => {
+    let network = note.network.as_deref().unwrap_or_default();
+    match note.kind {
+        TerminalChangeKind::TurnedOff => {
+            let by = note.turned_off_by.as_deref().unwrap_or_default();
+            format!("{by} turned off Terminal for {device}")
+        }
+        TerminalChangeKind::NetworkAdded => {
+            format!("Terminal was allowed from the network {network}")
+        }
+        TerminalChangeKind::KeyAllowed => format!("Terminal was allowed on {device}"),
+        TerminalChangeKind::NotAllowed => {
+            let what = match &note.network {
+                Some(network) => format!("the network {network}"),
+                None => format!("a Terminal key for {device}"),
+            };
+            format!("Something put {what} in Wiffletree's store. It is not allowed on this Mac")
+        }
+        _ => {
             let at = chrono::DateTime::from_timestamp_millis(note.at).unwrap_or_default();
             let at = wording::time_of_day(at.with_timezone(&chrono::Local));
             format!("Terminal opened from {device} at {at}")

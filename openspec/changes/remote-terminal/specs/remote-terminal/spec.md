@@ -51,6 +51,17 @@ Turning a device's Terminal off, allowing it another key, View only, Remove, pai
 - **WHEN** a device is turned off while its shell is starting
 - **THEN** the shell is ended unseen and the open is refused
 
+### Requirement: Only what the host allowed counts
+A key and a network in the store SHALL count only with a tag that this host's key made for that device and key, or that network, checked on every read that decides anything. One without SHALL be treated as absent, listed at the host as not allowed and removable there whatever its content, recorded, and noted in the Inbox once while the host runs. A host that cannot read its key SHALL count none and allow none, and SHALL still take access away. Inbox notes and the `terminal` event SHALL name the kind of each note, and a client SHALL show nothing for a kind it does not know.
+
+#### Scenario: A key put in the store
+- **WHEN** a program writes a key for a paired device into the store
+- **THEN** the device's open and attach are refused, and the host lists and notes the key as not allowed
+
+#### Scenario: Another device's tag
+- **WHEN** a key is in the store with a tag made for another device, key, kind or host
+- **THEN** it is treated as absent
+
 ### Requirement: What is typed and shown is kept nowhere
 What is typed or shown, nonces, tokens, secrets and signatures SHALL be in no event, snapshot, store, log or error. The host SHALL keep a history of sessions and changes, of keys and networks too, for 30 days, which stays when a device is removed, and SHALL note each open, each key allowed, each network added and each stop or turn-off by a device in the Inbox. Names in them and in refusals SHALL have no control or bidirectional characters. A client that does not list the `terminal` capability SHALL be sent no event or note it could not read. The documentation SHALL say that programs running as the same user, agents included, can read a session.
 

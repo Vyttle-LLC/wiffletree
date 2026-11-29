@@ -233,6 +233,18 @@ A Control device can use a shell on the host, as the user the host runs as, once
 
 No device can open, allow or turn on anything for another. A stop or turn-off from a device is recorded with the device that sent it, and raises the Inbox note "MacBook turned off Terminal for iPhone". A turn-off that ends only a live setup code counts. `terminal_forget` is recorded with its device and raises none. A key allowed and a network added raise one too, "Terminal was allowed on iPhone" and "Terminal was allowed from the network 192.168.2.0/24". These notes are in the snapshot only of a client whose `Hello` lists the `terminal` capability: one from before them could not read a snapshot that holds one. The `attention` count includes them all the same. Each open raises "Terminal opened from iPhone at 09:38", in place of that device's last.
 
+A note says in `kind` what it is, and the host's `terminal` event lists the kinds of the notes just raised in `noted`, so no client reads the words:
+
+| `kind` | The note |
+| --- | --- |
+| `opened` | A terminal was opened from the device |
+| `turned_off` | Another device, `turned_off_by`, stopped or turned it off |
+| `key_allowed` | A key was allowed for the device |
+| `network_added` | The `network` was added |
+| `not_allowed` | The store holds a key for the device, or the `network`, that this host did not allow |
+
+`short_id` is the device's, empty for a network. More kinds may come: a client that lists `terminal` and does not know one shows nothing for it. The history has the same kinds but `opened`, and `declined`, `expired`, `withdrawn`, `stopped`, `network_removed` and `not_allowed_removed`.
+
 ### The Face ID signature
 
 - The key is P-256 and signs like the others on this page. Its id is all 64 characters; a screen may show the first 8 to name it, and nothing is decided by them.
@@ -271,6 +283,14 @@ Terminals work only from the IPv4 networks listed at the host, in CIDR form; wit
 ### What the host keeps
 
 Each device's public key, the networks, and for each session its device, when it opened and closed, how it ended and how many bytes went each way. Also each change to who may use a terminal and from where, and each stop, with the id and name of its device or the network, and of the device that did it, and the Inbox notes until they are dismissed, with those devices' names. The history and the notes stay when a device is removed, the history for 30 days, a session's counted from when it closed. Names in them, in terminal replies and in refusals are without control and bidirectional characters, with the first 8 characters of the device's id as `short_id` beside them at the host; the name kept, and pairing's transcript, stay as given. Never what was typed or shown, and never a nonce, token, secret or signature: these are in no event, snapshot, log or error.
+
+### What counts as allowed
+
+A key and a network in the store count only with a tag, so that a program that writes to the store allows nothing. It is HMAC-SHA256 under a key that HKDF-SHA256 derives, with no salt and the info `wiffletree-terminal-store-v1`, from the secret of the host's key, which is in the Keychain. It is over `key`, the device's id, the device's pairing public key and the Face ID public key, or over `network` and the network, each behind its length as 4 bytes big-endian. It is checked on every read that decides anything and the result is never kept.
+
+One without the right tag is as if absent. It is listed as not allowed, recorded and noted in the Inbox once while the host runs, and can be removed at the host. A host that cannot read its key treats every one as absent, notes none, and allows nothing new; turning off and removing still work. Only macOS has a Keychain: elsewhere the host has only the key it is started with, if any. A host given another key finds none of them allowed.
+
+It does not stop a program that drives the app's window, one that reads the Keychain item, one that puts back an old row that was once allowed, or one that changes a device's level in the store.
 
 ### Terminal test vectors
 

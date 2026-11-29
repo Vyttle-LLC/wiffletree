@@ -129,7 +129,7 @@ Events then arrive beside responses:
 | `progress` | nothing | `progress` |
 | `usage` | nothing | `usage` and `quotas` |
 | `attention` | `count`, the things that need the human: attention items and workspace notes, as the Inbox counts them | nothing; sent when the count changes |
-| `terminal` | nothing | `terminal_access`. Sent only to a connection with the app's credential whose `Hello` lists the `terminal` capability, so an older app is never sent a kind it does not know |
+| `terminal` | `noted`, the kinds of the Inbox notes just raised, one for each, or none for anything else that changed | `terminal_access`. A client does nothing for a kind it does not know but fetch. Sent only to a connection with the app's credential whose `Hello` lists the `terminal` capability, so an older app is never sent a kind it does not know |
 | `resync` | nothing | take a fresh `snapshot`, then continue from this event's cursor |
 
 Events say only what to fetch again, never workspace state, so a missed event can leave a value stale but never wrong. The host emits at most one event of each kind for each thing that happens.
@@ -382,7 +382,7 @@ Every `Command`, by `type`. A read changes nothing in the store, so no event fol
 | `terminal_close` | `terminal_id: String` | change | Ends one of the device's terminals. |
 | `terminal_devices` | — | read | Every Control device and its open terminals; answered with `TerminalDevices`. |
 | `terminal_turn_off` | `device_id: String`, `terminal_id: Option<String>` | change | Ends a device's terminal or, with none named, forgets its key and request and ends its terminals. |
-| `terminal_access` | — | read, human only | This and the commands after it are only the host's own, never a remote device's. Who may use a terminal, what waits for the human, the open terminals and the allowed networks; answered with `TerminalAccess`, as each change below is. |
+| `terminal_access` | — | read, human only | This and the commands after it are only the host's own, never a remote device's. Who may use a terminal, what waits for the human, the open terminals, the allowed networks, and in `not_allowed` the keys and networks in the store that this host did not allow (at most 50); answered with `TerminalAccess`, as each change below is. |
 | `terminal_history` | — | read, human only | Every terminal of the last 30 days, with how it ended and its byte counts, and every change of keys, networks and requests; answered with `TerminalHistory`. |
 | `terminal_enroll_open` | `device_id: String` | change, human only | Shows a new setup code for a Control device, voiding the last with any request made with it; answered with `TerminalQr`: `payload`, the JSON value the QR code holds, and `expires_at`. Show it only as a QR code, never as text. |
 | `terminal_enroll_close` | `device_id: String` | change, human only | Closes the device's setup code and forgets any request made with it. |
@@ -392,6 +392,7 @@ Every `Command`, by `type`. A read changes nothing in the store, so no event fol
 | `terminal_stop` | `terminal_id: String` | change, human only | Ends one terminal. |
 | `terminal_set_network` | `network: String`, `allowed: bool` | change, human only | Adds or removes a network terminals work from, such as `192.168.2.0/24`; one address is a /32. A network holding public addresses is refused. Removing one ends the terminals attached from it. |
 | `terminal_dismiss_note` | `note_id: String` | change, human only | Closes an Inbox note about a terminal, the snapshot's `terminal` workspace note. |
+| `terminal_remove_not_allowed` | `id: String` | change, human only | Deletes an entry of `not_allowed`, whatever it holds. Refused for what the host allowed. |
 
 ## The brain index and `query_brain`
 

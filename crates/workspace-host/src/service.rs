@@ -4292,7 +4292,7 @@ impl Actor {
     fn signal(&mut self, state_changed: bool) {
         let mut changes = std::mem::take(&mut self.changes);
         changes.state |= state_changed;
-        changes.terminal = std::mem::take(&mut self.terminals.changed);
+        changes.terminal = self.terminals.take_changed();
         if changes.state || self.attention.is_none() {
             match (self.host.attention_count(), self.attention) {
                 // The first count is only known, for subscribers to start from.
@@ -9726,9 +9726,28 @@ echo '{"type":"result","subtype":"success","is_error":false,"result":"SECRET REP
         ));
     }
 
-    fn allow_loopback(host: &Host) {
+    /// Gives the host a key of its own, which no test reads from the Keychain.
+    fn give_host_key(actor: &mut Actor) {
+        let key = pairing::KeyPair::generate().unwrap();
+        let options = remote::Options {
+            key: Box::new(move || Ok(key.clone())),
+            name: Some("Studio Mac".into()),
+            ..Default::default()
+        };
+        actor.remote = remote::Remote::new(options, Requests::stopped());
+        actor.remote.read_key().unwrap();
+    }
+
+    fn allow_loopback(actor: &mut Actor) {
         let network = terminal::networks::Network::parse("127.0.0.1").unwrap();
-        host.set_terminal_network(network, true).unwrap();
+        let tag = actor.network_tag(network).unwrap();
+        actor.host.add_terminal_network(network, &tag).unwrap();
+    }
+
+    fn allow_key(actor: &mut Actor, device: &str, key: &[u8]) {
+        let paired = actor.host.device(device).unwrap().unwrap();
+        let tag = actor.key_tag(&paired, key).unwrap();
+        actor.host.set_terminal_key(device, key, &tag).unwrap();
     }
 
     /// A slow device's connection: output waits at `gate`, and is then written unless dropped.
@@ -9761,7 +9780,8 @@ echo '{"type":"result","subtype":"success","is_error":false,"result":"SECRET REP
         let device = (actor.host)
             .add_device(&key.public_key(), "iPhone", 1)
             .unwrap();
-        allow_loopback(&actor.host);
+        give_host_key(&mut actor);
+        allow_loopback(&mut actor);
         std::fs::write(
             home.path().join(".profile"),
             "printf %200000s x; : >printed; read line",
@@ -9975,10 +9995,8 @@ echo '{"type":"result","subtype":"success","is_error":false,"result":"SECRET REP
             .host
             .add_device(&device.public_key(), "iPhone", 1)
             .unwrap();
-        (actor.host)
-            .set_terminal_key(&device.id(), &face.public_key())
-            .unwrap();
-        allow_loopback(&actor.host);
+        allow_key(&mut actor, &device.id(), &face.public_key());
+        allow_loopback(&mut actor);
         let connection = remote::DeviceConnection::for_tests(1, &device.id());
 
         // A connection that closed before its attach came here attaches nothing.
@@ -10103,8 +10121,9 @@ echo '{"type":"result","subtype":"success","is_error":false,"result":"SECRET REP
                 .host
                 .add_device(&by.public_key(), "iPhone", 1)
                 .unwrap();
-            actor.host.set_terminal_key(&by.id(), b"key").unwrap();
-            allow_loopback(&actor.host);
+            give_host_key(&mut actor);
+            allow_key(&mut actor, &by.id(), b"key");
+            allow_loopback(&mut actor);
             let shell = workspace_core::login_shell::LoginShell::new("/bin/dash", home.path(), "t");
             let size = workspace_core::login_shell::TerminalSize {
                 rows: 24,
@@ -10121,6 +10140,48 @@ echo '{"type":"result","subtype":"success","is_error":false,"result":"SECRET REP
             let answer = terminal_command(&mut actor, &connection, command.clone());
             assert_eq!(answer, Some(Ok(json!({}))), "{command:?}");
             assert!(actor.terminals.open.is_empty(), "{command:?}");
+        }
+    }
+
+    #[test]
+    fn a_host_that_cannot_read_its_key_allows_nothing_and_still_takes_away() {
+        let home = tempfile::tempdir().unwrap();
+        let (mut actor, ..) = idle_actor(Host::open_set_up(home.path()).unwrap());
+        let device = pairing::KeyPair::generate().unwrap();
+        (actor.host)
+            .add_device(&device.public_key(), "iPhone", 1)
+            .unwrap();
+        give_host_key(&mut actor);
+        allow_key(&mut actor, &device.id(), b"key");
+        allow_loopback(&mut actor);
+        let options = remote::Options {
+            key: Box::new(|| bail!("The Keychain is locked")),
+            ..Default::default()
+        };
+        actor.remote = remote::Remote::new(options, Requests::stopped());
+        let set = |allowed| Command::TerminalSetNetwork {
+            network: "127.0.0.1/32".into(),
+            allowed,
+        };
+
+        let access = (actor.terminal_access_command(&Command::TerminalAccess)).unwrap();
+        let access: TerminalAccess = serde_json::from_value(access).unwrap();
+        assert!(!access.devices[0].enabled && access.networks.is_empty());
+        assert_eq!(access.not_allowed.len(), 2);
+        assert!(actor.host.terminal_notes().unwrap().is_empty());
+        let refused = actor.terminal_access_command(&set(true)).unwrap_err();
+        assert!(format!("{refused:#}").contains("The Keychain is locked"));
+
+        actor.terminal_access_command(&set(false)).unwrap();
+        let disable = Command::TerminalDisable {
+            device_id: device.id(),
+        };
+        actor.terminal_access_command(&disable).unwrap();
+        for table in [
+            terminal::store::Table::Keys,
+            terminal::store::Table::Networks,
+        ] {
+            assert!(actor.host.terminal_rows(table).unwrap().is_empty());
         }
     }
 

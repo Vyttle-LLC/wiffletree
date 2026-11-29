@@ -2759,7 +2759,8 @@ impl Host {
             | Command::TerminalDisable { .. }
             | Command::TerminalStop { .. }
             | Command::TerminalSetNetwork { .. }
-            | Command::TerminalDismissNote { .. } => {
+            | Command::TerminalDismissNote { .. }
+            | Command::TerminalRemoveNotAllowed { .. } => {
                 bail!("Remote access runs only in the host's service")
             }
             // A device's connection gives these straight to the service; here they came from

@@ -78,7 +78,7 @@ impl Wakes {
                 vec![&self.attention]
             }
             // Nothing here shows terminals yet but their notes, which `State` brings.
-            EventKind::Terminal => vec![],
+            EventKind::Terminal { .. } => vec![],
             EventKind::Resync => {
                 self.progress_resynced.store(true, Ordering::Relaxed);
                 self.changed_steps().all = true;

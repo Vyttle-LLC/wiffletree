@@ -2,6 +2,7 @@
 //! the history. Never what was typed or shown, nor a nonce, token or signature.
 use super::networks::Network;
 use crate::*;
+use rusqlite::types::{Type, ValueRef};
 
 /// Adds the tables, after `devices`. A key goes with its device's row; the history and the notes
 /// stay, so they carry names of their own.
@@ -9,9 +10,10 @@ pub(crate) fn migrate(db: &Connection) -> Result<()> {
     db.execute_batch(
         "CREATE TABLE IF NOT EXISTS terminal_keys (
              device_id TEXT PRIMARY KEY REFERENCES devices(id) ON DELETE CASCADE,
-             public_key BLOB NOT NULL
+             public_key BLOB NOT NULL,
+             tag BLOB
          );
-         CREATE TABLE IF NOT EXISTS terminal_networks (network TEXT PRIMARY KEY);
+         CREATE TABLE IF NOT EXISTS terminal_networks (network TEXT PRIMARY KEY, tag BLOB);
          CREATE TABLE IF NOT EXISTS terminal_sessions (
              id TEXT PRIMARY KEY,
              device_id TEXT NOT NULL,
@@ -36,7 +38,7 @@ pub(crate) fn migrate(db: &Connection) -> Result<()> {
          CREATE TABLE IF NOT EXISTS terminal_notes (
              id TEXT PRIMARY KEY,
              at INTEGER NOT NULL,
-             change TEXT,
+             kind TEXT NOT NULL,
              device_id TEXT,
              device_name TEXT,
              network TEXT,
@@ -80,22 +82,39 @@ pub(crate) struct Ended {
 }
 
 impl Host {
-    /// The device's enrolled Face ID key. A device with one has its Terminal switch on.
-    pub(crate) fn terminal_key(&self, device: &str) -> Result<Option<Vec<u8>>> {
-        Ok(self
-            .db
-            .query_row(
-                "SELECT public_key FROM terminal_keys WHERE device_id = ?1",
-                [device],
-                |row| row.get(0),
-            )
-            .optional()?)
+    /// What the store says is allowed, which anything that can write to it may have said: the
+    /// caller checks each one's tag.
+    pub(crate) fn terminal_rows(&self, table: Table) -> Result<Vec<Row>> {
+        let mut statement = self.db.prepare(match table {
+            Table::Keys => "SELECT rowid, device_id, public_key, tag FROM terminal_keys",
+            Table::Networks => "SELECT rowid, network, NULL, tag FROM terminal_networks",
+        })?;
+        let rows = statement.query_map([], |row| {
+            Ok(Row {
+                table,
+                rowid: row.get(0)?,
+                of_text: row.get_ref(1)?.data_type() == Type::Text,
+                of: bytes(row.get_ref(1)?),
+                key: bytes(row.get_ref(2)?),
+                tag: bytes(row.get_ref(3)?),
+            })
+        })?;
+        Ok(rows.collect::<rusqlite::Result<_>>()?)
     }
-    pub(crate) fn set_terminal_key(&self, device: &str, key: &[u8]) -> Result<()> {
+    pub(crate) fn set_terminal_key(&self, device: &str, key: &[u8], tag: &[u8]) -> Result<()> {
         self.db.execute(
-            "INSERT OR REPLACE INTO terminal_keys (device_id, public_key) VALUES (?1, ?2)",
-            params![device, key],
+            "INSERT OR REPLACE INTO terminal_keys (device_id, public_key, tag)
+             VALUES (?1, ?2, ?3)",
+            params![device, key, tag],
         )?;
+        Ok(())
+    }
+    pub(crate) fn delete_terminal_row(&self, row: &Row) -> Result<()> {
+        let sql = match row.table {
+            Table::Keys => "DELETE FROM terminal_keys WHERE rowid = ?1",
+            Table::Networks => "DELETE FROM terminal_networks WHERE rowid = ?1",
+        };
+        self.db.execute(sql, [row.rowid])?;
         Ok(())
     }
     /// Forgets the device's key, and says whether it had one.
@@ -105,34 +124,26 @@ impl Host {
             .execute("DELETE FROM terminal_keys WHERE device_id = ?1", [device])?;
         Ok(forgotten > 0)
     }
-    pub(crate) fn terminal_networks(&self) -> Result<Vec<Network>> {
-        let mut statement = self
-            .db
-            .prepare("SELECT network FROM terminal_networks ORDER BY network")?;
-        let networks = statement.query_map([], |row| row.get::<_, String>(0))?;
-        networks.map(|network| Network::parse(&network?)).collect()
+    pub(crate) fn add_terminal_network(&self, network: Network, tag: &[u8]) -> Result<()> {
+        self.db.execute(
+            "INSERT OR REPLACE INTO terminal_networks (network, tag) VALUES (?1, ?2)",
+            params![network.to_string(), tag],
+        )?;
+        Ok(())
     }
-    /// Adds or removes a network, and says whether that changed anything.
-    pub(crate) fn set_terminal_network(&self, network: Network, allowed: bool) -> Result<bool> {
-        let network = network.to_string();
-        let sql = match allowed {
-            true => "INSERT OR IGNORE INTO terminal_networks (network) VALUES (?1)",
-            false => "DELETE FROM terminal_networks WHERE network = ?1",
-        };
-        Ok(self.db.execute(sql, [network])? > 0)
+    pub(crate) fn remove_terminal_network(&self, network: Network) -> Result<()> {
+        self.db.execute(
+            "DELETE FROM terminal_networks WHERE network = ?1",
+            [network.to_string()],
+        )?;
+        Ok(())
     }
-    /// Records that a terminal opened, and notes it in the Inbox in place of the device's last
-    /// note.
+    /// Records that a terminal opened.
     pub(crate) fn terminal_opened(&self, id: &str, device: &PairedName, at: i64) -> Result<()> {
         self.db.execute(
             "INSERT INTO terminal_sessions (id, device_id, device_name, opened_at)
              VALUES (?1, ?2, ?3, ?4)",
             params![id, device.id, device.name, at],
-        )?;
-        self.db.execute(
-            "INSERT OR REPLACE INTO terminal_notes (id, at, device_id, device_name)
-             VALUES (?1, ?2, ?3, ?4)",
-            params![format!("opened:{}", device.id), at, device.id, device.name],
         )?;
         prune(&self.db, at)
     }
@@ -192,7 +203,7 @@ impl Host {
         let id: Vec<_> = id.into_iter().flatten().collect();
         self.db.execute(
             "INSERT OR REPLACE INTO terminal_notes
-             (id, at, change, device_id, device_name, network, by_id, by_name)
+             (id, at, kind, device_id, device_name, network, by_id, by_name)
              VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)",
             params![
                 id.join(":"),
@@ -214,14 +225,14 @@ impl Host {
     }
     pub(crate) fn terminal_notes(&self) -> Result<Vec<TerminalNote>> {
         let mut statement = self.db.prepare(
-            "SELECT id, at, change, device_id, device_name, network, by_id, by_name
+            "SELECT id, at, kind, device_id, device_name, network, by_id, by_name
              FROM terminal_notes ORDER BY at, id",
         )?;
         let notes = statement.query_map([], |row| {
             Ok(TerminalNote {
                 id: row.get(0)?,
                 at: row.get(1)?,
-                change: named(row.get(2)?),
+                kind: named(row.get(2)?).unwrap_or(TerminalChangeKind::Unknown),
                 short_id: short_id(row.get(3)?).unwrap_or_default(),
                 device_name: row.get::<_, Option<String>>(4)?.unwrap_or_default(),
                 network: row.get(5)?,
@@ -229,7 +240,9 @@ impl Host {
                 turned_off_by: row.get(7)?,
             })
         })?;
-        Ok(notes.collect::<rusqlite::Result<_>>()?)
+        let mut notes = notes.collect::<rusqlite::Result<Vec<_>>>()?;
+        notes.retain(|note| note.kind != TerminalChangeKind::Unknown);
+        Ok(notes)
     }
     /// The history of the last 30 days, with the terminals open longer.
     pub(crate) fn terminal_history(&self, at: i64) -> Result<TerminalHistory> {
@@ -260,13 +273,9 @@ impl Host {
         )?;
         let changes = statement.query_map([oldest], |row| {
             let kind: String = row.get(1)?;
-            let change = named(Some(kind)).map(|kind| (row.get(0), kind));
-            let Some((at, kind)) = change else {
-                return Ok(None);
-            };
-            Ok(Some(TerminalChange {
-                at: at?,
-                kind,
+            Ok(TerminalChange {
+                at: row.get(0)?,
+                kind: named(Some(kind)).unwrap_or(TerminalChangeKind::Unknown),
                 device_id: row.get(2)?,
                 short_id: short_id(row.get(2)?),
                 device_name: row.get(3)?,
@@ -274,21 +283,76 @@ impl Host {
                 by: row.get(5)?,
                 by_short_id: short_id(row.get(5)?),
                 by_name: row.get(6)?,
-            }))
+            })
         })?;
+        // One written by a newer version, with a kind this one does not know, is left out.
+        let mut changes = changes.collect::<rusqlite::Result<Vec<_>>>()?;
+        changes.retain(|change| change.kind != TerminalChangeKind::Unknown);
         Ok(TerminalHistory {
             sessions: sessions.collect::<rusqlite::Result<_>>()?,
-            // One written by a newer version, with a kind this one does not know, is left out.
-            changes: (changes.collect::<rusqlite::Result<Vec<_>>>()?)
-                .into_iter()
-                .flatten()
-                .collect(),
+            changes,
         })
     }
 }
 
 fn short_id(id: Option<String>) -> Option<String> {
     id.map(|id| pairing::name_id(&id))
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum Table {
+    Keys,
+    Networks,
+}
+
+/// A row of what is allowed, as the store has it.
+pub(crate) struct Row {
+    pub(crate) table: Table,
+    rowid: i64,
+    /// The device a key is for, or the network.
+    of: Vec<u8>,
+    of_text: bool,
+    pub(crate) key: Vec<u8>,
+    pub(crate) tag: Vec<u8>,
+}
+impl Row {
+    pub(crate) fn id(&self) -> String {
+        let table = match self.table {
+            Table::Keys => "key",
+            Table::Networks => "network",
+        };
+        format!("{table}:{}", self.rowid)
+    }
+    /// The device or network it names, if that is text. The same bytes as a blob are another
+    /// value to the store, which deleting by text would miss.
+    pub(crate) fn of(&self) -> Option<&str> {
+        let text = self.of_text.then_some(&self.of)?;
+        std::str::from_utf8(text).ok()
+    }
+    /// What it names as a person is shown it, whatever it is.
+    pub(crate) fn shown(&self) -> String {
+        let text = pairing::device_name(&String::from_utf8_lossy(&self.of));
+        pairing::shown_name(&text)
+    }
+    /// All of it, to tell it from another.
+    pub(crate) fn content(&self) -> Vec<u8> {
+        let table = self.id();
+        let fields = [table.as_bytes(), &self.of, &self.key, &self.tag];
+        fields
+            .iter()
+            .flat_map(|field| [&field.len().to_be_bytes()[..], field].concat())
+            .collect()
+    }
+}
+
+/// A value as bytes, whatever its type: the column's type binds no one who writes to the store.
+fn bytes(value: ValueRef) -> Vec<u8> {
+    match value {
+        ValueRef::Null => vec![],
+        ValueRef::Integer(number) => number.to_string().into_bytes(),
+        ValueRef::Real(number) => number.to_string().into_bytes(),
+        ValueRef::Text(bytes) | ValueRef::Blob(bytes) => bytes.to_vec(),
+    }
 }
 
 /// What a change is about.
@@ -330,7 +394,7 @@ mod tests {
         let key = workspace_core::pairing::KeyPair::generate().unwrap();
         let device = host.add_device(&key.public_key(), "iPhone", 1).unwrap();
         let phone = PairedName::from(device);
-        host.set_terminal_key(&phone.id, b"key").unwrap();
+        host.set_terminal_key(&phone.id, b"key", b"tag").unwrap();
         let at = now();
         host.terminal_opened("t1", &phone, at - 4).unwrap();
         host.terminal_opened("t2", &phone, at - 3).unwrap();
@@ -344,11 +408,10 @@ mod tests {
         let (kind, about) = (TerminalChangeKind::TurnedOff, About::Device(&phone));
         host.record_terminal_change(kind, &about, Some(&phone), at - 1)
             .unwrap();
-        assert_eq!(host.terminal_notes().unwrap().len(), 1, "the last replaced");
 
         host.remove_device(&phone.id).unwrap();
 
-        assert_eq!(host.terminal_key(&phone.id).unwrap(), None);
+        assert!(host.terminal_rows(Table::Keys).unwrap().is_empty());
         drop(host);
         let host = Host::open(home.path()).unwrap();
         let TerminalHistory { sessions, changes } = host.terminal_history(at).unwrap();
@@ -391,24 +454,29 @@ mod tests {
         let host = Host::open(home.path()).unwrap();
 
         assert_eq!(host.device(&phone.id).unwrap(), Some(phone.clone()));
-        assert_eq!(host.terminal_key(&phone.id).unwrap(), None);
-        assert!(host.terminal_networks().unwrap().is_empty());
+        for table in [Table::Keys, Table::Networks] {
+            assert!(host.terminal_rows(table).unwrap().is_empty());
+        }
         assert!(host.terminal_notes().unwrap().is_empty());
         assert!(host.terminal_history(now()).unwrap().sessions.is_empty());
         assert_eq!(version(), before, "an older build still opens it");
     }
 
     #[test]
-    fn networks_are_kept_once_and_can_be_removed() {
+    fn a_record_of_a_kind_a_later_version_wrote_is_left_out() {
         let home = tempfile::tempdir().unwrap();
         let host = Host::open(home.path()).unwrap();
-        assert!(host.terminal_networks().unwrap().is_empty());
-        let network = Network::parse("192.168.2.0/24").unwrap();
-        let set = |allowed| host.set_terminal_network(network, allowed).unwrap();
-        assert!(set(true) && !set(true), "the second changes nothing");
-        assert_eq!(host.terminal_networks().unwrap(), [network]);
-        assert!(set(false) && !set(false));
-        assert!(host.terminal_networks().unwrap().is_empty());
+        let at = now();
+        for kind in ["kind of a later version", "network_added"] {
+            let insert = "INSERT INTO terminal_notes (id, at, kind) VALUES (?1, ?2, ?1)";
+            host.db.execute(insert, params![kind, at]).unwrap();
+            let insert = "INSERT INTO terminal_changes (at, kind) VALUES (?1, ?2)";
+            host.db.execute(insert, params![at, kind]).unwrap();
+        }
+        let notes = host.terminal_notes().unwrap();
+        assert_eq!(notes.len(), 1);
+        assert_eq!(notes[0].kind, TerminalChangeKind::NetworkAdded);
+        assert_eq!(host.terminal_history(at).unwrap().changes.len(), 1);
     }
 
     #[test]
@@ -421,7 +489,7 @@ mod tests {
         let about = About::Device(&phone);
         let at = now();
         let record =
-            |at| host.record_terminal_change(TerminalChangeKind::Allowed, &about, None, at);
+            |at| host.record_terminal_change(TerminalChangeKind::KeyAllowed, &about, None, at);
         let ended = || Ended {
             reason: TerminalEndReason::Closed,
             exit_status: None,

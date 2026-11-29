@@ -156,7 +156,7 @@ fn probe(dir: &Path, seconds: u64) -> Result<()> {
             EventKind::Resync => 4,
             // The count of things needing the human, and terminals, are not a load the
             // benchmark measures.
-            EventKind::Attention { .. } | EventKind::Terminal => return,
+            EventKind::Attention { .. } | EventKind::Terminal { .. } => return,
         };
         counted.lock().unwrap()[slot] += 1;
     });

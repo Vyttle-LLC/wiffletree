@@ -15,9 +15,11 @@
 9. **The `terminal` event and notes are opted into.** The notes go to a client whose `Hello` lists `terminal`, and the event only if it also has the app's credential: an app one release behind would fail on a kind it does not know. The `attention` count includes the notes for everyone.
 10. **TCP keepalive on device connections, and a limit on what goes unacknowledged.** Without them a device that vanished silently would stay attached for ever, and its session with it. Keepalive alone leaves a connection with unacknowledged data alone.
 11. **A revoke reaches what waits.** Each output message carries its session's `dropped` flag, read when the connection's thread takes it. Sessions that exited are kept while any of it may be going out, so a revoke reaches them too.
+12. **A row counts only with a tag.** The store gives rows as they are, of whatever type, and the actor checks each tag with the key remote access already holds, so the store knows nothing of the Keychain. What was noted is kept in memory: in the store, whoever plants a row could mark it noted, so a host restarted notes it again. A row is in force only as the host writes it, text and the network's one spelling, so that no copy of it outlasts turning it off.
 
 ## Risks
 
 - A program running as the same user can read the pseudo-terminal. Accepted.
 - The host cannot tell where an enrolled key is kept. Accepted.
+- A tag does not stop a program that drives the app's window, reads the Keychain item, puts back an old row that was once allowed, or changes a device's level. Accepted.
 - What the connection's thread has handed to TLS and the network when a revoke comes still arrives.

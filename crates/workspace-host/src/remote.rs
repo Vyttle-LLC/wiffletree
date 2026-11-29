@@ -409,11 +409,8 @@ impl Remote {
         self.error = self.listen().err().map(|error| format!("{error:#}"));
     }
     fn listen(&mut self) -> Result<()> {
-        if self.key.is_none() {
-            self.key = Some((self.options.key)().context("Read the host's key")?);
-        }
         let identity = Arc::new(Identity {
-            key: self.key.clone().context("The key was just read")?,
+            key: self.read_key()?.clone(),
             name: self.name.clone(),
         });
         let listening = listener::listen(self.options.port, identity, self.shared.clone())?;
@@ -525,6 +522,17 @@ impl Remote {
     }
     pub(crate) fn error(&self) -> Option<String> {
         self.error.clone()
+    }
+    /// The host's key, read from where it is kept the first time it is needed.
+    pub(crate) fn read_key(&mut self) -> Result<&KeyPair> {
+        if self.key.is_none() {
+            self.key = Some((self.options.key)().context("Read the host's key")?);
+        }
+        self.key.as_ref().context("The key was just read")
+    }
+    /// A tag this host alone makes over the fields, once it has read its key.
+    pub(crate) fn tag(&self, label: &str, fields: &[&[u8]]) -> Option<Vec<u8>> {
+        Some(self.key.as_ref()?.tag(label, fields))
     }
     pub(crate) fn host_id(&self) -> String {
         self.key.as_ref().map(KeyPair::id).unwrap_or_default()

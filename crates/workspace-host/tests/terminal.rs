@@ -360,6 +360,7 @@ fn admin_commands() -> Vec<Value> {
         json!({"type": "terminal_stop", "terminal_id": "t"}),
         json!({"type": "terminal_set_network", "network": "10.0.0.0/8", "allowed": true}),
         json!({"type": "terminal_dismiss_note", "note_id": "n"}),
+        json!({"type": "terminal_remove_not_allowed", "id": "key:1"}),
     ]
 }
 
@@ -639,7 +640,7 @@ fn keys_and_networks_changed_are_recorded_and_noted() {
         .collect();
     let expected = [
         (NetworkAdded, Some("127.0.0.1/32"), None),
-        (Allowed, None, Some("iPhone")),
+        (KeyAllowed, None, Some("iPhone")),
         (NetworkAdded, Some("10.0.0.0/8"), None),
         (NetworkRemoved, Some("10.0.0.0/8"), None),
     ];
@@ -648,13 +649,13 @@ fn keys_and_networks_changed_are_recorded_and_noted() {
     assert!(changes.iter().all(|c| c.by.is_none()), "by the host");
     let noted = |studio: &Studio| -> Vec<_> {
         let notes = notes(studio).into_iter();
-        notes.map(|n| (n.change, n.network, n.short_id)).collect()
+        notes.map(|n| (n.kind, n.network, n.short_id)).collect()
     };
-    let network_note = |network: &str| (Some(NetworkAdded), Some(network.into()), String::new());
+    let network_note = |network: &str| (NetworkAdded, Some(network.into()), String::new());
     let mut expected = [
         network_note("10.0.0.0/8"),
         network_note("127.0.0.1/32"),
-        (Some(Allowed), None, short.clone()),
+        (KeyAllowed, None, short.clone()),
     ];
     let mut told = noted(&studio);
     let order = |note: &(_, Option<String>, String)| (note.1.clone(), note.2.clone());
@@ -678,9 +679,279 @@ fn keys_and_networks_changed_are_recorded_and_noted() {
     let [note] = &notes(&studio)[..] else {
         panic!("one note")
     };
-    assert_eq!(note.change, Some(TurnedOff));
+    assert_eq!(note.kind, TurnedOff);
     assert_eq!(note.turned_off_by.as_deref(), Some("MacBook"));
     assert_eq!(note.by_short_id.as_deref(), Some(&mac.device.id()[..8]));
+}
+
+// What the store holds that the host did not allow.
+
+/// The store, opened past the host as another program opens it.
+fn store(studio: &Studio) -> rusqlite::Connection {
+    let db = rusqlite::Connection::open(studio.data.path().join("workspace.sqlite3")).unwrap();
+    db.busy_timeout(Duration::from_secs(5)).unwrap();
+    db
+}
+
+fn plant_key(studio: &Studio, device: &str, key: &[u8], tag: Option<&[u8]>) {
+    store(studio)
+        .execute(
+            "INSERT OR REPLACE INTO terminal_keys (device_id, public_key, tag) VALUES (?1, ?2, ?3)",
+            rusqlite::params![device, key, tag],
+        )
+        .unwrap();
+}
+
+fn plant_network(studio: &Studio, network: &str, tag: Option<&[u8]>) {
+    store(studio)
+        .execute(
+            "INSERT OR REPLACE INTO terminal_networks (network, tag) VALUES (?1, ?2)",
+            rusqlite::params![network, tag],
+        )
+        .unwrap();
+}
+
+/// The tag a host with `host` as its key makes.
+fn tag(host: &KeyPair, fields: &[&[u8]]) -> Vec<u8> {
+    host.tag("wiffletree-terminal-store-v1", fields)
+}
+
+fn not_allowed_records(studio: &Studio) -> (usize, usize) {
+    let changes = history(studio).changes.into_iter();
+    let notes = notes(studio).into_iter();
+    (
+        notes
+            .filter(|note| note.kind == TerminalChangeKind::NotAllowed)
+            .count(),
+        changes
+            .filter(|change| change.kind == TerminalChangeKind::NotAllowed)
+            .count(),
+    )
+}
+
+fn remove_not_allowed(studio: &Studio, id: &str) -> Result<Value, String> {
+    let remove = json!({"type": "terminal_remove_not_allowed", "id": id});
+    studio.host(command(remove))
+}
+
+#[test]
+fn a_key_put_in_the_store_is_refused_listed_noted_once_and_removable() {
+    let studio = studio();
+    let mut phone = Phone::allowed(&studio, "iPhone");
+    let (terminal, token) = phone.open(&studio);
+    let nonce = phone.nonce();
+    let signature = phone.signature(&studio, TERMINAL_OPEN, &nonce, "");
+    let key = phone.face.public_key();
+    plant_key(&studio, &phone.device.id(), &key, None);
+    dismiss_notes(&studio);
+
+    let off = "Terminal is off for this device. Allow it on Studio Mac";
+    assert_eq!(phone.open_with(&nonce, &signature), Err(off.into()));
+    assert_eq!(phone.attach(&terminal, 0, &token), Err(off.into()));
+    assert_eq!(phone.input(&terminal, 1, b"x"), Err(off.into()));
+    assert!(phone.call(json!({"type": "terminal_nonce"})).is_err());
+    let status = phone.status();
+    assert!(!status.enabled && status.key_id.is_none() && status.network_allowed);
+    let devices = phone.ok(json!({"type": "terminal_devices"}));
+    assert_eq!(devices["devices"][0]["enabled"], false);
+
+    let listed = access(&studio);
+    assert!(!listed.devices[0].enabled && listed.devices[0].key_id.is_none());
+    let [found] = &listed.not_allowed[..] else {
+        panic!("one, not {:?}", listed.not_allowed)
+    };
+    assert_eq!(found.device_id, Some(phone.device.id()));
+    assert_eq!(found.short_id.as_deref(), Some(&phone.device.id()[..8]));
+    assert_eq!(found.device_name.as_deref(), Some("iPhone"));
+    assert_eq!(found.network, None);
+    for _ in 0..3 {
+        phone.status();
+        access(&studio);
+    }
+    assert_eq!(not_allowed_records(&studio), (1, 1), "once");
+    dismiss_notes(&studio);
+    phone.status();
+    assert_eq!(not_allowed_records(&studio), (0, 1), "dismissed for good");
+
+    remove_not_allowed(&studio, &found.id).unwrap();
+    assert!(access(&studio).not_allowed.is_empty());
+    assert_eq!(
+        history(&studio).changes[0].kind,
+        TerminalChangeKind::NotAllowedRemoved
+    );
+    assert!(remove_not_allowed(&studio, &found.id).is_err());
+    // What the host allows, even over it, is in force and cannot be removed this way.
+    plant_key(&studio, &phone.device.id(), &key, None);
+    phone.enrol(&studio);
+    assert!(phone.status().enabled);
+    let id: i64 = store(&studio)
+        .query_row("SELECT rowid FROM terminal_keys", [], |row| row.get(0))
+        .unwrap();
+    assert!(remove_not_allowed(&studio, &format!("key:{id}")).is_err());
+    assert!(phone.status().enabled);
+}
+
+#[test]
+fn a_network_put_in_the_store_is_refused_listed_noted_once_and_removable() {
+    let studio = studio();
+    let mut phone = Phone::allowed(&studio, "iPhone");
+    let (terminal, token) = phone.open(&studio);
+    let nonce = phone.nonce();
+    let signature = phone.signature(&studio, TERMINAL_OPEN, &nonce, "");
+    plant_network(&studio, "127.0.0.1/32", None);
+    dismiss_notes(&studio);
+
+    let refused = "Connect to your VPN to use Terminal on Studio Mac";
+    assert_eq!(phone.open_with(&nonce, &signature), Err(refused.into()));
+    assert_eq!(phone.attach(&terminal, 0, &token), Err(refused.into()));
+    let status = phone.status();
+    assert!(status.enabled && !status.network_allowed);
+    let listed = access(&studio);
+    assert!(listed.networks.is_empty());
+    let [found] = &listed.not_allowed[..] else {
+        panic!("one, not {:?}", listed.not_allowed)
+    };
+    assert_eq!(found.network.as_deref(), Some("127.0.0.1/32"));
+    assert!(found.device_id.is_none() && found.device_name.is_none());
+    phone.status();
+    assert_eq!(not_allowed_records(&studio), (1, 1), "once");
+    remove_not_allowed(&studio, &found.id).unwrap();
+    assert!(access(&studio).not_allowed.is_empty());
+
+    plant_network(&studio, "127.0.0.1/32", None);
+    network(&studio, "127.0.0.1/32", true);
+    assert_eq!(access(&studio).networks, ["127.0.0.1/32"]);
+    assert!(phone.status().network_allowed, "allowed over it");
+    assert_eq!(
+        history(&studio).changes[0].kind,
+        TerminalChangeKind::NetworkAdded
+    );
+}
+
+#[test]
+fn a_tag_counts_only_for_its_own_device_key_kind_and_host() {
+    let studio = studio();
+    let mut phone = Phone::pair(&studio, "iPhone");
+    let other = Phone::pair(&studio, "iPad");
+    network(&studio, "127.0.0.1/32", true);
+    let (id, paired) = (phone.device.id(), phone.device.public_key());
+    let key = phone.face.public_key();
+    let (other_id, other_paired) = (other.device.id(), other.device.public_key());
+    let other_key = other.face.public_key();
+    let stranger = KeyPair::generate().unwrap();
+    let of = |host: &KeyPair, kind: &[u8], id: &str, paired: &[u8], key: &[u8]| {
+        tag(host, &[kind, id.as_bytes(), paired, key])
+    };
+    let wrong = [
+        (
+            "device",
+            of(&studio.key, b"key", &other_id, &other_paired, &key),
+        ),
+        (
+            "device id",
+            of(&studio.key, b"key", &other_id, &paired, &key),
+        ),
+        (
+            "pairing key",
+            of(&studio.key, b"key", &id, &other_paired, &key),
+        ),
+        ("key", of(&studio.key, b"key", &id, &paired, &other_key)),
+        ("kind", of(&studio.key, b"network", &id, &paired, &key)),
+        ("host", of(&stranger, b"key", &id, &paired, &key)),
+        ("label", {
+            let fields: [&[u8]; 4] = [b"key", id.as_bytes(), &paired, &key];
+            studio.key.tag("wiffletree-terminal-store-v2", &fields)
+        }),
+        (
+            "length",
+            of(&studio.key, b"key", &id, &paired, &key)[..31].into(),
+        ),
+        ("nothing", vec![]),
+    ];
+    for (what, tag) in wrong {
+        plant_key(&studio, &id, &key, Some(&tag));
+        assert!(!phone.status().enabled, "another {what}");
+        assert_eq!(access(&studio).not_allowed.len(), 1, "another {what}");
+    }
+    let right = of(&studio.key, b"key", &id, &paired, &key);
+    plant_key(&studio, &id, &key, Some(&right));
+    assert!(phone.status().enabled, "its own tag counts");
+    phone.open(&studio);
+    // A row's tag follows the device's pairing key, which something may have changed.
+    let set = "UPDATE devices SET public_key = ?2 WHERE id = ?1";
+    let set = |key: &[u8]| store(&studio).execute(set, rusqlite::params![id, key]);
+    set(&other_paired).unwrap();
+    assert_eq!(access(&studio).not_allowed.len(), 1);
+    set(&paired).unwrap();
+
+    let of = |host: &KeyPair, kind: &[u8], network: &str| tag(host, &[kind, network.as_bytes()]);
+    for (what, tag) in [
+        ("network", of(&studio.key, b"network", "10.0.0.0/8")),
+        ("kind", of(&studio.key, b"key", "127.0.0.1/32")),
+        ("host", of(&stranger, b"network", "127.0.0.1/32")),
+    ] {
+        plant_network(&studio, "127.0.0.1/32", Some(&tag));
+        assert!(!phone.status().network_allowed, "another {what}");
+    }
+    let right = of(&studio.key, b"network", "127.0.0.1/32");
+    plant_network(&studio, "127.0.0.1/32", Some(&right));
+    assert!(phone.status().network_allowed);
+}
+
+#[test]
+fn a_copy_of_an_allowed_row_does_not_outlast_turning_it_off() {
+    let studio = studio();
+    let mut phone = Phone::allowed(&studio, "iPhone");
+    // The same bytes of another type, and the same network written another way.
+    let copy = "PRAGMA foreign_keys = OFF;
+        INSERT INTO terminal_keys SELECT CAST(device_id AS BLOB), public_key, tag
+        FROM terminal_keys;
+        INSERT INTO terminal_networks SELECT '127.0.0.1', tag FROM terminal_networks;
+        INSERT INTO terminal_networks SELECT CAST(network AS BLOB), tag
+        FROM terminal_networks WHERE network = '127.0.0.1/32';";
+    store(&studio).execute_batch(copy).unwrap();
+    assert!(phone.status().enabled && phone.status().network_allowed);
+    network(&studio, "127.0.0.1/32", false);
+    phone.ok(json!({"type": "terminal_forget"}));
+    let status = phone.status();
+    assert!(!status.enabled && !status.network_allowed);
+    let found = access(&studio).not_allowed;
+    assert_eq!(found.len(), 3);
+    for row in found {
+        remove_not_allowed(&studio, &row.id).unwrap();
+    }
+    assert!(access(&studio).not_allowed.is_empty());
+}
+
+#[test]
+fn whatever_is_in_the_store_can_be_listed_and_removed() {
+    let studio = studio();
+    let mut phone = Phone::allowed(&studio, "iPhone");
+    let rows = "PRAGMA foreign_keys = OFF;
+        INSERT INTO terminal_keys (device_id, public_key, tag) VALUES
+            ('no such device', 'text', 7), (x'ff00', 1.5, 'tag'), (NULL, x'', NULL);
+        INSERT INTO terminal_networks (network, tag) VALUES
+            ('not a network' || char(27) || char(8238), x'00'), (NULL, NULL), (x'ff', 1);";
+    store(&studio).execute_batch(rows).unwrap();
+    assert!(phone.status().enabled && phone.status().network_allowed);
+    let found = access(&studio).not_allowed;
+    assert_eq!(found.len(), 6);
+    let told = serde_json::to_string(&found).unwrap();
+    assert!(!told.contains("\\u001b") && !told.contains('\u{202e}'));
+    for row in found {
+        remove_not_allowed(&studio, &row.id).unwrap();
+    }
+    assert!(access(&studio).not_allowed.is_empty());
+    phone.open(&studio);
+
+    let many = "WITH RECURSIVE n(i) AS (SELECT 1 UNION ALL SELECT i + 1 FROM n WHERE i < 80)
+        INSERT INTO terminal_networks (network) SELECT 'network ' || i FROM n";
+    store(&studio).execute(many, []).unwrap();
+    assert_eq!(
+        access(&studio).not_allowed.len(),
+        50,
+        "a list that can be read"
+    );
 }
 
 #[test]
@@ -951,7 +1222,7 @@ fn a_code_expires_and_every_outcome_of_a_request_is_recorded() {
     let mut kinds: Vec<_> = history(&studio).changes.iter().map(|c| c.kind).collect();
     kinds.reverse();
     use TerminalChangeKind::*;
-    assert_eq!(kinds, [Declined, Expired, Withdrawn, Allowed, TurnedOff]);
+    assert_eq!(kinds, [Declined, Expired, Withdrawn, KeyAllowed, TurnedOff]);
 }
 
 // The signature and the token.
@@ -1902,6 +2173,8 @@ fn another_control_device_may_cut_one_off_and_the_inbox_says_so() {
         (opened.device_name.as_str(), &opened.turned_off_by),
         ("iPhone", &None)
     );
+    assert_eq!(opened.kind, TerminalChangeKind::Opened);
+    assert_eq!(opened.short_id, phone.device.id()[..8]);
 
     let devices = mac.ok(json!({"type": "terminal_devices"}));
     let devices: TerminalDevices = serde_json::from_value(devices).unwrap();
@@ -1935,7 +2208,7 @@ fn another_control_device_may_cut_one_off_and_the_inbox_says_so() {
         [
             (TurnedOff, Some("MacBook")),
             (Stopped, Some("MacBook")),
-            (Allowed, None),
+            (KeyAllowed, None),
             (NetworkAdded, None)
         ]
     );
@@ -2207,6 +2480,26 @@ fn only_the_app_that_knows_the_event_is_told_a_terminal_changed() {
     phone.open(&studio);
     let time = Duration::from_millis(300);
     assert!(app.events_within(time).contains(&"terminal".into()));
+    let noted = |received: &str| -> Vec<Value> {
+        let events = received.lines().map(|line| -> Value {
+            let message: Value = serde_json::from_str(line).unwrap();
+            message["event"]["noted"].clone()
+        });
+        let noted = events.filter_map(|noted| noted.as_array().cloned());
+        noted.flatten().collect()
+    };
+    let expected = ["network_added", "key_allowed", "opened"];
+    assert_eq!(noted(&app.received), expected, "each note, by kind, once");
+    app.received.clear();
+    let mut mac = Phone::pair(&studio, "MacBook");
+    mac.ok(
+        json!({"type": "terminal_turn_off", "device_id": phone.device.id(),
+                  "terminal_id": null}),
+    );
+    plant_key(&studio, &phone.device.id(), &phone.face.public_key(), None);
+    access(&studio);
+    app.events_within(time);
+    assert_eq!(noted(&app.received), ["turned_off", "not_allowed"]);
     for local in [&mut older, &mut stranger] {
         assert!(!local.events_within(time).contains(&"terminal".into()));
     }

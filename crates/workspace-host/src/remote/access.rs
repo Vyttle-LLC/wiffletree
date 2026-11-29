@@ -239,7 +239,8 @@ pub(crate) fn row(command: &Command) -> Row {
         | Command::TerminalDisable { .. }
         | Command::TerminalStop { .. }
         | Command::TerminalSetNetwork { .. }
-        | Command::TerminalDismissNote { .. } => Row::RemoteAccess,
+        | Command::TerminalDismissNote { .. }
+        | Command::TerminalRemoveNotAllowed { .. } => Row::RemoteAccess,
         Command::TerminalStatus
         | Command::TerminalEnroll { .. }
         | Command::TerminalForget

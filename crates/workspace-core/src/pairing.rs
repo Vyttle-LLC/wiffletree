@@ -51,6 +51,19 @@ impl KeyPair {
         let signature: Signature = self.0.sign(message);
         signature.to_bytes().to_vec()
     }
+    /// A tag only a holder of this key makes over the fields: HMAC-SHA256 under a key derived
+    /// with HKDF-SHA256 from the secret, with the label as its info, for that use alone.
+    pub fn tag(&self, label: &str, fields: &[&[u8]]) -> Vec<u8> {
+        let mac = |key: &[u8], message: &[u8]| {
+            let mut mac = <Hmac<Sha256> as KeyInit>::new_from_slice(key).expect("any key");
+            mac.update(message);
+            mac.finalize().into_bytes()
+        };
+        // HKDF's extract, with no salt, and the one block of expand that 32 bytes take.
+        let extracted = mac(&[0; 32], &self.secret());
+        let derived = mac(&extracted, &[label.as_bytes(), &[1]].concat());
+        mac(&derived, &crate::face_id::framed("", fields)).to_vec()
+    }
     /// The secret key as PKCS#8 DER, for a TLS certificate.
     pub fn pkcs8_der(&self) -> Result<Vec<u8>> {
         use p256::pkcs8::EncodePrivateKey;
@@ -251,6 +264,25 @@ mod tests {
         assert!(unhex("zz").is_err());
         let again = KeyPair::from_secret(&device.secret()).unwrap();
         assert_eq!(again.id(), device.id());
+    }
+
+    /// Recomputed with Python's `hmac` from RFC 5869 and the fields' framing.
+    #[test]
+    fn a_tag_is_an_hmac_under_a_key_hkdf_derives_for_its_label() {
+        let key = KeyPair::from_secret(&Sha256::digest(b"wiffletree host key")).unwrap();
+        let tag = key.tag("wiffletree-terminal-store-v1", &[b"network", b"10.0.0.0/8"]);
+        assert_eq!(
+            hex(&tag),
+            "7779881295a9dcfb522adddfd7cb48f8c1d2a977b119e28db56807d66a157641"
+        );
+        let other = KeyPair::generate().unwrap();
+        for different in [
+            key.tag("another-label", &[b"network", b"10.0.0.0/8"]),
+            key.tag("wiffletree-terminal-store-v1", &[b"network1", b"0.0.0.0/8"]),
+            other.tag("wiffletree-terminal-store-v1", &[b"network", b"10.0.0.0/8"]),
+        ] {
+            assert_ne!(different, tag);
+        }
     }
 
     #[test]

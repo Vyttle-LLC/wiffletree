@@ -14,7 +14,7 @@ use crate::service::{Reply, Requests};
 use anyhow::{Context, Result};
 use session::Session;
 use std::{
-    collections::HashMap,
+    collections::{HashMap, HashSet},
     ffi::OsStr,
     path::PathBuf,
     sync::{
@@ -25,7 +25,7 @@ use std::{
     time::{Duration, Instant},
 };
 use workspace_core::{
-    TERMINAL_SETUP_LABEL, TerminalEndReason,
+    TERMINAL_SETUP_LABEL, TerminalChangeKind, TerminalEndReason,
     face_id::same_bytes,
     login_shell::{LoginShell, ShellSession, TerminalSize},
 };
@@ -110,8 +110,18 @@ pub(crate) struct Terminals {
     ticking: Option<Arc<AtomicBool>>,
     /// The terminals or who may use them changed, which clients at the host are told.
     pub(crate) changed: bool,
+    /// The kinds of the Inbox notes raised since clients were last told.
+    pub(crate) noted: Vec<TerminalChangeKind>,
+    /// What the store holds that this host did not allow and has said so, by its content.
+    pub(crate) not_allowed: HashSet<Vec<u8>>,
 }
 impl Terminals {
+    /// What changed since the last time, if anything did: the notes raised, by kind.
+    pub(crate) fn take_changed(&mut self) -> Option<Vec<TerminalChangeKind>> {
+        let noted = std::mem::take(&mut self.noted);
+        let changed = std::mem::take(&mut self.changed) || !noted.is_empty();
+        changed.then_some(noted)
+    }
     pub(crate) fn new(options: Options, requests: Requests) -> Self {
         Self {
             options,
@@ -125,6 +135,8 @@ impl Terminals {
             work: vec![],
             ticking: None,
             changed: false,
+            noted: vec![],
+            not_allowed: HashSet::new(),
         }
     }
     pub(crate) fn now(&self) -> Duration {

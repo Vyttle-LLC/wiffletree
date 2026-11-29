@@ -171,6 +171,21 @@ pub struct TerminalAccess {
     pub devices: Vec<TerminalAccessDevice>,
     /// The networks terminals work from, in CIDR form.
     pub networks: Vec<String>,
+    /// What the store holds that this host did not allow, and treats as absent.
+    pub not_allowed: Vec<TerminalNotAllowed>,
+}
+/// A key or a network the store holds that this host did not put there.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct TerminalNotAllowed {
+    /// What `TerminalRemoveNotAllowed` names it by.
+    pub id: String,
+    /// The device a key is for, as the store says, with its short id and name; all `None` for a
+    /// network.
+    pub device_id: Option<String>,
+    pub short_id: Option<String>,
+    pub device_name: Option<String>,
+    /// The network, as the store says; `None` for a key.
+    pub network: Option<String>,
 }
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct TerminalAccessDevice {
@@ -253,8 +268,10 @@ pub struct TerminalChange {
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum TerminalChangeKind {
+    /// A terminal was opened, in notes and events only.
+    Opened,
     /// A key was allowed, which turns the device's switch on.
-    Allowed,
+    KeyAllowed,
     Declined,
     /// A request no one answered in time.
     Expired,
@@ -264,9 +281,16 @@ pub enum TerminalChangeKind {
     Stopped,
     NetworkAdded,
     NetworkRemoved,
+    /// The store held a key or network this host did not allow.
+    NotAllowed,
+    /// One that was removed.
+    NotAllowedRemoved,
+    /// One of a later version, of which nothing is shown.
+    #[serde(other)]
+    Unknown,
 }
 
-/// An Inbox note about terminals: one opened, unless it names a change.
+/// An Inbox note about terminals. A client shows nothing for a kind it does not know.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct TerminalNote {
     pub id: String,
@@ -275,8 +299,8 @@ pub struct TerminalNote {
     pub short_id: String,
     /// In Unix milliseconds.
     pub at: i64,
-    /// `Allowed`, `NetworkAdded`, or `TurnedOff` by another device.
-    pub change: Option<TerminalChangeKind>,
+    /// `Opened`, `TurnedOff` by another device, `KeyAllowed`, `NetworkAdded` or `NotAllowed`.
+    pub kind: TerminalChangeKind,
     pub network: Option<String>,
     /// The device that turned it off.
     pub turned_off_by: Option<String>,

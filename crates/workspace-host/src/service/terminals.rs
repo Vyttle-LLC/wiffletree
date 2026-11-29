@@ -6,7 +6,7 @@ use crate::terminal::{
     AWAY_LIFE, ENDING_LIFE, Ending, GONE, LastWords, MAX_PER_DEVICE, MAX_PER_HOST, Open, Starting,
     networks::Network,
     session::{self, Answer, Typed},
-    store::{About, Ended, PairedName},
+    store::{About, Ended, PairedName, Row, Table},
 };
 use crate::*;
 use base64::{Engine as _, engine::general_purpose::STANDARD as BASE64};
@@ -15,6 +15,11 @@ use workspace_core::{
     face_id,
     login_shell::{ShellSession, TerminalSize},
 };
+
+/// What the tags of allowed keys and networks are for, and nothing else is.
+const STORE_LABEL: &str = "wiffletree-terminal-store-v1";
+/// The most of what this host did not allow that is listed.
+const MAX_NOT_ALLOWED: usize = 50;
 
 /// How a device answers for opening or attaching.
 enum Given<'a> {
@@ -46,6 +51,15 @@ impl Actor {
         if !takes_away && (self.remote.port().is_none() || connection.is_closed()) {
             let _ = reply.try_send(Err("The connection closed".into()));
             return;
+        }
+        // Not for each key typed.
+        if !matches!(
+            command,
+            Command::TerminalInput { .. }
+                | Command::TerminalAck { .. }
+                | Command::TerminalResize { .. }
+        ) {
+            log(self.note_not_allowed());
         }
         let outcome = match command {
             Command::TerminalOpen {
@@ -111,7 +125,7 @@ impl Actor {
     ) -> Result<Value> {
         match command {
             Command::TerminalStatus => {
-                let key = self.host.terminal_key(&device.id)?;
+                let key = self.terminal_key(&device)?;
                 let setup = self.terminals.setups.get(&device.id);
                 let request = setup.and_then(|setup| setup.request.as_ref());
                 Ok(serde_json::to_value(TerminalStatus {
@@ -208,7 +222,7 @@ impl Actor {
                     .filter(|device| device.level == AccessLevel::Control)
                     .map(|device| {
                         Ok(TerminalDevice {
-                            enabled: self.host.terminal_key(&device.id)?.is_some(),
+                            enabled: self.terminal_key(&device)?.is_some(),
                             sessions: self.terminal_summaries(&device.id),
                             device_id: device.id,
                             name: pairing::shown_name(&device.name),
@@ -241,7 +255,7 @@ impl Actor {
     /// from.
     fn terminal_allowed(&self, connection: &DeviceConnection, device: &Device) -> Result<Vec<u8>> {
         let name = pairing::shown_name(self.remote.name());
-        let key = (self.host.terminal_key(&device.id)?)
+        let key = (self.terminal_key(device)?)
             .with_context(|| format!("Terminal is off for this device. Allow it on {name}"))?;
         ensure!(
             self.terminal_network_allowed(connection.address)?,
@@ -251,8 +265,97 @@ impl Actor {
     }
 
     fn terminal_network_allowed(&self, address: Ipv4Addr) -> Result<bool> {
-        let networks = self.host.terminal_networks()?;
+        let networks = self.terminal_networks()?;
         Ok(networks.iter().any(|network| network.holds(address)))
+    }
+
+    /// The device's key in force: one this host allowed, for this very device.
+    fn terminal_key(&self, device: &Device) -> Result<Option<Vec<u8>>> {
+        let rows = self.host.terminal_rows(Table::Keys)?.into_iter();
+        let mut of_device = rows.filter(|row| row.of() == Some(&device.id));
+        let in_force = of_device.find(|row| self.key_allowed(row, device));
+        Ok(in_force.map(|row| row.key))
+    }
+
+    fn terminal_networks(&self) -> Result<Vec<Network>> {
+        let rows = self.host.terminal_rows(Table::Networks)?;
+        let mut networks: Vec<_> = rows
+            .iter()
+            .filter_map(|row| self.network_allowed(row))
+            .collect();
+        networks.sort_by_key(ToString::to_string);
+        Ok(networks)
+    }
+
+    /// What this host tags a device's key with. `None` while it has not read its own key.
+    pub(super) fn key_tag(&self, device: &Device, key: &[u8]) -> Option<Vec<u8>> {
+        let fields = [b"key", device.id.as_bytes(), &device.public_key, key];
+        self.remote.tag(STORE_LABEL, &fields)
+    }
+
+    pub(super) fn network_tag(&self, network: Network) -> Option<Vec<u8>> {
+        let network = network.to_string();
+        self.remote
+            .tag(STORE_LABEL, &[b"network", network.as_bytes()])
+    }
+
+    fn key_allowed(&self, row: &Row, device: &Device) -> bool {
+        (self.key_tag(device, &row.key)).is_some_and(|tag| face_id::same_bytes(&row.tag, &tag))
+    }
+
+    fn network_allowed(&self, row: &Row) -> Option<Network> {
+        // Written another way, it would outlast its removal, which is by the one way it is kept.
+        let network = (Network::parse(row.of()?).ok())
+            .filter(|network| row.of() == Some(&network.to_string()))?;
+        let tag = self.network_tag(network)?;
+        face_id::same_bytes(&row.tag, &tag).then_some(network)
+    }
+
+    /// What the store holds that this host did not allow, with the device a key is for.
+    fn rows_not_allowed(&self) -> Result<Vec<(Row, Option<PairedName>)>> {
+        let mut found = vec![];
+        for row in self.host.terminal_rows(Table::Keys)? {
+            let device = match row.of() {
+                Some(id) => self.host.device(id)?,
+                None => None,
+            };
+            if !(device.as_ref()).is_some_and(|device| self.key_allowed(&row, device)) {
+                let unknown = || PairedName {
+                    id: row.shown(),
+                    name: "A device".into(),
+                };
+                let device = device.map(PairedName::from).unwrap_or_else(unknown);
+                found.push((row, Some(device)));
+            }
+        }
+        for row in self.host.terminal_rows(Table::Networks)? {
+            if self.network_allowed(&row).is_none() {
+                found.push((row, None));
+            }
+        }
+        // However many something put there, a person is shown a list they can read.
+        found.truncate(MAX_NOT_ALLOWED);
+        Ok(found)
+    }
+
+    /// Records and notes what the store holds that this host did not allow, each once while it
+    /// runs. Says nothing while the host has not read the key it would tell that by.
+    fn note_not_allowed(&mut self) -> Result<()> {
+        if self.remote.host_id().is_empty() {
+            return Ok(());
+        }
+        for (row, device) in self.rows_not_allowed()? {
+            if self.terminals.not_allowed.insert(row.content()) {
+                let about = match &device {
+                    Some(device) => About::Device(device),
+                    None => About::Network(row.shown()),
+                };
+                let (kind, at) = (TerminalChangeKind::NotAllowed, self.remote.now());
+                self.host.record_terminal_change(kind, &about, None, at)?;
+                self.note_terminal_change(kind, &about, None)?;
+            }
+        }
+        Ok(())
     }
 
     fn attached_terminal(
@@ -352,9 +455,11 @@ impl Actor {
         let shell = shell.context("The terminal did not start")?;
         let connection = starting.connection;
         let opened_at = self.remote.now();
-        let recorded = self
-            .paired(&connection.device)
-            .and_then(|device| self.host.terminal_opened(id, &device, opened_at));
+        let recorded = self.paired(&connection.device).and_then(|device| {
+            self.host.terminal_opened(id, &device, opened_at)?;
+            let about = About::Device(&device);
+            self.note_terminal_change(TerminalChangeKind::Opened, &about, None)
+        });
         let token = recorded.and_then(|()| {
             self.terminals
                 .new_token(id, &connection.device, starting.signed_at)
@@ -384,8 +489,6 @@ impl Actor {
         };
         self.terminals.open.insert(id.into(), open);
         self.terminals.changed = true;
-        // It shows in the Inbox.
-        self.state_changed();
         if connection.is_closed() {
             self.connection_closed(connection.id);
         }
@@ -639,6 +742,7 @@ impl Actor {
     ) -> Result<()> {
         let at = self.remote.now();
         self.host.note_terminal_change(kind, about, by, at)?;
+        self.terminals.noted.push(kind);
         self.state_changed();
         Ok(())
     }
@@ -680,6 +784,16 @@ impl Actor {
     /// Runs one of the host's own commands about terminals.
     pub(super) fn terminal_access_command(&mut self, command: &Command) -> Result<Value> {
         self.expire_terminals();
+        // Remote access may be off, and its key not read yet. Without it nothing is allowed, and
+        // what takes access away works all the same.
+        let rows = || -> Result<bool> {
+            let keys = self.host.terminal_rows(Table::Keys)?;
+            Ok(!keys.is_empty() || !self.host.terminal_rows(Table::Networks)?.is_empty())
+        };
+        if rows()? {
+            log(self.remote.read_key().map(drop));
+            log(self.note_not_allowed());
+        }
         match command {
             Command::TerminalAccess => {}
             Command::TerminalHistory => {
@@ -724,13 +838,17 @@ impl Actor {
                     "{} needs Control to use a terminal",
                     pairing::shown_name(&device.name)
                 );
+                self.remote.read_key()?;
                 let now = self.terminals.now();
                 let key = self.terminals.setups.allow(device_id, key_id, now)?;
                 // What the old key opened goes with it: a new face may be a new person.
                 self.end_device_terminals(device_id);
                 self.terminals.forget_tokens(device_id);
-                self.host.set_terminal_key(device_id, &key)?;
-                let (kind, device) = (TerminalChangeKind::Allowed, device.into());
+                let tag = self
+                    .key_tag(&device, &key)
+                    .context("No key to allow with")?;
+                self.host.set_terminal_key(device_id, &key, &tag)?;
+                let (kind, device) = (TerminalChangeKind::KeyAllowed, device.into());
                 self.record_terminal_change(kind, &device, None)?;
                 self.note_terminal_change(kind, &About::Device(&device), None)?;
                 self.terminals.changed = true;
@@ -754,7 +872,15 @@ impl Actor {
             }
             Command::TerminalSetNetwork { network, allowed } => {
                 let network = Network::parse(network)?;
-                let changed = self.host.set_terminal_network(network, *allowed)?;
+                let was_allowed = self.terminal_networks()?.contains(&network);
+                let changed = was_allowed != *allowed;
+                if *allowed {
+                    self.remote.read_key()?;
+                    let tag = self.network_tag(network).context("No key to allow with")?;
+                    self.host.add_terminal_network(network, &tag)?;
+                } else {
+                    self.host.remove_terminal_network(network)?;
+                }
                 self.end_terminals_outside_networks()?;
                 self.terminals.changed = true;
                 if changed {
@@ -772,6 +898,20 @@ impl Actor {
             Command::TerminalDismissNote { note_id } => {
                 self.host.dismiss_terminal_note(note_id)?;
                 self.state_changed();
+            }
+            Command::TerminalRemoveNotAllowed { id } => {
+                let found = self.rows_not_allowed()?.into_iter();
+                let (row, device) = (found.into_iter())
+                    .find(|(row, _)| row.id() == *id)
+                    .context("That is no longer there")?;
+                self.host.delete_terminal_row(&row)?;
+                let about = match &device {
+                    Some(device) => About::Device(device),
+                    None => About::Network(row.shown()),
+                };
+                let (kind, at) = (TerminalChangeKind::NotAllowedRemoved, self.remote.now());
+                self.host.record_terminal_change(kind, &about, None, at)?;
+                self.terminals.changed = true;
             }
             _ => bail!("Not a command about terminals"),
         }
@@ -791,7 +931,7 @@ impl Actor {
 
     /// Ends the terminals attached, or being opened, from a network that is no longer allowed.
     fn end_terminals_outside_networks(&mut self) -> Result<()> {
-        let networks = self.host.terminal_networks()?;
+        let networks = self.terminal_networks()?;
         let outside = |address: Ipv4Addr| !networks.iter().any(|network| network.holds(address));
         let attached_outside = |session: &session::Session| {
             (session.attached()).is_some_and(|connection| outside(connection.address))
@@ -813,7 +953,7 @@ impl Actor {
 
     fn terminal_access(&self) -> Result<TerminalAccess> {
         let devices = self.host.devices()?.into_iter().map(|device| {
-            let key = self.host.terminal_key(&device.id)?;
+            let key = self.terminal_key(&device)?;
             let setup = self.terminals.setups.get(&device.id).map(|setup| {
                 let request = setup.request.as_ref();
                 TerminalSetup {
@@ -844,8 +984,20 @@ impl Actor {
                 setup,
             })
         });
-        let networks = self.host.terminal_networks()?;
+        let networks = self.terminal_networks()?;
+        let not_allowed = (self.rows_not_allowed()?.into_iter()).map(|(row, device)| {
+            let network = device.is_none().then(|| row.shown());
+            let (device_id, device_name) = device.map(|device| (device.id, device.name)).unzip();
+            TerminalNotAllowed {
+                id: row.id(),
+                short_id: device_id.as_deref().map(pairing::name_id),
+                device_id,
+                device_name,
+                network,
+            }
+        });
         Ok(TerminalAccess {
+            not_allowed: not_allowed.collect(),
             devices: devices.collect::<Result<_>>()?,
             networks: networks.iter().map(ToString::to_string).collect(),
         })
