@@ -1,0 +1,349 @@
+# Face ID for Control: wire contract, v1
+
+What the host (H1, H2, H3) and the iPhone (K1, A2) both build against. It wins over the approved design where they differ. Revision 1, 29 Nov 2026. Change it only through the coordinator, so that both sides hear.
+
+`[E12]` names a line of the evidence table in `openspec/changes/control-face-id/design.md` of the wiffletree repository, which quotes the host's code at `27b92117`. "The host" is the Mac's `wiffletree-host`. "The device" is a paired device. **Nothing here is built yet.** A statement about code that exists has an `[E…]`; every other statement is what must be built.
+
+## 1. What it is
+
+With **Require Face ID for Control** on, a device with Control may read, and may give a command that changes something only while its connection is *checked*: within 5 minutes of a signature by that device's Control key, which the iPhone keeps in the Secure Enclave behind Face ID. The Mac's own app and socket are the host itself and are never checked, whatever the switch says.
+
+The host sees a public key. It cannot tell whether the key is in an Enclave or needs a face.
+
+## 2. What is shared with Terminal, and what is not
+
+Shared code, with a label or a clock as its argument:
+
+| Shared | Where | Takes |
+| --- | --- | --- |
+| Message framing, `signed_message`, `setup_message`, `setup_proof`, `setup_proves`, `same_bytes` | `workspace-core/src/face_id.rs` [E1] | the label |
+| Set-up codes and requests, `Setups` | `remote/setup.rs` [E2] | the label; one value for each use |
+| `NonceSlot` | `remote/nonce.rs` [E3] | nothing; one slot for each use |
+| Row tags, `KeyPair::tag` (HKDF, then HMAC) | `workspace-core/src/pairing.rs` [E4] | the label |
+| The clock, `uptime` | `remote/uptime.rs` [E5] | nothing |
+| What was taken away and not saved, with its retry | `terminal.rs`, `service/terminals.rs` [E6] | to be made shared by H1 |
+
+Never shared: labels, set-up secrets, pending requests, nonces, resume tokens, checks, store tables, tags, records, notes, commands, capability.
+
+### Domain separation, byte by byte
+
+`framed(label, fields)` is the label's bytes, then each field behind its length as 4 bytes big-endian [E1]. It has no length before the label, so the labels themselves must differ early, and they do:
+
+| Use | Label | Bytes 0 to 10 | Byte 11 | Byte 12 | Byte 19 |
+| --- | --- | --- | --- | --- | --- |
+| Control check, signed | `wiffletree-control-v1` | `wiffletree-` | `63` c | `6f` o | `76` v |
+| Control set-up, HMAC | `wiffletree-control-enroll-v1` | `wiffletree-` | `63` c | `6f` o | `65` e |
+| Control row tags, HKDF info | `wiffletree-control-store-v1` | `wiffletree-` | `63` c | `6f` o | `73` s |
+| Terminal, signed | `wiffletree-terminal-v1` | `wiffletree-` | `74` t | `65` e | `2d` - |
+| Terminal set-up, HMAC | `wiffletree-terminal-enroll-v1` | `wiffletree-` | `74` t | `65` e | `2d` - |
+| Terminal row tags, HKDF info | `wiffletree-terminal-store-v1` | `wiffletree-` | `74` t | `65` e | `2d` - |
+| Challenge, signed by the pairing key | `wiffletree-challenge-v1` | `wiffletree-` | `63` c | `68` h | `65` e |
+| Pairing transcript, HMAC | `wiffletree-pair-v1`, after `device` or `host` | not this | | | |
+
+Bytes count from 0. No label begins another. Every signed message of Control therefore differs from every one of Terminal at byte 11 and from every challenge at byte 12, whatever the fields hold; a Control check and a Control set-up differ at byte 19.
+
+- **Signature.** The message is `framed("wiffletree-control-v1", ["check", nonce, host id, device id, ""])`: 21 label bytes; `00000005` `636865636b`; `00000020` and 32 nonce bytes; `00000020` and 32 host id bytes; `00000020` and 32 device id bytes; `00000000`. 142 bytes. A key enrolled for both uses by a modified app still signs different bytes for each.
+- **Host id and device id** are the SHA-256 of each side's pairing public key, as 32 raw bytes. The host id is the `host_id` of the challenge and the one stored at pairing, not `welcome.host_id`, which is another number.
+- **Set-up proof.** HMAC-SHA256 under that code's own 16-byte secret over `framed("wiffletree-control-enroll-v1", [public key, host id, device id])`, 65, 32 and 32 bytes. A Terminal code's secret was never given to Control, and the label differs besides.
+- **QR code.** `{"control_secret":"…","host_id":"…","device_id":"…"}`. Terminal's has `terminal_secret` [E7]. Each side refuses a code without its own field.
+- **Row tags.** HKDF-SHA256 with no salt, the secret of the host's key as input and `wiffletree-control-store-v1` as info gives 32 bytes no other use has. HMAC-SHA256 under them over `framed("", fields)`, so every byte is inside a field behind its length. The first field says what it is:
+
+| Row | Fields |
+| --- | --- |
+| A device's Control key | `key`, device id (64 hex characters), pairing public key (65), Control public key (65) |
+| An exempt device | `exempt`, device id (64), pairing public key (65) |
+| A recovery code | `code`, device id (64), pairing public key (65), Control public key (65), the code (16) |
+
+The first field and the number of fields differ, and lengths are inside the MAC, so no tag of one kind is one of another kind, device, key or host.
+
+- **Nonces.** `control_nonce` has a slot of its own on the connection. A Terminal nonce checks nothing here: it is in another slot.
+- **Tokens.** Control's is kept by device, Terminal's by terminal [E8]. Neither map is read for the other.
+
+**Cost:** two of everything, and two prompts. **What it does not stop:** a device with an allowed Terminal key has a shell, which can do all that Control does, under Terminal's own Face ID.
+
+## 3. General
+
+- Capability `control-check`, in `welcome` for a `/v1` connection of a Control device, from every host that has this code. A device lists it in its own `Hello` to be sent Control's Inbox notes.
+- Every `control_*` command is refused on the local socket, with or without the app's credential: `Face ID can only be checked on a paired device's own connection`. The admin commands of section 10 are the reverse.
+- View only gets its existing error for every `control_*` command: `View only: <host> refuses changes from this device`.
+- `<host>` in every text is the host's name without control or bidirectional characters. Binary values are standard base64 with padding. Ids and key ids are lowercase hex, 64 characters.
+- A `control_*` message that does not parse answers `Invalid Face ID command`, so that no error quotes a nonce, signature, token or recovery code. Terminal does the same for its own [E9].
+- No nonce, token, secret, signature, proof or code is in any event, snapshot, log or error. A recovery code is shown once, in the answer to `control_make_code`.
+
+### Clock
+
+Every deadline is on `uptime()`: `CLOCK_MONOTONIC_RAW` on macOS, `CLOCK_BOOTTIME` on Linux, which count time asleep and which setting the wall clock does not move [E5]. A deadline is checked when a command is run, not when it arrives and not only by a timer. `now < until` is in time; `now == until` is late. The phone's clock is never trusted.
+
+## 4. Commands of a device
+
+All need Control, from any network. None needs a check unless it says so. While remote access is off, or once the connection is closed, all but `control_forget` answer `The connection closed`.
+
+| Command | Fields | Reply |
+| --- | --- | --- |
+| `control_status` | none | `{required, available, standing, key_id, pending_key_id, checked_ms, recovery_code}`, this device's only |
+| `control_enroll` | `public_key`, `proof` | `{"waiting": {}}` for this key, `{"already_used": {}}` for another; a wrong proof is an error |
+| `control_nonce` | none | `{nonce}`, 32 bytes |
+| `control_check` | `nonce`, `signature` | `{"checked": {"resume_token", "ends_in_ms"}}` or `{"face_id_needed": {}}` |
+| `control_resume` | `resume_token` | the same |
+| `control_recover` | `code`, `public_key` | `{"recovered": {"key_id"}}`; every failure is one same error |
+| `control_forget` | none | `{}`; **needs a check on this connection**, even while the switch is off |
+
+- `required`: the switch. `available`: whether this build sets Face ID up (section 11). `standing`: `face_id` (its key is in force), `no_key`, or `not_required` (exempted). `key_id`: the key in force, never the pending one. `pending_key_id`: the full id of the key its request waits with, null when none. `checked_ms`: what is left on **this** connection, null when not checked. `recovery_code`: whether an unused one is stored for this device's key.
+- A status whose store read fails is an error, and the phone then vouches for nothing.
+- `control_nonce` with no key in force is refused with the code `face_id_not_set_up` (section 9).
+
+## 5. The check
+
+1. `control_nonce` gives this connection 32 random bytes. They live 60 s, one at a time, and any `control_check` spends them, a malformed one too [E3].
+2. The phone signs the message of section 2 with ECDSA P-256 and SHA-256, raw `r ‖ s`, 64 bytes. Either `s` is accepted, as everywhere here: the nonce is spent, so a second form of one signature gains nothing.
+3. The host takes the key **from the store, with its tag checked**, and verifies. On success this connection is *checked* until 5 minutes after the host verified. `ends_in_ms` is what is left.
+4. Every failure is `face_id_needed`, the same for a wrong signature, a spent or expired nonce, no key, and a denied device. A failure ends nothing that was checked before, or anyone with a copy of the pairing key could end it.
+
+**One checked connection for each device.** A success, by signature or token, moves the mark to this connection: the device's other connections are no longer checked. Two connections of one device are never both checked.
+
+**The resume token** is 32 random bytes, one for each device, in memory only on both sides, compared in constant time. `control_resume` moves the mark and returns the same token; it extends nothing. A new check replaces it. It is dead at its 5 minutes, at the host's stop, and at everything in section 7. A token of another device is as wrong as a made-up one.
+
+**Fixed.** No command, resume or read extends it. The face may be up to 60 s older than the check, the nonce's life, so the last change is at most 6 minutes after the face, not 5.
+
+| Race | What happens |
+| --- | --- |
+| A recorded check sent again | Its nonce is spent: `face_id_needed` |
+| A check relayed to another host, or by another host | The host id in the message differs: `face_id_needed` |
+| A check sent on another connection | That connection's slot does not hold the nonce: `face_id_needed` |
+| `control_resume`, then a command, without waiting | The host takes commands in order, so the command is checked |
+| The old connection's `Closed` comes after the resume | The mark names its connection, so it stays with the new one |
+| A command is waiting in the host when the 5 minutes end | Checked when it is run: refused, and the phone asks again |
+| A command is waiting when the device is revoked | Refused: the mark is gone before anything else is |
+| A command ran past its check and waits for a checkout | See below |
+| An exempt device's command is waiting when remote access goes off | Refused: with the switch on, a Check command also needs remote access to be on when it is run. Today an ordinary one still runs [E29] |
+| The connection closed while its command waited | It runs if its mark still holds. The phone sends the same id again and the store answers it once |
+| `face_id_needed` comes for a command the phone thought was covered | One prompt, one resend with the same id |
+
+**A command that waits for a checkout.** The host today puts a command back when it would touch a ticket whose checkout is being moved, and runs it later **as the host's own, with the device forgotten** [E10]. H2 keeps the device and a number the host raises with every revocation of it, and checks that number again before it runs. Revoked: refused. Only the 5 minutes ended meanwhile: it runs, since the person tapped and was checked. (For Michael, 5.)
+
+**What has already started** stays started: a message stored, an agent woken, a publish begun. A revocation stops the next command, never the last.
+
+## 6. Setting up
+
+1. The human clicks **Set up Face ID** for a Control device. `control_enroll_open` makes 16 random bytes for that device, for 2 minutes and one use, in memory only, shown as a QR code and nothing else. Opening another, closing it, and turning remote access off void it and forget any request made with it. Refused while remote access is off: `Turn on remote access first`.
+2. The phone scans it, refuses unless `host_id` is this host's and `device_id` its own, makes the key, tries it locally against the face, and sends `control_enroll {public_key, proof}`.
+3. A missing, wrong, expired or voided proof, or a key that is not a P-256 point of 65 bytes, changes and shows nothing and answers `That code no longer works. Show a new one on <host>`. The first right proof makes the request. The same key again answers `waiting`; another key with a right proof answers `already_used` and marks the request for good. A key equal to the device's pairing key, or to its Terminal key in force, is refused with `Use a new key for Face ID for Control`, checked after the proof: the app must have used the wrong key, and it would otherwise look protected.
+4. The phone says `<host> has this iPhone's key` only after `waiting`, and only while the latest `control_status` gives its own full key id as `pending_key_id` and is at most 4.5 s old by the phone's `ContinuousClock`, counted from when it **sent** the request. It asks every 2 s. Another id, or `already_used`: `Decline on <host>`. Null: the request ended.
+5. The card asks nothing for 6 s after the request appeared, and then asks what the phone says. `control_allow {device_id, key_id}` is refused, in the host's one thread, unless the device is Control, not denied, remote access is on, the pending request is for exactly that full key id, 6 s passed, no other key was offered, and its 10 minutes have not passed.
+6. Allowing ends the device's check, token and nonce **first**, then stores the new key with its tag and no recovery code. If the store refuses, nothing is allowed, the request is gone, and the key before it stays in force. The phone keeps both keys until `control_status.key_id` is the new one.
+7. Decline, 10 minutes, and a host restart forget the request and the secret. Wrong proofs are not limited.
+
+**The attacker at each step.** Each has a copy of the pairing key unless it says otherwise.
+
+| Step | What the attacker tries | What stops it | What is left |
+| --- | --- | --- | --- |
+| Before the click | Make keys ahead, to match an id | Nothing is compared; the secret does not exist yet | Nothing |
+| While the code shows | Guess it | 2^128; 10,000 tries a second for 2 minutes is 1 in 2^107 | Nothing |
+| | See it: the shared screen, an agent capturing the screen | Nothing | It can send a right proof |
+| Its proof first | Its key becomes the request | The phone gets `already_used` and says to decline; the request is marked, and Allow is refused for good | The human must start again |
+| The phone's proof first | Offers its key second | The same mark | A nuisance: set-up can be stopped, not taken |
+| Its proof only, the phone never scanned | A request appears | The phone does not say it has the key | **The human clicks Allow against the phone's silence: the attacker has Control** |
+| A stale yes | The first request is replaced by the attacker's with a second code | The phone's words are at most 5 s old, Allow waits 6 s, and Allow names the full key id | The human read the phone before the card asked |
+| A swapped request | Changes the pending key between seeing and clicking | Allow names the full id and the host compares it | Nothing |
+| Reads `pending_key_id` | Learns that a set-up waits, and which key | It proves nothing | That knowledge |
+| A modified app on the phone | Enrols an ordinary key | Nothing | Control without a face |
+| A program as the user on the Mac | Draws over the card, clicks Allow, reads the secret | Nothing | Everything |
+
+## 7. Taking it away
+
+Every one of these acts **on memory first, then on the store**, waits for no store before it, and is complete in memory when the store fails. "The device's" is its mark, resume token, nonce slots, pending set-up code and request. Each raises the device's revocation number (section 5).
+
+| What | Memory, first | Then the store |
+| --- | --- | --- |
+| Remove | the device's; denied as a whole; its connections close | delete its row; key, exemption and code go with it |
+| View only | the device's; denied; its connections close | delete key with code, delete exemption, set the level |
+| Forget, at the Mac or by the checked phone | the device's; denied; connections stay | delete key with code, in one row |
+| An exemption ended | the device's; denied as exempt | delete the exemption |
+| A key allowed or recovered in place of one | the device's, but the request being answered | replace key and code, in one statement |
+| Paired again | the device's | delete key, code and exemption; then the new row |
+| Remote access off | every device's; every connection closes | the setting |
+| Require Face ID switched on | every device's revocation number rises | the Keychain item, **before** memory: see below |
+| The host stops or restarts | all of it is memory, so all of it | nothing |
+
+**When the store write fails.** The device stays denied **in memory** until the same change is saved or the host restarts: no check, resume, recovery, set-up or Allow, and no exemption. A denied level counts as View only for **every** command, and a denied row as unpaired, at sign-in too. The host tries again every 5 s, says in the answer that access is refused only until it restarts, and records and notes it once. This is Terminal's rule [E6] made to cover Control: today Terminal alone is denied, and such a device could reconnect and give every other Control command [E11].
+
+**What each denial denies.** A level or a row: everything, of both. A Control key or exemption: Control only. A Terminal key or network: Terminal only, or any Control device could take Control away from another with `terminal_turn_off` while the store fails. Today's `denies` asks only whether the device has any [E11], so it must not be reused as it is.
+
+**After a restart the stored row decides.** What was not saved is not known to the next host. A key still stored could then be checked again, with its face. **An exemption still stored needs no face.** The note says so; the person removes the device or repeats the change.
+
+**When the store read fails.** A device's command is refused, as today [E12]. Its own `control_forget` still ends what is in memory, if this connection is checked. `control_access` lists what it can.
+
+**A new connection that could use a key still stored** is refused while the host runs: the denial is asked about in memory before the key is read. The sign-in of a denied row is answered `unpaired`. **Pairing again** is refused if the old key, code or exemption cannot be deleted, as Terminal's is [E33].
+
+**Switching on is not a revocation from memory first.** It takes nothing from a device that has been checked, and the person is there to see it fail. It writes the Keychain item, reads it back, and only then changes memory. If that fails it says so and stays off. **Switching off gives access, so it also writes first**, and stays on if that fails.
+
+## 8. Recovery code
+
+- 16 random bytes. Shown as 26 characters of `0123456789ABCDEFGHJKMNPQRSTVWXYZ`, 5 bits each from the first bit on, the last two bits zero, in groups of four: `TMTP-N2N9-FJVY-0BMF-XDKP-ME9Y-YR`. The phone takes any case, drops spaces and hyphens, reads `O` as `0` and `I` or `L` as `1`, and refuses anything that is not 26 such characters or whose last two bits are not zero. On the wire it is base64 of the 16 bytes.
+- `control_make_code {device_id}`, the Mac only, for a device whose key is in force. It is shown once, in that answer, and only after it was stored. A new one replaces the old. It may be skipped.
+- **Stored only as its tag** (section 2), in the key's own row. There is no separate hash: the tag is a keyed hash, and it covers the device, its pairing key and the Control key in force. A hash planted in the store has no tag; a tag copied from another device or key does not fit. It needs no slow hash, since 128 random bits cannot be searched.
+- `control_recover` works only for a Control device, not denied, whose stored key has its tag, whose row has a code, and whose `public_key` is new. Wrong code, no code, no key, denied, or a code already spent: one same error, `That recovery code doesn't work`. A public key that is not one, or is the pairing or Terminal key: `Use a new key for Face ID for Control`, before the code is looked at, so it spends nothing.
+- **Spent atomically.** Memory first (section 7). Then one transaction: the key replaced, the code removed, the history entry and the note written. All or none. If it fails, the code is not spent, the old key stays, and the answer is an error. There is no state with a new key and no note, or a spent code and the old key.
+- It does not check the connection. The phone then checks with the new key.
+- **A lost reply.** The phone keeps the new key, asks `control_status`, and has recovered if `key_id` is the new key's. It must not delete the new key, or call the code used up, before it has asked.
+- **No limit on tries.** 2^128, and a limit would let anyone with the pairing key lock the code.
+- Gone with Forget, Remove, View only, pairing again, a replacement key and its own use.
+- **The note** is a workspace note only the Mac itself can dismiss: `control_dismiss_note`, refused to every device, checked or exempt. It has the device's name and short id of its own, and no reference to `devices`, so Remove leaves it. It is in the snapshot only of a client whose `Hello` lists `control-check`: a client from before it could read none of the snapshot [E13]. The `attention` count includes it for everyone. **What it does not stop:** whoever recovered has Control, and can have an agent delete it from the store.
+
+## 9. Refusals, exactly
+
+A refused command answers the ordinary response with `"result": null`, `error`, and a new optional field `code`, left out when there is none. The app acts on `code` and never on words.
+
+```json
+{"version": 2, "id": "…", "result": null, "error": "Face ID is needed for this on Studio Mac", "code": "face_id_needed", "host_ms": 1}
+```
+
+| When | `error` | `code` |
+| --- | --- | --- |
+| Needs a check; the device's key is in force; not checked | `Face ID is needed for this on <host>` | `face_id_needed` |
+| Needs a check; the device has no key in force | `<host> needs Face ID for this, and this device isn't set up for it. Set it up on <host>` | `face_id_not_set_up` |
+| The store could not be read to tell which | the read's own error | none |
+| `control_forget`, not checked, with and without a key | as the first two | as the first two |
+| `control_nonce`, no key | as the second | `face_id_not_set_up` |
+| Wrong recovery code | `That recovery code doesn't work` | none |
+| Set-up code | `That code no longer works. Show a new one on <host>` | none |
+| Set-up or recovery key not new | `Use a new key for Face ID for Control` | none |
+| Set-up or Allow after a change that was not saved | `Taking access from this device was not saved. Do that again on <host> first` | none |
+| Not in this release | `Face ID for Control is not available in this version of Wiffletree` | none |
+| An unknown command | `Invalid command: …`, as today [E9] | none |
+| `list_folder` of the home folder, not checked | View only's own: `View only lists folders within what the host serves, not its home folder`, or `… is outside what the host serves` | **none, ever** |
+
+**Order.** (1) Terminal off in this release. (2) The device's row: unreadable, missing, or denied. (3) The access table and its existing words, so that nothing that is refused anyway ever prompts: View only, host paths as attachments, remote access, the host process. (4) This check. (5) The command. Steps 1 to 3 are as today [E12] but for the denial.
+
+**The phone prompts only** when all of these hold: the reply has `code` equal to `face_id_needed`; the request was marked as coming from a tap; that tap has not prompted before; the app is active. Otherwise it is an error shown as it is. `face_id_not_set_up` never prompts; it may offer Set up. An unknown `code` is a plain error.
+
+| | Old host | New host, off | New host, on |
+| --- | --- | --- | --- |
+| Old phone | as today | as today | reads; sending fails with the words above, which it shows, and it keeps the draft. It ignores `code` |
+| New phone | no `control-check` in `welcome`: never prompts, claims no protection, offers no set-up | can set up; never prompts for a command | all of this |
+
+**View only and the demo are unchanged.** A View only device is refused at step 3 with its existing words and no code. The demo host is in the app, has no `control-check`, and never asks.
+
+## 10. Commands of the Mac
+
+On the local socket, with the app's credential, and refused to every device with `Only <host> itself can change remote access`. All but `control_make_code`, `control_enroll_open` and `control_history` answer `ControlAccess`. Changes announce themselves with the existing `state` event: an event kind of its own would break a subscriber from before it.
+
+| Command | Fields | What it does |
+| --- | --- | --- |
+| `control_access` | none | `{required, available, devices: [{device_id, short_id, name, level, standing, key_id, code_made, checked_until, setup}], not_allowed, not_allowed_more}`. `setup` is Terminal's shape [E7] |
+| `control_history` | none | The last 30 days |
+| `control_enroll_open` | `device_id` | `{payload, expires_at}` |
+| `control_enroll_close` | `device_id` | Voids the code and request |
+| `control_allow` | `device_id`, `key_id` | Section 6 |
+| `control_decline` | `device_id`, `key_id` | Forgets the request |
+| `control_disable` | `device_id` | Forget key |
+| `control_exempt` | `device_id`, `exempt` | Not required, or no longer. `true` only for a Control device that is not denied |
+| `control_make_code` | `device_id` | `{code}`, as it is shown, once |
+| `control_set_required` | `required` | The switch. On is refused unless some Control device's key is in force: `Set up Face ID for a device first` |
+| `control_dismiss_note` | `note_id` | |
+| `control_remove_not_allowed` | `id` | Deletes a row without its tag |
+
+History kinds: `key_allowed`, `declined`, `expired`, `withdrawn`, `forgotten`, `recovered`, `code_made`, `exempted`, `exemption_ended`, `required_on`, `required_off`, `not_allowed`, `not_allowed_removed`, `not_saved`, `not_recorded`. Note kinds: `recovered`, `not_allowed`, `not_saved`. A client shows nothing for a kind it does not know. Names in both have no control or bidirectional characters, with the device's first 8 id characters beside them, for information only.
+
+## 11. The release gate
+
+Today one line decides whether a release has terminals: `pub const TERMINALS_IN_RELEASES: bool = false;`, `crates/workspace-core/src/terminal.rs:19` [E14]. It becomes one decision for both:
+
+- H1 adds `pub const FACE_ID_IN_RELEASES: bool = false;` to `crates/workspace-core/src/face_id.rs`, and line 19 becomes `pub const TERMINALS_IN_RELEASES: bool = FACE_ID_IN_RELEASES;`. Nothing else may set either.
+- The gate covers **giving**: `control_enroll_open`, `control_enroll`, `control_allow`, `control_make_code`, `control_exempt` with `true`, `control_set_required` with `true`.
+- **It never covers the check.** A release with the gate closed, started where the switch is on, still checks. Status, nonce, check, resume, recover, forget, disable, switching off, ending an exemption and reading all work in it, or the gate would itself lock someone out.
+- `available` in status and access says what the gate says.
+
+**Before that line may become `true`:** H1, H2 and H3 merged; H2's adversarial review passed at the merged commit; K1 and A2 in a build of the iPhone app; A3's checklist done on a real iPhone, including a change of faces, the recovery code and a set-up over Screen Sharing; Terminal's own iPhone and desktop parts done; and Michael's yes to that change by itself. It is one commit that changes that line, the test that pins it, and nothing else.
+
+**The test** `a_release_with_terminals_checks_control`, in `crates/workspace-host/tests/`, in H1, is written in raw JSON so that it compiles without the check. It starts a host with terminals as `terminals_on(true)` says, which is what a release gets in whatever build the test runs [E14], with the switch on through its key provider, and a Control device. If that host offers `terminal`, it sends `send` from an unchecked connection and requires the code `face_id_needed` or `face_id_not_set_up`. A host whose check was not compiled in, or is not called, answers without it, and the test fails: in ordinary CI, at the commit that turns terminals on. `release.yml` also runs it built as a release and as the beta, with the defaults of that build, beside the existing two [E15], where a filter that matches nothing fails. A constant that merely says the check exists would not do: it could be true while nothing calls the check. H2 makes the test run with terminals forced on besides, so that it stops passing for want of anything to look at.
+
+## 12. Every command
+
+Counted by script at `27b92117`: 228 commands, 205 before #320 and 23 of Terminal's. By the table in `access.rs`: 137 `Change`, 53 `Read`, 3 `HostPath`, 1 `Scan`, 19 `RemoteAccess`, 12 `Terminal`, 2 `HostProcess`, 1 `HostAttachments` [E16].
+
+| Class | Count | An unchecked Control device |
+| --- | --- | --- |
+| Read | 49 | answered; `list_folder` as View only |
+| Check | 145 | refused (section 9) |
+| Own rules: Terminal's | 12 | Terminal's rules, no Control check |
+| Refused to every device | 22 | refused, as today, with existing words and no code |
+| | **228** | |
+
+Control's own 19 (7 of section 4, with their own rules; 12 of section 10, refused to every device) make 247.
+
+**Reads are an allow-list and the match has no wildcard.** `control_class(command)` names every command, as `row` does [E16], so a new command does not compile until someone chooses. A test reads the enum's source and requires each name exactly once, as today's does. An unknown command is refused before any of this [E9]. `subscribe` and `ping` are answered by the connection and never reach the actor [E17]; they are listed, and nothing checks them.
+
+**What each device gets, with the switch on:**
+
+| | Read (48) | `list_folder` | Check (145) | Terminal's | Refused (22) |
+| --- | --- | --- | --- | --- | --- |
+| Checked | yes | roots and home | yes | own rules | no |
+| `face_id`, not checked | yes | roots only, as View only | `face_id_needed` | own rules | no |
+| `no_key` | yes | roots only, as View only | `face_id_not_set_up` | own rules | no |
+| `not_required` | yes | roots and home | yes | own rules | no |
+| View only | yes | roots only | its existing words; but see below | its existing words | no |
+
+View only keeps exactly what it has today, which includes 7 of the 8 reads under Check below. So with the switch on an unchecked Control device may do a little less than a View only one. That is the design's choice, and it is written here so that no one reads it as a fault.
+
+**`list_folder`** on an unchecked connection runs as `Reader::Device(ViewOnly)` [E18], whatever the device's level: names of subfolders within the roots, where each really is, and which are Git repositories. It answers plain errors, never a code.
+
+**What the desktop app sends by itself** to a host that is another Mac, seen from here as a device with no key. Each must fail quietly there: `mark_issue_read`, `see_job_runs` on opening a job, `refresh_codex_quota`, `refresh_repositories` [E19], and the reads `issue_people`, `inspect_provider`, `measure_context`, `space_storage`, with `boards` and `board_versions` on their pages. H3 makes these quiet: no toast, no prompt, no endless retry. Everything else it sends is a click, and shows the refusal.
+
+**Read (49).** Reads of what the Mac holds. Some start `git` (`files`, `git_history`, `origin_branches`) or bring the host's own index up to date (`issues`), as View only may today. None starts a provider or asks GitHub:
+`snapshot` `archive` `quotas` `usage` `messages` `steps` `files` `progress` `run_summaries` `logs` `activity` `git_history` `settings` `disk_use` `compare_paused_file` `skill_history` `skill_merge_review` `behavior_catalog` `layer_values` `space_models` `effective_settings` `skill_stock_changes` `leftover_worktrees` `processes` `subscribe` `ping` `core_instructions` `new_project_defaults` `suggest_repository_space` `repository_suggestions` `brains` `brain_logs` `brain_notes` `brain_note` `brain_conflicts` `brain_status` `brain_compile_runs` `search_brain` `origin_branches` `issues` `issue` `issue_project_defaults` `search_threads` `conversation_cards` `proposals` `evaluations` `resolve_paths` `read_file` `list_folder`
+
+**Check: reads that reach further (8):**
+`inspect_provider` `measure_context` `check_settings_repository` `check_storage_repository` `check_storage_move` `space_storage` `issue_people` `discover_repositories`
+
+**Check: messages, answers and approvals (19):**
+`send` `send_to_assistant` `resolve_attention` `dismiss_attention` `answer_decision` `apply_proposal` `discard_proposal` `apply_loop_card` `decline_loop_card` `undo_loop_change` `run_action` `decline_action` `approve_job_output` `move_routed_message` `dismiss_thread_card` `upload_attachment` `rule_conflict` `answer_skill_question` `share_board`
+
+**Check: stopping and running (19):**
+`set_status` `stop_work` `stop_processes` `stop_job_run` `stop_evaluation` `run_job_now` `set_job_enabled` `save_job` `delete_job` `take_over_job` `preview_job` `see_job_runs` `set_live` `compact_context` `cancel_compaction` `dismiss_compaction` `reconcile_session` `set_evaluator_permission` `run_brain_compile`
+
+**Check: projects, tickets, agents and threads (25):**
+`create_project` `rename_project` `move_projects` `set_project_parent` `set_project_standing` `move_project_to_space` `create_ticket` `assign_ticket` `create_session` `configure_session` `set_archived` `rename_thread` `set_thread_open` `order_threads` `delete_thread` `open_issue_thread` `append_log` `set_assistant_name` `boards` `board_versions` `board_version_folder` `source_candidates` `probe_source` `remove_leftover_worktrees` `start_project_from_issue`
+
+**Check: repositories, merge and publish authority, and settings (32):**
+`import_repositories` `refresh_repositories` `remove_repository_root` `set_added_repositories` `remove_repository` `attach_repository` `set_repository_checks` `set_repository_base` `set_protected_branches` `set_owner_allowed` `set_keeper` `set_verification` `set_model_selection` `dismiss_model_notes` `refresh_codex_quota` `set_workspaces_dir` `set_builds_at_once` `set_disk_settings` `reclaim_build_output` `retry_delete` `set_check_ins` `set_layer_values` `set_space_models` `save_skill_rules` `reset_skill` `restore_skill` `start_skill_rewrite` `save_skill_rewrite` `mark_skill_up_to_date` `undo_skill_merge` `merge_skill_update` `dismiss_skill_merge`
+
+**Check: Spaces, storage, sync, the brain and issues (42):**
+`set_up_settings_repository` `join_settings_repository` `sync_now` `stop_settings_sync` `settle_paused_file` `create_space` `update_space` `remove_space` `set_repository_spaces` `set_followed_roots` `confirm_repository_suggestions` `join_spaces` `move_storage` `set_tracker_prefix` `set_up_issues` `move_into_folder` `space_form_defaults` `protect_history` `preview_bring_in` `bring_in` `set_compile_here` `set_compile_time` `fix_held_log` `release_held_log` `held_entry_text` `edit_held_entry` `mark_entry_not_sensitive` `mark_alert_not_sensitive` `discard_held_entry` `sync_issues` `create_issue` `edit_issue` `comment` `move_issue` `mark_issue_read` `link_issue` `unlink_issue` `follow_issue` `linear_teams` `preview_linear_import` `import_from_linear` `cancel_linear_import`
+
+**Own rules: Terminal's (12).** `terminal_open` and the rest have their own key, prompt and network; `terminal_turn_off`, `terminal_forget` and `terminal_close` only take away:
+`terminal_status` `terminal_devices` `terminal_enroll` `terminal_forget` `terminal_nonce` `terminal_open` `terminal_attach` `terminal_input` `terminal_resize` `terminal_ack` `terminal_close` `terminal_turn_off`
+
+**Refused to every device (22)**, checked or exempt:
+`remote_access` `set_remote_access` `open_pairing` `cancel_pairing` `pairing_qr` `dismiss_paired_notice` `set_device_level` `remove_device` `terminal_access` `terminal_history` `terminal_enroll_open` `terminal_enroll_close` `terminal_allow` `terminal_decline` `terminal_disable` `terminal_stop` `terminal_set_network` `terminal_dismiss_note` `terminal_remove_not_allowed` `inspect_attachments` `stop_agents_and_quit` `restart_host`
+
+## 13. The phone
+
+- **One Control key for each host**, P-256 in the Secure Enclave, `.biometryCurrentSet`. Never the pairing key, never Terminal's.
+- **A prompt only after a tap** (section 9), and at most one for each tap. A cancelled or failed prompt fails that request; nothing retries by itself.
+- **The same command with the same id** is sent again after a successful check, exactly once. A second `face_id_needed` is an error.
+- **The resume token** is in memory only, never in the Keychain, a file, a log or a crash report. On a new connection `control_resume` goes before any other command. `face_id_needed` there drops the token and shows nothing.
+- **Uploads.** If the 5 minutes end between two pieces, the app prompts once, for the tap that began the send, and goes on from what the host stored.
+- **Two keys during a replacement.** The old key is deleted only once `control_status.key_id` is the new key's.
+- **Forget on the phone** asks first, and says that Screen Sharing is then the only way back.
+- **The note** of a recovery is shown in the Inbox without a dismiss, and nothing is shown for a kind the app does not know.
+
+## 14. Test vectors
+
+[vectors.json](vectors.json), SHA-256 `1e440d5d13302819561273c0a5c0970f2cc0642b41a208cb334ec94542e96db0`. H1 copies it byte for byte to `crates/workspace-core/tests/fixtures/control_vectors.json`, K1 to its own fixtures. Neither regenerates it.
+
+Inputs, exactly; `sha("x")` is the SHA-256 of those ASCII bytes:
+
+| Value | Is |
+| --- | --- |
+| Each key's secret | `sha("wiffletree <name> key")`, for `host`, `device`, `control`, `second control`, `terminal`; `host`, `device` and `terminal` are those of the existing fixtures |
+| Each id | the SHA-256 of the key's 65-byte public key |
+| Set-up secret | the first 16 bytes of `sha("wiffletree control secret")` |
+| Check nonce | `sha("wiffletree check nonce")` |
+| Recovery code | the first 16 bytes of `sha("wiffletree control code")` |
+| `signature` | RFC 6979 with SHA-256, so that it is one value; a device's own differs and must verify |
+| `signature_with_the_other_s` | the same `r`, and the curve's order less `s`; it must verify too |
+
+`signatures_that_must_not_check` are real signatures over the message beside each. None may verify as a check under the Control key: another label, host, device or nonce, or another signer. `store` has both derived keys, each tag with its message, and a tag made under Terminal's label that must not count. `recovery_code` has what must be read the same and what must be refused. `host_key_item` has the two forms of the Keychain item (decision 2 of the same file).
+
+Made by Python with no library beyond the standard one (its own P-256, RFC 6979 and HKDF), and made again and checked by Swift with CryptoKit, from this text. Neither uses the host's code; the Python one compares its arithmetic with the existing Terminal fixture first. 69 checks hold; each of the 58 values was changed in turn and the Swift checker failed every time.
