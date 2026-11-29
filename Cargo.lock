@@ -2404,6 +2404,15 @@ dependencies = [
 ]
 
 [[package]]
+name = "ghostty-vt"
+version = "0.1.0"
+dependencies = [
+ "bindgen",
+ "sha2 0.11.0",
+ "tempfile",
+]
+
+[[package]]
 name = "gif"
 version = "0.13.3"
 source = "registry+https://github.com/rust-lang/crates.io-index"

@@ -1,0 +1,28 @@
+[package]
+name = "ghostty-vt"
+description = "Ghostty's terminal engine, libghostty-vt, behind a small safe API. macOS only."
+version.workspace = true
+edition.workspace = true
+publish.workspace = true
+license.workspace = true
+repository.workspace = true
+rust-version.workspace = true
+links = "ghostty-vt"
+
+[features]
+# Regenerating src/bindings.rs; see README.md.
+generate = ["dep:bindgen"]
+
+[dependencies]
+bindgen = { version = "=0.72.1", optional = true }
+
+[build-dependencies]
+sha2 = "0.11"
+
+[dev-dependencies]
+sha2 = "0.11"
+tempfile = "3.23"
+
+[[example]]
+name = "generate_bindings"
+required-features = ["generate"]
