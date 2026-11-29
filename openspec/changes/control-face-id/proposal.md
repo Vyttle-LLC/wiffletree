@@ -6,7 +6,7 @@ This change is the contract that the host's and the iPhone's tickets are built f
 
 ## What Changes
 
-- **A check for changes.** With **Require Face ID for Control** on, a command that changes something needs a signature by that device's Control key on that connection, within 5 minutes. Reading does not. It is off until the human turns it on at the Mac.
+- **A check for changes.** With **Require Face ID for Control** on, a command that changes something needs a signature by that device's Control key on that connection, within 5 minutes. Reading does not. It is off until the human turns it on at the Mac, or its row is damaged or lost.
 - **The switch is a sealed row in the store**, which counts as on when it is damaged or lost. A program that edits the store can still turn it off, and the phone says when it was on and no longer is, or is an older one. The host key's Keychain item is not touched.
 - **A key for each device and Mac**, enrolled by a one-time QR code and allowed at the Mac, with Terminal's method and none of its values.
 - **A resume token** in memory only, so that reconnecting does not ask again.
@@ -33,4 +33,4 @@ This change is the contract that the host's and the iPhone's tickets are built f
 - `workspace-desktop`: Remote access and the Inbox note; what it sends by itself fails quietly.
 - `wiffletree-ios`: K1, A2, A3.
 - `docs/remote-protocol.md`, `docs/host-protocol.md`.
-- The store's tables are additive. A host from before the row checks nothing while the switch is on, and an older app can read.
+- The store's tables are additive. A host from before the check checks nothing while the switch is on, and an older app can read.
