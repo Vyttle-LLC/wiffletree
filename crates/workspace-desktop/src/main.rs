@@ -420,14 +420,9 @@ impl Workspace {
             cx.subscribe(&pane, |_, _, _: &terminal::Toggled, cx| cx.notify())
                 .detach();
             if view.shared.host.remote.is_none() {
-                cx.subscribe_in(
-                    &pane,
-                    window,
-                    |view, _, _: &terminal::Summoned, window, cx| {
-                        view.open_page(Page::Conversation, window, cx)
-                    },
-                )
-                .detach();
+                terminal::follow_summons(&pane, window, cx, |view, window, cx| {
+                    view.open_page(Page::Conversation, window, cx)
+                });
             }
         }
         view.watch_link(window, cx);
@@ -1642,6 +1637,14 @@ fn show_host(choice: HostChoice, fresh: bool, window: &mut Window, cx: &mut App)
 fn main_window(cx: &App) -> Option<AnyWindowHandle> {
     let main = cx.try_global::<MainWindow>()?.0.as_ref()?;
     Some(main.0)
+}
+
+/// Whether the search is open over the main window.
+fn is_searching(cx: &App) -> bool {
+    let workspace = (cx.try_global::<MainWindow>())
+        .and_then(|main| main.0.as_ref())
+        .and_then(|(_, workspace)| workspace.upgrade());
+    workspace.is_some_and(|workspace| workspace.read(cx).brain_search.read(cx).is_open())
 }
 
 /// Runs `with` on the main window's workspace, if it is open. Deferred because a shortcut

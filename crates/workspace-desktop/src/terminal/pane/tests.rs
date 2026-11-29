@@ -47,6 +47,13 @@ impl Render for Beside {
     }
 }
 
+const ANOTHER: &str = "another";
+const ANOTHER_ROOT: &str = "another-root";
+
+/// Something of the app's own, such as the search, is open over the window.
+struct Covering;
+impl gpui::Global for Covering {}
+
 /// What the tests' shells and engines have in common.
 #[derive(Clone, Default)]
 struct World {
@@ -102,9 +109,16 @@ fn open<'a>(
         }
     });
     let (_directory, host, root, _) = crate::test_support::ticket_store();
-    let snapshot = host.snapshot().unwrap();
+    let mut snapshot = host.snapshot().unwrap();
+    // A second project, which some of the tests open terminals in.
+    let mut other = root.clone();
+    (other.id, other.project_id) = (ANOTHER_ROOT.into(), ANOTHER.into());
+    snapshot.sessions.push(other);
     let index = WorkspaceIndex::new(snapshot, Rc::new(Archive::default()));
     cx.update(|cx| {
+        if !cx.has_global::<terminal::Terminals>() {
+            terminal::listen(|cx| cx.has_global::<Covering>(), cx);
+        }
         gpui_component::init(cx);
         cx.bind_keys(brain_search::bindings());
         cx.bind_keys(terminal::bindings());
@@ -112,6 +126,7 @@ fn open<'a>(
     let starts = world.starts();
     let pane = cx.new(|cx| Pane::with(starts, "/".into(), cx));
     pane.update(cx, |pane, _| {
+        pane.in_sight = [root.project_id.clone(), ANOTHER.into()].into();
         pane.shown = Shown {
             index: Some(Rc::new(index)),
             session: Some(root.id.clone()),
@@ -135,6 +150,19 @@ fn open<'a>(
         let workspace = gpui::WeakEntity::new_invalid();
         cx.set_global(crate::MainWindow(Some((window.window_handle(), workspace))));
         terminal::watch_focus(window, cx);
+    });
+    beside.update_in(cx, |_, window, cx| {
+        // As the window opens its page: it tells the pane what it shows then.
+        terminal::follow_summons(&pane.clone(), window, cx, |beside: &mut Beside, _, cx| {
+            let shown = beside.pane.read(cx).shown.clone();
+            let shared = crate::shared::Shared {
+                index: shown.index,
+                selected: shown.session,
+                page: crate::Page::Conversation,
+                ..Default::default()
+            };
+            beside.pane.update(cx, |pane, cx| pane.share(&shared, cx));
+        });
     });
     pane.update_in(cx, |pane, window, cx| pane.toggle(window, cx));
     until(cx, "the shell runs", |cx| {
@@ -417,7 +445,6 @@ fn from_another_page_it_asks_for_the_conversation_and_without_one_stays_shut(
     pane.update(cx, |pane, _| pane.shown.conversation = false);
     assert!(summon(cx));
     assert_eq!(asked.get(), 1);
-    pane.update(cx, |pane, _| pane.shown.conversation = true);
     assert!(!summon(cx));
     pane.update(cx, |pane, _| pane.shown.session = None);
     assert!(!summon(cx));
@@ -429,17 +456,14 @@ fn another_macs_window_opens_no_terminal(cx: &mut TestAppContext) {
     let world = World::default();
     let (_, pane, cx) = open(&world, cx);
     pane.update_in(cx, |pane, window, cx| pane.toggle(window, cx));
-    cx.update(|window, cx| {
+    cx.update(|_, cx| {
         let bridge = crate::bridge::Bridge::unavailable(String::new());
         cx.set_global(Hosts::new(bridge, &[], crate::browse::hosts()));
-        cx.set_global(terminal::Terminals(pane.clone()));
-        let workspace = gpui::WeakEntity::new_invalid();
-        cx.set_global(crate::MainWindow(Some((window.window_handle(), workspace))));
     });
     let toggled = |choice: HostChoice, cx: &mut VisualTestContext| {
         cx.update(|_, cx| {
             cx.global_mut::<Hosts>().selected = choice;
-            terminal::with_pane(cx, Pane::toggle);
+            terminal::with_pane(|_| false, cx, Pane::toggle);
         });
         cx.run_until_parked();
         pane.read_with(cx, |pane, _| pane.is_open())
@@ -569,11 +593,6 @@ fn open_running<'a>(
     cx: &'a mut TestAppContext,
 ) -> (Entity<Pane>, &'a mut VisualTestContext) {
     let (_, pane, cx) = open(world, cx);
-    cx.update(|window, cx| {
-        cx.set_global(terminal::Terminals(pane.clone()));
-        let workspace = gpui::WeakEntity::new_invalid();
-        cx.set_global(crate::MainWindow(Some((window.window_handle(), workspace))));
-    });
     // Nothing has looked at what runs yet, as right after a program started.
     *world.shell(0).program.lock().unwrap() = Some(std::process::id() as i32);
     (pane, cx)
@@ -965,10 +984,20 @@ fn the_program_is_told_of_the_focus(cx: &mut TestAppContext) {
     let world = World::default();
     let (_, pane, cx) = open(&world, cx);
     for gained in [false, true] {
-        pane.update(cx, |pane, cx| pane.focus_changed(gained, cx));
+        if gained {
+            cx.update(|window, _| window.activate_window());
+            cx.run_until_parked();
+        } else {
+            cx.deactivate_window();
+        }
+        draw(cx);
         until(cx, "the engine hears", |_| {
             world.requests().last() == Some(&Request::Focus(gained))
         });
+        assert!(
+            pane.read_with(cx, |pane, _| pane.held.is_some()),
+            "a window that is not the active one keeps its terminal's keyboard"
+        );
     }
 }
 
@@ -1183,7 +1212,7 @@ fn a_key_the_focus_and_a_new_size_are_drawn_without_a_rest(cx: &mut TestAppConte
     });
     cx.run_until_parked();
     let before = rest(cx);
-    pane.update(cx, |pane, cx| pane.focus_changed(false, cx));
+    pane.update_in(cx, |pane, window, cx| pane.focus_changed(false, window, cx));
     cx.run_until_parked();
     assert!(draws(cx) > before, "the focus");
     rest(cx);
@@ -1247,6 +1276,14 @@ fn the_question_before_quitting_names_what_runs(_: &mut TestAppContext) {
              terminal's shell."
         )
     );
+    // Archiving ends one project's shells, and says no more than that.
+    assert_eq!(
+        Ending::Archive(ANOTHER.into()).question(&one).as_deref(),
+        Some(
+            "cargo-watch is still running in Project folder. Archiving ends it and the shells of \
+             its terminals."
+        )
+    );
     let two = [one[0].clone(), program("vim", "Home folder")];
     assert_eq!(
         Ending::Update.question(&two).as_deref(),
@@ -1291,11 +1328,10 @@ impl Render for Toggle {
 #[gpui::test]
 fn another_macs_window_has_the_button_disabled_and_shows_no_pane(cx: &mut TestAppContext) {
     let world = World::default();
-    let (_, pane, cx) = open(&world, cx);
+    let (_, _, cx) = open(&world, cx);
     let clicks = Rc::new(std::cell::Cell::new(0));
     let heard = clicks.clone();
     cx.update(|_, cx| {
-        cx.set_global(terminal::Terminals(pane.clone()));
         cx.on_action(move |_: &terminal::ToggleTerminal, _| heard.set(heard.get() + 1));
     });
     assert!(cx.update(|_, cx| terminal::shown(false, cx).is_some()));
@@ -1322,8 +1358,6 @@ struct Typing {
     before: Vec<Vec<u8>>,
 }
 
-const ANOTHER: &str = "another";
-
 impl Typing {
     fn new(second_has_tab: bool, cx: &mut TestAppContext) -> (Self, &mut VisualTestContext) {
         let world = real();
@@ -1332,12 +1366,7 @@ impl Typing {
             let shown = pane.shown.clone();
             (shown.index.unwrap(), shown.session.unwrap())
         });
-        let mut snapshot = index.snapshot().clone();
-        let mut other = index.session(&root).unwrap().clone();
-        (other.id, other.project_id) = ("another-root".into(), ANOTHER.into());
-        let sessions = [root, other.id.clone()];
-        snapshot.sessions.push(other);
-        let index = Rc::new(WorkspaceIndex::new(snapshot, Rc::default()));
+        let sessions = [root, ANOTHER_ROOT.to_owned()];
         let mut typing = Self {
             world,
             pane,
@@ -1727,7 +1756,7 @@ fn a_click_on_what_is_no_longer_on_show_gives_no_tab_the_keyboard(cx: &mut TestA
 
 #[gpui::test]
 fn a_tab_is_typed_in_only_once_it_is_drawn(cx: &mut TestAppContext) {
-    let (typing, cx) = Typing::new(true, cx);
+    let (mut typing, cx) = Typing::new(true, cx);
     // Within one update, so that nothing is drawn between.
     typing.pane.update_in(cx, |pane, window, cx| {
         let project = pane.shown.project.clone().unwrap();
@@ -1741,8 +1770,8 @@ fn a_tab_is_typed_in_only_once_it_is_drawn(cx: &mut TestAppContext) {
         assert!(pane.pointed_session(cx).is_none(), "nor is it clicked");
         pane.replace_text_in_range(None, "x", window, cx);
     });
+    typing.settle(cx);
     assert_eq!(typing.input(2), b"a");
-    cx.run_until_parked();
     draw(cx);
     let keyed = typing.pane.update(cx, |pane, cx| pane.keyed_id(cx));
     assert_eq!(keyed, Some(1));
@@ -1787,6 +1816,366 @@ fn a_menu_opened_for_a_project_opens_its_tab_there(cx: &mut TestAppContext) {
         assert_eq!(pane.tabs.last().unwrap().project, places);
         assert!(pane.active_tab().is_none() && pane.held.is_none());
     });
+}
+
+/// Beside the pane: a press there is the human's using something else.
+const BESIDE: gpui::Point<gpui::Pixels> = gpui::point(px(5.), px(5.));
+
+impl Typing {
+    /// Types by real keys in the shell of the tab on show, and in no other.
+    fn assert_types_in(&mut self, shell: usize, cx: &mut VisualTestContext) {
+        self.settle(cx);
+        draw(cx);
+        cx.simulate_input("z");
+        let mut expected = self.before.clone();
+        expected[shell].push(b'z');
+        until(cx, "it is typed", |_| self.input(shell) == expected[shell]);
+        self.settle(cx);
+        assert_eq!(self.before, expected);
+    }
+
+    fn types(&self, cx: &mut VisualTestContext) -> bool {
+        self.pane
+            .read_with(cx, |pane, cx| pane.keyed_id(cx).is_some())
+    }
+
+    /// A paste that is asked about, and Return in its dialog, which gives the focus back late.
+    fn confirm_a_paste(&mut self, cx: &mut VisualTestContext) {
+        cx.write_to_clipboard(gpui::ClipboardItem::new_string("one\ntwo".into()));
+        cx.simulate_keystrokes("cmd-v");
+        until(cx, "it asks", |cx| {
+            cx.update(|window, cx| window.has_active_dialog(cx))
+        });
+        draw(cx);
+        // Keys and presses in the dialog are no use of anything else.
+        cx.simulate_keystrokes("shift");
+        cx.simulate_mouse_down(BESIDE, MouseButton::Right, Modifiers::default());
+        cx.simulate_keystrokes("enter");
+        until(cx, "it is pasted", |_| self.input(2).len() > 1);
+        assert!(!cx.update(|window, cx| window.has_active_dialog(cx)));
+        self.settle(cx);
+    }
+}
+
+/// How long a dialog takes to give the focus back.
+const CLOSING: Duration = Duration::from_millis(250);
+
+fn after(wait: Duration, cx: &mut VisualTestContext) {
+    cx.executor().advance_clock(wait);
+    cx.run_until_parked();
+    draw(cx);
+    cx.run_until_parked();
+}
+
+#[gpui::test]
+fn a_dialog_gives_the_tab_its_keyboard_back(cx: &mut TestAppContext) {
+    let (mut typing, cx) = Typing::new(true, cx);
+    typing.confirm_a_paste(cx);
+    after(CLOSING, cx);
+    typing.assert_types_in(2, cx);
+}
+
+#[gpui::test]
+fn a_press_or_key_before_a_dialog_gives_the_focus_back_types_nowhere(cx: &mut TestAppContext) {
+    for uses in ["press", "key", "press on nothing"] {
+        let (mut typing, cx) = Typing::new(true, cx);
+        typing.confirm_a_paste(cx);
+        after(Duration::from_millis(100), cx);
+        match uses {
+            "press" => cx.simulate_click(BESIDE, Modifiers::default()),
+            "key" => cx.simulate_keystrokes("x"),
+            _ => cx.simulate_mouse_down(BESIDE, MouseButton::Right, Modifiers::default()),
+        }
+        after(CLOSING + Duration::from_millis(50), cx);
+        assert!(!typing.types(cx), "{uses}");
+        cx.simulate_input("rm");
+        cx.simulate_keystrokes("enter");
+        let before = typing.before.clone();
+        typing.settle(cx);
+        assert_eq!(typing.before, before, "{uses}");
+    }
+}
+
+#[gpui::test]
+fn a_focus_that_went_elsewhere_does_not_come_back_by_itself(cx: &mut TestAppContext) {
+    for uses in ["press", "focus"] {
+        let (mut typing, cx) = Typing::new(true, cx);
+        let pane = typing.pane.read_with(cx, |pane, _| pane.focus.clone());
+        if uses == "press" {
+            cx.simulate_click(BESIDE, Modifiers::default());
+        } else {
+            let other = cx.update(|_, cx| cx.focus_handle());
+            cx.update(|window, cx| window.focus(&other, cx));
+        }
+        draw(cx);
+        cx.run_until_parked();
+        assert!(
+            typing.pane.read_with(cx, |pane, _| pane.held.is_none()),
+            "{uses}"
+        );
+        cx.update(|window, cx| window.focus(&pane, cx));
+        draw(cx);
+        cx.run_until_parked();
+        cx.simulate_input("rm");
+        cx.simulate_keystrokes("enter");
+        let before = typing.before.clone();
+        typing.settle(cx);
+        assert_eq!(typing.before, before, "{uses}");
+    }
+}
+
+#[gpui::test]
+fn another_window_leaves_the_tab_its_keyboard(cx: &mut TestAppContext) {
+    let (mut typing, cx) = Typing::new(true, cx);
+    cx.deactivate_window();
+    draw(cx);
+    cx.run_until_parked();
+    cx.update(|window, _| window.activate_window());
+    cx.run_until_parked();
+    typing.assert_types_in(2, cx);
+}
+
+#[gpui::test]
+fn control_backtick_from_another_page_gives_the_tab_the_keyboard(cx: &mut TestAppContext) {
+    for hidden in [false, true] {
+        let (mut typing, cx) = Typing::new(true, cx);
+        if hidden {
+            cx.simulate_keystrokes("ctrl-`");
+            assert!(!typing.pane.read_with(cx, |pane, _| pane.is_open()));
+        }
+        typing.share(0, crate::Page::Spaces, cx);
+        draw(cx);
+        cx.run_until_parked();
+        assert!(!typing.types(cx));
+        cx.simulate_keystrokes("ctrl-`");
+        cx.run_until_parked();
+        typing.assert_types_in(2, cx);
+        // And once more hides it, as it has the keyboard.
+        cx.simulate_keystrokes("ctrl-`");
+        assert!(!typing.pane.read_with(cx, |pane, _| pane.is_open()));
+    }
+    // The press that opens the project's first tab, too.
+    let (mut typing, cx) = Typing::new(false, cx);
+    typing.share(1, crate::Page::Spaces, cx);
+    cx.run_until_parked();
+    cx.simulate_keystrokes("ctrl-`");
+    until(cx, "it starts", |_| typing.shells() == 4);
+    cx.run_until_parked();
+    until(cx, "it runs", |cx| {
+        draw(cx);
+        typing.pane.read_with(cx, |pane, _| {
+            pane.active_tab().is_some_and(|tab| tab.session().is_some())
+        })
+    });
+    typing.assert_types_in(3, cx);
+}
+
+#[gpui::test]
+fn only_the_act_that_asked_for_the_page_gives_the_keyboard(cx: &mut TestAppContext) {
+    let (mut typing, cx) = Typing::new(true, cx);
+    typing.share(0, crate::Page::Spaces, cx);
+    cx.run_until_parked();
+    cx.simulate_keystrokes("ctrl-`");
+    cx.run_until_parked();
+    assert!(typing.types(cx));
+    // The page is left and shown again by something else, and the window tells of it again.
+    typing.share(0, crate::Page::Spaces, cx);
+    typing.share(0, crate::Page::Conversation, cx);
+    typing
+        .pane
+        .update_in(cx, |pane, window, cx| pane.arrive(window, cx));
+    typing.settle(cx);
+    typing.assert_typed_nowhere("the page came back by itself", cx);
+}
+
+#[gpui::test]
+fn control_backtick_gives_a_pane_without_the_keyboard_one_and_does_not_hide_it(
+    cx: &mut TestAppContext,
+) {
+    let (mut typing, cx) = Typing::new(true, cx);
+    // It has the focus and no keyboard, as in a window that is not the active one.
+    typing.pane.update(cx, |pane, _| pane.held = None);
+    typing
+        .pane
+        .update_in(cx, |pane, window, cx| pane.summon(window, cx));
+    assert!(typing.pane.read_with(cx, |pane, _| pane.is_open()));
+    typing.assert_types_in(2, cx);
+}
+
+#[gpui::test]
+fn control_backtick_does_nothing_under_what_is_open_over_the_window(cx: &mut TestAppContext) {
+    for over in ["dialog", "sheet", "search"] {
+        let (mut typing, cx) = Typing::new(true, cx);
+        cx.simulate_click(BESIDE, Modifiers::default());
+        draw(cx);
+        cx.run_until_parked();
+        match over {
+            "dialog" => cx.update(|window, cx| {
+                window.open_alert_dialog(cx, |dialog, _, _| dialog.title("Something else"));
+            }),
+            "sheet" => cx.update(|window, cx| window.open_sheet(cx, |sheet, _, _| sheet)),
+            _ => cx.update(|_, cx| cx.set_global(Covering)),
+        }
+        draw(cx);
+        cx.simulate_keystrokes("ctrl-`");
+        cx.run_until_parked();
+        draw(cx);
+        cx.simulate_input("under");
+        assert!(!typing.types(cx), "{over}");
+        // Nor does it hide it.
+        assert!(
+            typing.pane.read_with(cx, |pane, _| pane.is_open()),
+            "{over}"
+        );
+        let before = typing.before.clone();
+        typing.settle(cx);
+        assert_eq!(typing.before, before, "{over}");
+        cx.update(|_, cx| {
+            if cx.has_global::<Covering>() {
+                cx.remove_global::<Covering>();
+            }
+        });
+    }
+}
+
+#[gpui::test]
+fn what_is_composed_elsewhere_drops_nothing_typed_later(cx: &mut TestAppContext) {
+    for through in ["press", "key"] {
+        let (mut typing, cx) = Typing::new(true, cx);
+        typing.compose(cx);
+        if through == "press" {
+            // The focus goes to what is pressed, and the input method with it.
+            cx.simulate_click(BESIDE, Modifiers::default());
+            draw(cx);
+            cx.run_until_parked();
+            typing.share(1, crate::Page::Conversation, cx);
+        } else {
+            // The selection takes the focus from the pane, and a key is typed where it is next.
+            typing.share(1, crate::Page::Conversation, cx);
+            cx.run_until_parked();
+            draw(cx);
+            let other = cx.update(|_, cx| cx.focus_handle());
+            cx.update(|window, cx| window.focus(&other, cx));
+            cx.simulate_keystrokes("k");
+        }
+        cx.run_until_parked();
+        draw(cx);
+        let layout = typing.pane.read_with(cx, |pane, _| pane.layout.unwrap());
+        cx.simulate_click(layout.middle(0, 1), Modifiers::default());
+        draw(cx);
+        cx.simulate_input("xyz");
+        until(cx, through, |_| typing.input(1) == b"xyz");
+        // And a new composition is this tab's, whose Return settles it and reaches no shell.
+        typing.settle(cx);
+        typing.compose(cx);
+        cx.simulate_keystrokes("enter");
+        let before = typing.before.clone();
+        typing.settle(cx);
+        assert_eq!(typing.before, before, "{through}");
+    }
+}
+
+#[gpui::test]
+fn the_return_that_settles_a_composition_for_another_tab_reaches_no_shell(cx: &mut TestAppContext) {
+    let (mut typing, cx) = Typing::new(true, cx);
+    typing.compose(cx);
+    // Within the pane, so that no other text input takes the composition over.
+    let project = typing
+        .pane
+        .read_with(cx, |pane, _| pane.shown.project.clone());
+    typing.pane.update_in(cx, |pane, window, cx| {
+        pane.active.insert(project.unwrap(), 1);
+        pane.take_focus(window, cx);
+    });
+    cx.run_until_parked();
+    draw(cx);
+    assert!(typing.types(cx));
+    // Keys that type nothing, for the input method would take the character of one that does.
+    cx.simulate_keystrokes("escape up");
+    typing.pane.update_in(cx, |pane, window, cx| {
+        pane.replace_text_in_range(None, "日本", window, cx);
+    });
+    let before = typing.before.clone();
+    typing.settle(cx);
+    assert_eq!(typing.before, before);
+    typing.assert_types_in(0, cx);
+}
+
+#[gpui::test]
+fn no_shell_starts_in_an_archived_project(cx: &mut TestAppContext) {
+    let (typing, cx) = Typing::new(false, cx);
+    let mut snapshot = typing.index.snapshot().clone();
+    for session in &mut snapshot.sessions {
+        session.archived |= session.id == ANOTHER_ROOT;
+    }
+    let index = Rc::new(WorkspaceIndex::new(snapshot, Rc::default()));
+    // Shown, as with archived projects listed.
+    typing.share_index(index, 1, crate::Page::Conversation, cx);
+    let shells = typing.shells();
+    for opens in [Pane::new_tab_here, Pane::show] {
+        typing.pane.update_in(cx, opens);
+        cx.run_until_parked();
+    }
+    cx.simulate_keystrokes("cmd-t");
+    cx.run_until_parked();
+    std::thread::sleep(Duration::from_millis(60));
+    assert_eq!(typing.shells(), shells);
+    typing.pane.read_with(cx, |pane, _| {
+        assert!(pane.tabs.iter().all(|tab| tab.project != ANOTHER));
+    });
+    let said = cx.update(|window, cx| window.notifications(cx).len());
+    assert!(said > 0, "it says why");
+    assert!(super::ARCHIVED.contains("archived"));
+}
+
+#[gpui::test]
+fn the_cursor_is_active_only_where_what_is_typed_goes(cx: &mut TestAppContext) {
+    let (typing, cx) = Typing::new(true, cx);
+    let active = |cx: &mut VisualTestContext| {
+        draw(cx);
+        typing.pane.read_with(cx, |pane, _| pane.drew_active_cursor)
+    };
+    assert!(active(cx));
+    // It keeps the focus, as in a window that is not the active one, and has no keyboard.
+    typing.pane.update(cx, |pane, _| pane.held = None);
+    assert!(!active(cx));
+    typing
+        .pane
+        .update_in(cx, |pane, window, cx| pane.take_focus(window, cx));
+    cx.run_until_parked();
+    assert!(
+        typing.pane.read_with(cx, |pane, _| pane.drew_active_cursor),
+        "at once"
+    );
+    // Under a dialog the tab is still to get the keyboard back, and does not have it now.
+    cx.write_to_clipboard(gpui::ClipboardItem::new_string("one\ntwo".into()));
+    cx.simulate_keystrokes("cmd-v");
+    until(cx, "it asks", |cx| {
+        cx.update(|window, cx| window.has_active_dialog(cx))
+    });
+    assert!(!active(cx));
+    cx.simulate_keystrokes("escape");
+    after(CLOSING, cx);
+    assert!(active(cx));
+    cx.deactivate_window();
+    assert!(!active(cx));
+}
+
+#[gpui::test]
+fn a_key_in_another_window_leaves_the_tab_its_keyboard(cx: &mut TestAppContext) {
+    let (typing, cx) = Typing::new(true, cx);
+    let held = |cx: &mut VisualTestContext| typing.pane.read_with(cx, |pane, _| pane.held);
+    let before = held(cx);
+    assert!(before.is_some());
+    let empty = cx.update(|_, cx| cx.new(|_| gpui::Empty));
+    let (_, other) = cx.add_window_view(|window, cx| Root::new(empty, window, cx));
+    other.simulate_keystrokes("x");
+    assert_eq!(held(other), before);
+}
+
+#[gpui::test]
+fn only_a_local_build_says_more_about_itself(_: &mut TestAppContext) {
+    assert_eq!(terminal::IS_DEVELOPMENT, crate::update::VERSION.is_none());
 }
 
 #[gpui::test]

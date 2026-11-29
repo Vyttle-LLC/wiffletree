@@ -10,7 +10,6 @@ use super::{
     session::{HangUps, Refused, Session, Shell, Slots, process_name},
 };
 use crate::{
-    hosts::{HostChoice, Hosts},
     palette::{palette, ui_font},
     shared::{Shared, toast_error},
     ui::{font, icon},
@@ -61,6 +60,7 @@ const NOT_READING: &str = "The program is not reading what you type";
 const TOO_LONG: &str = "That is too long to paste. The most is 1 MB.";
 const BUSY: &str = "The terminal is busy, so that was not sent.";
 
+const ARCHIVED: &str = "This project is archived. Restore it to open a terminal in it.";
 const NOT_PASTED: &str = "Another terminal was on show, so that was not pasted.";
 
 /// The pane is always Tidal's dark terminal, whatever theme the window shows.
@@ -252,8 +252,13 @@ pub(crate) struct Pane {
     /// The projects that were in sight when last told.
     in_sight: HashSet<String>,
     was_full: bool,
+    /// The human asked for the pane on another page, and the window is on its way to this one.
+    arriving: bool,
     #[cfg(test)]
     draws: usize,
+    /// Whether the cursor was last drawn as that of a tab that takes the keys.
+    #[cfg(test)]
+    pub(super) drew_active_cursor: bool,
     scroll_rest: f32,
     resizing: Rc<Cell<Option<(Pixels, f32)>>>,
     epoch: Instant,
@@ -319,8 +324,11 @@ impl Pane {
             quitting: Arc::default(),
             in_sight: HashSet::new(),
             was_full: false,
+            arriving: false,
             #[cfg(test)]
             draws: 0,
+            #[cfg(test)]
+            drew_active_cursor: false,
             scroll_rest: 0.,
             resizing: Rc::default(),
             epoch: Instant::now(),
@@ -400,7 +408,8 @@ impl Pane {
 
     /// ⌃`: shows and focuses the pane, or hides it when it has the focus.
     pub(crate) fn summon(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        if self.open && self.shown.conversation && self.focus.is_focused(window) {
+        let has_keyboard = self.focus.is_focused(window) && self.held == self.shown_id(cx);
+        if self.open && self.shown.conversation && has_keyboard {
             self.hide(window, cx);
         } else {
             self.show(window, cx);
@@ -412,7 +421,9 @@ impl Pane {
         if self.shown.session.is_none() {
             return;
         }
-        if !self.shown.conversation {
+        // Asked for on another page, it takes the keyboard once the window shows this one.
+        self.arriving = !self.shown.conversation;
+        if self.arriving {
             cx.emit(Summoned);
         }
         self.open = true;
@@ -422,6 +433,13 @@ impl Pane {
         self.take_focus(window, cx);
         cx.emit(Toggled);
         cx.notify();
+    }
+
+    /// The window shows the conversation that the human's asking for the pane led to.
+    pub(super) fn arrive(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if std::mem::take(&mut self.arriving) {
+            self.take_focus(window, cx);
+        }
     }
 
     fn hide(&mut self, window: &mut Window, cx: &mut Context<Self>) {
@@ -436,6 +454,9 @@ impl Pane {
 
     /// The human's own click in the pane, or their asking for it: the tab on show gets the keys.
     fn take_focus(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if !self.shown.conversation {
+            return;
+        }
         self.held = self.shown_id(cx);
         self.focused_in = Some(window.window_handle());
         if self.composing != Some(self.held) {
@@ -446,13 +467,13 @@ impl Pane {
         if had_focus {
             self.tell_focus(self.held);
         }
+        // Its cursor is drawn as that of the tab that takes the keys.
+        cx.notify();
     }
 
     /// The tab on show: the project's active one, while the window shows the pane.
     fn shown_id(&self, cx: &App) -> Option<u64> {
-        let hosts = cx.try_global::<Hosts>();
-        let elsewhere = hosts.is_some_and(|hosts| hosts.selected != HostChoice::ThisMac);
-        let visible = self.open && self.shown.conversation && !elsewhere;
+        let visible = self.open && self.shown.conversation && super::is_here(cx);
         self.active_tab().map(|tab| tab.id).filter(|_| visible)
     }
 
@@ -463,7 +484,34 @@ impl Pane {
         if shown.is_none() && self.drawn.take().is_some() {
             cx.notify();
         }
-        if self.held.is_none() || self.held == shown {
+        if self.held != shown {
+            self.give_up(cx);
+        }
+    }
+
+    /// The human gave the keyboard to something else in the window, by a press outside the pane or
+    /// a key while the pane has no focus. Not through a dialog, which gives it back as it closes:
+    /// what comes between that and the dialog is the human's too.
+    pub(super) fn used_elsewhere(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if !super::has_dialog(window, cx) {
+            self.give_up(cx);
+        }
+    }
+
+    /// A key is about to be pressed in the window.
+    pub(super) fn key_in_window(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.focus.is_focused(window) {
+            return;
+        }
+        // What was being composed goes on where the focus is now, not here.
+        if window.focused(cx).is_some() {
+            self.composing = None;
+        }
+        self.used_elsewhere(window, cx);
+    }
+
+    fn give_up(&mut self, cx: &mut Context<Self>) {
+        if self.held.is_none() {
             return;
         }
         (self.held, self.marked, self.link_pressed) = (None, None, None);
@@ -541,9 +589,13 @@ impl Pane {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        let archived = (!self.in_sight.contains(&project)).then_some(ARCHIVED);
+        if let Some(why) = self.full().or(archived) {
+            return toast_error(why, window, cx);
+        }
         let id = self.next_id;
         self.next_id += 1;
-        let tab = Tab {
+        self.tabs.push(Tab {
             id,
             project: project.clone(),
             place,
@@ -555,13 +607,7 @@ impl Pane {
             sent_size: None,
             frame: None,
             shown_frame: None,
-        };
-        // Full, it is not added at all; `+` and ⌘T say why.
-        if self.full().is_some() {
-            toast_error(FULL, window, cx);
-            return;
-        }
-        self.tabs.push(tab);
+        });
         // Opened from a menu that another project has come under since, it is not the one on show.
         let shows = self.shown.project.as_ref() == Some(&project);
         self.active.insert(project, id);
@@ -912,7 +958,10 @@ impl Pane {
         _: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        if self.marked.is_some() || self.keyed_id(cx).is_none() {
+        let keyed = self.keyed_id(cx);
+        // Nor what settles something that an input method composes for another tab.
+        let for_another = self.composing.is_some_and(|tab| tab != keyed);
+        if self.marked.is_some() || keyed.is_none() || for_another {
             return;
         }
         if let Some(request) = screen::key_request(event) {
@@ -1589,6 +1638,7 @@ impl Render for Pane {
         let screen = tab.map(|tab| Screen {
             pane: cx.entity(),
             tab: tab.id,
+            held: self.held == Some(tab.id),
             frame: tab.frame.clone(),
             font_size: px(self.text_size),
             focus: self.focus.clone(),
@@ -1611,6 +1661,7 @@ impl Render for Pane {
                     pane.take_focus(window, cx);
                 }
             }))
+            .on_mouse_down_out(cx.listener(|pane, _, window, cx| pane.used_elsewhere(window, cx)))
             .on_key_down(cx.listener(Self::key_down))
             .on_modifiers_changed(cx.listener(Self::modifiers_changed))
             .on_action(cx.listener(|pane, _: &NewTab, window, cx| pane.new_tab_here(window, cx)))
@@ -1742,10 +1793,22 @@ impl EntityInputHandler for Pane {
 
 impl Pane {
     /// Tells the program its terminal gained or lost the focus.
-    pub(super) fn focus_changed(&mut self, gained: bool, cx: &mut Context<Self>) {
+    pub(super) fn focus_changed(
+        &mut self,
+        gained: bool,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
         self.tell_focus(self.held.filter(|_| gained));
         if !gained {
             self.marked = None;
+            if window.focused(cx).is_some() {
+                self.composing = None;
+            }
+            // A window that is no longer the active one keeps its focus, and the pane its tab's.
+            if window.is_window_active() {
+                self.used_elsewhere(window, cx);
+            }
         }
         // The focus came back by itself, as after a dialog, to a tab it was not given to.
         if gained && self.held.is_none() && self.shown_id(cx).is_some() {

@@ -4,7 +4,7 @@
 //! shows how many work. Only Quit Wiffletree from the icon, or Stop agents and quit, ends the
 //! app, and only then does a staged update install. A child host stops with the app, so the app
 //! asks nothing about agents. Either way it first asks about programs running in the terminals,
-//! and waits for their shells to end.
+//! and waits for their shells when the app ends.
 use crate::{bridge::Bridge, menu_bar, native_quit, terminal, update};
 use gpui::*;
 use std::{rc::Rc, time::Duration};

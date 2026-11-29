@@ -53,7 +53,9 @@ def step(path, what):
     with socket.socket(socket.AF_UNIX) as connection:
         connection.connect(path)
         connection.sendall((json.dumps(what) + "\n").encode())
-        connection.makefile().readline()
+        answer = json.loads(connection.makefile().readline())
+    if not answer["ok"]:
+        sys.exit(f"The app refused a step: {answer['error']}")
 
 
 def typing(path, seconds):
@@ -61,7 +63,7 @@ def typing(path, seconds):
     while time.time() < end:
         began = time.time()
         letter = len(delays) % 40 < 20
-        step(path, {"do": "type", "text": "a"} if letter else {"do": "key", "key": "backspace"})
+        step(path, {"do": "type", "text": "a"} if letter else {"do": "key", "keystroke": "backspace"})
         delays.append((time.time() - began) * 1000)
         time.sleep(max(0, 1 / 60 - (time.time() - began)))
     return sorted(delays)

@@ -1,5 +1,5 @@
 //! The terminal pane: shells of the human's own, drawn on Ghostty's engine. The app starts them
-//! itself; nothing about them reaches the host, the automation socket or a log.
+//! itself; nothing typed or shown reaches the host or a log.
 pub(crate) mod engine;
 mod folders;
 mod glyphs;
@@ -9,6 +9,7 @@ pub(crate) mod session;
 
 use crate::hosts::{HostChoice, Hosts};
 use gpui::{prelude::*, *};
+use gpui_component::WindowExt as _;
 #[cfg(test)]
 pub(crate) use pane::tests::open_running_shell as open_running;
 pub(crate) use pane::{Pane, Summoned, Terminals, Toggled};
@@ -112,8 +113,14 @@ pub(crate) fn install(cx: &mut App) {
     cx.bind_keys(bindings());
     let pane = cx.new(Pane::new);
     cx.set_global(Terminals(pane));
-    cx.on_action(|_: &SummonTerminal, cx| with_pane(cx, Pane::summon));
-    cx.on_action(|_: &ToggleTerminal, cx| with_pane(cx, Pane::toggle));
+    listen(crate::is_searching, cx);
+}
+
+/// Acts on the pane when asked to. `is_covered` is whether something of the app's own, besides
+/// dialogs, is open over the main window.
+fn listen(is_covered: fn(&App) -> bool, cx: &mut App) {
+    cx.on_action(move |_: &SummonTerminal, cx| with_pane(is_covered, cx, Pane::summon));
+    cx.on_action(move |_: &ToggleTerminal, cx| with_pane(is_covered, cx, Pane::toggle));
 }
 
 /// The app's pane, where one was set up.
@@ -121,7 +128,7 @@ pub(crate) fn pane(cx: &App) -> Option<Entity<Pane>> {
     cx.try_global::<Terminals>().map(|pane| pane.0.clone())
 }
 
-/// Local and test builds, which say more about themselves. A release's is none.
+/// Whether this is a local or test build, not a release.
 const IS_DEVELOPMENT: bool = crate::update::VERSION.is_none();
 
 /// The window shows another host now, or This Mac again.
@@ -147,12 +154,34 @@ pub(crate) fn project_of(session: &str, cx: &App) -> Option<String> {
 }
 
 /// Whether the window shows This Mac, the only one whose folders are here.
-pub(crate) fn is_here(cx: &App) -> bool {
-    (cx.try_global::<Hosts>()).is_some_and(|hosts| hosts.selected == HostChoice::ThisMac)
+fn is_here(cx: &App) -> bool {
+    (cx.try_global::<Hosts>()).is_none_or(|hosts| hosts.selected == HostChoice::ThisMac)
 }
 
-/// Acts on the pane in the main window, once the key or click that asked is dealt with.
+/// Whether a dialog or a sheet is open in the window, which gives the focus back as it closes.
+fn has_dialog(window: &mut Window, cx: &mut App) -> bool {
+    window.has_active_dialog(cx) || window.has_active_sheet(cx)
+}
+
+/// Shows the conversation when the pane is asked for on another page, and then gives the pane the
+/// keyboard: one act of the human's.
+pub(crate) fn follow_summons<V: 'static>(
+    pane: &Entity<Pane>,
+    window: &mut Window,
+    cx: &mut Context<V>,
+    show_conversation: impl Fn(&mut V, &mut Window, &mut Context<V>) + 'static,
+) {
+    cx.subscribe_in(pane, window, move |view, pane, _: &Summoned, window, cx| {
+        show_conversation(view, window, cx);
+        pane.update(cx, |pane, cx| pane.arrive(window, cx));
+    })
+    .detach();
+}
+
+/// Acts on the pane in the main window, once the key or click that asked is dealt with. Not under
+/// what is open over the window, which has the keyboard.
 fn with_pane(
+    is_covered: fn(&App) -> bool,
     cx: &mut App,
     with: impl FnOnce(&mut Pane, &mut Window, &mut Context<Pane>) + 'static,
 ) {
@@ -164,7 +193,9 @@ fn with_pane(
     }
     cx.defer(move |cx| {
         let _ = window.update(cx, |_, window, cx| {
-            pane.update(cx, |pane, cx| with(pane, window, cx));
+            if !has_dialog(window, cx) && !window.has_active_prompt() && !is_covered(cx) {
+                pane.update(cx, |pane, cx| with(pane, window, cx));
+            }
         });
     });
 }
@@ -177,15 +208,24 @@ pub(crate) fn watch_focus(window: &mut Window, cx: &mut App) {
     let focus = pane.read(cx).focus();
     let told = pane.clone();
     window
-        .on_focus_in(&focus, cx, move |_, cx| {
-            told.update(cx, |pane, cx| pane.focus_changed(true, cx));
+        .on_focus_in(&focus, cx, move |window, cx| {
+            told.update(cx, |pane, cx| pane.focus_changed(true, window, cx));
         })
         .detach();
+    let told = pane.clone();
     window
-        .on_focus_out(&focus, cx, move |_, _, cx| {
-            pane.update(cx, |pane, cx| pane.focus_changed(false, cx));
+        .on_focus_out(&focus, cx, move |_, window, cx| {
+            told.update(cx, |pane, cx| pane.focus_changed(false, window, cx));
         })
         .detach();
+    // Before the key is dealt with: one that closes a dialog is pressed while that is open.
+    let watched = window.window_handle();
+    cx.intercept_keystrokes(move |_, window, cx| {
+        if window.window_handle() == watched {
+            pane.update(cx, |pane, cx| pane.key_in_window(window, cx));
+        }
+    })
+    .detach();
 }
 
 /// What is about to end the shells, for the question before it does.
@@ -230,10 +270,12 @@ impl Ending {
     pub(crate) fn question(&self, programs: &[(String, String)]) -> Option<String> {
         let (program, place) = programs.first()?;
         let doing = self.doing();
+        let shells = match self {
+            Self::Archive(_) => "the shells of its terminals",
+            _ => "every terminal's shell",
+        };
         Some(match programs.len() {
-            1 => format!(
-                "{program} is still running in {place}. {doing} ends it and every terminal's shell."
-            ),
+            1 => format!("{program} is still running in {place}. {doing} ends it and {shells}."),
             count => {
                 let each = programs.iter();
                 let each: Vec<_> = each
@@ -242,7 +284,7 @@ impl Ending {
                 let each = each.join(", ");
                 format!(
                     "{count} programs are still running in terminals: {each}. {doing} ends them \
-                     and every terminal's shell."
+                     and {shells}."
                 )
             }
         })

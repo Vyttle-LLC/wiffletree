@@ -124,6 +124,8 @@ impl Layout {
 pub(super) struct Screen {
     pub(super) pane: Entity<Pane>,
     pub(super) tab: u64,
+    /// The human gave the keyboard to this tab.
+    pub(super) held: bool,
     pub(super) frame: Option<Arc<Frame>>,
     pub(super) font_size: Pixels,
     pub(super) focus: FocusHandle,
@@ -218,6 +220,7 @@ impl Element for Screen {
         let marked = (self.marked.clone())
             .filter(|text| !text.is_empty())
             .map(|text| {
+                let text = SharedString::from(text.replace(['\n', '\r'], " "));
                 let run = TextRun {
                     len: text.len(),
                     font: glyphs::face(false, false),
@@ -229,11 +232,6 @@ impl Element for Screen {
                         wavy: false,
                     }),
                     strikethrough: None,
-                };
-                let text = SharedString::from(text.replace(['\n', '\r'], " "));
-                let run = TextRun {
-                    len: text.len(),
-                    ..run
                 };
                 (window.text_system()).shape_line(text, self.font_size, &[run], None)
             });
@@ -341,6 +339,11 @@ impl Screen {
         self.paint_cursor(frame, bounds, painted, window, cx);
     }
 
+    /// Whether what is typed now goes to this tab, which its cursor says.
+    fn takes_keys(&self, window: &Window) -> bool {
+        self.held && self.focus.is_focused(window) && window.is_window_active()
+    }
+
     fn paint_cursor(
         &self,
         frame: &Frame,
@@ -361,10 +364,13 @@ impl Screen {
             return;
         };
         let color = frame.cursor_color.map_or_else(colors::text, rgb);
-        let focused = self.focus.is_focused(window) && window.is_window_active();
+        let active = self.takes_keys(window);
+        #[cfg(test)]
+        self.pane
+            .update(cx, |pane, _| pane.drew_active_cursor = active);
         let mut mark = cell;
         match cursor.shape {
-            _ if !focused => {
+            _ if !active => {
                 window.paint_quad(outline(cell, color, BorderStyle::Solid));
                 return;
             }

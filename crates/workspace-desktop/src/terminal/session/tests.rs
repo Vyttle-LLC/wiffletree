@@ -55,6 +55,8 @@ pub(in crate::terminal) struct Seen {
     drags: usize,
     pub(in crate::terminal) points: Vec<Option<(u16, u16)>>,
     frames: usize,
+    /// How much had been parsed at the last frame.
+    parsed_at_frame: usize,
 }
 
 impl Seen {
@@ -109,6 +111,7 @@ impl Engine for Fake {
     fn frame(&mut self) -> Result<Frame, Error> {
         let mut seen = lock(&self.seen);
         seen.frames += 1;
+        seen.parsed_at_frame = seen.parsed();
         Ok(Frame {
             rows: Vec::new(),
             // Tells one frame from another.
@@ -454,11 +457,8 @@ fn bulk_output_is_published_only_so_often_and_all_of_it_in_the_end() {
     assert!(frames >= 2, "{frames}: it is seen meanwhile");
     // What came last is published too, with nothing more to wake the engine thread.
     await_that("the last frame", || {
-        lock(&rig.engine.seen).frames as u128 > frames || began.elapsed() > Duration::from_secs(2)
+        lock(&rig.engine.seen).parsed_at_frame == printed
     });
-    rig.shell.print(b"end");
-    let before = lock(&rig.engine.seen).frames;
-    await_that("a frame for it", || lock(&rig.engine.seen).frames > before);
 }
 
 #[test]
