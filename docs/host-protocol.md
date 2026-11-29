@@ -383,10 +383,10 @@ Every `Command`, by `type`. A read changes nothing in the store, so no event fol
 | `terminal_devices` | — | read | Every Control device and its open terminals; answered with `TerminalDevices`. |
 | `terminal_turn_off` | `device_id: String`, `terminal_id: Option<String>` | change | Ends a device's terminal or, with none named, forgets its key and request and ends its terminals. |
 | `terminal_access` | — | read, human only | This and the commands after it are only the host's own, never a remote device's. Who may use a terminal, what waits for the human, the open terminals and the allowed networks; answered with `TerminalAccess`, as each change below is. |
-| `terminal_history` | — | read, human only | Every terminal opened, with how it ended and its byte counts, and every change; answered with `TerminalHistory`. |
+| `terminal_history` | — | read, human only | Every terminal of the last 30 days, with how it ended and its byte counts, and every change of keys, networks and requests; answered with `TerminalHistory`. |
 | `terminal_enroll_open` | `device_id: String` | change, human only | Shows a new setup code for a Control device, voiding the last with any request made with it; answered with `TerminalQr`: `payload`, the JSON value the QR code holds, and `expires_at`. Show it only as a QR code, never as text. |
 | `terminal_enroll_close` | `device_id: String` | change, human only | Closes the device's setup code and forgets any request made with it. |
-| `terminal_allow` | `device_id: String`, `key_id: String` | change, human only | Allows the requested key, refused when the request is no longer for the full `key_id` the human saw. |
+| `terminal_allow` | `device_id: String`, `key_id: String` | change, human only | Allows the requested key, refused when the request is no longer for the full `key_id` the human saw, before its `allow_at`, and for good once it has `another_key`; `terminal_access` gives both with the request. A refusal changes nothing. |
 | `terminal_decline` | `device_id: String`, `key_id: String` | change, human only | Forgets the request, refused likewise. |
 | `terminal_disable` | `device_id: String` | change, human only | Turns a device's Terminal off: forgets its key and request and ends its terminals. |
 | `terminal_stop` | `terminal_id: String` | change, human only | Ends one terminal. |
