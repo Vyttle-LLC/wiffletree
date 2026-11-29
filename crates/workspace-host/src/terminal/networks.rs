@@ -3,7 +3,7 @@ use anyhow::{Context, Result, ensure};
 use std::net::Ipv4Addr;
 
 /// An IPv4 network in CIDR form.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub(crate) struct Network {
     address: Ipv4Addr,
     prefix: u32,

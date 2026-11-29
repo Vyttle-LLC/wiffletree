@@ -235,6 +235,19 @@ impl Host {
         )?;
         Ok(())
     }
+    /// Records that what was taken away was not saved, and notes it, both or neither.
+    pub(crate) fn note_not_saved(&self, about: &About, at: i64) -> Result<()> {
+        let transaction = self.db.unchecked_transaction()?;
+        let kind = TerminalChangeKind::NotSaved;
+        self.record_terminal_change(kind, about, None, at)?;
+        self.note_terminal_change(kind, about, None, at)?;
+        Ok(transaction.commit()?)
+    }
+    /// Takes the note back, once it was saved.
+    pub(crate) fn forget_not_saved(&self, subject: &str) -> Result<()> {
+        let kind = tag(&TerminalChangeKind::NotSaved)?;
+        self.dismiss_terminal_note(&format!("{kind}:{subject}"))
+    }
     pub(crate) fn dismiss_terminal_note(&self, id: &str) -> Result<()> {
         self.db
             .execute("DELETE FROM terminal_notes WHERE id = ?1", [id])?;

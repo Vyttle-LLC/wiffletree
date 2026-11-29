@@ -1181,6 +1181,15 @@ fn terminal_text(note: &TerminalNote) -> String {
             format!("Terminal was allowed from the network {network}")
         }
         TerminalChangeKind::KeyAllowed => format!("Terminal was allowed on {device}"),
+        TerminalChangeKind::NotSaved => {
+            let what = match &note.network {
+                Some(network) => format!("from the network {network}"),
+                None => format!("from {device}"),
+            };
+            format!(
+                "Taking Terminal away {what} was not saved. Do it again, or a restart of Wiffletree may allow it"
+            )
+        }
         TerminalChangeKind::NotAllowed => {
             let what = match (&note.network, note.more) {
                 (_, Some(more)) => {

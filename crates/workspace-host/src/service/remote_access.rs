@@ -3,6 +3,7 @@
 use super::{Actor, Event, Reply};
 use crate::host_files::{self, Reader};
 use crate::remote::{DeviceConnection, ToActor, access};
+use crate::terminal::Unsaved;
 use crate::*;
 use std::sync::Arc;
 
@@ -37,18 +38,35 @@ impl Actor {
             }
             Command::SetDeviceLevel { device_id, level } => {
                 // What is in memory goes first, so that nothing the store does keeps it.
-                let forgotten = match level {
-                    AccessLevel::ViewOnly => self.turn_terminal_off(device_id, None).1,
-                    AccessLevel::Control => Ok(()),
-                };
+                let lowered = *level == AccessLevel::ViewOnly;
+                let ended = lowered && self.end_device(device_id);
                 self.remote.close_device(device_id);
-                self.host.set_device_level(device_id, *level)?;
+                let mut forgotten = Ok(());
+                if lowered {
+                    forgotten = self.forget_device(device_id, None, ended).1;
+                }
+                let set = self.host.set_device_level(device_id, *level);
+                let saved = self.row_saved(device_id, &set);
+                // Raising it takes nothing away, and only drops what lowering it left.
+                if lowered || saved {
+                    self.saved(Unsaved::Level(device_id.clone()), saved);
+                }
+                set?;
                 forgotten?;
             }
             Command::RemoveDevice { device_id } => {
-                let (_, forgotten) = self.turn_terminal_off(device_id, None);
+                let ended = self.end_device(device_id);
                 self.remote.close_device(device_id);
-                self.host.remove_device(device_id)?;
+                let (_, forgotten) = self.forget_device(device_id, None, ended);
+                let removed = self.host.remove_device(device_id);
+                let saved = self.row_saved(device_id, &removed);
+                self.saved(Unsaved::Row(device_id.clone()), saved);
+                if removed.is_ok() {
+                    // Its key went with it, and its level.
+                    self.saved(Unsaved::Key(device_id.clone()), true);
+                    self.saved(Unsaved::Level(device_id.clone()), true);
+                }
+                removed?;
                 forgotten?;
             }
             command => return self.terminal_access_command(command),
@@ -145,6 +163,9 @@ impl Actor {
                 let (_, forgotten) = self.turn_terminal_off(&pairing::key_id(&key), None);
                 let stored = forgotten.and_then(|()| self.host.add_device(&key, &name, now()));
                 let stored = stored.and_then(|device| {
+                    // A row of its own from now, whatever was to become of the last.
+                    self.saved(Unsaved::Row(device.id.clone()), true);
+                    self.saved(Unsaved::Level(device.id.clone()), true);
                     if by_qr {
                         self.host.note_paired(&device.id)?;
                     }

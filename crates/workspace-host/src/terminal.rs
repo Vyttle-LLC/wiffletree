@@ -12,6 +12,7 @@ use crate::remote::{
 };
 use crate::service::{Reply, Requests};
 use anyhow::{Context, Result};
+use networks::Network;
 use session::Session;
 use std::{
     collections::{HashMap, HashSet},
@@ -24,6 +25,7 @@ use std::{
     thread::JoinHandle,
     time::{Duration, Instant},
 };
+use store::Ended;
 use workspace_core::{
     TERMINAL_SETUP_LABEL, TerminalChangeKind, TerminalEndReason,
     face_id::same_bytes,
@@ -92,6 +94,34 @@ struct Token {
     until: Duration,
 }
 
+/// What was taken away while the store did not take it in, which stays away until it does or the
+/// host restarts.
+#[derive(Clone, PartialEq, Eq, Hash)]
+pub(crate) enum Unsaved {
+    /// A device's key was to be forgotten.
+    Key(String),
+    /// Its level was to be changed.
+    Level(String),
+    /// It was to be removed.
+    Row(String),
+    Network(Network),
+}
+impl Unsaved {
+    pub(crate) fn device(&self) -> Option<&str> {
+        match self {
+            Self::Key(device) | Self::Level(device) | Self::Row(device) => Some(device),
+            Self::Network(_) => None,
+        }
+    }
+    /// What it was taken from.
+    pub(crate) fn subject(&self) -> String {
+        match self {
+            Self::Key(device) | Self::Level(device) | Self::Row(device) => device.clone(),
+            Self::Network(network) => network.to_string(),
+        }
+    }
+}
+
 pub(crate) struct Terminals {
     pub(crate) options: Options,
     requests: Requests,
@@ -116,8 +146,22 @@ pub(crate) struct Terminals {
     pub(crate) not_allowed: HashSet<Vec<u8>>,
     /// How many more than are listed it last found.
     pub(crate) not_allowed_more: usize,
+    /// Each with whether the Inbox says so.
+    pub(crate) unsaved: HashMap<Unsaved, bool>,
+    /// When to try again to say so in the Inbox.
+    pub(crate) tell_unsaved: Instant,
+    /// Terminals that ended, and when, still to be recorded: the store may make that wait, and
+    /// nothing else that ends may wait for it.
+    pub(crate) closed: Vec<(String, Ended, i64)>,
 }
 impl Terminals {
+    /// Whether something taken from the device was not saved.
+    pub(crate) fn denies(&self, device: &str) -> bool {
+        (self.unsaved.keys()).any(|unsaved| unsaved.device() == Some(device))
+    }
+    pub(crate) fn denies_network(&self, network: Network) -> bool {
+        self.unsaved.contains_key(&Unsaved::Network(network))
+    }
     /// What changed since the last time, if anything did: the notes raised, by kind.
     pub(crate) fn take_changed(&mut self) -> Option<Vec<TerminalChangeKind>> {
         let noted = std::mem::take(&mut self.noted);
@@ -140,13 +184,17 @@ impl Terminals {
             noted: vec![],
             not_allowed: HashSet::new(),
             not_allowed_more: 0,
+            unsaved: HashMap::new(),
+            tell_unsaved: Instant::now(),
+            closed: vec![],
         }
     }
     pub(crate) fn now(&self) -> Duration {
         (self.options.uptime)()
     }
     /// Has the actor look at deadlines now and then, until `rest` finds none. Called for a code
-    /// shown and a terminal started, which everything else with a deadline comes from.
+    /// shown, a terminal started and a change not saved, which everything else with a deadline
+    /// comes from.
     pub(crate) fn tick(&mut self) {
         if self.ticking.is_some() {
             return;
@@ -177,7 +225,8 @@ impl Terminals {
             && self.open.is_empty()
             && self.endings.is_empty()
             && self.going_out.is_empty()
-            && self.tokens.is_empty();
+            && self.tokens.is_empty()
+            && self.unsaved.values().all(|told| *told);
         if idle && let Some(stop) = self.ticking.take() {
             stop.store(true, Ordering::SeqCst);
         }

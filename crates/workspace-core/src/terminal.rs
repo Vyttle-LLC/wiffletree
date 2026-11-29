@@ -289,6 +289,8 @@ pub enum TerminalChangeKind {
     NotAllowed,
     /// One that was removed.
     NotAllowedRemoved,
+    /// What was taken away could not be saved, so a restart may bring it back.
+    NotSaved,
     /// One of a later version, of which nothing is shown.
     #[serde(other)]
     Unknown,
@@ -303,7 +305,8 @@ pub struct TerminalNote {
     pub short_id: String,
     /// In Unix milliseconds.
     pub at: i64,
-    /// `Opened`, `TurnedOff` by another device, `KeyAllowed`, `NetworkAdded` or `NotAllowed`.
+    /// `Opened`, `TurnedOff` by another device, `KeyAllowed`, `NetworkAdded`, `NotAllowed`
+    /// or `NotSaved`.
     pub kind: TerminalChangeKind,
     pub network: Option<String>,
     /// For `NotAllowed` about more keys and networks than are listed, how many.

@@ -4,13 +4,18 @@ use super::{Actor, Reply};
 use crate::remote::{DeviceConnection, devices::Device, setup::Offered};
 use crate::terminal::{
     AWAY_LIFE, ENDING_LIFE, Ending, GONE, LastWords, MAX_PER_DEVICE, MAX_PER_HOST, Open, Starting,
+    Unsaved,
     networks::Network,
     session::{self, Answer, Typed},
     store::{About, Ended, MAX_ROWS, PairedName, Row, Table},
 };
 use crate::*;
 use base64::{Engine as _, engine::general_purpose::STANDARD as BASE64};
-use std::{net::Ipv4Addr, sync::Arc, time::Duration};
+use std::{
+    net::Ipv4Addr,
+    sync::Arc,
+    time::{Duration, Instant},
+};
 use workspace_core::{
     face_id,
     login_shell::{ShellSession, TerminalSize},
@@ -20,6 +25,9 @@ use workspace_core::{
 const STORE_LABEL: &str = "wiffletree-terminal-store-v1";
 /// The most of what this host did not allow that is listed.
 const MAX_NOT_ALLOWED: usize = 50;
+
+/// How long until the Inbox is tried again with what was not saved.
+const TELL_AGAIN: Duration = Duration::from_secs(10);
 
 /// How a device answers for opening or attaching.
 enum Given<'a> {
@@ -52,13 +60,14 @@ impl Actor {
             let _ = reply.try_send(Err("The connection closed".into()));
             return;
         }
-        // Not for each key typed.
-        if !matches!(
+        // Not for each key typed, nor before something is taken away: it may write.
+        let typing = matches!(
             command,
             Command::TerminalInput { .. }
                 | Command::TerminalAck { .. }
                 | Command::TerminalResize { .. }
-        ) {
+        );
+        if !takes_away && !typing {
             log(self.note_not_allowed());
         }
         let outcome = match command {
@@ -137,6 +146,11 @@ impl Actor {
                 })?)
             }
             Command::TerminalEnroll { public_key, proof } => {
+                ensure!(
+                    !self.terminals.denies(&device.id),
+                    "Terminal is off for this device. Turn it off again on {}, then set it up",
+                    pairing::shown_name(self.remote.name())
+                );
                 let decode = |text: &str| BASE64.decode(text).unwrap_or_default();
                 let offered = self.terminals.setups.offer(
                     &self.remote.host_id(),
@@ -283,6 +297,9 @@ impl Actor {
 
     /// The device's key in force: one this host allowed, for this very device.
     fn terminal_key(&self, device: &Device) -> Result<Option<Vec<u8>>> {
+        if self.terminals.denies(&device.id) {
+            return Ok(None);
+        }
         let row = self.host.terminal_key_row(&device.id)?;
         let in_force = row.filter(|row| self.key_allowed(row, device));
         Ok(in_force.map(|row| row.key))
@@ -298,6 +315,7 @@ impl Actor {
         let mut networks: Vec<_> = rows
             .iter()
             .filter_map(|row| self.network_allowed(row))
+            .filter(|network| !self.terminals.denies_network(*network))
             .collect();
         networks.sort_by_key(ToString::to_string);
         Ok(networks)
@@ -668,7 +686,8 @@ impl Actor {
             bytes_in,
             bytes_out,
         };
-        log(self.host.terminal_closed(id, &ended, self.remote.now()));
+        let closed = (id.into(), ended, self.remote.now());
+        self.terminals.closed.push(closed);
         self.terminals.changed = true;
         let senders = session.senders();
         self.terminals.let_go_out(device.clone(), session);
@@ -727,6 +746,70 @@ impl Actor {
         let ended = ended.collect();
         self.terminals.starting.clear();
         self.terminals.finish(ended);
+        self.terminals.tell_unsaved = Instant::now();
+        self.save_terminals();
+    }
+
+    /// Records what ended, and says in the Inbox what taken away was not saved, once the store
+    /// takes it. Run after each event, when all that ends has ended.
+    pub(super) fn save_terminals(&mut self) {
+        for (id, ended, at) in std::mem::take(&mut self.terminals.closed) {
+            log(self.host.terminal_closed(&id, &ended, at));
+        }
+        if Instant::now() < self.terminals.tell_unsaved {
+            return;
+        }
+        let untold = self.terminals.unsaved.iter().filter(|(_, told)| !**told);
+        let untold: Vec<_> = untold.map(|(unsaved, _)| unsaved.clone()).collect();
+        for unsaved in untold {
+            if self.is_told(&unsaved.subject()) {
+                self.terminals.unsaved.insert(unsaved, true);
+                continue;
+            }
+            let device = unsaved.device().map(|device| self.named(device));
+            let about = match &device {
+                Some(device) => About::Device(device),
+                None => About::Network(unsaved.subject()),
+            };
+            if let Err(error) = self.host.note_not_saved(&about, self.remote.now()) {
+                log(Err(error));
+                self.terminals.tell_unsaved = Instant::now() + TELL_AGAIN;
+                return;
+            }
+            self.terminals.unsaved.insert(unsaved, true);
+            self.terminals.noted.push(TerminalChangeKind::NotSaved);
+            self.state_changed();
+        }
+    }
+
+    fn is_told(&self, subject: &str) -> bool {
+        (self.terminals.unsaved.iter()).any(|(other, told)| *told && other.subject() == subject)
+    }
+
+    /// Takes note of whether the store took in what was taken away. What it did not stays away
+    /// all the same.
+    pub(super) fn saved(&mut self, change: Unsaved, saved: bool) {
+        if !saved {
+            self.terminals.unsaved.entry(change).or_insert(false);
+            self.terminals.tell_unsaved = Instant::now();
+            self.terminals.changed = true;
+            self.terminals.tick();
+            return;
+        }
+        if self.terminals.unsaved.remove(&change).is_none() {
+            return;
+        }
+        self.terminals.changed = true;
+        let subject = change.subject();
+        if !(self.terminals.unsaved.keys()).any(|other| other.subject() == subject) {
+            log(self.host.forget_not_saved(&subject));
+            self.state_changed();
+        }
+    }
+
+    /// Whether the store took in a change to a device's row. One that is not there needs none.
+    pub(super) fn row_saved(&self, device: &str, written: &Result<()>) -> bool {
+        written.is_ok() || matches!(self.host.device(device), Ok(None))
     }
 
     /// Ends the device's terminals and forgets its request and key. Says whether there was
@@ -737,15 +820,32 @@ impl Actor {
         device: &str,
         by: Option<&PairedName>,
     ) -> (bool, Result<()>) {
+        let ended = self.end_device(device);
+        self.forget_device(device, by, ended)
+    }
+
+    /// Ends what the device has of terminals in memory, and says whether it had anything.
+    pub(super) fn end_device(&mut self, device: &str) -> bool {
         let (of_device, _) = self.terminals.count(device);
         self.end_device_terminals(device);
         self.terminals.forget_tokens(device);
         let now = self.terminals.now();
         let code = self.terminals.setups.forget(device, now);
         self.terminals.changed = true;
+        code.is_some() || of_device > 0
+    }
+
+    /// Forgets the device's key, and records that its Terminal was turned off if that, or what
+    /// `ended` in memory, changed anything.
+    pub(super) fn forget_device(
+        &mut self,
+        device: &str,
+        by: Option<&PairedName>,
+        ended: bool,
+    ) -> (bool, Result<()>) {
         let forgotten = self.host.forget_terminal_key(device);
-        let was_on = matches!(forgotten, Ok(true));
-        let changed = was_on || code.is_some() || of_device > 0;
+        self.saved(Unsaved::Key(device.into()), forgotten.is_ok());
+        let changed = ended || matches!(forgotten, Ok(true));
         let recorded = match changed {
             true => {
                 let name = self.named(device);
@@ -869,9 +969,18 @@ impl Actor {
             let (networks, _) = self.host.terminal_rows(Table::Networks)?;
             Ok(!keys.is_empty() || !networks.is_empty())
         };
+        // Which writes what it finds, and what takes away does not wait for that.
+        let takes_away = matches!(
+            command,
+            Command::TerminalDisable { .. }
+                | Command::TerminalStop { .. }
+                | Command::TerminalSetNetwork { allowed: false, .. }
+        );
         if or_default(rows()) {
             log(self.remote.read_key().map(drop));
-            log(self.note_not_allowed());
+            if !takes_away {
+                log(self.note_not_allowed());
+            }
         }
         match command {
             Command::TerminalAccess => {}
@@ -917,6 +1026,11 @@ impl Actor {
                     pairing::shown_name(&device.name)
                 );
                 ensure!(self.remote.port().is_some(), "Turn on remote access first");
+                ensure!(
+                    !self.terminals.denies(device_id),
+                    "Taking Terminal away from {} was not saved. Do that again first",
+                    pairing::shown_name(&device.name)
+                );
                 self.remote.read_key()?;
                 let now = self.terminals.now();
                 let key = self.terminals.setups.allow(device_id, key_id, now)?;
@@ -960,6 +1074,7 @@ impl Actor {
                 self.remote.read_key()?;
                 let tag = self.network_tag(network).context("No key to allow with")?;
                 self.host.add_terminal_network(network, &tag)?;
+                self.saved(Unsaved::Network(network), true);
                 self.terminals.changed = true;
                 if !was_allowed {
                     let (about, at) = (About::Network(network.to_string()), self.remote.now());
@@ -974,13 +1089,16 @@ impl Actor {
             } => {
                 let network = Network::parse(network)?;
                 let networks = self.terminal_networks();
-                let was_allowed = (networks.as_ref()).map_or(true, |all| all.contains(&network));
+                let was_allowed = self.terminals.denies_network(network)
+                    || (networks.as_ref()).map_or(true, |all| all.contains(&network));
                 // With none that can be read, nothing attached is from an allowed one.
                 let mut left = or_default(networks);
                 left.retain(|other| *other != network);
                 self.end_terminals_outside(&left);
                 self.terminals.changed = true;
-                self.host.remove_terminal_network(network)?;
+                let removed = self.host.remove_terminal_network(network);
+                self.saved(Unsaved::Network(network), removed.is_ok());
+                removed?;
                 if was_allowed {
                     let (about, at) = (About::Network(network.to_string()), self.remote.now());
                     let kind = TerminalChangeKind::NetworkRemoved;
