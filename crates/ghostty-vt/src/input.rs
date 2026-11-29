@@ -105,14 +105,29 @@ pub struct KeyInput<'a> {
 }
 
 impl KeyInput<'_> {
-    fn is_control_bracket(&self) -> bool {
-        let bracket = self.text == "[" || self.key.is_some() && self.key == Key::named("[");
-        self.modifiers.control && bracket
+    /// The control character of a key the engine sends none for: the ones that Tab, Return and
+    /// Escape send too, and those of symbols that take Shift.
+    fn missing_control(&self) -> Option<u8> {
+        let mut typed = self.text.chars();
+        let typed = (typed.next()).filter(|c| typed.next().is_none() && !c.is_control());
+        let bracket = self.key.is_some() && self.key == Key::named("[");
+        let typed = bracket.then_some('[').or(typed);
+        let code = match typed.or(self.unshifted)? {
+            'i' if !self.modifiers.shift => 0x09,
+            'm' if !self.modifiers.shift => 0x0d,
+            '[' | '{' => 0x1b,
+            '@' => 0x00,
+            '|' => 0x1c,
+            '}' => 0x1d,
+            '~' => 0x1e,
+            '?' => 0x7f,
+            _ => return None,
+        };
+        self.modifiers.control.then_some(code)
     }
 }
 
 const CONTROL_X: u8 = 0x18;
-const ESCAPE: u8 = 0x1b;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum MouseAction {
@@ -217,17 +232,18 @@ impl Drop for Encoders {
 impl Terminal {
     /// The bytes for a key, empty when it sends nothing.
     pub fn key(&mut self, input: &KeyInput<'_>) -> Result<Vec<u8>, Error> {
-        // The engine sends no ESC for Ctrl-[. Ctrl-X stands in for it, so that its modes and the
-        // other modifiers still decide, and where that is a control character, ESC takes its place.
-        if input.is_control_bracket() {
+        // Ctrl-X stands in for such a key, so that the engine's modes and the other modifiers still
+        // decide, and where that sends a control character, the key's own takes its place.
+        if let Some(code) = input.missing_control() {
             let mut bytes = self.encode_key(&KeyInput {
                 key: Key::named("x"),
                 text: "x",
                 unshifted: Some('x'),
+                consumed: Modifiers::default(),
                 ..*input
             })?;
             if bytes.pop() == Some(CONTROL_X) {
-                bytes.push(ESCAPE);
+                bytes.push(code);
                 return Ok(bytes);
             }
         }

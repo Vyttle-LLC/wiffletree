@@ -4,7 +4,7 @@ const LONGEST_TITLE: usize = 200;
 pub(crate) const LONGEST_LINK: usize = 2048;
 
 /// A title without characters that hide, reorder or break text.
-pub(crate) fn title(text: &str) -> String {
+pub fn title(text: &str) -> String {
     let visible = text.chars().filter(|c| !is_deceptive(*c));
     let title: String = visible.take(LONGEST_TITLE).collect();
     title.trim().to_owned()

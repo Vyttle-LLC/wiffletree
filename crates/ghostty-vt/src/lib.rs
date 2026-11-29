@@ -23,7 +23,7 @@ pub use paste::Pasted;
 pub use render::{Attributes, Cell, Cursor, CursorShape, Damage, Row, Screen, Underline, Width};
 pub use selection::Autoscroll;
 pub use terminal::{Rgb, Scroll, Scrollbar, Size, Terminal, Theme};
-pub use untrusted::web_link;
+pub use untrusted::{title, web_link};
 
 use bindings as ffi;
 
