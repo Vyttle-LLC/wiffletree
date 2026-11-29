@@ -29,6 +29,9 @@ const HANG_UP_GRACE: Duration = Duration::from_secs(5);
 /// How long killed processes may take to go. Ones this user may not signal, such as those under
 /// `sudo`, can stay.
 const KILL_WAIT: Duration = Duration::from_secs(1);
+const EREDRIVEOPEN: c_int = -6;
+/// Far more than the few it takes.
+const OPEN_RETRIES: usize = 100;
 const POLL: Duration = Duration::from_millis(20);
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -179,12 +182,25 @@ fn open_terminal(size: TerminalSize) -> io::Result<(File, File)> {
     unsafe extern "C" {
         fn ptsname_r(terminal: c_int, name: *mut c_char, length: usize) -> c_int;
     }
-    let open = |path: &Path, flags| {
+    let open_once = |path: &Path, flags| {
         OpenOptions::new()
             .read(true)
             .write(true)
             .custom_flags(libc::O_NOCTTY | flags)
             .open(path)
+    };
+    // macOS fails an open that races another terminal's closing with its internal EREDRIVEOPEN,
+    // and the next one succeeds.
+    let open = |path: &Path, flags| {
+        for _ in 0..OPEN_RETRIES {
+            match open_once(path, flags) {
+                Err(error) if error.raw_os_error() == Some(EREDRIVEOPEN) => {
+                    std::thread::sleep(Duration::from_millis(1));
+                }
+                opened => return opened,
+            }
+        }
+        open_once(path, flags)
     };
     let master = open(Path::new("/dev/ptmx"), libc::O_NONBLOCK)?;
     let mut name: [c_char; 128] = [0; 128];
