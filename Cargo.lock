@@ -9778,6 +9778,7 @@ dependencies = [
  "chrono",
  "chrono-tz",
  "futures-lite",
+ "ghostty-vt",
  "gpui-base",
  "gpui-component",
  "gpui-pre",

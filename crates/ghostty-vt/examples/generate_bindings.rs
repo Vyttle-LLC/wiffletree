@@ -22,6 +22,7 @@ const FUNCTIONS: &[&str] = &[
     "ghostty_render_state_(free|get|new|update|clean)",
     "ghostty_render_state_row_(get|cells_free|cells_get|cells_new|cells_next)",
     "ghostty_render_state_row_iterator_(free|new|next)",
+    "ghostty_row_get",
     "ghostty_selection_gesture_(event|event_free|event_new|event_set|free|get|new|reset)",
     "ghostty_terminal_(free|get|grid_ref|new|resize|scroll_viewport|select_all|set|vt_write)",
     "ghostty_version",

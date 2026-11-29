@@ -70,6 +70,7 @@ mod spaces_view;
 mod staging;
 mod storage_move_view;
 mod team_view;
+mod terminal;
 #[cfg(test)]
 mod test_support;
 mod themes;
@@ -414,6 +415,16 @@ impl Workspace {
             })
             .detach();
         }
+        // The pane redraws by itself; the window only makes room for it.
+        if let Some(pane) = terminal::pane(cx) {
+            cx.subscribe(&pane, |_, _, _: &terminal::Toggled, cx| cx.notify())
+                .detach();
+            if view.shared.host.remote.is_none() {
+                terminal::follow_summons(&pane, window, cx, |view, window, cx| {
+                    view.open_page(Page::Conversation, window, cx)
+                });
+            }
+        }
         view.watch_link(window, cx);
         view.watch_steps(window, cx);
         view.watch_progress(window, cx);
@@ -648,6 +659,12 @@ impl Workspace {
         self.inspector.update(cx, |inspector, cx| {
             inspector.share(shared.clone(), window, cx)
         });
+        // Another host's workspace, kept while it is not on show, shares too.
+        if shared.host.remote.is_none()
+            && let Some(pane) = terminal::pane(cx)
+        {
+            pane.update(cx, |pane, cx| pane.share(&shared, cx));
+        }
         self.conversation.update(cx, |conversation, cx| {
             conversation.share(shared, window, cx)
         });
@@ -1608,11 +1625,26 @@ fn select_host(choice: HostChoice, window: &mut Window, cx: &mut App) {
 /// Shows `choice`'s workspace, built anew when `fresh`, as after its connection was replaced.
 fn show_host(choice: HostChoice, fresh: bool, window: &mut Window, cx: &mut App) {
     cx.global_mut::<Hosts>().select(choice);
+    terminal::host_changed(cx);
     disk_use::ask(ask::disk_use(), None, cx);
     if let Some(shell) = (cx.default_global::<MainShell>().0.clone()).and_then(|s| s.upgrade()) {
         shell.update(cx, |shell, cx| shell.show(fresh, window, cx));
     }
     settings::Settings::host_selected(cx);
+}
+
+/// The main window, if it is open.
+fn main_window(cx: &App) -> Option<AnyWindowHandle> {
+    let main = cx.try_global::<MainWindow>()?.0.as_ref()?;
+    Some(main.0)
+}
+
+/// Whether the search is open over the main window.
+fn is_searching(cx: &App) -> bool {
+    let workspace = (cx.try_global::<MainWindow>())
+        .and_then(|main| main.0.as_ref())
+        .and_then(|(_, workspace)| workspace.upgrade());
+    workspace.is_some_and(|workspace| workspace.read(cx).brain_search.read(cx).is_open())
 }
 
 /// Runs `with` on the main window's workspace, if it is open. Deferred because a shortcut
@@ -1671,6 +1703,8 @@ fn open_main_window(cx: &mut App) -> WindowHandle<Root> {
         },
         |window, cx| {
             window.set_window_title("Wiffletree");
+            window.on_window_should_close(cx, terminal::window_may_close);
+            terminal::watch_focus(window, cx);
             let view = cx.new(|cx| HostWindow::new(window, cx));
             cx.set_global(MainShell(Some(view.downgrade())));
             cx.new(|cx| Root::new(view, window, cx))
@@ -1705,7 +1739,7 @@ fn main() -> anyhow::Result<()> {
                     })?))
             }
             _ => anyhow::bail!(
-                "Usage: workspace-desktop --data-dir <directory> [--demo-repository <repository-root>] [--automation-socket <path>]"
+                "Usage: workspace-desktop --data-dir <directory> [--demo-repository <repository-root>] [--automation-socket <path>]\n\nThe automation socket is for development. What connects to it can type anywhere in the app, into its terminals too."
             ),
         }
     }
@@ -1764,6 +1798,7 @@ fn main() -> anyhow::Result<()> {
         ]);
         cx.bind_keys(lens_bindings());
         cx.bind_keys(brain_search::bindings());
+        terminal::install(cx);
         cx.intercept_keystrokes(|event, window, cx| {
             let main = cx
                 .default_global::<MainWindow>()

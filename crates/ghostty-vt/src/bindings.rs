@@ -230,6 +230,7 @@ unsafe extern "C" {
     ) -> GhosttyResult;
 }
 pub type GhosttyCell = u64;
+pub type GhosttyRow = u64;
 pub const GHOSTTY_CELL_WIDE_NARROW: GhosttyCellWide = 0;
 pub const GHOSTTY_CELL_WIDE_WIDE: GhosttyCellWide = 1;
 pub const GHOSTTY_CELL_WIDE_SPACER_TAIL: GhosttyCellWide = 2;
@@ -250,10 +251,28 @@ pub const GHOSTTY_CELL_DATA_COLOR_PALETTE: GhosttyCellData = 10;
 pub const GHOSTTY_CELL_DATA_COLOR_RGB: GhosttyCellData = 11;
 pub const GHOSTTY_CELL_DATA_MAX_VALUE: GhosttyCellData = 2147483647;
 pub type GhosttyCellData = ::std::os::raw::c_uint;
+pub const GHOSTTY_ROW_DATA_INVALID: GhosttyRowData = 0;
+pub const GHOSTTY_ROW_DATA_WRAP: GhosttyRowData = 1;
+pub const GHOSTTY_ROW_DATA_WRAP_CONTINUATION: GhosttyRowData = 2;
+pub const GHOSTTY_ROW_DATA_GRAPHEME: GhosttyRowData = 3;
+pub const GHOSTTY_ROW_DATA_STYLED: GhosttyRowData = 4;
+pub const GHOSTTY_ROW_DATA_HYPERLINK: GhosttyRowData = 5;
+pub const GHOSTTY_ROW_DATA_SEMANTIC_PROMPT: GhosttyRowData = 6;
+pub const GHOSTTY_ROW_DATA_KITTY_VIRTUAL_PLACEHOLDER: GhosttyRowData = 7;
+pub const GHOSTTY_ROW_DATA_DIRTY: GhosttyRowData = 8;
+pub const GHOSTTY_ROW_DATA_MAX_VALUE: GhosttyRowData = 2147483647;
+pub type GhosttyRowData = ::std::os::raw::c_uint;
 unsafe extern "C" {
     pub fn ghostty_cell_get(
         cell: GhosttyCell,
         data: GhosttyCellData,
+        out: *mut ::std::os::raw::c_void,
+    ) -> GhosttyResult;
+}
+unsafe extern "C" {
+    pub fn ghostty_row_get(
+        row: GhosttyRow,
+        data: GhosttyRowData,
         out: *mut ::std::os::raw::c_void,
     ) -> GhosttyResult;
 }

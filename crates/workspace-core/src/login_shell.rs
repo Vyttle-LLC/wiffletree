@@ -295,6 +295,21 @@ impl ShellSession {
         })
     }
 
+    /// The shell's process, or that of whatever replaced it with `exec`.
+    pub fn leader(&self) -> libc::pid_t {
+        self.leader
+    }
+
+    /// The process group the terminal's input goes to, when it is a program's and not the shell's.
+    pub fn foreground_program(&self) -> io::Result<Option<libc::pid_t>> {
+        self.with_master(|master| {
+            // SAFETY: it only asks about an open descriptor.
+            let group = unsafe { libc::tcgetpgrp(master.as_raw_fd()) };
+            check(group)?;
+            Ok((group > 0 && group != self.leader).then_some(group))
+        })
+    }
+
     /// Waits for the shell to exit. Other processes of its session may still run. On macOS a
     /// shell does not finish exiting until its output has been read, so keep reading meanwhile.
     pub fn wait(&self) -> io::Result<ExitStatus> {

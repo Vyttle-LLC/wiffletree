@@ -3,8 +3,9 @@
 //! or quitting with none working, closes the windows and leaves the Dock, and the menu bar icon
 //! shows how many work. Only Quit Wiffletree from the icon, or Stop agents and quit, ends the
 //! app, and only then does a staged update install. A child host stops with the app, so the app
-//! simply quits.
-use crate::{bridge::Bridge, menu_bar, native_quit, update};
+//! asks nothing about agents. Either way it first asks about programs running in the terminals,
+//! and waits for their shells when the app ends.
+use crate::{bridge::Bridge, menu_bar, native_quit, terminal, update};
 use gpui::*;
 use std::{rc::Rc, time::Duration};
 use workspace_core::{Snapshot, Status, ask};
@@ -210,6 +211,7 @@ pub(crate) fn install(bridge: Bridge, open_window: impl Fn(&mut App) + 'static, 
     // Quitting exits the process without dropping the bridge, so a child host is stopped here,
     // with its running turns, before it could outlive the app.
     cx.on_app_quit(|cx| {
+        terminal::end_all_now(cx);
         let bridge = cx.global::<Lifecycle>().bridge.clone();
         exiting(&bridge, cx.global_mut::<PendingUpdate>(), |staged| {
             let _ = staged.install_after_exit(false);
@@ -252,6 +254,12 @@ fn quit(cx: &mut App) {
     if !quit_requested(cx) {
         return;
     }
+    // Going to the background ends the terminals too, so both kinds of quit ask about them.
+    let ending = terminal::Ending::Quit;
+    terminal::ask_before(ending, cx, |cx| cx.set_deciding(false), decide_quit);
+}
+
+fn decide_quit(cx: &mut App) {
     let bridge = cx.global::<Lifecycle>().bridge.clone();
     let plan = off_main_thread(move || plan_quit(&bridge));
     cx.spawn(async move |cx| {
@@ -295,6 +303,7 @@ fn ask_first(prompt: QuitPrompt, cx: &mut App) {
 
 /// Closes every window and leaves the Dock; the menu bar icon stays.
 fn enter_background(cx: &mut App) {
+    terminal::end_all(cx);
     for window in cx.windows() {
         let _ = window.update(cx, |_, window, _| window.remove_window());
     }
@@ -336,10 +345,12 @@ fn exit(stop_agents: bool, cx: &mut App) {
     .detach();
 }
 
-/// Ends the app process, which no quit decision holds back.
+/// Ends the app process, which no quit decision holds back, once its terminals have ended.
 pub(crate) fn end_app(cx: &mut App) {
-    native_quit::allow();
-    cx.quit();
+    terminal::end_all_then(cx, |cx| {
+        native_quit::allow();
+        cx.quit();
+    });
 }
 
 /// Shows on the menu bar icon, while there is one, how many agents work.

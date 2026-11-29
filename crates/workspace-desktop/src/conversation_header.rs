@@ -111,6 +111,26 @@ pub(super) struct ConversationHeader {
     shared: Shared,
     contexts: Entity<context_view::Contexts>,
 }
+
+/// Shows and hides the terminal pane. Another Mac's folders are not here to open one in.
+pub(super) fn terminal_toggle(elsewhere: bool, cx: &App) -> Option<Button> {
+    terminal::pane(cx)?;
+    let toggle = button("terminal")
+        .outline()
+        .small()
+        .icon(icon("terminal"))
+        .label("Terminal")
+        .selected(terminal::shown(elsewhere, cx).is_some())
+        .disabled(elsewhere)
+        .tooltip(if elsewhere {
+            terminal::ELSEWHERE
+        } else {
+            "Terminal · ⌃`"
+        })
+        .on_click(|_, window, cx| window.dispatch_action(Box::new(terminal::ToggleTerminal), cx));
+    Some(toggle)
+}
+
 impl EventEmitter<Intent> for ConversationHeader {}
 impl ConversationHeader {
     pub(super) fn new(
@@ -120,6 +140,10 @@ impl ConversationHeader {
     ) -> Self {
         // The context chip draws the selected session's measurement.
         cx.observe(&contexts, |_, _, cx| cx.notify()).detach();
+        if let Some(pane) = terminal::pane(cx) {
+            cx.subscribe(&pane, |_, _, _: &terminal::Toggled, cx| cx.notify())
+                .detach();
+        }
         Self {
             bridge,
             shared: Shared::default(),
@@ -278,6 +302,7 @@ impl ConversationHeader {
         .px_6()
         .gap_3()
         .children(self.assistant_work_controls(cx))
+        .children(terminal_toggle(self.shared.host.remote.is_some(), cx))
         .children(self.settings_toggle(cx))
         .children((self.contexts.read(cx).chip(session, p)).map(|chip| {
             chip.on_click(cx.listener(|_, _, _, c| c.emit(Intent::ShowPanel(Panel::Overview))))

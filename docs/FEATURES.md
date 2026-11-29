@@ -211,6 +211,12 @@ Choosing the repository on a Mac is what lets Wiffletree push to it, only to its
 
 **You can stop what agents leave running.** A dev server or watcher an agent starts keeps running between its turns. The Processes panel lists what each agent has running, or every agent's from the coordinator, with how long it has run and its CPU, and stops one or all of them. Wiffletree also stops them when an agent is stopped or archived and when the app quits.
 
+## Terminal
+
+**A terminal under the conversation.** The Terminal button, or ⌃\`, opens a pane with your own login shell in the conversation's folder: the ticket's worktree, or the project's folder. The + menu offers the project's folder, its open tickets' worktrees, its repositories and your home folder. Each project has its own tabs, up to 8 shells in all, and they keep running while you look at another project. ⌘-click opens a link; holding ⌘ over one shows where it goes.
+
+**It is yours, not the agents'.** The app starts the shell itself, without the agents' variables or their guarded `git` and `gh`, and nothing passes through the host. Programs that run as you, agents included, could still read it, as with any terminal. Closing a tab or the window, archiving the project, restarting to update or quitting asks first while a program runs, and then ends the shells. At a logout, or when an installer quits the app, it cannot ask, and a program that ignores being hung up may outlive it. It works on This Mac only.
+
 ## Performance
 
 **It should feel instant.** Wiffletree is a native Rust app built on [GPUI](https://github.com/zed-industries/zed/tree/main/crates/gpui), not a web view, and it stays light when idle.

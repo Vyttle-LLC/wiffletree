@@ -93,6 +93,10 @@ pub struct Row {
     pub cells: Vec<Cell>,
     /// The selected columns.
     pub selected: Option<Range<u16>>,
+    /// Whether the line goes on in the next row.
+    pub wraps: bool,
+    /// Whether the line began in an earlier row.
+    pub continues: bool,
     /// Whether the last update changed it.
     pub changed: bool,
 }
@@ -163,12 +167,17 @@ impl Screen {
         check(unsafe { ffi::ghostty_render_state_update(self.raw, terminal.raw()) })?;
         let mut dirty = ffi::GHOSTTY_RENDER_STATE_DIRTY_FULL;
         self.get(ffi::GHOSTTY_RENDER_STATE_DATA_DIRTY, &mut dirty)?;
-        let damage = match dirty {
+        let mut damage = match dirty {
             ffi::GHOSTTY_RENDER_STATE_DIRTY_FALSE => Damage::Nothing,
             ffi::GHOSTTY_RENDER_STATE_DIRTY_PARTIAL => Damage::Rows,
             _ => Damage::Everything,
         };
+        let colors = (self.foreground, self.background);
         let palette = self.read_colors()?;
+        // The engine marks no row for these, but every cell with no color of its own shows them.
+        if colors != (self.foreground, self.background) {
+            damage = Damage::Everything;
+        }
         self.read_cursor()?;
         self.read_rows(damage, &palette)?;
         // SAFETY: the render state is live.
@@ -254,6 +263,10 @@ impl Screen {
         let has_selection =
             self.row_get(ffi::GHOSTTY_RENDER_STATE_ROW_DATA_SELECTION, &mut selected)?;
         row.selected = has_selection.then(|| selected.start_x..selected.end_x.saturating_add(1));
+        let mut raw: ffi::GhosttyRow = 0;
+        self.row_get(ffi::GHOSTTY_RENDER_STATE_ROW_DATA_RAW, &mut raw)?;
+        row.wraps = raw_row(raw, ffi::GHOSTTY_ROW_DATA_WRAP)?;
+        row.continues = raw_row(raw, ffi::GHOSTTY_ROW_DATA_WRAP_CONTINUATION)?;
         let mut cells = self.cells_iterator;
         self.row_get(ffi::GHOSTTY_RENDER_STATE_ROW_DATA_CELLS, &mut cells)?;
         row.text.clear();
@@ -375,6 +388,14 @@ fn raw_cell<T>(cell: ffi::GhosttyCell, data: ffi::GhosttyCellData, initial: T) -
     let mut value = initial;
     // SAFETY: a raw cell is a plain value, and `value` has the documented type, as above.
     has_value(unsafe { ffi::ghostty_cell_get(cell, data, (&raw mut value).cast()) })?;
+    Ok(value)
+}
+
+/// Reads one of a raw row's two wrapping flags.
+fn raw_row(row: ffi::GhosttyRow, data: ffi::GhosttyRowData) -> Result<bool, Error> {
+    let mut value = false;
+    // SAFETY: a raw row is a plain value, and both flags are documented as a bool.
+    check(unsafe { ffi::ghostty_row_get(row, data, (&raw mut value).cast()) })?;
     Ok(value)
 }
 

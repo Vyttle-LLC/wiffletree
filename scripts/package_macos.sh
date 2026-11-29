@@ -50,6 +50,12 @@ for size in 16 32 128 256 512; do
 done
 iconutil -c icns "$iconset" -o "$app_bundle/Contents/Resources/Wiffletree.icns"
 
+# The notices of the code the terminal engine links, with the licenses they name.
+notices="$app_bundle/Contents/Resources/Third-party notices"
+mkdir -p "$notices"
+cp crates/ghostty-vt/THIRD-PARTY-NOTICES.md "$notices/"
+cp -R crates/ghostty-vt/licenses "$notices/licenses"
+
 cat > "$app_bundle/Contents/Info.plist" <<PLIST
 <?xml version="1.0" encoding="UTF-8"?>
 <!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
