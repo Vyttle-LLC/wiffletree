@@ -6,7 +6,7 @@
 - a configured verifier's row when the focus names one;
 - for an ad-hoc reviewer, the `like` verifier's row, else the first reviewer's row.
 
-A `like` that names no configured verifier SHALL be refused, naming the configured ones, and nothing SHALL be created. An agent SHALL be identified by its ticket, attempt, role and focus, a call without `attempt` naming attempt A. A call for an agent that already exists SHALL return it unchanged, without resolving or switching its model, whatever `provider` it names; an agent of another attempt SHALL NOT count. The tool descriptions SHALL say all of this.
+A `like` that names no configured verifier SHALL be refused, naming the configured ones, and nothing SHALL be created. An agent SHALL be identified by its ticket, attempt, role and focus, a call without `attempt` naming the ticket's own attempt: A until another attempt is kept, and the kept attempt after that. A call for an agent that already exists SHALL return it unchanged, without resolving or switching its model, whatever `provider` it names; an agent of another attempt SHALL NOT count. The tool descriptions SHALL say all of this.
 
 #### Scenario: A call without a profile
 - **WHEN** the coordinator calls `assign_ticket` for an implementer with only a ticket, role and instruction
@@ -43,3 +43,7 @@ A `like` that names no configured verifier SHALL be refused, naming the configur
 #### Scenario: A retry for the same attempt
 - **WHEN** the coordinator repeats that call for attempt B
 - **THEN** B's implementer is returned unchanged and no third implementer is created
+
+#### Scenario: After keeping B
+- **WHEN** the coordinator keeps attempt B and then calls `assign_ticket` with role implementer, no focus and no `attempt`
+- **THEN** B's implementer is returned unchanged

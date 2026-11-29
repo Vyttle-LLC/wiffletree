@@ -58,6 +58,83 @@ Each council member SHALL resolve the table's Council row when its council is co
 
 ## MODIFIED Requirements
 
+### Requirement: Resolution when an agent starts
+Wiffletree SHALL resolve a job's row only when an agent starts: an `assign_ticket` that creates an agent, each verifier a review cycle starts, each council member a council starts, a new project coordinator, and each PR keeper model run. A cycle an earlier host left queued for a verification slot SHALL resolve its verifiers when it starts, not when it queued; which verifiers it skips SHALL be decided when it is created. It SHALL use the small-work line when the coordinator asked for small work and the row has one, and the main line otherwise. It SHALL pick the first choice unless it is spent, then the then choice unless it is spent, leaving out choices whose provider cannot be chosen; with none left, the start SHALL be refused, naming why. When every remaining choice is spent, it SHALL pin the one whose reset comes earliest, an unknown reset counting as last, and the agent SHALL wait for it. When the coordinator named a provider, it SHALL instead take only the line's choice on that provider, as "A coordinator may name a provider" says, and a council member SHALL take only the Council row's choice on its own provider, as "Council members resolve the Council row" says; neither SHALL move to the other provider. Only a verifier a review cycle starts MAY skip: when its line's then is skip and its first choice is spent or its provider cannot be chosen, it SHALL start nothing and the cycle SHALL record it as skipped (see ticket-verification). A verifier that still has an open finding on the ticket SHALL NOT skip and SHALL wait instead, and so SHALL a reviewer started with `assign_ticket` on a skip row. A running agent SHALL NEVER switch provider, and a started provider conversation SHALL keep its provider. Wiffletree SHALL record on the agent its profile, the chooser Wiffletree, the configuration revision and a plain reason, and log `model_selected`.
+
+#### Scenario: First choice spent
+- **WHEN** Claude's weekly window is at 96%, the threshold is 95 and the Implementer row is Opus · medium then GPT 6.1 Sol · high
+- **THEN** a new implementer starts on GPT 6.1 Sol · high with the reason "Started on Codex: Claude's weekly limit was at 96% (moves on at 95%). First choice was Opus · medium."
+
+#### Scenario: A running agent is not switched
+- **WHEN** a Claude implementer is working when Claude's weekly window reaches 96%
+- **THEN** its next turns stay on its Claude model
+
+#### Scenario: First choice available
+- **WHEN** Claude reads below the threshold or has no reading
+- **THEN** a new implementer starts on its first choice with the reason "First choice"
+
+#### Scenario: Small work
+- **WHEN** the coordinator asks for small work and the Implementer row's small line is Sonnet · high then GPT 6.1 Sol · medium
+- **THEN** the implementer starts on Sonnet · high with the reason "First choice for small work"
+
+#### Scenario: Small work without a small line
+- **WHEN** the coordinator asks for small work and the Tester row has no small line
+- **THEN** the tester resolves its main line
+
+#### Scenario: Signed out
+- **WHEN** detection found Claude signed out and the Coordinator row is Opus · high then GPT 6.1 Sol · high
+- **THEN** a new project's coordinator starts on GPT 6.1 Sol · high, saying Claude is not signed in on this Mac
+
+#### Scenario: A reviewer whose row says skip
+- **WHEN** Claude's weekly window is at 96%, the threshold is 95, and a cycle starts the reviewer Correctness, whose row is Opus · high then skip
+- **THEN** no Correctness session starts and the cycle records Correctness as skipped with the reason "Claude's weekly limit was at 96%; its row says skip"
+
+#### Scenario: An open finding waits instead of skipping
+- **WHEN** Correctness still has an open finding on the ticket, its row says skip and Claude is spent
+- **THEN** the next cycle pins Correctness to Opus · high and holds it until the reset
+
+#### Scenario: A requested provider does not move on
+- **WHEN** Codex is spent, the Implementer row is Opus · medium then GPT 6.1 Sol · high, and the coordinator assigns an implementer with `provider: "codex"`
+- **THEN** it is pinned to GPT 6.1 Sol · high and waits for Codex's reset, and no Claude session starts
+
+#### Scenario: A council member starts
+- **WHEN** a council's Claude member is convened and the Council row is Opus · high and GPT 6.1 Sol · high
+- **THEN** the member resolves the Council row at that start, on Opus · high, and records the reason
+
+### Requirement: Suggested table on first run
+A store with no saved model selection SHALL save none on open. The Models page SHALL show a suggested setup as an unsaved draft, built only from providers that are installed and signed in, and SHALL enable Save without further edits when the suggestion is valid. Saving SHALL persist the table and the verifiers exactly as shown, together or not at all. The plan SHALL NOT change the suggestion. Until the first suggestion has arrived, the page SHALL NOT be editable and Save SHALL be disabled.
+
+- **Both providers:** the table is the mockup's: Coordinator Opus · high then GPT 6.1 Sol · high; Implementer Opus · medium then GPT 6.1 Sol · high, small work Sonnet · high then GPT 6.1 Sol · medium; Tester Sonnet · high then GPT 6.1 Sol · medium; Correctness Opus · high then wait; Regressions GPT 6.1 Sol · high then wait; PR keeper Sonnet · medium then GPT 6.1 Sol · medium; Council Opus · high and GPT 6.1 Sol · high. The verifiers are a tester, a Claude reviewer and a Codex reviewer. Each model not in the CLI's catalog is replaced by that provider's closest listed model. The guide is the starter guide.
+- **One provider:** every row uses it alone, with no then choice, the Council row included. The verifiers are a tester and one reviewer on it. The guide names only it.
+- **Neither:** the table is empty, the page says no signed-in CLI was found, and Save is disabled.
+
+Refresh SHALL run detection again. While the draft is still the suggestion as offered, it SHALL follow the new detection; once the human has edited it, their edits SHALL be kept.
+
+#### Scenario: Both signed in
+- **WHEN** a fresh store is opened with both CLIs signed in and the human presses Save without editing
+- **THEN** nothing was saved before the press
+- **AND** the saved table and verifiers are the "both providers" suggestion, with a Council row of Opus · high and GPT 6.1 Sol · high
+
+#### Scenario: Only one signed in
+- **WHEN** a fresh store is opened with only Codex signed in
+- **THEN** every row uses Codex with no then choice, the Council row too, the verifiers are a tester and one Codex reviewer, and it can be saved
+
+#### Scenario: Before the first suggestion
+- **WHEN** a fresh store is opened and detection has not finished
+- **THEN** the page shows "Checking CLI…" with its controls disabled and Save disabled
+
+#### Scenario: Neither signed in
+- **WHEN** a fresh store is opened with no signed-in CLI
+- **THEN** Save is disabled and the page tells the human to install and sign in to a CLI, then press Refresh
+
+#### Scenario: Refresh after signing in
+- **WHEN** the human signs in to Codex and presses Refresh while the Claude-only suggestion is untouched
+- **THEN** the draft becomes the "both providers" suggestion
+
+#### Scenario: Refresh after editing
+- **WHEN** the human removes a suggested verifier and presses Refresh
+- **THEN** the draft keeps their edit
+
 ### Requirement: Who runs what
 The host SHALL persist, per machine, one row per job: Coordinator, Implementer, Tester, one per configured verifier keyed by its focus, optionally PR keeper, optionally Council, Assistant, optionally Job and optionally Brain compiler. Each row SHALL have a first choice (provider, model, effort), a then choice that is a model, wait (the default, saved as no then) or skip, and an optional small-work line with its own first and then. The Brain compiler row SHALL have no small-work line. The Council row SHALL have no small-work line, its order SHALL carry no meaning, and it SHALL be read as at most one choice per provider. Skip SHALL be offered only on verifier rows, on either line. A save SHALL be refused, whole, with the previous table kept, when a row of Coordinator, Implementer, Tester or Assistant is missing or doubled, two rows name one verifier or two PR keeper, Council, Job or Brain compiler rows exist, a model or effort is empty or too long, a then choice uses the same provider as its first choice, a Coordinator, Implementer, Tester, PR keeper, Council, Assistant, Job or Brain compiler line's then is skip, or the Brain compiler or Council row has a small-work line. A table saved before skip existed, before the Brain compiler row existed, or before the Council row existed, SHALL load unchanged. A table saved before the Assistant row existed SHALL load with an Assistant row copied from the Implementer row's small-work line, or its main line without one, named in the table's `copied` list until a save stores it. A table saved with a Router row SHALL load without it, and the next save SHALL drop it. Without a Job row, jobs SHALL resolve the Assistant row. The table SHALL NOT be shared through the settings repository. A save that also changes the guide or the switch threshold SHALL change all of them or none, and a save together with the review settings SHALL be checked whole before anything is written.
 

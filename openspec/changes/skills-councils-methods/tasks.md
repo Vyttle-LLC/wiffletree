@@ -24,7 +24,7 @@ Each stage ships on its own, in this order.
 - [ ] 3.3 The council member core and `reply_to_council` with its checks.
 - [ ] 3.4 `convene_council`: refusals, detached read-only worktrees, members on `claude`, `codex` and `other`, wait and skip, rounds mode, the five-member and one-at-a-time caps.
 - [ ] 3.5 Combining, the `CouncilResult` record, restart, the coordinator's message and the Tickets panel's council view.
-- [ ] 3.6 Tests: each refusal; a member that commits is discarded; ignored build output kept; a reply missing a criterion; a member with no reply; majority, ties and dissent in compare; rank order and its tie-breaks, including three members ranking A, B, C and two ranking B, C, A giving A first; rounds; wait and skip; a restart mid-council; `accept_ticket` and `publish_ticket` unaffected by any result.
+- [ ] 3.6 Tests: each refusal; a member that commits is discarded; ignored build output kept; a reply missing a criterion; a member with no reply; majority, ties and dissent in compare; rank order and its tie-breaks, including three members ranking A, B, C and two ranking B, C, A giving A first, and A, B, C / B, C, A / C, A, B giving A, B, C by letter; rounds; wait and skip; a restart mid-council; `accept_ticket` and `publish_ticket` unaffected by any result.
 - [ ] 3.7 Docs: the PRD's councils passage, `docs/host-protocol.md`, `docs/FEATURES.md`.
 
 ## 4. Attempts, Bake-off and Hill climb
@@ -34,5 +34,5 @@ Each stage ships on its own, in this order.
 - [ ] 4.3 `start_method` and the `MethodRun` record: frozen rubric, round cap, best commit.
 - [ ] 4.4 Stock method skills Standard, Bake-off and Hill climb, carried in the coordinator's instructions, with rules, rewrite and history; listed on the Skills page.
 - [ ] 4.5 The Tickets panel's hill climb and bake-off views, as drawn, light and dark.
-- [ ] 4.6 Tests: a second and third attempt and a fourth refused; an implementer assigned to B while A's exists gets its own session, and a repeat for B returns B's; an attempt after a cycle refused; keeping A and keeping B, with branches kept and worktrees removed; keeping while another attempt works refused; a run's rubric change refused; best commit moves only on better; the round cap; a bake-off and a hill climb end to end, each ending with a passed `verify_ticket` before acceptance.
+- [ ] 4.6 Tests: a second and third attempt and a fourth refused; an implementer assigned to B while A's exists gets its own session, and a repeat for B returns B's; after keeping B, a call without `attempt` returns B's; an attempt after a cycle refused; keeping A and keeping B, with branches kept and worktrees removed; keeping while another attempt works refused; a run's rubric change refused; best commit moves only on better; the round cap; a bake-off and a hill climb end to end, each ending with a passed `verify_ticket` before acceptance.
 - [ ] 4.7 Docs: the PRD's attempts and methods passages, `docs/host-protocol.md`, `docs/FEATURES.md`.

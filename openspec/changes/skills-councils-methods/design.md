@@ -45,7 +45,7 @@ Who runs what gains an optional Council row. It holds at most one choice per pro
 `convene_council(ticket_id, council, mode, subject, rubric)`:
 
 - **mode** `compare`: `subject.commits` is two commits, the best so far and the candidate. Each member judges the candidate against the best so far.
-- **mode** `rank`: `subject.commits` is two or three commits, one per open attempt. Each member ranks them.
+- **mode** `rank`: `subject.commits` is any two or three commits of the ticket, lettered A, B and C in the order given; the heads of its open attempts are one use. Each member ranks them.
 - **rubric**: one to eight criteria, each one line. When the ticket has a method run, the run's rubric and council are used, and a different rubric is refused, since changing it starts a new run.
 
 Each member is started as a fresh session with the communication contract, a new council member core and the council skill's text, then its own duty, the rubric and the subject. It runs in a detached worktree the host makes at each subject commit, shared read-only by the council's members and removed when the council ends. As for verifiers, the host checks each worktree is clean at its commit when a member replies, and discards a reply from a member that changed it. A member's only coordination tool is `reply_to_council`; it cannot message, assign, commit or push. Members in `rounds` mode answer twice, the second time seeing every member's first reply; the second is the one combined.
@@ -68,13 +68,13 @@ The host refuses a reply that misses a criterion, names an attempt twice or leav
 Combining is deterministic:
 
 - **compare**: per criterion, the verdict most members gave; a tie is `same`. The council's overall verdict is the majority of members' `overall`, a tie being `same`. A council is a gain only when its overall verdict is `better`.
-- **rank**: per criterion, attempts are ordered by how many members ranked each first; two tied on that are ordered by which one more members ranked above the other, then by attempt letter. The overall order is by criteria won, then by first places across all criteria, then by letter. Summing positions is not used, because it can overrule a majority: three members ranking A, B, C and two ranking B, C, A would put B first.
+- **rank**: per criterion, commits are ordered by how many members ranked each first; ties are broken by first places across all criteria, then by letter, so the order is always defined and never cycles. The overall order is by criteria won, then by first places across all criteria, then by letter. Summing positions is not used, because it can overrule a majority: three members ranking A, B, C and two ranking B, C, A would put B first.
 - **dissent**: every member whose verdict or first place differs from the combined one, with its `why`, is kept.
 - **next**: every member's `next`, the most shared first.
 
 ### Members on providers
 
-A member names `claude`, `codex` or `other`. `other` is the provider the subject's author did not use: the implementer's provider in compare mode, and refused in rank mode when the attempts' authors used both. A member uses the Council row's choice on its provider and never moves to the other one. When that provider is spent, the council's `if spent` says what happens: `wait` pins the member and holds it until the reset, and `skip` leaves it out with its reason. A member whose provider is not signed in is left out with its reason. When no member is left, or the Council row has no choice on a member's provider, convening is refused with each reason.
+A member names `claude`, `codex` or `other`. `other` is the provider the implementer did not use, and is refused in rank mode when the ranked commits' implementers used both. A member uses the Council row's choice on its provider and never moves to the other one. When that provider is spent, the council's `if spent` says what happens: `wait` pins the member and holds it until the reset, and `skip` leaves it out with its reason. A member whose provider is not signed in is left out with its reason. When no member is left, or the Council row has no choice on a member's provider, convening is refused with each reason.
 
 ### Caps
 
