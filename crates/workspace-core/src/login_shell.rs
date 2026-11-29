@@ -278,6 +278,23 @@ impl ShellSession {
         self.with_master(|master| size.apply(master))
     }
 
+    /// Writes what the terminal takes at once, for a caller that decides under a lock of its own
+    /// whether to write at all. Fails with `WouldBlock` when it takes none: see `await_room`.
+    pub fn write_now(&self, bytes: &[u8]) -> io::Result<usize> {
+        self.with_master(|mut master| master.write(bytes))
+    }
+
+    /// Waits until the terminal takes more. Cutting the session ends the wait, with an error.
+    pub fn await_room(&self) -> io::Result<()> {
+        self.with_master(|master| {
+            // Linux refuses a write to a full terminal as full even once it is closed.
+            match self.await_master(master, libc::POLLOUT)? & libc::POLLHUP {
+                0 => Ok(()),
+                _ => Err(io::Error::from_raw_os_error(libc::EIO)),
+            }
+        })
+    }
+
     /// Waits for the shell to exit. Other processes of its session may still run. On macOS a
     /// shell does not finish exiting until its output has been read, so keep reading meanwhile.
     pub fn wait(&self) -> io::Result<ExitStatus> {
