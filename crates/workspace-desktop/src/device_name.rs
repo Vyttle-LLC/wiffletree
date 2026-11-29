@@ -51,8 +51,9 @@ impl ShownName {
 }
 
 const LONGEST: usize = 40;
-/// Accents in a row on one letter: enough for any language, too few to draw over other lines.
-const MOST_MARKS: usize = 2;
+/// Marks in a row on one letter, as ordinary Burmese words have, and too few to draw far over
+/// other lines.
+const MOST_MARKS: usize = 4;
 
 /// `name` as one short line of visible text, in its own direction.
 pub(crate) fn plain_name(name: &str) -> String {
@@ -138,11 +139,21 @@ mod tests {
         for mark in named.chain(some) {
             let shown = plain_name(&format!("a{}b", mark.to_string().repeat(40)));
             let kept = shown.chars().filter(|c| *c == mark).count();
-            assert_eq!(kept, 2, "U+{:04X}", u32::from(mark));
+            assert_eq!(kept, 4, "U+{:04X}", u32::from(mark));
         }
         // Forty different ones are forty in a row all the same.
         let forty: String = ('\u{300}'..='\u{327}').collect();
-        assert_eq!(plain_name(&format!("a{forty}b")), "a\u{300}\u{301}b");
+        let shown = plain_name(&format!("a{forty}b"));
+        assert_eq!(shown, "a\u{300}\u{301}\u{302}\u{303}b");
+    }
+
+    #[test]
+    fn a_name_in_a_script_that_stacks_marks_keeps_its_letters() {
+        // "Town" in Burmese, a word with four marks on one letter, and names in Thai and Hindi.
+        let town = "\u{1019}\u{103c}\u{102d}\u{102f}\u{1037}";
+        for name in [town, "ไอโฟนของที่รัก", "क्षितिज"] {
+            assert_eq!(plain_name(name), name);
+        }
     }
 
     #[test]
@@ -175,7 +186,7 @@ mod tests {
         assert_eq!(long.chars().count(), LONGEST + 1);
         assert!(long.ends_with('…'));
         let stacked = format!("a{}b", "\u{301}".repeat(400));
-        assert_eq!(plain_name(&stacked), "a\u{301}\u{301}b");
+        assert_eq!(plain_name(&stacked), "a\u{301}\u{301}\u{301}\u{301}b");
     }
 
     #[test]
