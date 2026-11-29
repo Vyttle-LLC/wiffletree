@@ -219,10 +219,7 @@ fn paired(studio: &Studio, device: &KeyPair, level: AccessLevel) -> Device {
     let ids = Ids {
         project: snapshot.projects[0].id.clone(),
         session: studio.coordinator.clone(),
-        space: serde_json::to_value(&snapshot.spaces)
-            .ok()
-            .and_then(|spaces| spaces[0]["space"]["id"].as_str().map(String::from))
-            .unwrap_or_else(|| "s".into()),
+        space: snapshot.spaces[0].id.0.clone(),
     };
     let connection = studio.connect(device).unwrap();
     let Connection { socket, .. } = &connection;
@@ -288,7 +285,7 @@ fn commands(target: &str, level: AccessLevel) {
         reading => prop::sample::select(reads),
     ];
     let input = (tag, prop::collection::vec(edit(), 0..4));
-    fuzz(target, input, |(index, edits)| {
+    fuzz(target, input, move |(index, edits)| {
         let tag = &tags[index];
         // A long run starts over now and then, so one case's leftovers do not slow the rest.
         cases.set(cases.get() + 1);
