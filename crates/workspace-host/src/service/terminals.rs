@@ -290,7 +290,7 @@ impl Actor {
 
     /// The networks in force. Refuses a store with more than are looked at.
     fn terminal_networks(&self) -> Result<Vec<Network>> {
-        let rows = self.host.terminal_rows(Table::Networks)?;
+        let (rows, _) = self.host.terminal_rows(Table::Networks)?;
         ensure!(
             rows.len() < MAX_ROWS,
             "Wiffletree's store has too many networks for Terminal"
@@ -331,15 +331,10 @@ impl Actor {
     /// as are listed, and how many more.
     fn rows_not_allowed(&self) -> Result<NotAllowed> {
         let mut found = vec![];
-        let mut more = 0;
-        let keys = self.host.terminal_rows(Table::Keys)?;
-        let networks = self.host.terminal_rows(Table::Networks)?;
-        for (table, read) in [(Table::Keys, &keys), (Table::Networks, &networks)] {
-            // Those not looked at count too.
-            if read.len() == MAX_ROWS {
-                more += self.host.terminal_row_count(table)? - read.len();
-            }
-        }
+        let (keys, more_keys) = self.host.terminal_rows(Table::Keys)?;
+        let (networks, more_networks) = self.host.terminal_rows(Table::Networks)?;
+        // Those not looked at count too.
+        let mut more = more_keys + more_networks;
         for row in keys {
             let device = row.of().and_then(|id| self.host.device(id).ok().flatten());
             if !(device.as_ref()).is_some_and(|device| self.key_allowed(&row, device)) {
@@ -366,7 +361,8 @@ impl Actor {
     }
 
     /// Records and notes what the store holds that this host did not allow, each once while it
-    /// runs, and what is more than is listed as one count whenever that rises. Says nothing while the host has not read the key it would tell that by.
+    /// runs, and what is more than is listed as one count whenever that rises. Says nothing while
+    /// the host has not read the key it would tell that by.
     fn note_not_allowed(&mut self) -> Result<()> {
         if self.remote.host_id().is_empty() {
             return Ok(());
@@ -861,8 +857,9 @@ impl Actor {
         // Remote access may be off, and its key not read yet. Without it nothing is allowed, and
         // what takes access away works all the same.
         let rows = || -> Result<bool> {
-            let keys = self.host.terminal_rows(Table::Keys)?;
-            Ok(!keys.is_empty() || !self.host.terminal_rows(Table::Networks)?.is_empty())
+            let (keys, _) = self.host.terminal_rows(Table::Keys)?;
+            let (networks, _) = self.host.terminal_rows(Table::Networks)?;
+            Ok(!keys.is_empty() || !networks.is_empty())
         };
         if or_default(rows()) {
             log(self.remote.read_key().map(drop));

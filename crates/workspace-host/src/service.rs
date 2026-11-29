@@ -10289,7 +10289,7 @@ echo '{"type":"result","subtype":"success","is_error":false,"result":"SECRET REP
             terminal::store::Table::Keys,
             terminal::store::Table::Networks,
         ] {
-            assert!(actor.host.terminal_rows(table).unwrap().is_empty());
+            assert!(actor.host.terminal_rows(table).unwrap().0.is_empty());
         }
     }
 

@@ -85,26 +85,27 @@ pub(crate) struct Ended {
 
 impl Host {
     /// What the store says is allowed, at most `MAX_ROWS`, which anything that can write to it
-    /// may have said: the caller checks each one's tag.
-    pub(crate) fn terminal_rows(&self, table: Table) -> Result<Vec<Row>> {
+    /// may have said: the caller checks each one's tag. Also how many more there are, in the
+    /// same read, since they may come and go between two.
+    pub(crate) fn terminal_rows(&self, table: Table) -> Result<(Vec<Row>, usize)> {
         let mut statement = self.db.prepare(match table {
             Table::Keys => {
-                "SELECT rowid, device_id, public_key, tag FROM terminal_keys
-                 ORDER BY rowid LIMIT ?1"
+                "SELECT rowid, device_id, public_key, tag, (SELECT count(*) FROM terminal_keys)
+                 FROM terminal_keys ORDER BY rowid LIMIT ?1"
             }
             Table::Networks => {
-                "SELECT rowid, network, NULL, tag FROM terminal_networks ORDER BY rowid LIMIT ?1"
+                "SELECT rowid, network, NULL, tag, (SELECT count(*) FROM terminal_networks)
+                 FROM terminal_networks ORDER BY rowid LIMIT ?1"
             }
         })?;
-        let rows = statement.query_map([MAX_ROWS], |row| Row::read(table, row))?;
-        Ok(rows.collect::<rusqlite::Result<_>>()?)
-    }
-    pub(crate) fn terminal_row_count(&self, table: Table) -> Result<usize> {
-        let sql = match table {
-            Table::Keys => "SELECT count(*) FROM terminal_keys",
-            Table::Networks => "SELECT count(*) FROM terminal_networks",
-        };
-        Ok(self.db.query_row(sql, [], |row| row.get(0))?)
+        let mut all = 0;
+        let rows = statement.query_map([MAX_ROWS], |row| {
+            all = row.get(4)?;
+            Row::read(table, row)
+        })?;
+        let rows = rows.collect::<rusqlite::Result<Vec<_>>>()?;
+        let more = all - rows.len();
+        Ok((rows, more))
     }
     /// The device's own row among the keys, its tag unchecked.
     pub(crate) fn terminal_key_row(&self, device: &str) -> Result<Option<Row>> {
@@ -453,7 +454,7 @@ mod tests {
 
         host.remove_device(&phone.id).unwrap();
 
-        assert!(host.terminal_rows(Table::Keys).unwrap().is_empty());
+        assert!(host.terminal_rows(Table::Keys).unwrap().0.is_empty());
         drop(host);
         let host = Host::open(home.path()).unwrap();
         let TerminalHistory { sessions, changes } = host.terminal_history(at).unwrap();
@@ -497,11 +498,48 @@ mod tests {
 
         assert_eq!(host.device(&phone.id).unwrap(), Some(phone.clone()));
         for table in [Table::Keys, Table::Networks] {
-            assert!(host.terminal_rows(table).unwrap().is_empty());
+            assert!(host.terminal_rows(table).unwrap().0.is_empty());
         }
         assert!(host.terminal_notes().unwrap().is_empty());
         assert!(host.terminal_history(now()).unwrap().sessions.is_empty());
         assert_eq!(version(), before, "an older build still opens it");
+    }
+
+    #[test]
+    fn rows_that_come_and_go_meanwhile_are_counted_with_those_read() {
+        let home = tempfile::tempdir().unwrap();
+        let host = Host::open(home.path()).unwrap();
+        let store = Connection::open(home.path().join(STORE_FILE)).unwrap();
+        store.execute_batch("PRAGMA synchronous = OFF").unwrap();
+        let stop = std::sync::atomic::AtomicBool::new(false);
+        let stopping = &stop;
+        std::thread::scope(|scope| {
+            let stop = stopping;
+            scope.spawn(move || {
+                while !stop.load(std::sync::atomic::Ordering::SeqCst) {
+                    let come_and_go = "BEGIN;
+                        WITH RECURSIVE n(i) AS
+                            (SELECT 1 UNION ALL SELECT i + 1 FROM n WHERE i < 1005)
+                        INSERT INTO terminal_networks (network) SELECT i FROM n;
+                        COMMIT; DELETE FROM terminal_networks;";
+                    store.execute_batch(come_and_go).unwrap();
+                }
+            });
+            let mut seen = std::collections::HashSet::new();
+            let deadline = std::time::Instant::now() + std::time::Duration::from_secs(20);
+            let (mut reads, mut odd) = (0, vec![]);
+            while (reads < 3000 || seen.len() < 2) && std::time::Instant::now() < deadline {
+                let (rows, more) = host.terminal_rows(Table::Networks).unwrap();
+                if ![(0, 0), (MAX_ROWS, 5)].contains(&(rows.len(), more)) {
+                    odd.push((rows.len(), more));
+                }
+                seen.insert(rows.len());
+                reads += 1;
+            }
+            stop.store(true, std::sync::atomic::Ordering::SeqCst);
+            assert_eq!(seen.len(), 2, "they came and went");
+            assert!(odd.is_empty(), "{odd:?}");
+        });
     }
 
     #[test]
