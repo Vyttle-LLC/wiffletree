@@ -573,6 +573,21 @@ fn a_host_without_terminals_offers_none_and_refuses_what_gives_access() {
     assert_eq!(refused, 10);
 }
 
+/// The release workflow runs it built as a release is.
+#[test]
+fn this_builds_host_offers_terminals_as_its_kind_of_build_does() {
+    let (version, channel) = (
+        option_env!("WIFFLETREE_VERSION"),
+        option_env!("WIFFLETREE_CHANNEL"),
+    );
+    let local = version.is_none() && channel.is_none();
+    let studio = Studio::as_built();
+    studio.on();
+    let phone = Phone::pair(&studio, "iPhone");
+    let offered = phone.line.capabilities.contains(&"terminal".to_owned());
+    assert_eq!(offered, local || TERMINALS_IN_RELEASES);
+}
+
 #[test]
 fn a_device_not_set_up_or_turned_off_is_refused() {
     let studio = studio();

@@ -11296,6 +11296,32 @@ echo '{"type":"result","subtype":"success","is_error":false,"result":"SECRET REP
     }
 
     #[test]
+    fn a_removal_saved_by_a_retry_takes_the_note_from_before_a_restart_with_it() {
+        use terminal::Unsaved::{Key, Level};
+        let home = tempfile::tempdir().unwrap();
+        let (mut actor, phone, _) = allowed_phone(home.path());
+        let device_id = phone.device.clone();
+        for failed in [Key, Level] {
+            actor.saved(failed(device_id.clone()), false);
+        }
+        actor.signal(false);
+        // As a restart does.
+        actor.terminals.unsaved.clear();
+        let store = Connection::open(home.path().join(STORE_FILE)).unwrap();
+        store.execute_batch("BEGIN IMMEDIATE").unwrap();
+        let remove = Command::RemoveDevice { device_id };
+        assert!(actor.remote_access(&remove).is_err());
+        store.execute_batch("ROLLBACK").unwrap();
+        actor.signal(false);
+        assert_eq!(not_saved(&actor).0, 1);
+        actor.terminals.retry = Instant::now();
+        actor.signal(false);
+        assert!(actor.host.device(&phone.device).unwrap().is_none());
+        assert!(actor.terminals.unsaved.is_empty());
+        assert_eq!(not_saved(&actor).0, 0);
+    }
+
+    #[test]
     fn a_dismissed_note_of_what_was_not_saved_is_not_raised_for_another_change() {
         use terminal::Unsaved::{Key, Level};
         let home = tempfile::tempdir().unwrap();

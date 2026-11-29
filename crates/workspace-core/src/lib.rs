@@ -4859,7 +4859,8 @@ pub enum Command {
     /// Who may use a terminal, what waits for the human, and what is open; answered with
     /// `TerminalAccess`. This and the commands after it are only the host's own.
     TerminalAccess,
-    /// Every terminal opened and every change; answered with `TerminalHistory`.
+    /// The terminals and changes of the last 30 days, and the terminals open for longer;
+    /// answered with `TerminalHistory`.
     TerminalHistory,
     /// Shows a new setup code for a device, voiding the last with any request made with it;
     /// answered with `TerminalQr`.
@@ -4901,8 +4902,8 @@ pub enum Command {
     },
 }
 impl Command {
-    /// Reads change nothing in the store, so the host signals no change for them and clients
-    /// reload nothing after one. Every command is listed, so a new one must be classified.
+    /// Reads ask for no change in the store, so the host signals none for them and clients reload
+    /// nothing after one. Terminal records that wait may be written with one, and signaled. Every command is listed, so a new one must be classified.
     pub fn is_read(&self) -> bool {
         match self {
             Self::Snapshot

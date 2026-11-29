@@ -88,6 +88,11 @@ impl Studio {
     pub fn without_terminals() -> Self {
         Self::start_with(0, LIMITS, false)
     }
+    /// A host with terminals if this build has them.
+    pub fn as_built() -> Self {
+        let options = remote::Options::default();
+        Self::start_with(0, LIMITS, options.terminal.on)
+    }
     fn start_with(port: u16, limits: remote::Limits, terminals: bool) -> Self {
         no_providers();
         let data = tempfile::tempdir().unwrap();

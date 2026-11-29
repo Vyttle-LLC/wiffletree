@@ -16,7 +16,7 @@ pub const TERMINAL_PIECE_BYTES: usize = 64 * 1024;
 pub const MAX_TERMINAL_SIDE: u16 = 1000;
 
 /// Whether releases have terminals.
-const TERMINALS_IN_RELEASES: bool = false;
+pub const TERMINALS_IN_RELEASES: bool = false;
 /// Whether a build has terminals. It guards against a mistake, not against a program running as
 /// the user: a local build has them.
 pub const fn terminals_on(release: bool) -> bool {
@@ -342,10 +342,16 @@ mod tests {
     fn a_release_has_no_terminals_and_a_local_build_does() {
         assert!(!terminals_on(true));
         assert!(terminals_on(false));
+    }
+
+    /// The release workflow runs it built as a release is.
+    #[test]
+    fn this_build_has_terminals_as_its_kind_of_build_does() {
         let (version, channel) = (
             option_env!("WIFFLETREE_VERSION"),
             option_env!("WIFFLETREE_CHANNEL"),
         );
-        assert_eq!(TERMINALS_ON, version.is_none() && channel.is_none());
+        let local = version.is_none() && channel.is_none();
+        assert_eq!(TERMINALS_ON, local || TERMINALS_IN_RELEASES);
     }
 }

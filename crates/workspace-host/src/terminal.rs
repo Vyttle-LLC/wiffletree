@@ -108,7 +108,7 @@ struct Token {
 pub(crate) enum Unsaved {
     /// A device's key was to be forgotten.
     Key(String),
-    /// Its level was to be changed.
+    /// Its level was to be lowered to View only.
     Level(String),
     /// It was to be removed.
     Row(String),
@@ -245,8 +245,8 @@ impl Terminals {
         (self.options.uptime)()
     }
     /// Has the actor look at deadlines now and then, until `rest` finds none. Called for a code
-    /// shown, a terminal started and a change not saved, which everything else with a deadline
-    /// comes from.
+    /// shown and a terminal started, which everything else with a deadline comes from, and while
+    /// a change or a record waits for the store.
     pub(crate) fn tick(&mut self) {
         if self.ticking.is_some() {
             return;

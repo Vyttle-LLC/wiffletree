@@ -865,10 +865,20 @@ impl Actor {
                     // It may have connected since, under the level it had.
                     self.remote.close_device(device);
                     self.state_changed();
+                    let removed = matches!(change, Unsaved::Row(_)).then(|| device.clone());
                     self.saved(change, true);
+                    if let Some(device) = removed {
+                        self.saved_with_row(&device);
+                    }
                 }
             }
         }
+    }
+
+    /// A removed device's key and level went with it, whatever became of them before.
+    pub(super) fn saved_with_row(&mut self, device: &str) {
+        self.saved(Unsaved::Key(device.into()), true);
+        self.saved(Unsaved::Level(device.into()), true);
     }
 
     /// A missing row needs no change.

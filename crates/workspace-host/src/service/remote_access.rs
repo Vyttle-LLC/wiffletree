@@ -77,9 +77,7 @@ impl Actor {
                     true => removed?,
                     false => removed.context(NOT_SAVED)?,
                 }
-                // Its key and its level went with it, whatever became of them before.
-                self.saved(Unsaved::Key(device_id.clone()), true);
-                self.saved(Unsaved::Level(device_id.clone()), true);
+                self.saved_with_row(device_id);
                 drop(forgotten);
             }
             command => return self.terminal_access_command(command),
