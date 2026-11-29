@@ -232,6 +232,10 @@ fn refused(answer: &Value) -> bool {
         .as_str()
         .is_some_and(|error| REFUSALS.contains(&error))
 }
+/// The refusal of a request whose version is not its connection's, whatever it asks for.
+fn wrong_version() -> String {
+    format!("Use protocol {PROTOCOL_VERSION} on this connection")
+}
 /// Whether the access table lets a device at `level` give the command, at all.
 fn allowed(tag: &str, level: AccessLevel) -> bool {
     match level {
@@ -453,10 +457,19 @@ fn commands(target: &str, level: AccessLevel) {
                 *held = None;
                 return Ok(());
             };
-            if let Ok(parsed) = parsed
-                && !allowed(&tag_of(&parsed.command), level)
-            {
-                prop_assert!(refused(&answer), "{request} was not refused: {answer}");
+            if let Ok(parsed) = parsed {
+                // Another version is refused before the command is looked at, and nothing else is.
+                let versioned = parsed.version == PROTOCOL_VERSION;
+                prop_assert_eq!(
+                    answer["error"] == wrong_version(),
+                    !versioned,
+                    "{} was answered {}",
+                    request,
+                    answer
+                );
+                if versioned && !allowed(&tag_of(&parsed.command), level) {
+                    prop_assert!(refused(&answer), "{request} was not refused: {answer}");
+                }
             }
             // Reading the state starts programs, so most cases leave it to a later one.
             if cases.get().is_multiple_of(8) {
