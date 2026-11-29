@@ -32,6 +32,7 @@ Everything else is skills:
 - `ticket-workspaces`: a ticket may have up to three attempts.
 - `workspace-host`: `assign_ticket` and `verify_ticket` accept `provider` with `reason`, and `assign_ticket` takes `attempt`.
 - `ticket-verification`: `verify_ticket` takes `provider` and refuses while a ticket has several open attempts.
+- `agent-lifecycle`: a ticket's agents are looked up by attempt, role and focus, and `keep_attempt` archives the implementers of attempts not kept.
 
 ## Impact
 

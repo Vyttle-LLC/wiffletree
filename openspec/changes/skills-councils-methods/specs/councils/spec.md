@@ -46,7 +46,7 @@ Each member SHALL be a fresh session in a detached worktree the host makes at ea
 - **THEN** each is sent the other two's first replies, and the result combines their second replies
 
 ### Requirement: Replies combine by majority with dissent kept
-The host SHALL combine replies when every member has replied, been skipped, been discarded or given no reply. In `compare`, each criterion's verdict SHALL be the one most members gave, a tie being `same`, and the council's overall verdict SHALL be the majority of members' overall verdicts, a tie being `same`. In `rank`, each criterion SHALL order the attempts by the sum of their positions, ties broken by more first places and then by attempt letter, and the overall order SHALL be by criteria won, then by summed positions. Every member whose verdict or first place on a criterion, or whose overall verdict, differs from the combined one SHALL be kept as dissent with its why. Every member's next SHALL be kept, those most members share first. A council with no reply to combine SHALL end with no result, saying why.
+The host SHALL combine replies when every member has replied, been skipped, been discarded or given no reply. In `compare`, each criterion's verdict SHALL be the one most members gave, a tie being `same`, and the council's overall verdict SHALL be the majority of members' overall verdicts, a tie being `same`. In `rank`, each criterion SHALL order the attempts by how many members ranked each first, two attempts tied on that being ordered by which one more members ranked above the other, and then by attempt letter; the overall order SHALL be by criteria won, then by first places across all criteria, then by attempt letter. Every member whose verdict or first place on a criterion, or whose overall verdict, differs from the combined one SHALL be kept as dissent with its why. Every member's next SHALL be kept, those most members share first. A council with no reply to combine SHALL end with no result, saying why.
 
 #### Scenario: Two of three better
 - **WHEN** in `compare` two members judge the candidate better overall and the Codex member judges it worse on R2 with "chips now unreadable in dark theme"
@@ -55,6 +55,10 @@ The host SHALL combine replies when every member has replied, been skipped, been
 #### Scenario: A tie
 - **WHEN** a two-member council splits better and worse on a criterion
 - **THEN** that criterion's verdict is same
+
+#### Scenario: A majority first place wins its criterion
+- **WHEN** five members rank three attempts on a criterion, three as A, B, C and two as B, C, A
+- **THEN** that criterion's order is A, B, C, and the two members who put B first are kept as dissent
 
 #### Scenario: Ranking
 - **WHEN** in `rank` A is first on two of three criteria and B on one

@@ -6,7 +6,7 @@
 - a configured verifier's row when the focus names one;
 - for an ad-hoc reviewer, the `like` verifier's row, else the first reviewer's row.
 
-A `like` that names no configured verifier SHALL be refused, naming the configured ones, and nothing SHALL be created. A call for an agent that already exists SHALL return it unchanged, without resolving or switching its model, whatever `provider` it names. The tool descriptions SHALL say all of this.
+A `like` that names no configured verifier SHALL be refused, naming the configured ones, and nothing SHALL be created. An agent SHALL be identified by its ticket, attempt, role and focus, a call without `attempt` naming attempt A. A call for an agent that already exists SHALL return it unchanged, without resolving or switching its model, whatever `provider` it names; an agent of another attempt SHALL NOT count. The tool descriptions SHALL say all of this.
 
 #### Scenario: A call without a profile
 - **WHEN** the coordinator calls `assign_ticket` for an implementer with only a ticket, role and instruction
@@ -35,3 +35,11 @@ A `like` that names no configured verifier SHALL be refused, naming the configur
 #### Scenario: Existing assignment is not switched
 - **WHEN** the coordinator repeats `assign_ticket` for an existing role and focus with `small: true` or with another `provider`
 - **THEN** the existing agent is returned with its original profile
+
+#### Scenario: An implementer for another attempt
+- **WHEN** attempt A has an unarchived Claude implementer with no focus, the coordinator creates attempt B and calls `assign_ticket` with role implementer, no focus, `attempt: "B"` and `provider: "codex"`
+- **THEN** a new Codex implementer starts in B's worktree, and A's implementer is unchanged
+
+#### Scenario: A retry for the same attempt
+- **WHEN** the coordinator repeats that call for attempt B
+- **THEN** B's implementer is returned unchanged and no third implementer is created

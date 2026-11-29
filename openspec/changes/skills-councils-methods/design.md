@@ -68,7 +68,7 @@ The host refuses a reply that misses a criterion, names an attempt twice or leav
 Combining is deterministic:
 
 - **compare**: per criterion, the verdict most members gave; a tie is `same`. The council's overall verdict is the majority of members' `overall`, a tie being `same`. A council is a gain only when its overall verdict is `better`.
-- **rank**: per criterion, attempts are ordered by the sum of their positions, ties broken by more first places, then by attempt letter. The overall order is by criteria won, then by summed positions.
+- **rank**: per criterion, attempts are ordered by how many members ranked each first; two tied on that are ordered by which one more members ranked above the other, then by attempt letter. The overall order is by criteria won, then by first places across all criteria, then by letter. Summing positions is not used, because it can overrule a majority: three members ranking A, B, C and two ranking B, C, A would put B first.
 - **dissent**: every member whose verdict or first place differs from the combined one, with its `why`, is kept.
 - **next**: every member's `next`, the most shared first.
 
@@ -150,7 +150,7 @@ MethodRun { ticket_id, number, method, council, round_cap, rubric,
 
 ### Installed skills
 
-The host lists the skills each CLI finds on this Mac, from each CLI's user and plugin skill folders, read without inference when the app opens and on Refresh. A skill is named by an instruction when its name appears in it as a whole word, such as `reviso:style`. The texts checked are a verifier's configured instruction, an `assign_ticket` instruction and a council's duties and body. Before an agent or member starts, a named skill its provider does not have refuses the start, naming the skill and the providers that have it. Saving such a text warns and saves. A name neither CLI has is not recognised, which the Skills page says.
+The host lists the skills each CLI finds on this Mac, from each CLI's user and plugin skill folders, read without inference when the app opens and on Refresh. A skill is named by an instruction only when its name is written in backticks or in its namespaced `plugin:skill` form, such as `reviso:style`. Plain words do not count, because many skill names are ordinary words: "run the checks in nix develop" must not refuse a Codex start because Claude has a `nix` skill. The texts checked are a verifier's configured instruction, an `assign_ticket` instruction and a council's duties and body. Before an agent or member starts, a named skill its provider does not have refuses the start, naming the skill and the providers that have it. Saving such a text warns and saves. A name neither CLI has is not recognised, which the Skills page says.
 
 ### The Skills page
 
@@ -174,4 +174,4 @@ These are recorded rather than redesigned:
 - **A strict provider can wait long.** A coordinator that asks for Codex while Codex is spent waits for its reset. That is the point, and the parent is told once with the reset time.
 - **Councils cost a session per member.** Five members on high effort is expensive. The cap, one council per ticket at a time and the round cap bound it, and the skills say when a council is worth it.
 - **A shared read-only worktree can be dirtied by a build.** Ignored build output does not count as a change; anything else discards that member's reply.
-- **Whole-word skill matching** can miss a skill named in prose without its exact name. The check is a guardrail, as the guard is, and the page says so.
+- **Explicit-form skill matching** misses a skill named as a plain word, such as "use the nix skill". The check is a guardrail, as the guard is, and the page says so.
