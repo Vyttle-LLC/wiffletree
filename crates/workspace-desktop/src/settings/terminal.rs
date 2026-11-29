@@ -495,7 +495,7 @@ impl Settings {
             Column::On { .. } => Some("Set up again"),
             Column::NeedsControl | Column::Unknown => None,
         };
-        let set_up = set_up.map(|label| {
+        let set_up = set_up.filter(|_| terminal_access::on(cx)).map(|label| {
             button(SharedString::from(format!("set-up-terminal-{id}")))
                 .ghost()
                 .xsmall()
@@ -638,7 +638,7 @@ impl Settings {
         cx: &mut Context<Self>,
     ) -> gpui_component::button::Button {
         let id = device.device_id.clone();
-        button(SharedString::from(format!("cancel-terminal-{id}")))
+        device_button("cancel-terminal", &id)
             .label("Cancel")
             .on_click(cx.listener(move |view, _, _, cx| {
                 view.terminal.qr = None;
@@ -710,13 +710,13 @@ impl Settings {
         card(p)
             .child(
                 device_title("terminal", setup_title(&name), &name, p)
-                    .child(
-                        button(SharedString::from(format!("new-terminal-code-{id}")))
+                    .children(terminal_access::on(cx).then(|| {
+                        device_button("new-terminal-code", &id)
                             .label("Show a new code")
                             .on_click(
                                 cx.listener(move |view, _, _, cx| view.open_code(id.clone(), cx)),
-                            ),
-                    )
+                            )
+                    }))
                     .child(self.cancel_code(device, cx)),
             )
             .child(hint(
@@ -749,7 +749,9 @@ impl Settings {
                         view.answer_request(&device, allow, &key, cx)
                     }))
             };
-        let allow = asks.allow().map(|(label, enabled)| {
+        // Without terminals the request can only be cleared.
+        let on = terminal_access::on(cx);
+        let allow = asks.allow().filter(|_| on).map(|(label, enabled)| {
             let allow = answer("allow-terminal", label, true);
             match enabled {
                 true => allow.primary(),
@@ -767,6 +769,7 @@ impl Settings {
         );
         let offered = terminal_words::networks_to_offer(&request.address, networks);
         let card = match (asks, asks.instead()) {
+            _ if !on => card,
             (Asks::Decline, Some(text)) => card.child(warning(text, p)),
             (_, Some(text)) => card.child(hint(text, p)),
             (_, None) => card
@@ -947,8 +950,11 @@ impl Settings {
                 .children(terminal_words::network_warning(network).map(|text| warning(text, p)))
         });
         let add = match &self.terminal.adding {
+            // Without terminals one can only be removed.
+            _ if !terminal_access::on(cx) => div(),
             None => div().flex().child(
                 button("add-network")
+                    .debug_selector(|| "add-network".into())
                     .label("Add a network…")
                     .on_click(cx.listener(|view, _, window, cx| view.start_adding(window, cx))),
             ),
@@ -977,6 +983,7 @@ impl Settings {
         let error = self.terminal.network_error.clone();
         Some(
             card(p)
+                .debug_selector(|| "terminal-networks".into())
                 .child(
                     div()
                         .font_weight(FontWeight::SEMIBOLD)
@@ -1055,6 +1062,7 @@ impl Settings {
         });
         Some(
             card(p)
+                .debug_selector(|| "terminal-history".into())
                 .child(
                     title("history", "Terminal history".into(), p).child(hint("Last 30 days", p)),
                 )
@@ -1320,6 +1328,139 @@ mod tests {
         });
         let shown = view.read_with(cx, |view, _| view.terminal.shown.clone());
         assert_eq!(shown.get(&phone.device.id()), Some(&phone.face.id()));
+    }
+
+    /// Everything of Terminal on the page that a build without it does not show by itself.
+    const PARTS: [&str; 4] = [
+        "terminal-column",
+        "terminal-explanation",
+        "terminal-networks",
+        "terminal-history",
+    ];
+    fn parts(cx: &mut VisualTestContext) -> [bool; 4] {
+        PARTS.map(|part| shows(part, cx))
+    }
+    fn until_nothing_is_left(phone: Option<&Phone>, cx: &mut VisualTestContext) {
+        until("Terminal to go", cx, |cx| parts(cx) == [false; 4]);
+        if let Some(phone) = phone {
+            assert!(!shows(named("terminal-cell", phone), cx));
+            assert!(!shows(named("set-up-terminal", phone), cx));
+        }
+    }
+    fn held(cx: &mut VisualTestContext) {
+        until("the history", cx, |cx| {
+            cx.update(|_, cx| crate::terminal_access::history(cx).is_some())
+        });
+    }
+
+    #[gpui::test]
+    fn without_terminals_the_page_shows_none_of_it(cx: &mut TestAppContext) {
+        let (mut mac, home) = (Mac::start(), tempfile::tempdir().unwrap());
+        mac.ask(ask::terminal_set_network("127.0.0.1/32".into(), false));
+        let phone = mac.paired("iPhone");
+        mac.turn_off();
+        let (view, cx) = settings(&mac, home.path(), cx);
+        held(cx);
+        until_nothing_is_left(Some(&phone), cx);
+        // What the host refuses is shown all the same.
+        let device = phone.device.id();
+        view.update(cx, |view, cx| view.open_code(device, cx));
+        until("the refusal", cx, |cx| refused(&view, cx).is_some());
+        assert_eq!(refused(&view, cx).as_deref(), Some(TERMINALS_OFF));
+    }
+
+    #[gpui::test]
+    fn with_terminals_the_page_shows_all_of_it(cx: &mut TestAppContext) {
+        let (mac, home) = (Mac::start(), tempfile::tempdir().unwrap());
+        mac.ask(ask::terminal_set_network("127.0.0.1/32".into(), false));
+        let phone = mac.paired("iPhone");
+        let (_, cx) = settings(&mac, home.path(), cx);
+        held(cx);
+        assert_eq!(parts(cx), [true; 4]);
+        assert!(shows(named("set-up-terminal", &phone), cx));
+        assert!(shows("add-network", cx));
+    }
+
+    #[gpui::test]
+    fn without_terminals_a_key_is_shown_with_the_switch_that_turns_it_off(cx: &mut TestAppContext) {
+        let (mut mac, home) = (Mac::start(), tempfile::tempdir().unwrap());
+        mac.ask(ask::terminal_set_network("127.0.0.1/32".into(), false));
+        let phone = mac.phone("iPhone");
+        mac.turn_off();
+        let (view, cx) = settings(&mac, home.path(), cx);
+        held(cx);
+        assert_eq!(parts(cx), [true; 4]);
+        assert!(!shows(named("set-up-terminal", &phone), cx));
+        assert!(!shows("add-network", cx));
+        click_switch(&phone, cx);
+        until_nothing_is_left(Some(&phone), cx);
+        assert_eq!(mac.keys_stored(), 0);
+        assert_eq!(refused(&view, cx), None);
+    }
+
+    /// No device is paired and remote access is off, so nothing else would show.
+    #[gpui::test]
+    fn without_terminals_a_network_is_shown_with_remove(cx: &mut TestAppContext) {
+        let (mut mac, home) = (Mac::start(), tempfile::tempdir().unwrap());
+        mac.ask(ask::set_remote_access(false));
+        mac.turn_off();
+        let (_, cx) = settings(&mac, home.path(), cx);
+        await_card("remove-network-127.0.0.1/32", cx);
+        assert!(!shows("add-network", cx));
+        click("remove-network-127.0.0.1/32", cx);
+        until_nothing_is_left(None, cx);
+        assert_eq!(
+            mac.ask(ask::terminal_access()).networks,
+            Vec::<String>::new()
+        );
+    }
+
+    #[gpui::test]
+    fn without_terminals_what_this_mac_did_not_allow_is_shown_with_remove(cx: &mut TestAppContext) {
+        let (mut mac, home) = (Mac::start(), tempfile::tempdir().unwrap());
+        mac.ask(ask::terminal_set_network("127.0.0.1/32".into(), false));
+        let phone = mac.paired("iPhone");
+        mac.turn_off();
+        let key = "INSERT INTO terminal_keys (device_id, public_key) VALUES (?1, x'04')";
+        plant(&mac, key, &phone.device.id());
+        let network = "INSERT INTO terminal_networks (network) VALUES (?1)";
+        plant(&mac, network, "10.0.0.0/24");
+        let (_, cx) = settings(&mac, home.path(), cx);
+        for found in mac.ask(ask::terminal_access()).not_allowed {
+            let remove: &'static str = format!("remove-not-allowed-{}", found.id).leak();
+            await_card(remove, cx);
+            click(remove, cx);
+            until("it to go", cx, |cx| !shows(remove, cx));
+        }
+        until_nothing_is_left(Some(&phone), cx);
+        assert_eq!(mac.keys_stored(), 0);
+    }
+
+    /// A host of another build may still hold one.
+    #[gpui::test]
+    fn without_terminals_a_request_can_only_be_declined_and_a_code_cancelled(
+        cx: &mut TestAppContext,
+    ) {
+        let (mut mac, home) = (Mac::start(), tempfile::tempdir().unwrap());
+        mac.ask(ask::terminal_set_network("127.0.0.1/32".into(), false));
+        mac.app_on = false;
+        let (mut asked, code) = (mac.paired("iPhone"), mac.paired("iPad"));
+        asked.offer(&mac);
+        mac.ask(ask::terminal_enroll_open(code.device.id()));
+        mac.settle();
+        let (_, cx) = settings(&mac, home.path(), cx);
+        await_card(named("decline-terminal", &asked), cx);
+        assert!(!shows(named("allow-terminal", &asked), cx));
+        assert!(!shows("terminal-question", cx));
+        assert!(!shows(named("offer-127.0.0.1/32", &asked), cx));
+        assert!(!shows(named("new-terminal-code", &code), cx));
+        click(named("decline-terminal", &asked), cx);
+        until("the request to go", cx, |_| !set_up_at(&mac, &asked));
+        await_card(named("cancel-terminal", &code), cx);
+        assert_eq!(parts(cx), [true; 4]);
+        click(named("cancel-terminal", &code), cx);
+        until("the code to go", cx, |_| !set_up_at(&mac, &code));
+        until_nothing_is_left(Some(&code), cx);
     }
 
     /// Writes into the store as another program would.

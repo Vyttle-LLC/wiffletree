@@ -19,6 +19,9 @@ const TAG: &str = "terminal:";
 
 pub(crate) struct Terminals {
     bridge: Bridge,
+    /// Whether this build has terminals. It guards against a mistake, not against a program
+    /// running as the user.
+    on: bool,
     access: Option<TerminalAccess>,
     history: Option<TerminalHistory>,
     access_asks: Asks,
@@ -65,9 +68,10 @@ impl Asks {
 
 /// What each answer tells the app.
 impl Terminals {
-    fn new(bridge: Bridge) -> Self {
+    fn new(bridge: Bridge, on: bool) -> Self {
         Self {
             bridge,
+            on,
             access: None,
             history: None,
             access_asks: Asks::default(),
@@ -139,7 +143,11 @@ impl Opening {
 
 /// Keeps `Terminals` current for `bridge`'s host while the app runs.
 pub(crate) fn install(bridge: Bridge, cx: &mut App) {
-    cx.set_global(Terminals::new(bridge.clone()));
+    install_as(TERMINALS_ON, bridge, cx);
+}
+
+fn install_as(on: bool, bridge: Bridge, cx: &mut App) {
+    cx.set_global(Terminals::new(bridge.clone(), on));
     cx.on_system_notification_response(|response, cx| {
         let Some(terminal) = response.tag.strip_prefix(TAG) else {
             return;
@@ -349,6 +357,14 @@ fn report(error: String, cx: &mut App) {
 /// Who may use a terminal on This Mac, while its host answers.
 pub(crate) fn access(cx: &App) -> Option<&TerminalAccess> {
     cx.try_global::<Terminals>()?.access.as_ref()
+}
+/// Whether anyone can be given a terminal here. Without, what was given can only be taken away.
+pub(crate) fn on(cx: &App) -> bool {
+    cx.try_global::<Terminals>().is_some_and(|held| held.on)
+}
+/// Whether Settings shows Terminal: this build has it, or there is something of it to clear.
+pub(crate) fn shown(cx: &App) -> bool {
+    on(cx) || access(cx).is_some_and(terminal_words::something_to_clear)
 }
 /// What the card of `request`, which the host's last answer holds, asks of the human.
 pub(crate) fn asks(request: &TerminalRequest, cx: &App) -> terminal_words::Asks {

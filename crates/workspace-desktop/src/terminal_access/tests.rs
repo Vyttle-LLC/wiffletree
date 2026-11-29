@@ -43,6 +43,9 @@ pub(crate) struct Mac {
     port: u16,
     running: Option<(Service, socket::Listener)>,
     line: Line,
+    /// Whether the host's build has terminals, and whether the app's has.
+    on: bool,
+    pub(crate) app_on: bool,
     pub(crate) bridge: Bridge,
 }
 /// The app's connection, which passes through here for a test to cut as a host's end does, and to
@@ -113,6 +116,8 @@ impl Mac {
             port: 0,
             running: None,
             line: Line::default(),
+            on: true,
+            app_on: true,
             bridge: Bridge::unavailable(String::new()),
         };
         mac.serve();
@@ -136,7 +141,7 @@ impl Mac {
             name: Some("Studio Mac".into()),
             binary: binary.clone(),
             terminal: terminal::Options {
-                on: true,
+                on: self.on,
                 uptime: Arc::new(move || Duration::from_millis(uptime.load(Ordering::SeqCst))),
                 shell: Arc::new(move || Ok(LoginShell::new("/bin/dash", &home, "tester"))),
             },
@@ -161,6 +166,17 @@ impl Mac {
             drop(listener);
         }
         self.cut();
+    }
+    /// Starts the host again, and the app after it, in a build without terminals.
+    pub(crate) fn turn_off(&mut self) {
+        self.stop();
+        (self.on, self.app_on) = (false, false);
+        self.serve();
+        let deadline = Instant::now() + Duration::from_secs(30);
+        while self.bridge.ask_now(ask::terminal_access()).is_err() {
+            assert!(Instant::now() < deadline, "the host did not come back");
+            std::thread::sleep(Duration::from_millis(20));
+        }
     }
     /// Drops the app's connection; it connects again by itself.
     pub(crate) fn cut(&self) {
@@ -383,7 +399,7 @@ pub(crate) fn set_up(mac: &Mac, home: &std::path::Path, cx: &mut TestAppContext)
         crate::disk_use::watch(cx);
         crate::boards_view::watch_tooltips(cx);
         cx.set_global(crate::themes::Themes::new(home.join("themes")));
-        super::install(mac.bridge.clone(), cx);
+        super::install_as(mac.app_on, mac.bridge.clone(), cx);
     });
 }
 
@@ -406,6 +422,37 @@ pub(crate) fn main_window<'a>(
     };
     until("the host's answer", cx, held);
     (shell.unwrap(), cx)
+}
+
+/// A local build has terminals, so no local test sees a release that has them by mistake: the
+/// first half holds in any build and means something in a release's, and the second is read from
+/// the source, which says `install` gives the constant and `main` calls nothing else.
+#[gpui::test]
+fn the_app_has_terminals_only_where_the_constant_says(cx: &mut TestAppContext) {
+    cx.update(|cx| {
+        super::install(Bridge::unavailable(String::new()), cx);
+        assert_eq!(super::on(cx), TERMINALS_ON);
+    });
+    let source = include_str!("../terminal_access.rs");
+    assert_eq!(source.matches("install_as(").count(), 2, "its own and one");
+    assert!(source.contains("    install_as(TERMINALS_ON, bridge, cx);\n"));
+    let main = include_str!("../main.rs");
+    assert!(main.contains("terminal_access::install(bridge.clone(), cx);"));
+}
+
+#[gpui::test]
+fn without_terminals_one_still_open_is_marked_and_can_be_stopped(cx: &mut TestAppContext) {
+    let (mut mac, home) = (Mac::start(), tempfile::tempdir().unwrap());
+    // The host that opened it still runs, and the app is a build without.
+    mac.app_on = false;
+    let mut phone = mac.phone("iPhone");
+    let (_, cx) = main_window(&mac, home.path(), cx);
+    assert!(!drawn("terminal-mark", cx));
+    phone.open(&mac);
+    await_mark(Some("Terminal open on iPhone"), cx);
+    click("stop-terminals", cx);
+    await_mark(None, cx);
+    assert!(!drawn("terminal-mark", cx));
 }
 
 fn marked(cx: &mut VisualTestContext) -> Option<String> {
@@ -901,7 +948,7 @@ fn a_host_that_cannot_answer_is_asked_again_and_not_for_ever(cx: &mut TestAppCon
 
 #[test]
 fn one_opened_before_a_late_first_answer_is_noticed_and_one_from_before_the_app_is_not() {
-    let mut terminals = super::Terminals::new(Bridge::unavailable(String::new()));
+    let mut terminals = super::Terminals::new(Bridge::unavailable(String::new()), true);
     let session = |id: &str, opened_at| TerminalRecord {
         terminal_id: id.into(),
         device_id: "a".into(),
@@ -963,7 +1010,7 @@ fn a_terminal_whose_row_waits_to_be_written_is_marked_and_noticed_once(cx: &mut 
 
 #[test]
 fn what_was_asked_before_the_connection_dropped_is_not_taken_after_it() {
-    let mut terminals = super::Terminals::new(Bridge::unavailable(String::new()));
+    let mut terminals = super::Terminals::new(Bridge::unavailable(String::new()), true);
     let (access, history) = (terminals.access_asks.next(), terminals.history_asks.next());
     terminals.forget();
     assert!(!terminals.access_asks.take(access));

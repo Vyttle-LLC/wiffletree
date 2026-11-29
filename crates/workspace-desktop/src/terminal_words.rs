@@ -48,6 +48,18 @@ impl Opened {
     }
 }
 
+/// Whether `access` holds a key, a code or request, an open terminal, a network, or anything not
+/// allowed on this Mac.
+pub(crate) fn something_to_clear(access: &TerminalAccess) -> bool {
+    let of_device = |device: &TerminalAccessDevice| {
+        device.enabled || device.setup.is_some() || !device.sessions.is_empty()
+    };
+    access.devices.iter().any(of_device)
+        || !access.networks.is_empty()
+        || !access.not_allowed.is_empty()
+        || access.not_allowed_more > 0
+}
+
 /// Every open terminal, the oldest first.
 pub(crate) fn open_terminals(access: &TerminalAccess) -> Vec<Opened> {
     let of_device = access.devices.iter().flat_map(|device| {

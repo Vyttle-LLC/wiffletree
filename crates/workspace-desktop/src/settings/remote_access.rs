@@ -359,10 +359,19 @@ impl Settings {
         if planted || !remote.devices.is_empty() {
             section_body = section_body.child(self.devices_card(&remote.devices, p, cx));
         }
-        if planted || remote.enabled || !remote.devices.is_empty() {
+        let used = planted || remote.enabled || !remote.devices.is_empty();
+        if used {
+            section_body = section_body.child(hint(EXPLANATION, p));
+        }
+        if !terminal_access::shown(cx) {
+            return section_body;
+        }
+        // Without terminals it is shown for what there is to clear, whoever could use it.
+        if used || !terminal_access::on(cx) {
             section_body = section_body
-                .child(hint(EXPLANATION, p))
-                .child(hint(terminal::EXPLANATION, p))
+                .child(
+                    hint(terminal::EXPLANATION, p).debug_selector(|| "terminal-explanation".into()),
+                )
                 .children(self.networks_card(p, cx));
         }
         // It stays when remote access is off and every device is removed.
@@ -472,6 +481,7 @@ impl Settings {
     }
 
     fn devices_card(&self, devices: &[PairedDevice], p: Palette, cx: &mut Context<Self>) -> Div {
+        let terminal = terminal_access::shown(cx);
         let header = div()
             .flex()
             .gap_3()
@@ -479,7 +489,13 @@ impl Settings {
             .text_color(p.subtle)
             .child(div().flex_1().child("Device"))
             .child(div().w(px(140.)).flex_none().child("Can"))
-            .child(div().w(px(130.)).flex_none().child("Terminal"))
+            .children(terminal.then(|| {
+                div()
+                    .debug_selector(|| "terminal-column".into())
+                    .w(px(130.))
+                    .flex_none()
+                    .child("Terminal")
+            }))
             .child(div().w(px(110.)).flex_none().child("Last connected"))
             .child(div().w(px(64.)));
         let rows = devices.iter().map(|device| {
@@ -517,12 +533,12 @@ impl Settings {
                         .gap_1()
                         .children(levels),
                 )
-                .child(
+                .children(terminal.then(|| {
                     div()
                         .w(px(130.))
                         .flex_none()
-                        .child(self.terminal_cell(device, p, cx)),
-                )
+                        .child(self.terminal_cell(device, p, cx))
+                }))
                 .child(
                     div()
                         .w(px(110.))
