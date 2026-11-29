@@ -806,6 +806,7 @@ mod tests {
     fn a_program_that_binds_another_of_this_machines_addresses_counts_as_loopback() {
         use std::os::fd::FromRawFd;
         assert!(own_addresses().unwrap().contains(&Ipv4Addr::LOCALHOST));
+        let (mut connections, mut checked) = (0, 0);
         // A machine with no network has no other address to bind.
         for own in ipv4_addresses() {
             let listener = std::net::TcpListener::bind((Ipv4Addr::UNSPECIFIED, 0)).unwrap();
@@ -831,9 +832,19 @@ mod tests {
             // A tunnel's address may not reach loopback.
             let Some(_stream) = connected else { continue };
             let (accepted, peer) = listener.accept().unwrap();
-            assert_eq!(peer.ip(), IpAddr::V4(own));
-            assert_eq!(caller_of(&accepted).unwrap(), Ipv4Addr::LOCALHOST);
+            connections += 1;
+            // Not always the one bound: Docker's masquerade rule, for one, rewrites its bridge's
+            // to another of this machine's, which counts the same. Only loopback, which is also
+            // the connection's own address, would count without the rule for those.
+            if peer.ip().is_loopback() {
+                continue;
+            }
+            assert_ne!(accepted.local_addr().unwrap().ip(), peer.ip());
+            checked += 1;
+            let address = caller_of(&accepted).unwrap();
+            assert_eq!(address, Ipv4Addr::LOCALHOST, "{own}, seen as {peer}");
         }
+        assert!(checked > 0 || connections == 0, "nothing was checked");
     }
 
     #[test]
