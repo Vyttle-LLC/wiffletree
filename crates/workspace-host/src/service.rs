@@ -10175,6 +10175,10 @@ echo '{"type":"result","subtype":"success","is_error":false,"result":"SECRET REP
         terminals.let_go_out("d".into(), session);
         terminals.expire(terminals.now());
         assert!(!rests(terminals), "going out");
+        // Its connection holds none of its output, so taking access away does not close it.
+        terminals.drop_output(|_, _| true);
+        std::thread::sleep(Duration::from_millis(1200));
+        assert_eq!(terminals.still_holding(), Vec::<u64>::new());
         drop(answering);
         ended.join().unwrap();
         let deadline = Instant::now() + Duration::from_secs(20);

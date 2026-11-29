@@ -691,8 +691,17 @@ mod tests {
             .map(|frame| frame.message)
             .collect();
         assert_eq!((Arc::strong_count(&kept), Arc::strong_count(&gone)), (1, 1));
+        // What still waits when the connection goes is counted no more, though others keep it.
+        frames.send_unless("5".into(), &kept).unwrap();
+        assert_eq!(frames.held.bytes(), 3, "what was dropped is held no more");
+        drop(Queued {
+            messages: queued,
+            outbox: frames.clone(),
+        });
+        assert_eq!(Arc::strong_count(&kept), 1);
+        assert!(frames.send_unless("6".into(), &kept).is_err());
         assert_eq!(written, [b"2", b"4"]);
-        assert_eq!(frames.held.bytes(), 2, "what is dropped is held no more");
+        assert_eq!(frames.held.bytes(), 0);
     }
 
     #[test]
