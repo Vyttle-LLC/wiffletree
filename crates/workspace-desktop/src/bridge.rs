@@ -276,6 +276,10 @@ impl Bridge {
         let since = heard.duration_since(std::time::UNIX_EPOCH).ok()?;
         Some(since.as_millis() as i64)
     }
+    /// How many connections to the host have dropped.
+    pub(crate) fn drops(&self) -> u64 {
+        (self.client.as_ref()).map_or(0, |client| client.link().drops)
+    }
     /// Wakes when the connection drops or comes back.
     pub(crate) fn link_changes(&self) -> Option<Receiver<()>> {
         Some(self.client.as_ref().ok()?.link_changes())

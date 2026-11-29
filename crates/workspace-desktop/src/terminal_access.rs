@@ -369,6 +369,10 @@ pub(crate) fn send<R: serde::de::DeserializeOwned>(
 ) -> Result<impl Future<Output = Result<R, String>> + use<R>, String> {
     cx.global::<Terminals>().bridge.ask(ask)
 }
+/// How many connections to This Mac's host have dropped.
+pub(crate) fn drops(cx: &App) -> u64 {
+    cx.global::<Terminals>().bridge.drops()
+}
 
 #[cfg(test)]
 pub(crate) mod tests;

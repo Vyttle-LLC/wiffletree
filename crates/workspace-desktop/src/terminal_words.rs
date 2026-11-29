@@ -325,6 +325,32 @@ pub(crate) fn more_found(more: u64) -> String {
     )
 }
 
+/// What the access said of a key once Allow of it had failed.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum AllowFailed {
+    /// It was allowed all the same.
+    Allowed,
+    /// The host refused it.
+    Refused,
+    /// The reply was lost and the key was not allowed yet, though the host may still get to it.
+    NotListed,
+    /// The access could not be read.
+    Unknown,
+}
+impl AllowFailed {
+    pub(crate) fn text(self, error: &str) -> String {
+        let error = error.trim_end_matches('.');
+        match self {
+            Self::Allowed => format!("The device was allowed. {error}."),
+            Self::Refused => format!("Nothing was allowed. {error}."),
+            Self::NotListed => {
+                format!("{error}. Asked again, this Mac does not list this key as allowed.")
+            }
+            Self::Unknown => format!("It is not known whether the device was allowed. {error}."),
+        }
+    }
+}
+
 /// What a `NotSaved` note says, of a device's Terminal or of a network. The note outlives a
 /// restart of the host, after which it is allowed again and nothing tries to save it.
 pub(crate) fn not_saved(note: &TerminalNote) -> String {

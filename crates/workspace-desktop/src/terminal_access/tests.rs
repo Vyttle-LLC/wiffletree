@@ -16,6 +16,7 @@ use gpui_component::{Root, WindowExt as _};
 use serde_json::{Value, json};
 use std::{
     cell::Cell,
+    io::{Read as _, Write as _},
     os::unix::net::UnixStream,
     rc::Rc,
     sync::{
@@ -44,17 +45,55 @@ pub(crate) struct Mac {
     line: Line,
     pub(crate) bridge: Bridge,
 }
-/// A clone of the app's connection, for a test to cut as a host's end does.
-type Line = Arc<Mutex<Option<UnixStream>>>;
+/// The app's connection, which passes through here for a test to cut as a host's end does, and to
+/// lose what the app asks or what it is answered. A new connection loses nothing.
+#[derive(Clone, Default)]
+struct Line {
+    ends: Arc<Mutex<Vec<UnixStream>>>,
+    loses: Arc<[AtomicBool; 2]>,
+}
+impl Line {
+    /// The app's end of a new connection to `host`.
+    fn through(&self, host: UnixStream) -> std::io::Result<UnixStream> {
+        let (app, near) = UnixStream::pair()?;
+        for loses in self.loses.iter() {
+            loses.store(false, Ordering::SeqCst);
+        }
+        let ways = [(near.try_clone()?, host.try_clone()?), (host, near)];
+        for (way, (from, to)) in ways.into_iter().enumerate() {
+            self.ends.lock().unwrap().push(from.try_clone()?);
+            let loses = self.loses.clone();
+            std::thread::spawn(move || pass(from, to, &loses[way]));
+        }
+        Ok(app)
+    }
+    fn cut(&self) {
+        for end in self.ends.lock().unwrap().drain(..) {
+            let _ = end.shutdown(std::net::Shutdown::Both);
+        }
+    }
+}
+fn pass(mut from: UnixStream, mut to: UnixStream, loses: &AtomicBool) {
+    let mut bytes = [0; 16 * 1024];
+    loop {
+        let read = from.read(&mut bytes).unwrap_or(0);
+        let lost = loses.load(Ordering::SeqCst);
+        if read == 0 || (!lost && to.write_all(&bytes[..read]).is_err()) {
+            break;
+        }
+    }
+    for end in [from, to] {
+        let _ = end.shutdown(std::net::Shutdown::Both);
+    }
+}
 struct Running(Endpoint, Line);
 impl Launch for Running {
     fn endpoint(&mut self, _: &AtomicBool) -> std::io::Result<Endpoint> {
         Ok(self.0.clone())
     }
     fn connect(&mut self, _: &AtomicBool) -> std::io::Result<(UnixStream, Option<String>)> {
-        let stream = UnixStream::connect(&self.0.socket)?;
-        *self.1.lock().unwrap() = Some(stream.try_clone()?);
-        Ok((stream, self.0.credential.clone()))
+        let host = UnixStream::connect(&self.0.socket)?;
+        Ok((self.1.through(host)?, self.0.credential.clone()))
     }
 }
 impl Mac {
@@ -121,9 +160,23 @@ impl Mac {
             service.shutdown();
             drop(listener);
         }
-        if let Some(line) = self.line.lock().unwrap().take() {
-            let _ = line.shutdown(std::net::Shutdown::Both);
-        }
+        self.cut();
+    }
+    /// Drops the app's connection; it connects again by itself.
+    pub(crate) fn cut(&self) {
+        self.line.cut();
+    }
+    /// Loses what the app asks from now on, or what it is answered, until it connects again.
+    pub(crate) fn lose(&self, asked: bool, answered: bool) {
+        self.line.loses[0].store(asked, Ordering::SeqCst);
+        self.line.loses[1].store(answered, Ordering::SeqCst);
+    }
+    /// How many keys the store holds, read without the app's connection.
+    pub(crate) fn keys_stored(&self) -> i64 {
+        let store = rusqlite::Connection::open(self.path().join("workspace.sqlite3")).unwrap();
+        store
+            .query_row("SELECT count(*) FROM terminal_keys", [], |row| row.get(0))
+            .unwrap()
     }
     /// Moves the clock deadlines are on.
     fn pass(&self, time: Duration) {

@@ -5,7 +5,7 @@
 use super::remote_access::{PhoneQr, Run, qr_image, steps, time_left};
 use super::*;
 use crate::device_name::ShownName;
-use crate::terminal_words::{self, Asks, Column, HistoryRow};
+use crate::terminal_words::{self, AllowFailed, Asks, Column, HistoryRow};
 use gpui_component::{button::ButtonVariants, switch::Switch};
 use std::collections::{HashMap, HashSet};
 
@@ -386,24 +386,71 @@ impl Settings {
         let ask = match allow {
             true => {
                 terminal_access::ask_to_notify();
-                ask::terminal_allow(device.clone(), key)
+                ask::terminal_allow(device.clone(), key.clone())
             }
-            false => ask::terminal_decline(device.clone(), key),
+            false => ask::terminal_decline(device.clone(), key.clone()),
         };
         self.terminal.error = None;
-        self.terminal.answering = Some(device);
+        self.terminal.answering = Some(device.clone());
         cx.notify();
         let this = cx.weak_entity();
+        let drops = terminal_access::drops(cx);
         terminal_access::ask_access(ask, cx, move |result, cx| {
-            let _ = this.update(cx, |view, cx| {
-                view.terminal.answering = None;
-                view.terminal.error = result.err().map(|error| match allow {
-                    true => format!("Nothing was allowed. {}.", error.trim_end_matches('.')),
-                    false => error,
-                });
-                cx.notify();
+            let _ = this.update(cx, |view, cx| match result {
+                Err(error) if allow => {
+                    let lost = terminal_access::drops(cx) != drops;
+                    view.allow_failed(device, key, error, lost, cx);
+                }
+                result => {
+                    view.terminal.answering = None;
+                    view.terminal.error = result.err();
+                    cx.notify();
+                }
             });
         });
+    }
+
+    /// Says what the access shows of the key once Allow of it has failed. A reply that was `lost`
+    /// may have been to an Allow the host has done, and is not known of until it answers again.
+    fn allow_failed(
+        &mut self,
+        device: String,
+        key: String,
+        error: String,
+        lost: bool,
+        cx: &mut Context<Self>,
+    ) {
+        if lost {
+            self.terminal.error = Some(AllowFailed::Unknown.text(&error));
+        }
+        cx.notify();
+        let read = terminal_access::send(ask::terminal_access(), cx);
+        cx.spawn(async move |this, cx| {
+            let read = match read {
+                Ok(read) => read.await,
+                Err(error) => Err(error),
+            };
+            let found = match read {
+                Ok(access) => {
+                    let listed = |listed: &TerminalAccessDevice| {
+                        listed.device_id == device && listed.key_id.as_ref() == Some(&key)
+                    };
+                    match (access.devices.iter().any(listed), lost) {
+                        (true, _) => AllowFailed::Allowed,
+                        (false, true) => AllowFailed::NotListed,
+                        (false, false) => AllowFailed::Refused,
+                    }
+                }
+                Err(_) => AllowFailed::Unknown,
+            };
+            let _ = this.update(cx, |view, cx| {
+                view.terminal.answering = None;
+                view.terminal.error = Some(found.text(&error));
+                terminal_access::refresh(cx);
+                cx.notify();
+            });
+        })
+        .detach();
     }
 
     fn set_network(&mut self, network: String, allowed: bool, cx: &mut Context<Self>) {
@@ -1189,6 +1236,90 @@ mod tests {
         let spoiled = "Nothing was allowed. Another key was offered with this code. Decline, and show a new code.";
         assert_eq!(refused(&view, cx).as_deref(), Some(spoiled));
         assert_eq!(column(&mac, AccessLevel::Control), Column::NotSetUp);
+    }
+
+    /// Has the host take Allow, or never get it, and the connection drop before it answers.
+    fn lose_allow(
+        mac: &Mac,
+        phone: &Phone,
+        reaches: bool,
+        view: &Entity<Settings>,
+        cx: &mut VisualTestContext,
+    ) {
+        settle(mac, view, cx);
+        mac.lose(!reaches, true);
+        let (device, key) = (phone.device.id(), phone.face.id());
+        view.update(cx, |view, cx| view.answer_request(&device, true, &key, cx));
+        if reaches {
+            until("the host to allow it", cx, |_| mac.keys_stored() == 1);
+        } else {
+            cx.run_until_parked();
+        }
+        assert_eq!(refused(view, cx), None, "nothing has answered");
+    }
+    /// A page whose phone's request waits.
+    fn waiting_page<'a>(
+        mac: &Mac,
+        home: &std::path::Path,
+        cx: &'a mut TestAppContext,
+    ) -> (Phone, Entity<Settings>, &'a mut VisualTestContext) {
+        let mut phone = mac.paired("iPhone");
+        phone.offer(mac);
+        let (view, cx) = settings(mac, home, cx);
+        await_card("terminal-request", cx);
+        (phone, view, cx)
+    }
+    const LOST: &str = "The connection to the host closed before it answered.";
+
+    #[gpui::test]
+    fn an_allow_whose_reply_was_lost_says_what_the_access_shows(cx: &mut TestAppContext) {
+        let (mac, home) = (Mac::start(), tempfile::tempdir().unwrap());
+        let (phone, view, cx) = waiting_page(&mac, home.path(), cx);
+        lose_allow(&mac, &phone, true, &view, cx);
+        mac.cut();
+        let said = format!("The device was allowed. {LOST}");
+        let unknown = format!("It is not known whether the device was allowed. {LOST}");
+        until("what the access shows", cx, |cx| {
+            let now = refused(&view, cx);
+            assert!(
+                now.is_none() || now.as_ref() == Some(&unknown) || now.as_ref() == Some(&said),
+                "{now:?}"
+            );
+            now.as_ref() == Some(&said)
+        });
+        until("the card to go", cx, |cx| !shows("terminal-request", cx));
+        cx.update(|_, cx| assert_eq!(view.read(cx).terminal.answering, None));
+    }
+
+    #[gpui::test]
+    fn an_allow_lost_on_its_way_is_not_said_to_have_been_refused(cx: &mut TestAppContext) {
+        let (mac, home) = (Mac::start(), tempfile::tempdir().unwrap());
+        let (phone, view, cx) = waiting_page(&mac, home.path(), cx);
+        lose_allow(&mac, &phone, false, &view, cx);
+        mac.cut();
+        let said = format!("{LOST} Asked again, this Mac does not list this key as allowed.");
+        until("what the access shows", cx, |cx| {
+            refused(&view, cx).as_ref() == Some(&said)
+        });
+        await_card("terminal-request", cx);
+        click(named("allow-terminal", &phone), cx);
+        until("it to be allowed", cx, |_| mac.keys_stored() == 1);
+    }
+
+    #[gpui::test]
+    fn an_allow_is_not_known_of_while_the_access_cannot_be_read(cx: &mut TestAppContext) {
+        let (mac, home) = (Mac::start(), tempfile::tempdir().unwrap());
+        let (phone, view, cx) = waiting_page(&mac, home.path(), cx);
+        lose_allow(&mac, &phone, true, &view, cx);
+        // It never connects again, so the read fails too.
+        mac.bridge.shutdown();
+        let said = format!("It is not known whether the device was allowed. {LOST}");
+        until("that it is not known", cx, |cx| {
+            refused(&view, cx).as_ref() == Some(&said)
+                && view.read_with(cx, |view, _| view.terminal.answering.is_none())
+        });
+        let shown = view.read_with(cx, |view, _| view.terminal.shown.clone());
+        assert_eq!(shown.get(&phone.device.id()), Some(&phone.face.id()));
     }
 
     /// Writes into the store as another program would.
