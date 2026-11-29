@@ -295,6 +295,11 @@ impl ShellSession {
         })
     }
 
+    /// The shell's process, or that of whatever replaced it with `exec`.
+    pub fn leader(&self) -> libc::pid_t {
+        self.leader
+    }
+
     /// The process group the terminal's input goes to, when it is a program's and not the shell's.
     pub fn foreground_program(&self) -> io::Result<Option<libc::pid_t>> {
         self.with_master(|master| {
