@@ -14,7 +14,6 @@ use std::{
     collections::VecDeque,
     fs::File,
     io::{ErrorKind, Read, Write},
-    net::IpAddr,
     os::fd::{AsRawFd, FromRawFd},
     sync::{
         Arc, Mutex,
@@ -247,9 +246,6 @@ fn pump(
     level: AccessLevel,
 ) -> Result<()> {
     let shared = &tracked.shared;
-    let IpAddr::V4(address) = tracked.address else {
-        bail!("The listener accepts only IPv4 connections");
-    };
     keep_alive(&socket.get_ref().sock)?;
     let (wake_read, wake_write) = pipe()?;
     let (queue, queued) = async_channel::bounded(64);
@@ -264,7 +260,7 @@ fn pump(
         messages: queued,
         outbox: outbox.clone(),
     };
-    let device = shared.of_device(tracked.id, device, address, outbox.clone());
+    let device = shared.of_device(tracked.id, device, tracked.caller, outbox.clone());
     let device = Arc::new(device);
     let _gone = Gone(&device, shared);
     let mut session = Session::new(
@@ -690,9 +686,11 @@ mod tests {
         frames.send_unless("4".into(), &kept).unwrap();
         gone.store(true, Ordering::SeqCst);
         assert_eq!(frames.held.bytes(), 4, "each counts as held");
+        assert_eq!(Arc::strong_count(&kept), 2, "counted while it waits");
         let written: Vec<_> = std::iter::from_fn(|| frames.next(&queued))
             .map(|frame| frame.message)
             .collect();
+        assert_eq!((Arc::strong_count(&kept), Arc::strong_count(&gone)), (1, 1));
         assert_eq!(written, [b"2", b"4"]);
         assert_eq!(frames.held.bytes(), 2, "what is dropped is held no more");
     }

@@ -9726,6 +9726,11 @@ echo '{"type":"result","subtype":"success","is_error":false,"result":"SECRET REP
         ));
     }
 
+    fn allow_loopback(host: &Host) {
+        let network = terminal::networks::Network::parse("127.0.0.1").unwrap();
+        host.set_terminal_network(network, true).unwrap();
+    }
+
     /// A slow device's connection: output waits at `gate`, and is then written unless dropped.
     struct SlowDevice {
         /// Told of each output message before it waits.
@@ -9756,7 +9761,7 @@ echo '{"type":"result","subtype":"success","is_error":false,"result":"SECRET REP
         let device = (actor.host)
             .add_device(&key.public_key(), "iPhone", 1)
             .unwrap();
-        actor.host.set_terminal_network("127.0.0.1", true).unwrap();
+        allow_loopback(&actor.host);
         std::fs::write(
             home.path().join(".profile"),
             "printf %200000s x; : >printed; read line",
@@ -9788,7 +9793,7 @@ echo '{"type":"result","subtype":"success","is_error":false,"result":"SECRET REP
             std::net::Ipv4Addr::LOCALHOST,
             Arc::new(slow),
         ));
-        session.attach(&connection, 0, None, |_, _| terminal::session::Answer {
+        session.attach(&connection, 0, None, |_, _, _| terminal::session::Answer {
             send: Box::new(|| {}),
             sent: async_channel::bounded(1).1,
         });
@@ -9879,6 +9884,8 @@ echo '{"type":"result","subtype":"success","is_error":false,"result":"SECRET REP
             let proof = face_id::setup_proof(&secret, &message);
             let here = std::net::Ipv4Addr::LOCALHOST;
             (actor.terminals.setups).offer("", id, &public, &proof, here, now);
+            let settled = now + remote::setup::SETTLE;
+            actor.terminals.options.uptime = Arc::new(move || settled);
             let (device_id, key_id) = (id.clone(), key.id());
             host_command(actor, Command::TerminalAllow { device_id, key_id });
         });
@@ -9888,12 +9895,12 @@ echo '{"type":"result","subtype":"success","is_error":false,"result":"SECRET REP
         let away = sent_after(|actor, _| {
             let other = remote::DeviceConnection::for_tests(2, "other");
             let open = actor.terminals.open.get_mut("t").unwrap();
-            let attach = open
-                .session
-                .attach(&other, 0, None, |_, _| terminal::session::Answer {
-                    send: Box::new(|| {}),
-                    sent: async_channel::bounded(1).1,
-                });
+            let attach =
+                open.session
+                    .attach(&other, 0, None, |_, _, _| terminal::session::Answer {
+                        send: Box::new(|| {}),
+                        sent: async_channel::bounded(1).1,
+                    });
             attach.unwrap();
             actor.connection_closed(2);
             let now = actor.terminals.now();
@@ -9971,7 +9978,7 @@ echo '{"type":"result","subtype":"success","is_error":false,"result":"SECRET REP
         (actor.host)
             .set_terminal_key(&device.id(), &face.public_key())
             .unwrap();
-        actor.host.set_terminal_network("127.0.0.1", true).unwrap();
+        allow_loopback(&actor.host);
         let connection = remote::DeviceConnection::for_tests(1, &device.id());
 
         // A connection that closed before its attach came here attaches nothing.
@@ -10097,7 +10104,7 @@ echo '{"type":"result","subtype":"success","is_error":false,"result":"SECRET REP
                 .add_device(&by.public_key(), "iPhone", 1)
                 .unwrap();
             actor.host.set_terminal_key(&by.id(), b"key").unwrap();
-            actor.host.set_terminal_network("127.0.0.1", true).unwrap();
+            allow_loopback(&actor.host);
             let shell = workspace_core::login_shell::LoginShell::new("/bin/dash", home.path(), "t");
             let size = workspace_core::login_shell::TerminalSize {
                 rows: 24,
@@ -10160,7 +10167,7 @@ echo '{"type":"result","subtype":"success","is_error":false,"result":"SECRET REP
         // Its answer has not gone out, so neither has the rest.
         let (answering, sent) = async_channel::bounded::<()>(1);
         let connection = remote::DeviceConnection::for_tests(1, "d");
-        session.attach(&connection, 0, None, |_, _| terminal::session::Answer {
+        session.attach(&connection, 0, None, |_, _, _| terminal::session::Answer {
             send: Box::new(|| {}),
             sent,
         });

@@ -4,8 +4,9 @@ use super::{Actor, Reply};
 use crate::remote::{DeviceConnection, devices::Device, setup::Offered};
 use crate::terminal::{
     AWAY_LIFE, ENDING_LIFE, Ending, GONE, LastWords, MAX_PER_DEVICE, MAX_PER_HOST, Open, Starting,
+    networks::Network,
     session::{self, Answer, Typed},
-    store::{Ended, PairedName},
+    store::{About, Ended, PairedName},
 };
 use crate::*;
 use base64::{Engine as _, engine::general_purpose::STANDARD as BASE64};
@@ -137,7 +138,7 @@ impl Actor {
                     Offered::AlreadyUsed => TerminalEnrolled::AlreadyUsed {},
                     Offered::Wrong => bail!(
                         "That code no longer works. Show a new one on {}",
-                        self.remote.name()
+                        pairing::shown_name(self.remote.name())
                     ),
                 };
                 Ok(serde_json::to_value(enrolled)?)
@@ -210,7 +211,7 @@ impl Actor {
                             enabled: self.host.terminal_key(&device.id)?.is_some(),
                             sessions: self.terminal_summaries(&device.id),
                             device_id: device.id,
-                            name: device.name,
+                            name: pairing::shown_name(&device.name),
                         })
                     })
                     .collect::<Result<_>>()?;
@@ -227,9 +228,8 @@ impl Actor {
                     None => self.turn_terminal_off(&device, Some(&by))?,
                 };
                 if changed {
-                    let at = self.remote.now();
-                    self.host.note_terminal_turned_off(&device, &by, at)?;
-                    self.state_changed();
+                    let (kind, about) = (TerminalChangeKind::TurnedOff, About::Device(&device));
+                    self.note_terminal_change(kind, &about, Some(&by))?;
                 }
                 Ok(json!({}))
             }
@@ -240,7 +240,7 @@ impl Actor {
     /// Refuses a device whose Terminal is off, or that is on a network terminals do not work
     /// from.
     fn terminal_allowed(&self, connection: &DeviceConnection, device: &Device) -> Result<Vec<u8>> {
-        let name = self.remote.name();
+        let name = pairing::shown_name(self.remote.name());
         let key = (self.host.terminal_key(&device.id)?)
             .with_context(|| format!("Terminal is off for this device. Allow it on {name}"))?;
         ensure!(
@@ -372,7 +372,7 @@ impl Actor {
             resume_token: BASE64.encode(token),
         })?;
         let (reply, sent) = (starting.reply, starting.sent);
-        session.attach(&connection, 0, None, |_, _| Answer {
+        session.attach(&connection, 0, None, |_, _, _| Answer {
             send: Box::new(move || drop(reply.try_send(Ok(opened)))),
             sent,
         });
@@ -450,9 +450,10 @@ impl Actor {
         let reply = reply.clone();
         let open = self.terminals.of_device(terminal, &device.id)?;
         open.session
-            .attach(connection, from, Some(size), |from, next_input| {
+            .attach(connection, from, Some(size), |from, to, next_input| {
                 let attached = serde_json::to_value(TerminalAttached::Attached {
                     from,
+                    to,
                     next_input,
                     resume_token: BASE64.encode(token),
                 });
@@ -499,6 +500,9 @@ impl Actor {
             log(recorded);
         }
         self.terminals.expire(now);
+        for connection in self.terminals.still_holding() {
+            self.remote.close_connection(connection);
+        }
     }
 
     /// Ends the open terminals `which` picks.
@@ -595,10 +599,11 @@ impl Actor {
         // The store can fail, and these end all the same.
         self.end_device_terminals(&device.id);
         self.terminals.forget_tokens(&device.id);
-        let asked = self.terminals.setups.forget(&device.id);
+        let now = self.terminals.now();
+        let code = self.terminals.setups.forget(&device.id, now);
         self.terminals.changed = true;
         let was_on = self.host.forget_terminal_key(&device.id)?;
-        let changed = was_on || asked || of_device > 0;
+        let changed = was_on || code.is_some() || of_device > 0;
         if changed {
             self.record_terminal_change(TerminalChangeKind::TurnedOff, device, by)?;
         }
@@ -622,8 +627,20 @@ impl Actor {
         device: &PairedName,
         by: Option<&PairedName>,
     ) -> Result<()> {
+        let (about, at) = (About::Device(device), self.remote.now());
+        self.host.record_terminal_change(kind, &about, by, at)
+    }
+
+    fn note_terminal_change(
+        &mut self,
+        kind: TerminalChangeKind,
+        about: &About,
+        by: Option<&PairedName>,
+    ) -> Result<()> {
         let at = self.remote.now();
-        self.host.record_terminal_change(kind, device, by, at)
+        self.host.note_terminal_change(kind, about, by, at)?;
+        self.state_changed();
+        Ok(())
     }
 
     fn paired(&self, device: &str) -> Result<PairedName> {
@@ -666,7 +683,9 @@ impl Actor {
         match command {
             Command::TerminalAccess => {}
             Command::TerminalHistory => {
-                return Ok(serde_json::to_value(self.host.terminal_history()?)?);
+                return Ok(serde_json::to_value(
+                    self.host.terminal_history(self.remote.now())?,
+                )?);
             }
             Command::TerminalEnrollOpen { device_id } => {
                 let device = self.host.device(device_id)?;
@@ -674,7 +693,7 @@ impl Actor {
                 ensure!(
                     device.level == AccessLevel::Control,
                     "{} needs Control to use a terminal",
-                    device.name
+                    pairing::shown_name(&device.name)
                 );
                 let host_id = self.remote.host_id();
                 ensure!(!host_id.is_empty(), "Turn on remote access first");
@@ -703,15 +722,17 @@ impl Actor {
                 ensure!(
                     device.level == AccessLevel::Control,
                     "{} needs Control to use a terminal",
-                    device.name
+                    pairing::shown_name(&device.name)
                 );
                 let now = self.terminals.now();
-                let key = self.terminals.setups.take(device_id, key_id, now)?;
+                let key = self.terminals.setups.allow(device_id, key_id, now)?;
                 // What the old key opened goes with it: a new face may be a new person.
                 self.end_device_terminals(device_id);
                 self.terminals.forget_tokens(device_id);
                 self.host.set_terminal_key(device_id, &key)?;
-                self.record_terminal_change(TerminalChangeKind::Allowed, &device.into(), None)?;
+                let (kind, device) = (TerminalChangeKind::Allowed, device.into());
+                self.record_terminal_change(kind, &device, None)?;
+                self.note_terminal_change(kind, &About::Device(&device), None)?;
                 self.terminals.changed = true;
             }
             Command::TerminalDecline { device_id, key_id } => {
@@ -732,9 +753,21 @@ impl Actor {
                 self.stop_terminal(terminal_id, &device, None)?;
             }
             Command::TerminalSetNetwork { network, allowed } => {
-                self.host.set_terminal_network(network, *allowed)?;
+                let network = Network::parse(network)?;
+                let changed = self.host.set_terminal_network(network, *allowed)?;
                 self.end_terminals_outside_networks()?;
                 self.terminals.changed = true;
+                if changed {
+                    let (about, at) = (About::Network(network.to_string()), self.remote.now());
+                    let kind = match allowed {
+                        true => TerminalChangeKind::NetworkAdded,
+                        false => TerminalChangeKind::NetworkRemoved,
+                    };
+                    (self.host).record_terminal_change(kind, &about, None, at)?;
+                    if *allowed {
+                        self.note_terminal_change(kind, &about, None)?;
+                    }
+                }
             }
             Command::TerminalDismissNote { note_id } => {
                 self.host.dismiss_terminal_note(note_id)?;
@@ -748,7 +781,9 @@ impl Actor {
     /// Forgets the device's setup code, and records it when a request goes with it.
     fn withdraw_request(&mut self, device: &PairedName) -> Result<()> {
         self.terminals.changed = true;
-        if self.terminals.setups.forget(&device.id) {
+        let now = self.terminals.now();
+        let code = self.terminals.setups.forget(&device.id, now);
+        if code.is_some_and(|code| code.request.is_some()) {
             self.record_terminal_change(TerminalChangeKind::Withdrawn, device, None)?;
         }
         Ok(())
@@ -788,6 +823,7 @@ impl Actor {
                         key_id: pairing::key_id(&request.public_key),
                         address: request.address.to_string(),
                         asked_at: self.wall_time(request.asked_at),
+                        allow_at: self.wall_time(request.allow_at()),
                         another_key: request.another_key,
                     }),
                 }
@@ -799,8 +835,9 @@ impl Actor {
             });
             Ok(TerminalAccessDevice {
                 sessions: sessions.collect(),
+                short_id: pairing::name_id(&device.id),
                 device_id: device.id,
-                name: device.name,
+                name: pairing::shown_name(&device.name),
                 level: device.level,
                 enabled: key.is_some(),
                 key_id: key.map(|key| pairing::key_id(&key)),

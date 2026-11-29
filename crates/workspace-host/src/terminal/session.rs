@@ -130,13 +130,6 @@ struct Sender {
     connection: Arc<DeviceConnection>,
     done: async_channel::Receiver<()>,
 }
-impl Sender {
-    /// It is still sending, or what it sent may wait in the connection's queue.
-    fn is_going_out(&self) -> bool {
-        !self.done.is_closed()
-            || (!self.connection.is_closed() && self.connection.outbox.is_waiting())
-    }
-}
 
 /// What became of input.
 #[derive(Debug, PartialEq, Eq)]
@@ -185,14 +178,14 @@ impl Session {
     }
 
     /// Attaches a connection at `from`, or at the oldest output kept, in place of one attached.
-    /// `answer` makes the answer from where replay starts and the next input's number. `None`
+    /// `answer` makes the answer from where replay starts and ends and the next input's number. `None`
     /// when `from` is beyond the end.
     pub(crate) fn attach(
         &mut self,
         connection: &Arc<DeviceConnection>,
         from: u64,
         size: Option<TerminalSize>,
-        answer: impl FnOnce(u64, u64) -> Answer,
+        answer: impl FnOnce(u64, u64, u64) -> Answer,
     ) -> Option<()> {
         let attachment = Arc::new(Attachment {
             connection: connection.clone(),
@@ -203,7 +196,7 @@ impl Session {
             return None;
         }
         let from = from.max(state.start);
-        let next_input = state.next_input;
+        let (to, next_input) = (state.end(), state.next_input);
         let old = state.attachment.replace(attachment.clone());
         if let Some(old) = old.filter(|old| old.connection.id != connection.id) {
             old.taken_over.store(true, Ordering::Relaxed);
@@ -214,14 +207,16 @@ impl Session {
         drop(state);
         self.shared.changed.notify_all();
         // What an earlier attachment of this connection is sending goes out before the answer.
-        self.senders.retain(Sender::is_going_out);
+        let held = self.is_held();
+        self.senders
+            .retain(|sender| !sender.done.is_closed() || (held && !sender.connection.is_closed()));
         let earlier = (self.senders.iter().rev())
             .find(|sender| sender.connection.id == connection.id)
             .map(|sender| sender.done.clone());
         let (working, done) = async_channel::bounded::<()>(1);
         let connection = connection.clone();
         self.senders.push(Sender { connection, done });
-        let (shared, answer) = (self.shared.clone(), answer(from, next_input));
+        let (shared, answer) = (self.shared.clone(), answer(from, to, next_input));
         std::thread::spawn(move || {
             let _working = working;
             if let Some(earlier) = earlier {
@@ -340,7 +335,29 @@ impl Session {
 
     /// Whether some of it may still be on its way to a connection.
     pub(crate) fn is_going_out(&self) -> bool {
-        self.senders.iter().any(Sender::is_going_out)
+        let held = self.is_held();
+        (self.senders.iter())
+            .any(|sender| !sender.done.is_closed() || (held && !sender.connection.is_closed()))
+    }
+
+    /// Whether a connection holds some of its output: each message of it keeps `dropped` until
+    /// the network has it.
+    fn is_held(&self) -> bool {
+        Arc::strong_count(&self.shared.dropped) > 1
+    }
+
+    /// Whether output of it, ended or not, has still to leave the host.
+    pub(crate) fn has_output_left(&self) -> bool {
+        let state = self.shared.state();
+        let unsent = state.attachment.is_some() && state.next < state.end();
+        self.is_held() || (unsent && !self.shared.dropped.load(Ordering::SeqCst))
+    }
+
+    /// The open connections that may hold output of it, if any does.
+    pub(crate) fn holding(&self) -> Vec<u64> {
+        let open =
+            (self.senders.iter()).filter(|sender| self.is_held() && !sender.connection.is_closed());
+        open.map(|sender| sender.connection.id).collect()
     }
 }
 
@@ -610,7 +627,7 @@ mod tests {
         let moment = Duration::from_millis(100);
         until(|| session.counts().1 == 1000);
         let (sending, sent) = async_channel::bounded(1);
-        session.attach(&connection, 0, None, |_, _| answer("first", sent));
+        session.attach(&connection, 0, None, |_, _, _| answer("first", sent));
         assert_eq!(messages.recv_blocking().unwrap(), "first");
         std::thread::sleep(moment);
         assert_eq!(
@@ -622,8 +639,8 @@ mod tests {
         // Its output is on its way to the connection now, and stuck.
         until(|| session.shared.state().next == 1000);
         let (sending, sent) = async_channel::bounded::<()>(1);
-        session.attach(&connection, 7, None, |from, _| {
-            assert_eq!(from, 7);
+        session.attach(&connection, 7, None, |from, to, _| {
+            assert_eq!((from, to), (7, 1000));
             answer("second", sent)
         });
         drop(sending);

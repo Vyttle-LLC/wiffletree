@@ -11,13 +11,15 @@ use std::{
     path::Path,
     time::{Duration, Instant},
 };
-use workspace_core::{face_id, pairing::KeyPair, *};
+use workspace_core::{face_id, pairing::KeyPair, remote_client, *};
 use workspace_host::socket;
 
 const MIB: usize = 1024 * 1024;
 const WINDOW: usize = 256 * 1024;
 const MINUTE: Duration = Duration::from_secs(60);
 const MOMENT: Duration = Duration::from_millis(1);
+/// How old a request must be to be allowed.
+const SETTLE: Duration = Duration::from_secs(6);
 const GONE: &str = "That terminal has ended";
 
 /// A command as its JSON, so the tests use the wire's own names.
@@ -278,7 +280,13 @@ fn setup_code(studio: &Studio, device: &KeyPair) -> Vec<u8> {
     secret
 }
 
+/// Allows a key once the request for it has settled.
 fn allow(studio: &Studio, device: &KeyPair, key_id: &str) -> Result<Value, String> {
+    studio.pass(SETTLE);
+    allow_now(studio, device, key_id)
+}
+
+fn allow_now(studio: &Studio, device: &KeyPair, key_id: &str) -> Result<Value, String> {
     let allow = json!({"type": "terminal_allow", "device_id": device.id(), "key_id": key_id});
     studio.host(command(allow))
 }
@@ -302,6 +310,13 @@ fn notes(studio: &Studio) -> Vec<TerminalNote> {
             _ => None,
         })
         .collect()
+}
+
+fn dismiss_notes(studio: &Studio) {
+    for note in notes(studio) {
+        let dismiss = json!({"type": "terminal_dismiss_note", "note_id": note.id});
+        studio.host(command(dismiss)).unwrap();
+    }
 }
 
 fn studio() -> Studio {
@@ -574,7 +589,139 @@ fn terminals_work_only_from_allowed_networks() {
     assert_eq!(access(&studio).networks, ["10.0.0.0/8"]);
 }
 
+#[test]
+fn a_program_on_the_mac_is_not_on_the_network_of_its_address() {
+    let studio = studio();
+    let phone = Phone::pair(&studio, "iPhone");
+    // The address this machine would send from; nothing is sent.
+    let route = std::net::UdpSocket::bind("0.0.0.0:0").unwrap();
+    let own = (route.connect("192.0.2.1:9")).and_then(|()| route.local_addr());
+    let Ok(std::net::IpAddr::V4(own)) = own.map(|address| address.ip()) else {
+        eprintln!("Skipped: this machine has no network");
+        return;
+    };
+    let allowed = format!("{own}/32");
+    let set = json!({"type": "terminal_set_network", "network": allowed, "allowed": true});
+    if studio.host(command(set)).is_err() {
+        eprintln!("Skipped: this machine's own address is public");
+        return;
+    }
+    let port = studio.state().port.unwrap();
+    let address = format!("{own}:{port}");
+    let key = studio.key.public_key();
+    let socket = remote_client::connect(&address, &key, &phone.device).unwrap();
+    let mut line = Connection::over(socket);
+    let status = line.call(Command::TerminalStatus).unwrap();
+    assert_eq!(status["network_allowed"], false);
+    network(&studio, "127.0.0.1/32", true);
+    let status = line.call(Command::TerminalStatus).unwrap();
+    assert_eq!(status["network_allowed"], true, "it counts as loopback");
+}
+
 // Setting up.
+
+#[test]
+fn keys_and_networks_changed_are_recorded_and_noted() {
+    let studio = studio();
+    let mut phone = Phone::pair(&studio, "iPhone");
+    for _ in 0..2 {
+        network(&studio, "127.0.0.1/32", true);
+    }
+    phone.enrol(&studio);
+    network(&studio, "10.0.0.0/8", true);
+    network(&studio, "10.0.0.0/8", false);
+    network(&studio, "10.0.0.0/8", false);
+    use TerminalChangeKind::*;
+    let short = phone.device.id()[..8].to_owned();
+    let changes = history(&studio).changes;
+    let told: Vec<_> = (changes.iter().rev())
+        .map(|c| (c.kind, c.network.as_deref(), c.device_name.as_deref()))
+        .collect();
+    let expected = [
+        (NetworkAdded, Some("127.0.0.1/32"), None),
+        (Allowed, None, Some("iPhone")),
+        (NetworkAdded, Some("10.0.0.0/8"), None),
+        (NetworkRemoved, Some("10.0.0.0/8"), None),
+    ];
+    assert_eq!(told, expected, "each once, and only what changed");
+    assert_eq!(changes[2].short_id.as_ref(), Some(&short));
+    assert!(changes.iter().all(|c| c.by.is_none()), "by the host");
+    let noted = |studio: &Studio| -> Vec<_> {
+        let notes = notes(studio).into_iter();
+        notes.map(|n| (n.change, n.network, n.short_id)).collect()
+    };
+    let network_note = |network: &str| (Some(NetworkAdded), Some(network.into()), String::new());
+    let mut expected = [
+        network_note("10.0.0.0/8"),
+        network_note("127.0.0.1/32"),
+        (Some(Allowed), None, short.clone()),
+    ];
+    let mut told = noted(&studio);
+    let order = |note: &(_, Option<String>, String)| (note.1.clone(), note.2.clone());
+    told.sort_by_key(order);
+    expected.sort_by_key(order);
+    assert_eq!(told, expected);
+
+    dismiss_notes(&studio);
+    // A live code alone is something to turn off.
+    let mut mac = Phone::pair(&studio, "MacBook");
+    phone.ok(json!({"type": "terminal_forget"}));
+    let turn_off = json!({"type": "terminal_turn_off", "device_id": phone.device.id(),
+                          "terminal_id": null});
+    mac.ok(turn_off.clone());
+    assert!(notes(&studio).is_empty(), "there was nothing left");
+    let secret = setup_code(&studio, &phone.device);
+    mac.ok(turn_off);
+    let face = phone.face.public_key();
+    assert!(phone.try_offer(&studio, &secret, &face).is_err());
+    assert_eq!(history(&studio).changes[0].kind, TurnedOff);
+    let [note] = &notes(&studio)[..] else {
+        panic!("one note")
+    };
+    assert_eq!(note.change, Some(TurnedOff));
+    assert_eq!(note.turned_off_by.as_deref(), Some("MacBook"));
+    assert_eq!(note.by_short_id.as_deref(), Some(&mac.device.id()[..8]));
+}
+
+#[test]
+fn a_name_is_shown_without_what_could_make_it_read_as_another() {
+    let studio = studio();
+    let given = "\u{202e}enohPi\u{1b}[2J\u{2066}";
+    let shown = "enohPi[2J";
+    let mut phone = Phone::pair(&studio, given);
+    network(&studio, "127.0.0.1/32", true);
+    phone.enrol(&studio);
+    phone.open(&studio);
+    let mut mac = Phone::pair(&studio, "MacBook");
+    let devices = mac.ok(json!({"type": "terminal_devices"})).to_string();
+    mac.ok(
+        json!({"type": "terminal_turn_off", "device_id": phone.device.id(),
+                  "terminal_id": null}),
+    );
+    let access = access(&studio);
+    let device = (access.devices.iter()).find(|d| d.device_id == phone.device.id());
+    let device = device.unwrap();
+    assert_eq!(device.name, shown);
+    assert_eq!(device.short_id, phone.device.id()[..8]);
+    studio.level(&phone.device, AccessLevel::ViewOnly);
+    let open = json!({"type": "terminal_enroll_open", "device_id": phone.device.id()});
+    let refused = studio.host(command(open)).unwrap_err();
+    assert_eq!(refused, format!("{shown} needs Control to use a terminal"));
+    let record = &history(&studio).sessions[0];
+    assert_eq!(record.device_name, shown);
+    assert_eq!(record.short_id, phone.device.id()[..8]);
+    let told = [
+        devices,
+        serde_json::to_string(&history(&studio)).unwrap(),
+        serde_json::to_string(&notes(&studio)).unwrap(),
+    ];
+    for told in told {
+        assert!(told.contains(shown), "{told}");
+        assert!(!told.contains(['\u{202e}', '\u{2066}']) && !told.contains("\\u001b"));
+    }
+    let kept = studio.devices().into_iter().map(|device| device.name);
+    assert!(kept.into_iter().any(|name| name == given), "kept as given");
+}
 
 #[test]
 fn setup_allows_the_key_the_human_saw() {
@@ -626,8 +773,25 @@ fn setup_allows_the_key_the_human_saw() {
         allow(&studio, &phone.device, &stranger.id()).is_err(),
         "not the one that waits"
     );
-    assert!(!phone.status().enabled);
-    allow(&studio, &phone.device, &phone.face.id()).unwrap();
+    // Not the one that waits either, for good: another key was offered for its code.
+    studio.pass(MINUTE);
+    let refused = allow(&studio, &phone.device, &phone.face.id()).unwrap_err();
+    assert!(refused.contains("Another key"), "{refused}");
+    let status = phone.status();
+    assert!(!status.enabled && status.pending_key_id == Some(phone.face.id()));
+
+    let secret = setup_code(&studio, &phone.device);
+    phone.offer(&studio, &secret, &face);
+    let request = access(&studio).devices[0].setup.clone().unwrap().request;
+    let request = request.unwrap();
+    assert_eq!(request.allow_at - request.asked_at, 6000);
+    studio.pass(SETTLE - MOMENT);
+    let early = allow_now(&studio, &phone.device, &phone.face.id()).unwrap_err();
+    assert!(early.contains("only just came"), "{early}");
+    let status = phone.status();
+    assert!(!status.enabled && status.pending_key_id.is_some());
+    studio.pass(MOMENT);
+    allow_now(&studio, &phone.device, &phone.face.id()).unwrap();
     let status = phone.status();
     assert!(status.enabled && status.pending_key_id.is_none());
     assert_eq!(status.key_id, Some(phone.face.id()));
@@ -778,7 +942,7 @@ fn a_code_expires_and_every_outcome_of_a_request_is_recorded() {
     phone.ok(json!({"type": "terminal_forget"}));
 
     let forgot = &history(&studio).changes[0];
-    assert_eq!(forgot.device_id, phone.device.id());
+    assert_eq!(forgot.device_id, Some(phone.device.id()));
     assert_eq!(
         forgot.by,
         Some(phone.device.id()),
@@ -1143,6 +1307,8 @@ fn replay_is_exact_after_time_away_and_the_answer_comes_first() {
     phone.seen = phone.line.received.len();
     all.extend(phone.read_until(from, "49999\n"));
     let text = String::from_utf8(all).unwrap();
+    // All of it was there when the attach was answered, so all of it is a replay.
+    assert_eq!(reply["attached"]["to"], text.len());
     let numbers: Vec<_> = text[text.find("0\n1\n").unwrap()..].lines().collect();
     let expected: Vec<_> = (0..50_000).map(|i| i.to_string()).collect();
     let differs = numbers.iter().zip(&expected).position(|(a, b)| a != b);
@@ -1259,16 +1425,83 @@ fn what_a_slow_phone_has_not_been_sent_is_dropped_by_a_stop_and_a_revoke() {
         studio.host(command(end)).unwrap();
         let mut read = 0;
         let ended = loop {
-            match phone.next() {
-                TerminalMessage::TerminalOutput { bytes, .. } => {
+            match phone.next_within(Duration::from_secs(20)) {
+                Some(TerminalMessage::TerminalOutput { bytes, .. }) => {
                     read += BASE64.decode(bytes).unwrap().len();
                 }
-                TerminalMessage::TerminalClosed { reason, .. } => break reason,
+                Some(TerminalMessage::TerminalClosed { reason, .. }) => break Some(reason),
+                None => break None,
             }
         };
-        assert_eq!(ended, reason, "{type_}");
+        // A connection that still holds output of a device turned off is closed.
+        let may_be_closed = type_ == "terminal_disable" && ended.is_none();
+        assert!(ended == Some(reason) || may_be_closed, "{type_}: {ended:?}");
         // What the network and one message held, and no more.
         assert!(read < PRINTED * 3 / 4, "{type_}: {read} bytes came after");
+    }
+}
+
+/// Opens a terminal on a connection that reads nothing and whose network is full of its output.
+fn fill(studio: &Studio, phone: &mut Phone) -> String {
+    let (terminal, token) = phone.open(studio);
+    std::fs::write(studio.home().join("much"), vec![b'x'; 1_000_000]).unwrap();
+    let _ = std::fs::remove_file(studio.home().join("printed"));
+    let script = "stty -echo; cat much; echo en''d; : >printed\n";
+    phone.typed(&terminal, 1, script);
+    phone.drop_line(studio, &terminal);
+    until("the output", || studio.home().join("printed").exists());
+    phone.await_end(&terminal, 1_000_000, &token);
+    narrow(&mut phone.line);
+    phone.attach(&terminal, 0, &token).unwrap();
+    phone.seen = phone.line.received.len();
+    std::thread::sleep(Duration::from_millis(300));
+    terminal
+}
+
+#[test]
+fn a_terminal_whose_output_is_still_going_out_counts_toward_the_limits() {
+    let studio = studio();
+    let mut phone = Phone::allowed(&studio, "iPhone");
+    let mut second = phone.another(&studio);
+    let terminal = fill(&studio, &mut phone);
+    second.ok(json!({"type": "terminal_close", "terminal_id": terminal}));
+    second.open(&studio);
+    let full = Err("Close another terminal first".to_owned());
+    assert_eq!(second.try_open(&studio), full);
+    assert_eq!(phone.closed(&terminal), (TerminalEndReason::Closed, None));
+    second.open(&studio);
+}
+
+#[test]
+fn a_connection_that_still_holds_output_after_its_access_is_taken_away_is_closed() {
+    type Take = fn(&Studio, &KeyPair);
+    let takes: [(&str, Take); 2] = [
+        ("turned off", |studio, device| {
+            let off = json!({"type": "terminal_disable", "device_id": device.id()});
+            studio.host(command(off)).unwrap();
+        }),
+        ("off its network", |studio, _| {
+            network(studio, "127.0.0.1/32", false)
+        }),
+    ];
+    for (name, take) in takes {
+        let studio = studio();
+        let mut phone = Phone::allowed(&studio, "iPhone");
+        let mut other = Phone::allowed(&studio, "iPad");
+        let (others, _) = other.open(&studio);
+        fill(&studio, &mut phone);
+        take(&studio, &phone.device);
+        // It reads nothing, and its connection goes all the same.
+        until(name, || {
+            let devices = studio.devices();
+            !(devices.iter()).any(|d| d.id == phone.device.id() && d.connected)
+        });
+        if name == "off its network" {
+            let ended = other.closed(&others);
+            assert_eq!(ended, (TerminalEndReason::Revoked, None));
+        }
+        std::thread::sleep(Duration::from_secs(3));
+        other.ok(json!({"type": "terminal_status"}));
     }
 }
 
@@ -1658,8 +1891,8 @@ fn another_control_device_may_cut_one_off_and_the_inbox_says_so() {
     let studio = studio();
     let mut phone = Phone::allowed(&studio, "iPhone");
     let mut mac = Phone::pair(&studio, "MacBook");
-    let opened = notes(&studio);
-    assert!(opened.is_empty(), "{opened:?}");
+    dismiss_notes(&studio);
+    assert!(notes(&studio).is_empty());
     let (terminal, token) = phone.open(&studio);
     let (second, _) = phone.open(&studio);
     let [opened] = &notes(&studio)[..] else {
@@ -1702,16 +1935,14 @@ fn another_control_device_may_cut_one_off_and_the_inbox_says_so() {
         [
             (TurnedOff, Some("MacBook")),
             (Stopped, Some("MacBook")),
-            (Allowed, None)
+            (Allowed, None),
+            (NetworkAdded, None)
         ]
     );
     // Again, with nothing to turn off, records nothing.
     mac.ok(turn_off);
-    assert_eq!(history(&studio).changes.len(), 3);
-    for note in notes(&studio) {
-        let dismiss = json!({"type": "terminal_dismiss_note", "note_id": note.id});
-        studio.host(command(dismiss)).unwrap();
-    }
+    assert_eq!(history(&studio).changes.len(), 4);
+    dismiss_notes(&studio);
     assert!(notes(&studio).is_empty());
 }
 
@@ -1939,7 +2170,7 @@ fn a_client_from_before_terminals_reads_everything_it_is_sent() {
         json!({"type": "terminal_turn_off", "device_id": phone.device.id(),
                   "terminal_id": null}),
     );
-    assert_eq!(notes(&studio).len(), 2, "there are notes to leave out");
+    assert_eq!(notes(&studio).len(), 4, "there are notes to leave out");
 
     older.call(snapshot()).unwrap();
     older.events_within(Duration::from_millis(300));
@@ -1952,9 +2183,9 @@ fn a_client_from_before_terminals_reads_everything_it_is_sent() {
         let notes = snapshot["workspace_notes"].as_array().unwrap().clone();
         notes.iter().filter(|n| n["note"] == "terminal").count()
     };
-    assert_eq!(held(app.call(snapshot()).unwrap()), 2);
+    assert_eq!(held(app.call(snapshot()).unwrap()), 4);
     mac.line = studio.connect_listing(&mac.device, &["terminal"]).unwrap();
-    assert_eq!(held(mac.ok(snapshot())), 2);
+    assert_eq!(held(mac.ok(snapshot())), 4);
 }
 
 #[test]

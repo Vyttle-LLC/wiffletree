@@ -27,16 +27,21 @@ pub(crate) fn migrate(db: &Connection) -> Result<()> {
              id INTEGER PRIMARY KEY,
              at INTEGER NOT NULL,
              kind TEXT NOT NULL,
-             device_id TEXT NOT NULL,
-             device_name TEXT NOT NULL,
+             device_id TEXT,
+             device_name TEXT,
+             network TEXT,
              by_id TEXT,
              by_name TEXT
          );
          CREATE TABLE IF NOT EXISTS terminal_notes (
              id TEXT PRIMARY KEY,
-             device_name TEXT NOT NULL,
              at INTEGER NOT NULL,
-             turned_off_by TEXT
+             change TEXT,
+             device_id TEXT,
+             device_name TEXT,
+             network TEXT,
+             by_id TEXT,
+             by_name TEXT
          );",
     )?;
     // A host that did not stop in order left them open; its terminals ended with it.
@@ -44,6 +49,20 @@ pub(crate) fn migrate(db: &Connection) -> Result<()> {
         "UPDATE terminal_sessions SET closed_at = ?1, reason = ?2 WHERE closed_at IS NULL",
         params![now(), tag(&TerminalEndReason::HostQuit)?],
     )?;
+    prune(db, now())
+}
+
+/// How long the history is kept, in milliseconds.
+const HISTORY: i64 = 30 * 24 * 60 * 60 * 1000;
+
+/// Deletes the history past its time. A terminal's is counted from when it closed.
+fn prune(db: &Connection, at: i64) -> Result<()> {
+    let oldest = at - HISTORY;
+    db.execute(
+        "DELETE FROM terminal_sessions WHERE closed_at < ?1",
+        [oldest],
+    )?;
+    db.execute("DELETE FROM terminal_changes WHERE at < ?1", [oldest])?;
     Ok(())
 }
 
@@ -93,14 +112,14 @@ impl Host {
         let networks = statement.query_map([], |row| row.get::<_, String>(0))?;
         networks.map(|network| Network::parse(&network?)).collect()
     }
-    pub(crate) fn set_terminal_network(&self, network: &str, allowed: bool) -> Result<()> {
-        let network = Network::parse(network)?.to_string();
+    /// Adds or removes a network, and says whether that changed anything.
+    pub(crate) fn set_terminal_network(&self, network: Network, allowed: bool) -> Result<bool> {
+        let network = network.to_string();
         let sql = match allowed {
             true => "INSERT OR IGNORE INTO terminal_networks (network) VALUES (?1)",
             false => "DELETE FROM terminal_networks WHERE network = ?1",
         };
-        self.db.execute(sql, [network])?;
-        Ok(())
+        Ok(self.db.execute(sql, [network])? > 0)
     }
     /// Records that a terminal opened, and notes it in the Inbox in place of the device's last
     /// note.
@@ -111,10 +130,11 @@ impl Host {
             params![id, device.id, device.name, at],
         )?;
         self.db.execute(
-            "INSERT OR REPLACE INTO terminal_notes (id, device_name, at) VALUES (?1, ?2, ?3)",
-            params![format!("opened:{}", device.id), device.name, at],
+            "INSERT OR REPLACE INTO terminal_notes (id, at, device_id, device_name)
+             VALUES (?1, ?2, ?3, ?4)",
+            params![format!("opened:{}", device.id), at, device.id, device.name],
         )?;
-        Ok(())
+        prune(&self.db, at)
     }
     pub(crate) fn terminal_closed(&self, id: &str, ended: &Ended, at: i64) -> Result<()> {
         self.db.execute(
@@ -129,44 +149,60 @@ impl Host {
                 ended.bytes_out
             ],
         )?;
-        Ok(())
+        prune(&self.db, at)
     }
     pub(crate) fn record_terminal_change(
         &self,
         kind: TerminalChangeKind,
-        device: &PairedName,
+        about: &About,
         by: Option<&PairedName>,
         at: i64,
     ) -> Result<()> {
+        let (device, network) = about.parts();
         self.db.execute(
-            "INSERT INTO terminal_changes (at, kind, device_id, device_name, by_id, by_name)
-             VALUES (?1, ?2, ?3, ?4, ?5, ?6)",
+            "INSERT INTO terminal_changes
+             (at, kind, device_id, device_name, network, by_id, by_name)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)",
             params![
                 at,
                 tag(&kind)?,
-                device.id,
-                device.name,
+                device.map(|device| &device.id),
+                device.map(|device| &device.name),
+                network,
                 by.map(|by| &by.id),
                 by.map(|by| &by.name)
             ],
         )?;
-        Ok(())
+        prune(&self.db, at)
     }
-    /// Notes in the Inbox that `by` turned off `device`'s Terminal or stopped one.
-    pub(crate) fn note_terminal_turned_off(
+    /// Notes a change in the Inbox, in place of the last such one.
+    pub(crate) fn note_terminal_change(
         &self,
-        device: &PairedName,
-        by: &PairedName,
+        kind: TerminalChangeKind,
+        about: &About,
+        by: Option<&PairedName>,
         at: i64,
     ) -> Result<()> {
+        let (device, network) = about.parts();
+        let device_id = device.map(|device| &device.id);
+        let by_id = by.map(|by| &by.id);
+        let kind = tag(&kind)?;
+        let subject = device_id.or(network).map(String::as_str);
+        let id = [Some(kind.as_str()), by_id.map(String::as_str), subject];
+        let id: Vec<_> = id.into_iter().flatten().collect();
         self.db.execute(
-            "INSERT OR REPLACE INTO terminal_notes (id, device_name, at, turned_off_by)
-             VALUES (?1, ?2, ?3, ?4)",
+            "INSERT OR REPLACE INTO terminal_notes
+             (id, at, change, device_id, device_name, network, by_id, by_name)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)",
             params![
-                format!("off:{}:{}", by.id, device.id),
-                device.name,
+                id.join(":"),
                 at,
-                by.name
+                kind,
+                device_id,
+                device.map(|device| &device.name),
+                network,
+                by_id,
+                by.map(|by| &by.name)
             ],
         )?;
         Ok(())
@@ -178,27 +214,37 @@ impl Host {
     }
     pub(crate) fn terminal_notes(&self) -> Result<Vec<TerminalNote>> {
         let mut statement = self.db.prepare(
-            "SELECT id, device_name, at, turned_off_by FROM terminal_notes ORDER BY at, id",
+            "SELECT id, at, change, device_id, device_name, network, by_id, by_name
+             FROM terminal_notes ORDER BY at, id",
         )?;
         let notes = statement.query_map([], |row| {
             Ok(TerminalNote {
                 id: row.get(0)?,
-                device_name: row.get(1)?,
-                at: row.get(2)?,
-                turned_off_by: row.get(3)?,
+                at: row.get(1)?,
+                change: named(row.get(2)?),
+                short_id: short_id(row.get(3)?).unwrap_or_default(),
+                device_name: row.get::<_, Option<String>>(4)?.unwrap_or_default(),
+                network: row.get(5)?,
+                by_short_id: short_id(row.get(6)?),
+                turned_off_by: row.get(7)?,
             })
         })?;
         Ok(notes.collect::<rusqlite::Result<_>>()?)
     }
-    pub(crate) fn terminal_history(&self) -> Result<TerminalHistory> {
+    /// The history of the last 30 days, with the terminals open longer.
+    pub(crate) fn terminal_history(&self, at: i64) -> Result<TerminalHistory> {
+        let oldest = at - HISTORY;
         let mut statement = self.db.prepare(
             "SELECT id, device_id, device_name, opened_at, closed_at, reason, exit_status,
-             bytes_in, bytes_out FROM terminal_sessions ORDER BY opened_at DESC, rowid DESC",
+             bytes_in, bytes_out FROM terminal_sessions
+             WHERE closed_at IS NULL OR closed_at >= ?1 ORDER BY opened_at DESC, rowid DESC",
         )?;
-        let sessions = statement.query_map([], |row| {
+        let sessions = statement.query_map([oldest], |row| {
+            let device_id: String = row.get(1)?;
             Ok(TerminalRecord {
                 terminal_id: row.get(0)?,
-                device_id: row.get(1)?,
+                short_id: pairing::name_id(&device_id),
+                device_id,
                 device_name: row.get(2)?,
                 opened_at: row.get(3)?,
                 closed_at: row.get(4)?,
@@ -209,10 +255,10 @@ impl Host {
             })
         })?;
         let mut statement = self.db.prepare(
-            "SELECT at, kind, device_id, device_name, by_id, by_name FROM terminal_changes
-             ORDER BY at DESC, id DESC",
+            "SELECT at, kind, device_id, device_name, network, by_id, by_name
+             FROM terminal_changes WHERE at >= ?1 ORDER BY at DESC, id DESC",
         )?;
-        let changes = statement.query_map([], |row| {
+        let changes = statement.query_map([oldest], |row| {
             let kind: String = row.get(1)?;
             let change = named(Some(kind)).map(|kind| (row.get(0), kind));
             let Some((at, kind)) = change else {
@@ -222,9 +268,12 @@ impl Host {
                 at: at?,
                 kind,
                 device_id: row.get(2)?,
+                short_id: short_id(row.get(2)?),
                 device_name: row.get(3)?,
-                by: row.get(4)?,
-                by_name: row.get(5)?,
+                network: row.get(4)?,
+                by: row.get(5)?,
+                by_short_id: short_id(row.get(5)?),
+                by_name: row.get(6)?,
             }))
         })?;
         Ok(TerminalHistory {
@@ -238,7 +287,25 @@ impl Host {
     }
 }
 
-/// A device's id and name, as records of it keep them once it is removed.
+fn short_id(id: Option<String>) -> Option<String> {
+    id.map(|id| pairing::name_id(&id))
+}
+
+/// What a change is about.
+pub(crate) enum About<'a> {
+    Device(&'a PairedName),
+    Network(String),
+}
+impl About<'_> {
+    fn parts(&self) -> (Option<&PairedName>, Option<&String>) {
+        match self {
+            Self::Device(device) => (Some(device), None),
+            Self::Network(network) => (None, Some(network)),
+        }
+    }
+}
+
+/// A device's id and its name as it is shown, which records of it keep once it is removed.
 pub(crate) struct PairedName {
     pub(crate) id: String,
     pub(crate) name: String,
@@ -247,7 +314,7 @@ impl From<remote::devices::Device> for PairedName {
     fn from(device: remote::devices::Device) -> Self {
         Self {
             id: device.id,
-            name: device.name,
+            name: pairing::shown_name(&device.name),
         }
     }
 }
@@ -264,16 +331,18 @@ mod tests {
         let device = host.add_device(&key.public_key(), "iPhone", 1).unwrap();
         let phone = PairedName::from(device);
         host.set_terminal_key(&phone.id, b"key").unwrap();
-        host.terminal_opened("t1", &phone, 3).unwrap();
-        host.terminal_opened("t2", &phone, 4).unwrap();
+        let at = now();
+        host.terminal_opened("t1", &phone, at - 4).unwrap();
+        host.terminal_opened("t2", &phone, at - 3).unwrap();
         let ended = Ended {
             reason: TerminalEndReason::Exited,
             exit_status: Some(3),
             bytes_in: 5,
             bytes_out: 6,
         };
-        host.terminal_closed("t1", &ended, 7).unwrap();
-        host.record_terminal_change(TerminalChangeKind::TurnedOff, &phone, Some(&phone), 8)
+        host.terminal_closed("t1", &ended, at - 2).unwrap();
+        let (kind, about) = (TerminalChangeKind::TurnedOff, About::Device(&phone));
+        host.record_terminal_change(kind, &about, Some(&phone), at - 1)
             .unwrap();
         assert_eq!(host.terminal_notes().unwrap().len(), 1, "the last replaced");
 
@@ -282,7 +351,7 @@ mod tests {
         assert_eq!(host.terminal_key(&phone.id).unwrap(), None);
         drop(host);
         let host = Host::open(home.path()).unwrap();
-        let TerminalHistory { sessions, changes } = host.terminal_history().unwrap();
+        let TerminalHistory { sessions, changes } = host.terminal_history(at).unwrap();
         assert_eq!(sessions[1].reason, Some(TerminalEndReason::Exited));
         assert_eq!(
             (sessions[1].exit_status, sessions[1].bytes_out),
@@ -325,7 +394,7 @@ mod tests {
         assert_eq!(host.terminal_key(&phone.id).unwrap(), None);
         assert!(host.terminal_networks().unwrap().is_empty());
         assert!(host.terminal_notes().unwrap().is_empty());
-        assert!(host.terminal_history().unwrap().sessions.is_empty());
+        assert!(host.terminal_history(now()).unwrap().sessions.is_empty());
         assert_eq!(version(), before, "an older build still opens it");
     }
 
@@ -334,12 +403,64 @@ mod tests {
         let home = tempfile::tempdir().unwrap();
         let host = Host::open(home.path()).unwrap();
         assert!(host.terminal_networks().unwrap().is_empty());
-        for _ in 0..2 {
-            host.set_terminal_network("192.168.2.0/24", true).unwrap();
-        }
-        assert!(host.set_terminal_network("0.0.0.0/0", true).is_err());
-        assert_eq!(host.terminal_networks().unwrap().len(), 1);
-        host.set_terminal_network("192.168.2.0/24", false).unwrap();
+        let network = Network::parse("192.168.2.0/24").unwrap();
+        let set = |allowed| host.set_terminal_network(network, allowed).unwrap();
+        assert!(set(true) && !set(true), "the second changes nothing");
+        assert_eq!(host.terminal_networks().unwrap(), [network]);
+        assert!(set(false) && !set(false));
         assert!(host.terminal_networks().unwrap().is_empty());
+    }
+
+    #[test]
+    fn the_history_keeps_thirty_days_and_what_is_open() {
+        let home = tempfile::tempdir().unwrap();
+        let host = Host::open(home.path()).unwrap();
+        let key = workspace_core::pairing::KeyPair::generate().unwrap();
+        let device = host.add_device(&key.public_key(), "iPhone", 1).unwrap();
+        let phone = PairedName::from(device);
+        let about = About::Device(&phone);
+        let at = now();
+        let record =
+            |at| host.record_terminal_change(TerminalChangeKind::Allowed, &about, None, at);
+        let ended = || Ended {
+            reason: TerminalEndReason::Closed,
+            exit_status: None,
+            bytes_in: 0,
+            bytes_out: 0,
+        };
+        let old = at - HISTORY;
+        record(old - 1).unwrap();
+        for id in ["still open", "closed too long ago", "closed in time"] {
+            host.terminal_opened(id, &phone, old - 2).unwrap();
+        }
+        host.terminal_closed("closed too long ago", &ended(), old - 1)
+            .unwrap();
+        host.terminal_closed("closed in time", &ended(), old)
+            .unwrap();
+        let rows = |table: &str| -> i64 {
+            let count = format!("SELECT count(*) FROM {table}");
+            host.db.query_row(&count, [], |row| row.get(0)).unwrap()
+        };
+        // Nothing was written since, and still only the last 30 days are told.
+        let shown = host.terminal_history(at).unwrap();
+        assert_eq!((shown.sessions.len(), shown.changes.len()), (2, 0));
+        assert_eq!(
+            (rows("terminal_sessions"), rows("terminal_changes")),
+            (3, 1)
+        );
+        record(at).unwrap();
+        assert_eq!(
+            (rows("terminal_sessions"), rows("terminal_changes")),
+            (2, 1)
+        );
+        record(old - 1).unwrap();
+        drop(host);
+        let host = Host::open(home.path()).unwrap();
+        let stored: i64 = (host.db)
+            .query_row("SELECT count(*) FROM terminal_changes", [], |row| {
+                row.get(0)
+            })
+            .unwrap();
+        assert_eq!(stored, 1, "and a start prunes too");
     }
 }

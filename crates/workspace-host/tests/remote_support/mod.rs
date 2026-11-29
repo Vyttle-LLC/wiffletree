@@ -249,6 +249,17 @@ pub struct Connection {
     pub capabilities: Vec<String>,
 }
 impl Connection {
+    /// A connection over a socket past the challenge.
+    pub fn over(socket: RemoteSocket) -> Self {
+        let mut client = Self {
+            socket,
+            asked: 0,
+            received: vec![],
+            capabilities: vec![],
+        };
+        client.hello(&[]);
+        client
+    }
     fn hello(&mut self, capabilities: &[&str]) {
         self.try_hello_listing(capabilities).unwrap();
     }

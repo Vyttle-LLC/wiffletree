@@ -100,8 +100,8 @@ pub(crate) struct Terminals {
     pub(crate) open: HashMap<String, Open>,
     pub(crate) endings: HashMap<String, Ending>,
     /// Sessions that exited or were closed, with their device, while what they printed may still
-    /// be going out to it.
-    going_out: Vec<(String, Session)>,
+    /// be going out to it, and when to close a connection that still holds it.
+    going_out: Vec<(String, Session, Option<Instant>)>,
     /// By terminal id. One outlives its terminal, to learn how that ended.
     tokens: HashMap<String, Token>,
     /// The threads that start and end shells.
@@ -197,11 +197,16 @@ impl Terminals {
         self.work.retain(|work| !work.is_finished());
         self.work.push(work);
     }
-    /// How many terminals the device and the host have, those starting included.
+    /// How many terminals the device and the host have, with those starting and those whose
+    /// output is still going out.
     pub(crate) fn count(&self, device: &str) -> (usize, usize) {
         let open = self.open.values().map(|open| open.device.as_str());
         let starting = self.starting.values().map(|s| s.connection.device.as_str());
+        let going_out = (self.going_out.iter())
+            .filter(|(_, session, _)| session.has_output_left())
+            .map(|(device, ..)| device.as_str());
         open.chain(starting)
+            .chain(going_out)
             .fold((0, 0), |(of_device, all), owner| {
                 (of_device + usize::from(owner == device), all + 1)
             })
@@ -240,21 +245,30 @@ impl Terminals {
     pub(crate) fn expire(&mut self, now: Duration) {
         self.tokens.retain(|_, token| now < token.until);
         self.endings.retain(|_, ending| now < ending.until);
-        self.going_out.retain(|(_, session)| session.is_going_out());
+        self.going_out
+            .retain(|(_, session, _)| session.is_going_out());
+    }
+    /// The connections that had their time to pass on what they hold, and hold it still.
+    pub(crate) fn still_holding(&self) -> Vec<u64> {
+        let now = Instant::now();
+        (self.going_out.iter())
+            .filter(|(.., until)| until.is_some_and(|until| now >= until))
+            .flat_map(|(_, session, _)| session.holding())
+            .collect()
     }
     /// Keeps a session that ended, so that a revoke still reaches what it is sending.
     pub(crate) fn let_go_out(&mut self, device: String, session: Session) {
-        self.going_out.push((device, session));
+        self.going_out.push((device, session, None));
     }
-    /// Sends no more output of the ended sessions `which` picks by device and session.
+    /// Sends no more output of the ended sessions `which` picks by device and session, whose
+    /// device lost its access: a connection that holds some of it has a moment to pass it on.
     pub(crate) fn drop_output(&mut self, which: impl Fn(&str, &Session) -> bool) {
-        self.going_out.retain(|(device, session)| {
-            let dropped = which(device, session);
-            if dropped {
+        for (device, session, until) in &mut self.going_out {
+            if which(device, session) {
                 session.drop_output();
+                until.get_or_insert_with(|| Instant::now() + LAST_WORDS);
             }
-            !dropped
-        });
+        }
     }
 
     /// Waits for the shells being ended, once every device told of it has been.

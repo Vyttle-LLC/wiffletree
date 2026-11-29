@@ -90,6 +90,8 @@ pub enum TerminalAttached {
     Attached {
         /// Where replay starts: later than asked when output was lost.
         from: u64,
+        /// The end of the output when it was answered: what comes below it is a replay.
+        to: u64,
         next_input: u64,
         resume_token: String,
     },
@@ -173,6 +175,8 @@ pub struct TerminalAccess {
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct TerminalAccessDevice {
     pub device_id: String,
+    /// The first 8 characters of the id, to show beside the name.
+    pub short_id: String,
     pub name: String,
     pub level: AccessLevel,
     pub enabled: bool,
@@ -196,7 +200,10 @@ pub struct TerminalRequest {
     /// The address it came from.
     pub address: String,
     pub asked_at: i64,
-    /// Another key was offered with the same code: the human should decline.
+    /// Until when, in Unix milliseconds, it cannot be allowed: what the device says may still be
+    /// about another request.
+    pub allow_at: i64,
+    /// Another key was offered with the same code, so it can only be declined.
     pub another_key: bool,
 }
 /// An open terminal as the host shows it.
@@ -218,6 +225,7 @@ pub struct TerminalHistory {
 pub struct TerminalRecord {
     pub terminal_id: String,
     pub device_id: String,
+    pub short_id: String,
     pub device_name: String,
     pub opened_at: i64,
     /// `None` while it is open.
@@ -232,15 +240,20 @@ pub struct TerminalRecord {
 pub struct TerminalChange {
     pub at: i64,
     pub kind: TerminalChangeKind,
-    pub device_id: String,
-    pub device_name: String,
+    /// The device it is about; `None` for a network.
+    pub device_id: Option<String>,
+    pub short_id: Option<String>,
+    pub device_name: Option<String>,
+    pub network: Option<String>,
     /// The device that did it; `None` when it was done at the host.
     pub by: Option<String>,
+    pub by_short_id: Option<String>,
     pub by_name: Option<String>,
 }
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum TerminalChangeKind {
+    /// A key was allowed, which turns the device's switch on.
     Allowed,
     Declined,
     /// A request no one answered in time.
@@ -249,15 +262,23 @@ pub enum TerminalChangeKind {
     Withdrawn,
     TurnedOff,
     Stopped,
+    NetworkAdded,
+    NetworkRemoved,
 }
 
-/// An Inbox note about a device's terminal.
+/// An Inbox note about terminals: one opened, unless it names a change.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct TerminalNote {
     pub id: String,
+    /// The device it is about; empty for a network, as its short id is.
     pub device_name: String,
+    pub short_id: String,
     /// In Unix milliseconds.
     pub at: i64,
-    /// The device that turned it off; `None` when the note is of a terminal opened.
+    /// `Allowed`, `NetworkAdded`, or `TurnedOff` by another device.
+    pub change: Option<TerminalChangeKind>,
+    pub network: Option<String>,
+    /// The device that turned it off.
     pub turned_off_by: Option<String>,
+    pub by_short_id: Option<String>,
 }

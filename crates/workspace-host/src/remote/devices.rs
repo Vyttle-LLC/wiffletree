@@ -128,7 +128,7 @@ impl Host {
         let notices = statement.query_map([], |row| {
             Ok(PairedNotice {
                 device_id: row.get(0)?,
-                device_name: row.get(1)?,
+                device_name: pairing::shown_name(&row.get::<_, String>(1)?),
                 paired_at: row.get(2)?,
             })
         })?;

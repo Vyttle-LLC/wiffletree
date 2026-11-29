@@ -23,7 +23,7 @@ use base64::{Engine as _, engine::general_purpose::STANDARD as BASE64};
 use std::{
     collections::HashSet,
     io::Read,
-    net::{IpAddr, Ipv4Addr},
+    net::{IpAddr, Ipv4Addr, TcpStream},
     path::{Path, PathBuf},
     sync::{
         Arc, Mutex,
@@ -174,6 +174,23 @@ impl DeviceConnection {
     pub(crate) fn close(&self) {
         self.closed.store(true, Ordering::SeqCst);
     }
+}
+
+/// Where a connection counts as coming from. One from an address of this machine's own, as its
+/// LAN address, was made by a program on it, which is not on that network.
+fn caller(peer: Ipv4Addr, local: IpAddr) -> Ipv4Addr {
+    match IpAddr::V4(peer) == local {
+        true => Ipv4Addr::LOCALHOST,
+        false => peer,
+    }
+}
+
+/// Where a connection just accepted counts as coming from.
+fn caller_of(stream: &TcpStream) -> Result<Ipv4Addr> {
+    let IpAddr::V4(peer) = stream.peer_addr()?.ip() else {
+        anyhow::bail!("The listener accepts only IPv4 connections");
+    };
+    Ok(caller(peer, stream.local_addr()?.ip()))
 }
 
 /// What the listener's threads tell the actor, which owns the store.
@@ -468,6 +485,11 @@ impl Remote {
         self.shared
             .close(|open| open.device.as_deref() == Some(device));
     }
+    pub(crate) fn close_connection(&self, connection: u64) {
+        if let Some(open) = self.shared.connections().get_mut(connection) {
+            open.close();
+        }
+    }
     pub(crate) fn pairing(&self) -> Option<Pairing> {
         self.shared.open_pairing().as_ref().map(|mode| Pairing {
             code: mode.code.clone(),
@@ -747,6 +769,13 @@ mod tests {
         assert!(shared.connections().advance(id, holder));
         let outbox = DeviceConnection::for_tests(id, device).outbox.clone();
         shared.of_device(id, device.into(), address, outbox)
+    }
+
+    #[test]
+    fn a_caller_at_this_machines_own_address_counts_as_loopback() {
+        let [lan, other] = ["192.168.2.7", "192.168.2.8"].map(|ip| ip.parse().unwrap());
+        assert_eq!(caller(lan, IpAddr::V4(lan)), Ipv4Addr::LOCALHOST);
+        assert_eq!(caller(other, IpAddr::V4(lan)), other);
     }
 
     #[test]

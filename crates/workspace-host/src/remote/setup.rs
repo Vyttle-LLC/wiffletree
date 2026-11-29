@@ -7,6 +7,8 @@ use workspace_core::{face_id, pairing};
 const SECRET_BYTES: usize = 16;
 pub(crate) const CODE_LIFE: Duration = Duration::from_secs(2 * 60);
 pub(crate) const ANSWER_LIFE: Duration = Duration::from_secs(10 * 60);
+/// How old a request must be to be allowed: what a device shows is at most 5 seconds old.
+pub(crate) const SETTLE: Duration = Duration::from_secs(6);
 
 /// Each device's setup, for one use of Face ID, whose proofs carry its label.
 pub(crate) struct Setups {
@@ -27,6 +29,11 @@ pub(crate) struct Request {
     pub(crate) asked_at: Duration,
     /// Another key came with a right proof.
     pub(crate) another_key: bool,
+}
+impl Request {
+    pub(crate) fn allow_at(&self) -> Duration {
+        self.asked_at + SETTLE
+    }
 }
 impl Setup {
     /// When the code, or the request once there is one, is forgotten.
@@ -70,9 +77,9 @@ impl Setups {
     pub(crate) fn get(&self, device: &str) -> Option<&Setup> {
         self.of.get(device)
     }
-    /// Forgets the device's code and request, and says whether there was a request.
-    pub(crate) fn forget(&mut self, device: &str) -> bool {
-        (self.of.remove(device)).is_some_and(|setup| setup.request.is_some())
+    /// Forgets the device's code and any request, and returns them if they had not expired.
+    pub(crate) fn forget(&mut self, device: &str, now: Duration) -> Option<Setup> {
+        (self.of.remove(device)).filter(|setup| now < setup.expires_at())
     }
     /// Forgets what is past its time, and returns the devices that had a request.
     pub(crate) fn expire(&mut self, now: Duration) -> Vec<String> {
@@ -121,6 +128,24 @@ impl Setups {
                 Offered::AlreadyUsed
             }
         }
+    }
+    /// Takes the request the human allows. Beside what `take` refuses, not before the device's
+    /// words are sure to be about this request, and never once the code had another key.
+    pub(crate) fn allow(&mut self, device: &str, key_id: &str, now: Duration) -> Result<Vec<u8>> {
+        let setup = self.of.get(device);
+        if let Some(request) = setup.and_then(|setup| setup.request.as_ref())
+            && pairing::key_id(&request.public_key) == key_id
+        {
+            ensure!(
+                !request.another_key,
+                "Another key was offered with this code. Decline, and show a new code"
+            );
+            ensure!(
+                now >= request.allow_at(),
+                "This request only just came. Check what the device says, then allow it"
+            );
+        }
+        self.take(device, key_id, now)
     }
     /// Takes the request the human answered, refusing if it is no longer for that key.
     pub(crate) fn take(&mut self, device: &str, key_id: &str, now: Duration) -> Result<Vec<u8>> {
@@ -253,7 +278,37 @@ mod tests {
         fixture.secret = new;
         assert_eq!(fixture.offer(b"not a key", at), Offered::Wrong);
         assert_eq!(fixture.offer(&key, at), Offered::Waiting);
-        assert!(fixture.setups.forget(&fixture.device));
+        let device = fixture.device.clone();
+        assert!(fixture.setups.forget(&device, at).is_some());
         assert_eq!(fixture.offer(&key, at), Offered::Wrong);
+        // A code no one used yet is one too, until it expires.
+        fixture.setups.open(&device, at).unwrap();
+        assert!(fixture.setups.forget(&device, at).is_some());
+        fixture.setups.open(&device, at).unwrap();
+        assert!(fixture.setups.forget(&device, at + CODE_LIFE).is_none());
+        assert!(fixture.setups.forget(&device, at).is_none());
+    }
+
+    #[test]
+    fn a_request_is_allowed_only_once_it_settled_and_if_its_code_had_no_other_key() {
+        let mut fixture = Fixture::new();
+        let (first, second, at) = (key(), key(), fixture.at);
+        let device = fixture.device.clone();
+        let moment = Duration::from_millis(1);
+        fixture.offer(&first, at);
+        let mut allow = |at| fixture.setups.allow(&device, &pairing::key_id(&first), at);
+        assert!(allow(at + SETTLE - moment).is_err());
+        assert_eq!(allow(at + SETTLE).unwrap(), first);
+
+        fixture.secret = fixture.setups.open(&device, at).unwrap();
+        fixture.offer(&first, at);
+        fixture.offer(&second, at + moment);
+        let mut allow = |key: &[u8], at| fixture.setups.allow(&device, &pairing::key_id(key), at);
+        let refused = allow(&first, at + SETTLE * 10).unwrap_err().to_string();
+        assert!(refused.contains("Another key"), "{refused}");
+        assert!(allow(&second, at + SETTLE * 10).is_err());
+        // Refusing changed nothing: it can still be declined.
+        let taken = (fixture.setups).take(&device, &pairing::key_id(&first), at + SETTLE);
+        assert_eq!(taken.unwrap(), first);
     }
 }

@@ -1171,9 +1171,11 @@ fn paired_text(device_name: &str) -> String {
 
 fn terminal_text(note: &TerminalNote) -> String {
     let device = &note.device_name;
-    match &note.turned_off_by {
-        Some(by) => format!("{by} turned off Terminal for {device}"),
-        None => {
+    match (note.change, &note.turned_off_by, &note.network) {
+        (_, Some(by), _) => format!("{by} turned off Terminal for {device}"),
+        (_, _, Some(network)) => format!("Terminal was allowed from the network {network}"),
+        (Some(_), ..) => format!("Terminal was allowed on {device}"),
+        (None, ..) => {
             let at = chrono::DateTime::from_timestamp_millis(note.at).unwrap_or_default();
             let at = wording::time_of_day(at.with_timezone(&chrono::Local));
             format!("Terminal opened from {device} at {at}")
