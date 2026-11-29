@@ -927,6 +927,22 @@ impl Requests {
     pub fn working(&self) -> usize {
         self.working.load(Ordering::Relaxed)
     }
+    /// Requests that pass on what a remote connection tells the actor.
+    #[cfg(test)]
+    pub(crate) fn telling(told: Sender<remote::ToActor>) -> Self {
+        let (sender, events) = async_channel::unbounded();
+        std::thread::spawn(move || {
+            while let Ok(event) = events.recv_blocking() {
+                if let Event::Remote(message) = event {
+                    let _ = told.send_blocking(message);
+                }
+            }
+        });
+        Self {
+            sender,
+            ..Self::stopped()
+        }
+    }
     /// Requests that `answer` answers on a thread of its own, each with its reply.
     #[cfg(test)]
     pub(crate) fn scripted(answer: impl FnMut(Command, Reply) + Send + 'static) -> Self {

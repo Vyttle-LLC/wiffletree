@@ -1916,6 +1916,83 @@ fn a_connection_that_still_holds_output_after_its_access_is_taken_away_is_closed
     }
 }
 
+/// A host that waits a second, not a minute, for a device to collect.
+fn impatient_studio() -> Studio {
+    let limits = workspace_host::remote::Limits {
+        collect: Duration::from_secs(1),
+        ..LIMITS
+    };
+    let studio = Studio::start_within(0, limits);
+    studio.on();
+    studio
+}
+
+#[test]
+fn a_slow_phone_in_a_long_replay_stays_connected() {
+    let studio = impatient_studio();
+    let mut phone = Phone::allowed(&studio, "iPhone");
+    let terminal = fill(&studio, &mut phone);
+    // It collects nothing for several times as long as a device with too much waiting may.
+    std::thread::sleep(Duration::from_secs(4));
+    phone.line.send(Command::Ping);
+    let mut read = 0;
+    while read < 1_000_000 {
+        match phone.next() {
+            TerminalMessage::TerminalOutput { bytes, .. } => {
+                read += BASE64.decode(bytes).unwrap().len();
+            }
+            TerminalMessage::TerminalClosed { reason, .. } => panic!("{reason:?}"),
+        }
+    }
+    assert_eq!(phone.input(&terminal, 2, b"\n").map(drop), Ok(()));
+}
+
+#[test]
+fn a_file_not_collected_closes_a_connection_with_a_terminal_and_only_detaches_it() {
+    let studio = impatient_studio();
+    let mut phone = Phone::allowed(&studio, "iPhone");
+    let (terminal, token) = phone.open(&studio);
+    let path = studio.data.path().join("projects");
+    let snapshot: Snapshot =
+        serde_json::from_value(studio.host(Command::Snapshot).unwrap()).unwrap();
+    let project = &snapshot.projects[0];
+    let folder = (project.home.clone().map(Into::into)).unwrap_or_else(|| path.join(&project.id));
+    std::fs::create_dir_all(&folder).unwrap();
+    let path = folder.join("large.bin");
+    std::fs::write(&path, vec![7u8; 48 * MIB]).unwrap();
+    let max_bytes = MAX_ATTACHMENT_BYTES;
+    phone.line.send(Command::ReadFile { path, max_bytes });
+    until_within(
+        Duration::from_secs(60),
+        "the host to close the connection",
+        || {
+            let devices = studio.devices();
+            !(devices.iter()).any(|d| d.id == phone.device.id() && d.connected)
+        },
+    );
+    let mut again = phone.another(&studio);
+    until("the session to be detached", || {
+        let sessions = again.status().sessions;
+        sessions.len() == 1 && sessions[0].terminal_id == terminal && !sessions[0].attached
+    });
+    assert!(again.attach(&terminal, 0, &token).unwrap()["attached"].is_object());
+}
+
+#[test]
+fn a_devices_connections_make_room_by_closing_the_oldest_whose_terminal_is_only_detached() {
+    let studio = studio();
+    let mut phone = Phone::allowed(&studio, "iPhone");
+    let (terminal, token) = phone.open(&studio);
+    let mut others: Vec<_> = (0..8).map(|_| phone.another(&studio)).collect();
+    assert!(phone.line.closed(), "a device has eight connections");
+    let other = others.last_mut().unwrap();
+    until("the session to be detached", || {
+        let sessions = other.status().sessions;
+        sessions.len() == 1 && sessions[0].terminal_id == terminal && !sessions[0].attached
+    });
+    assert!(other.attach(&terminal, 0, &token).unwrap()["attached"].is_object());
+}
+
 #[test]
 fn a_takeover_tells_the_old_connection_and_nothing_more_reaches_it() {
     let studio = studio();

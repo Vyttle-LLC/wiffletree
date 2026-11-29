@@ -571,6 +571,25 @@ mod tests {
     fn folder(name: &str) -> Command {
         Command::ListFolder { path: name.into() }
     }
+    #[test]
+    fn what_takes_a_terminal_away_waits_for_no_large_reply() {
+        let mut device = Connected::new(Duration::from_secs(3600), all_but_slow());
+        device.ask("slow", folder("slow"));
+        device.frames.held.until_begun();
+        let (device_id, terminal_id) = (String::new(), None);
+        let turn_off = Command::TerminalTurnOff {
+            device_id,
+            terminal_id,
+        };
+        let terminal_id = String::new();
+        let close = Command::TerminalClose { terminal_id };
+        for command in [turn_off, Command::TerminalForget, close] {
+            device.ask("away", command);
+            let reply = device.reply();
+            assert_eq!((reply.id.as_str(), reply.error), ("away", None));
+        }
+    }
+
     /// Answers every request but those for the folder `slow`, whose replies it keeps.
     fn all_but_slow() -> impl FnMut(Command, TestReply) + Send {
         let mut kept = vec![];
@@ -665,6 +684,57 @@ mod tests {
             assert!(!waiting.join().unwrap());
             assert!(frames.queue.is_empty());
             assert!(devices.open("a", 2).begin_large().is_ok());
+        }
+    }
+
+    #[test]
+    fn a_device_that_attached_is_answered_so_however_much_waits() {
+        let mut device = Connected::new(Duration::from_secs(3600), |_, reply| {
+            let _ = reply.try_send(Ok("answered".into()));
+        });
+        assert!(device.frames.held.reserve(REPLY_BYTES - 1000));
+        device.frames.held.add(1000);
+        let (cols, rows) = (80, 24);
+        let open = Command::TerminalOpen {
+            nonce: String::new(),
+            signature: String::new(),
+            cols,
+            rows,
+        };
+        let attach = Command::TerminalAttach {
+            terminal_id: String::new(),
+            from: 0,
+            cols,
+            rows,
+            nonce: None,
+            signature: None,
+            resume_token: None,
+        };
+        for command in [open, attach] {
+            device.ask("attached", command);
+            let reply = device.reply();
+            assert_eq!((reply.id.as_str(), reply.error), ("attached", None));
+        }
+        device.ask("other", Command::TerminalStatus);
+        let refused = device.reply().error.unwrap();
+        assert!(refused.contains("Too much is waiting"), "{refused}");
+    }
+
+    #[test]
+    fn a_connections_end_marks_it_closed_and_tells_the_actor_a_panic_included() {
+        for panics in [false, true] {
+            let (told, heard) = async_channel::unbounded();
+            let requests = Requests::telling(told);
+            let remote = super::super::Remote::new(Default::default(), requests);
+            let device = DeviceConnection::for_tests(7, "a");
+            let ended = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                let _gone = Gone(&device, &remote.shared);
+                assert!(!panics, "the connection's thread ends");
+            }));
+            assert_eq!(ended.is_err(), panics);
+            assert!(device.is_closed());
+            let message = heard.recv_blocking().unwrap();
+            assert!(matches!(message, ToActor::Closed { connection: 7 }));
         }
     }
 
