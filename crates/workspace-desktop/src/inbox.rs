@@ -970,7 +970,7 @@ impl Inbox {
         let dismiss = Command::DismissPairedNotice {
             device_id: notice.device_id.clone(),
         };
-        let (id, text) = (&notice.device_id, paired_text(&notice.device_name));
+        let (id, text) = (&notice.device_id, paired_text(notice));
         self.remote_card(id, "New device", text, dismiss, p, cx)
     }
     /// Something about terminals the human should know; `kind` says what.
@@ -1165,42 +1165,41 @@ pub(super) fn escalated_via(item: &Attention, project_id: &str) -> bool {
     matches!(&item.route, QuestionRoute::Escalated { parent_id, .. } if parent_id == project_id)
 }
 
-fn paired_text(device_name: &str) -> String {
-    format!("A phone was paired: {device_name}. Not you? Remove it in Remote access.")
+fn paired_text(notice: &PairedNotice) -> String {
+    let device = ShownName::of(&notice.device_name, &notice.device_id).text();
+    format!("A phone was paired: {device}. Not you? Remove it in Remote access.")
 }
 
 fn terminal_text(note: &TerminalNote) -> String {
-    let device = &note.device_name;
-    let network = note.network.as_deref().unwrap_or_default();
+    let device = ShownName::of(&note.device_name, &note.short_id).text();
+    // As the store says it, which something else may have written.
+    let network = note.network.as_deref().map(plain_name);
     match note.kind {
         TerminalChangeKind::TurnedOff => {
             let by = note.turned_off_by.as_deref().unwrap_or_default();
+            let by_id = note.by_short_id.as_deref().unwrap_or_default();
+            let by = ShownName::of(by, by_id).text();
             format!("{by} turned off Terminal for {device}")
         }
         TerminalChangeKind::NetworkAdded => {
+            let network = network.unwrap_or_default();
             format!("Terminal was allowed from the network {network}")
         }
         TerminalChangeKind::KeyAllowed => format!("Terminal was allowed on {device}"),
-        TerminalChangeKind::NotSaved => {
-            let what = match &note.network {
-                Some(network) => format!("from the network {network}"),
-                None => format!("from {device}"),
-            };
-            format!(
-                "Taking Terminal away {what} could not be saved. It is refused only until Wiffletree restarts"
-            )
-        }
+        TerminalChangeKind::NotSaved => terminal_words::not_saved(note),
         TerminalChangeKind::NotAllowed => {
-            let what = match (&note.network, note.more) {
-                (_, Some(more)) => {
-                    return format!(
-                        "Something put {more} more Terminal keys and networks in Wiffletree's store. They are not allowed on this Mac"
-                    );
-                }
+            let what = match (network, note.more) {
+                (_, Some(more)) => terminal_words::more_found(more),
                 (Some(network), _) => format!("the network {network}"),
                 (None, _) => format!("a Terminal key for {device}"),
             };
-            format!("Something put {what} in Wiffletree's store. It is not allowed on this Mac")
+            format!(
+                "Something put {what} in Wiffletree's store. That is not allowed on this Mac and does nothing"
+            )
+        }
+        TerminalChangeKind::NotRecorded => {
+            let lost = wording::counted(note.more.unwrap_or_default() as usize, "record");
+            format!("{lost} about Terminal could not be written")
         }
         _ => {
             let at = chrono::DateTime::from_timestamp_millis(note.at).unwrap_or_default();
@@ -1347,6 +1346,19 @@ mod tests {
     use workspace_core::{Attention, Project, QuestionRoute};
 
     #[test]
+    fn a_paired_phone_is_named_in_plain_text_with_its_short_id() {
+        let notice = workspace_core::PairedNotice {
+            device_id: "e4519b07".repeat(8),
+            device_name: "My\u{202e}\niPhone".into(),
+            paired_at: 0,
+        };
+        assert_eq!(
+            super::paired_text(&notice),
+            "A phone was paired: My iPhone (e4519b07). Not you? Remove it in Remote access."
+        );
+    }
+
+    #[test]
     fn a_parent_lists_only_the_questions_it_sent_on_to_the_human() {
         let mut item = open("q");
         let parent = "parent".to_owned();
@@ -1458,6 +1470,51 @@ mod tests {
             escalated.note.as_deref(),
             Some("Product call on user-facing copy")
         );
+    }
+
+    #[test]
+    fn a_terminal_note_names_its_device_and_shows_nothing_hidden() {
+        let says = |kind: &str, network: Option<&str>| {
+            let note = json!({
+                "id": "n", "device_name": "iPhone\n\u{202e}", "short_id": "e4519b07", "at": 1,
+                "kind": kind, "network": network, "turned_off_by": "Mac\u{2066}Book",
+                "by_short_id": "81c3f09a",
+            });
+            super::terminal_text(&serde_json::from_value(note).unwrap())
+        };
+        assert!(says("opened", None).starts_with("Terminal opened from iPhone (e4519b07) at "));
+        assert_eq!(
+            says("turned_off", None),
+            "MacBook (81c3f09a) turned off Terminal for iPhone (e4519b07)"
+        );
+        let allowed = "Terminal was allowed on iPhone (e4519b07)";
+        assert_eq!(says("key_allowed", None), allowed);
+        assert_eq!(
+            says("network_added", Some("10.0.0.0/24")),
+            "Terminal was allowed from the network 10.0.0.0/24"
+        );
+        let planted = says("not_allowed", Some("10.0.0.0/8\n\u{202e}fine"));
+        assert!(planted.starts_with("Something put the network 10.0.0.0/8 fine in"));
+        assert!(says("not_allowed", None).contains("key for iPhone (e4519b07)"));
+        assert_eq!(
+            says("not_saved", None),
+            "Taking Terminal away from iPhone (e4519b07) was not saved. If it is still allowed, take it away again."
+        );
+        assert_eq!(
+            says("not_saved", Some("10.0.0.0/8\n\u{202e}fine")),
+            "Removing the network 10.0.0.0/8 fine was not saved. If it is still listed, remove it again."
+        );
+        let more = |kind: &str, more: u64| {
+            let note = json!({
+                "id": "n", "device_name": "", "short_id": "", "at": 1, "kind": kind,
+                "network": null, "more": more, "turned_off_by": null, "by_short_id": null,
+            });
+            super::terminal_text(&serde_json::from_value(note).unwrap())
+        };
+        assert!(more("not_allowed", 12).starts_with("Something put 12 more keys and networks in"));
+        assert!(more("not_allowed", 1).starts_with("Something put 1 more key or network in"));
+        let lost = "1 record about Terminal could not be written";
+        assert_eq!(more("not_recorded", 1), lost);
     }
 
     /// A window showing one Inbox card as the Inbox panel draws it, 480px wide.

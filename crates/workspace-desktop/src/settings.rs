@@ -10,6 +10,7 @@ mod disk;
 mod remote_access;
 mod repository;
 mod screen_control;
+mod terminal;
 pub(super) use screen_control::DataFolder;
 
 use super::*;
@@ -60,6 +61,7 @@ pub(super) struct Settings {
     opening_qr: bool,
     /// The QR code last read, shown while its pairing mode is open.
     phone_qr: Option<remote_access::PhoneQr>,
+    terminal: terminal::TerminalForm,
     /// The assistant's name while the user renames it.
     assistant_input: Entity<InputState>,
     renaming_assistant: bool,
@@ -118,6 +120,10 @@ impl Settings {
     fn shown(cx: &App) -> Option<Entity<Self>> {
         cx.try_global::<SettingsDialog>()?.0.upgrade()
     }
+    #[cfg(test)]
+    pub(super) fn at_remote_access(cx: &App) -> bool {
+        Self::shown(cx).is_some_and(|view| view.read(cx).holding == Some(Block::RemoteAccess))
+    }
     /// The switcher selected another host: an open Settings shows that host's settings.
     pub(super) fn host_selected(cx: &mut App) {
         let Some(view) = Self::shown(cx) else {
@@ -126,6 +132,7 @@ impl Settings {
         let hosts = cx.global::<Hosts>();
         let (bridge, driving) = (hosts.bridge(), hosts.view());
         view.update(cx, |view, cx| {
+            view.close_unseen_code(cx);
             view.bridge = bridge;
             view.driving = driving;
             view.host = None;
@@ -165,7 +172,10 @@ impl Settings {
     /// because a click or a shortcut arrives while the main window is mid-update.
     fn open_at(at: Option<Block>, cx: &mut App) {
         cx.defer(move |cx| {
-            if Self::shown(cx).is_some() {
+            if let Some(shown) = Self::shown(cx) {
+                if let Some(block) = at {
+                    shown.update(cx, |view, cx| view.scroll_to(block, cx));
+                }
                 return;
             }
             // Disk use changes with every build, so the Disk section shows a fresh reading.
@@ -220,7 +230,8 @@ impl Settings {
         .detach();
         // Every way Settings closes releases it, and a code nobody can see stops working. One
         // still opening is cancelled too: the host takes commands in the order they were sent.
-        cx.on_release(|view, _| {
+        cx.on_release(|view, cx| {
+            view.close_unseen_code(cx);
             let showing = view.remote.as_ref().is_some_and(|r| r.pairing.is_some());
             if showing || view.opening_pairing || view.opening_qr {
                 let _ = view.bridge.ask(ask::cancel_pairing());
@@ -249,6 +260,7 @@ impl Settings {
             opening_pairing: false,
             opening_qr: false,
             phone_qr: None,
+            terminal: Default::default(),
             assistant_input,
             renaming_assistant: false,
             assistant_error: None,
@@ -264,12 +276,19 @@ impl Settings {
         view.refresh_sync(cx);
         cx.observe_global::<repository::SyncByHost>(|view, cx| view.sync_shown(cx))
             .detach();
+        cx.observe_global::<terminal_access::Terminals>(|view, cx| view.terminals_changed(cx))
+            .detach();
+        view.terminals_changed(cx);
         cx.spawn(async move |this, cx| {
             loop {
                 cx.background_executor()
                     .timer(std::time::Duration::from_secs(1))
                     .await;
-                if this.update(cx, |view, cx| view.follow_link(cx)).is_err() {
+                let ticked = this.update(cx, |view, cx| {
+                    view.follow_link(cx);
+                    view.tick_terminal(cx);
+                });
+                if ticked.is_err() {
                     break;
                 }
             }

@@ -15,6 +15,8 @@
 ## 3. Desktop
 
 - [x] 3.1 The Inbox note's card.
+- [x] 3.2 Remote access: the Terminal column, setup, networks and history.
+- [x] 3.3 The open-terminal mark with Stop, and one notification for each open.
 
 ## 4. Docs
 

@@ -27,6 +27,6 @@ On November 28, 2026 Michael approved the design, with two risks accepted: progr
 
 - `workspace-core`: `terminal.rs`, `face_id.rs`, the terminal commands, the `terminal` capability and event.
 - `workspace-host`: `terminal.rs` and `terminal/`, `service/terminals.rs`, `remote/` (`setup.rs`, `nonce.rs`, `uptime.rs`), five new tables. The setup, nonce, signature check and clock take a label or a clock and know nothing of terminals, so another use of Face ID can share them.
-- `workspace-desktop`: the Inbox note's card only. Settings and the open-terminal mark are another change.
+- `workspace-desktop`: the Inbox notes' cards; in Settings › Remote access the Terminal column, setup and its request, the networks and the history; the title bar's mark with Stop and its list; and one notification for each terminal opened.
 - `docs/remote-protocol.md`, `docs/host-protocol.md`.
 - The store's tables are additive and an older build still opens it. An older client is sent no `terminal` event or workspace note, so it reads everything it is sent.

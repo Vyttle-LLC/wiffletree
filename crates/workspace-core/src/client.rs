@@ -94,6 +94,8 @@ struct State {
     host_id: String,
     /// The latest reply's timing.
     timing: Option<Timing>,
+    /// How many connections have dropped.
+    drops: u64,
 }
 
 /// Whether the client is connected, and when it last heard from the host.
@@ -101,6 +103,9 @@ struct State {
 pub struct LinkState {
     pub connected: bool,
     pub heard_at: Option<SystemTime>,
+    /// How many connections have dropped. An error that comes while this stays the same is the
+    /// host's own; after one more, the reply may have been lost.
+    pub drops: u64,
 }
 
 struct Shared {
@@ -259,9 +264,11 @@ impl HostClient {
     /// Whether connected now, and when the host last sent anything.
     pub fn link(&self) -> LinkState {
         let connected = self.connected();
+        let state = self.0.state();
         LinkState {
             connected,
-            heard_at: self.0.state().heard_at,
+            heard_at: state.heard_at,
+            drops: state.drops,
         }
     }
     /// Wakes when the connection drops or comes back; read `link` then.
@@ -569,6 +576,7 @@ impl Shared {
         *writer = None;
         let lost: Vec<_> = {
             let mut state = self.state();
+            state.drops += 1;
             let ids: Vec<_> = (state.pending.iter())
                 .filter(|(_, pending)| pending.written && !pending.repeatable)
                 .map(|(id, _)| id.clone())
