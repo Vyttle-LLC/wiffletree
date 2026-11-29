@@ -10375,9 +10375,9 @@ echo '{"type":"result","subtype":"success","is_error":false,"result":"SECRET REP
 
     #[test]
     fn what_was_taken_away_and_not_saved_stays_away_until_it_is() {
-        for locked in [false, true] {
+        for (locked, by_retry) in [(false, false), (false, true), (true, false), (true, true)] {
             for (name, write, take) in ways_of_taking_away() {
-                let what = format!("{name}, {write}, locked: {locked}");
+                let what = format!("{name}, {write}, locked: {locked}, retry: {by_retry}");
                 let home = tempfile::tempdir().unwrap();
                 let (mut actor, phone, mac) = allowed_phone(home.path());
                 let answer = |actor: &mut Actor, command| {
@@ -10393,20 +10393,33 @@ echo '{"type":"result","subtype":"success","is_error":false,"result":"SECRET REP
                 store.execute_batch(damage).unwrap();
 
                 let failed = take(&mut actor, &phone, &mac);
-                assert!(failed.is_err(), "{what}: {failed:?}");
+                let words = "refused only until Wiffletree restarts";
+                assert!(
+                    failed.clone().unwrap_err().contains(words),
+                    "{what}: {failed:?}"
+                );
                 actor.signal(false);
+                assert_eq!(actor.terminals.unsaved_tries, 0, "{what}: not yet");
+                let wait = actor.terminals.retry_unsaved - Instant::now();
+                assert!(wait > terminals::RETRY / 2 && wait <= terminals::RETRY);
+                // The log ends, and the trying does not.
+                for logged in [true, true, true, false, false] {
+                    actor.terminals.retry_unsaved = Instant::now();
+                    actor.signal(false);
+                    assert_eq!(actor.logs_unsaved(), logged, "{what}");
+                }
+                assert!(actor.terminals.retry_unsaved > Instant::now(), "{what}");
+                actor.terminals.rest();
+                assert!(actor.terminals.is_ticking(), "{what}");
                 if locked {
                     assert_eq!(not_saved(&actor), (0, 0), "{what}: nothing can be written");
-                    assert!(!actor.terminals.unsaved.values().any(|told| *told));
-                    actor.terminals.rest();
-                    assert!(actor.terminals.is_ticking(), "{what}: it tries again");
                     store.execute_batch("ROLLBACK").unwrap();
-                    actor.terminals.tell_unsaved = Instant::now();
-                    actor.signal(false);
-                } else {
+                    // Said once the store takes it, here before the change itself is tried.
+                    actor.terminals.new_unsaved = true;
                     actor.signal(false);
                 }
                 assert_eq!(not_saved(&actor), (1, 1), "{what}: once");
+                actor.host.db.busy_timeout(Duration::ZERO).unwrap();
 
                 // The store may be well again, and it is away all the same.
                 let words = match name {
@@ -10473,12 +10486,74 @@ echo '{"type":"result","subtype":"success","is_error":false,"result":"SECRET REP
                 if !locked {
                     store.execute_batch("DROP TRIGGER no").unwrap();
                 }
-                let again = take(&mut actor, &phone, &mac);
-                assert!(again.is_ok(), "{what}: {again:?}");
+                // Either the host's own next try saves it, or the human doing it again does.
+                if by_retry {
+                    actor.terminals.retry_unsaved = Instant::now();
+                } else {
+                    let again = take(&mut actor, &phone, &mac);
+                    assert!(again.is_ok(), "{what}: {again:?}");
+                }
                 actor.signal(false);
                 assert!(actor.terminals.unsaved.is_empty(), "{what}");
                 assert_eq!(not_saved(&actor), (0, 1), "{what}: the note is taken back");
+                let device = actor.host.device(&phone.device).unwrap();
+                let level = device.map(|device| device.level);
+                match name {
+                    "View only" => assert_eq!(level, Some(AccessLevel::ViewOnly), "{what}"),
+                    "Remove" => assert_eq!(level, None, "{what}"),
+                    _ => assert_eq!(level, Some(AccessLevel::Control), "{what}"),
+                }
+                let table = match name {
+                    "network" => terminal::store::Table::Networks,
+                    _ => terminal::store::Table::Keys,
+                };
+                let (rows, _) = actor.host.terminal_rows(table).unwrap();
+                assert!(rows.is_empty(), "{what}: what is stored");
             }
+        }
+    }
+
+    #[test]
+    fn a_retry_waits_for_no_store_and_one_that_fails_holds_back_no_other() {
+        let home = tempfile::tempdir().unwrap();
+        let (mut actor, phone, mac) = allowed_phone(home.path());
+        allow_key(&mut actor, &mac.device, b"key");
+        let store = Connection::open(home.path().join(STORE_FILE)).unwrap();
+        store.execute_batch("BEGIN IMMEDIATE").unwrap();
+        for device in [&phone.device, &mac.device] {
+            let device_id = device.clone();
+            let disable = Command::TerminalDisable { device_id };
+            assert!(actor.remote_access(&disable).is_err());
+        }
+        actor.host.db.busy_timeout(BUSY_TIMEOUT).unwrap();
+        actor.terminals.retry_unsaved = Instant::now();
+        let started = Instant::now();
+        actor.save_terminals();
+        assert!(started.elapsed() < Duration::from_secs(1));
+        let waits: u64 = (actor.host.db)
+            .query_row("PRAGMA busy_timeout", [], |row| row.get(0))
+            .unwrap();
+        assert_eq!(u128::from(waits), BUSY_TIMEOUT.as_millis(), "as before");
+
+        store.execute_batch("ROLLBACK").unwrap();
+        // Each in turn, whichever is tried first.
+        for (fails, other) in [(&phone, &mac), (&mac, &phone)] {
+            for connection in [fails, other] {
+                allow_key(&mut actor, &connection.device, b"key");
+                actor.saved(terminal::Unsaved::Key(connection.device.clone()), false);
+            }
+            let trigger = format!(
+                "DROP TRIGGER IF EXISTS no;
+                 CREATE TRIGGER no BEFORE DELETE ON terminal_keys WHEN OLD.device_id = '{}'
+                 BEGIN SELECT RAISE(ABORT, 'no'); END",
+                fails.device
+            );
+            store.execute_batch(&trigger).unwrap();
+            actor.terminals.retry_unsaved = Instant::now();
+            actor.save_terminals();
+            assert!(actor.terminals.denies(&fails.device));
+            assert!(!actor.terminals.denies(&other.device));
+            store.execute_batch("DROP TRIGGER no").unwrap();
         }
     }
 
@@ -10516,7 +10591,7 @@ echo '{"type":"result","subtype":"success","is_error":false,"result":"SECRET REP
     }
 
     #[test]
-    fn a_restart_reads_what_is_stored_again_and_the_inbox_says_it_was_not_saved() {
+    fn after_a_restart_the_stored_row_decides() {
         let home = tempfile::tempdir().unwrap();
         let (mut actor, phone, _) = allowed_phone(home.path());
         let key = actor.remote.read_key().unwrap().clone();
@@ -10527,7 +10602,7 @@ echo '{"type":"result","subtype":"success","is_error":false,"result":"SECRET REP
         let device_id = phone.device.clone();
         let disable = Command::TerminalDisable { device_id };
         assert!(actor.remote_access(&disable).is_err());
-        // The host stops before it was told otherwise.
+        actor.signal(false);
         actor.quit_terminals();
         drop(actor);
 
@@ -10541,7 +10616,8 @@ echo '{"type":"result","subtype":"success","is_error":false,"result":"SECRET REP
         actor.remote.apply(true);
         let nonce = terminal_command(&mut actor, &phone, Command::TerminalNonce);
         assert!(nonce.unwrap().is_ok(), "the row is still allowed");
-        assert_eq!(not_saved(&actor), (1, 1));
+        actor.signal(false);
+        assert_eq!(not_saved(&actor), (1, 1), "and nothing more is said of it");
         let notes = actor.host.terminal_notes().unwrap();
         let note = notes
             .iter()

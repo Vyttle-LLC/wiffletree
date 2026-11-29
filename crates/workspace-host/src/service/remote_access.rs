@@ -1,5 +1,6 @@
 //! The actor's side of remote access: the host's own remote-access commands, and what paired
 //! devices' connections send, checked against each device's level in the store.
+use super::terminals::NOT_SAVED;
 use super::{Actor, Event, Reply};
 use crate::host_files::{self, Reader};
 use crate::remote::{DeviceConnection, ToActor, access};
@@ -51,7 +52,11 @@ impl Actor {
                 if lowered || saved {
                     self.saved(Unsaved::Level(device_id.clone()), saved);
                 }
-                set?;
+                // Naming what failed only where that leaves something refused in memory.
+                match lowered && !saved {
+                    true => set.context(NOT_SAVED)?,
+                    false => set?,
+                }
                 forgotten?;
             }
             Command::RemoveDevice { device_id } => {
@@ -61,12 +66,10 @@ impl Actor {
                 let removed = self.host.remove_device(device_id);
                 let saved = self.row_saved(device_id, &removed);
                 self.saved(Unsaved::Row(device_id.clone()), saved);
-                if removed.is_ok() {
-                    // Its key went with it, and its level.
-                    self.saved(Unsaved::Key(device_id.clone()), true);
-                    self.saved(Unsaved::Level(device_id.clone()), true);
+                match saved {
+                    true => removed?,
+                    false => removed.context(NOT_SAVED)?,
                 }
-                removed?;
                 forgotten?;
             }
             command => return self.terminal_access_command(command),

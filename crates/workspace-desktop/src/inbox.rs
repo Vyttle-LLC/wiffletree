@@ -1187,7 +1187,7 @@ fn terminal_text(note: &TerminalNote) -> String {
                 None => format!("from {device}"),
             };
             format!(
-                "Taking Terminal away {what} was not saved. Do it again, or a restart of Wiffletree may allow it"
+                "Taking Terminal away {what} could not be saved. It is refused only until Wiffletree restarts"
             )
         }
         TerminalChangeKind::NotAllowed => {

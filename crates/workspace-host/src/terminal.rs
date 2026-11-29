@@ -148,8 +148,11 @@ pub(crate) struct Terminals {
     pub(crate) not_allowed_more: usize,
     /// Each with whether the Inbox says so.
     pub(crate) unsaved: HashMap<Unsaved, bool>,
-    /// When to try again to say so in the Inbox.
-    pub(crate) tell_unsaved: Instant,
+    /// When to try again to save them, and how often that was tried since there were none.
+    pub(crate) retry_unsaved: Instant,
+    pub(crate) unsaved_tries: u32,
+    /// One is new, to say in the Inbox without waiting for that.
+    pub(crate) new_unsaved: bool,
     /// Terminals that ended, and when, still to be recorded: the store may make that wait, and
     /// nothing else that ends may wait for it.
     pub(crate) closed: Vec<(String, Ended, i64)>,
@@ -185,7 +188,9 @@ impl Terminals {
             not_allowed: HashSet::new(),
             not_allowed_more: 0,
             unsaved: HashMap::new(),
-            tell_unsaved: Instant::now(),
+            retry_unsaved: Instant::now(),
+            unsaved_tries: 0,
+            new_unsaved: false,
             closed: vec![],
         }
     }
@@ -226,7 +231,7 @@ impl Terminals {
             && self.endings.is_empty()
             && self.going_out.is_empty()
             && self.tokens.is_empty()
-            && self.unsaved.values().all(|told| *told);
+            && self.unsaved.is_empty();
         if idle && let Some(stop) = self.ticking.take() {
             stop.store(true, Ordering::SeqCst);
         }

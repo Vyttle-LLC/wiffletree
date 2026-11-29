@@ -289,7 +289,7 @@ pub enum TerminalChangeKind {
     NotAllowed,
     /// One that was removed.
     NotAllowedRemoved,
-    /// What was taken away could not be saved, so a restart may bring it back.
+    /// What was taken away could not be saved, so it is refused only until the host restarts.
     NotSaved,
     /// One of a later version, of which nothing is shown.
     #[serde(other)]
