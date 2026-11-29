@@ -131,6 +131,109 @@ const NOT_RUN: [&str; 4] = [
     "cancel_linear_import",
 ];
 
+/// What a View only device may ask for, written out here rather than taken from the host, from
+/// the access table in `docs/remote-protocol.md`, less nine reads the host also refuses, such as
+/// those that start a program or name what a scan held. Everything else, a command added later included,
+/// must be refused, so a change the host takes for a read fails the target.
+const VIEW_ONLY: [&str; 56] = [
+    "snapshot",
+    "archive",
+    "quotas",
+    "inspect_provider",
+    "measure_context",
+    "usage",
+    "messages",
+    "steps",
+    "files",
+    "progress",
+    "run_summaries",
+    "logs",
+    "activity",
+    "git_history",
+    "settings",
+    "disk_use",
+    "check_settings_repository",
+    "check_storage_repository",
+    "check_storage_move",
+    "compare_paused_file",
+    "skill_history",
+    "skill_merge_review",
+    "behavior_catalog",
+    "layer_values",
+    "space_models",
+    "effective_settings",
+    "skill_stock_changes",
+    "leftover_worktrees",
+    "processes",
+    "subscribe",
+    "ping",
+    "core_instructions",
+    "new_project_defaults",
+    "suggest_repository_space",
+    "repository_suggestions",
+    "space_storage",
+    "brains",
+    "brain_logs",
+    "brain_notes",
+    "brain_note",
+    "brain_conflicts",
+    "brain_status",
+    "brain_compile_runs",
+    "search_brain",
+    "origin_branches",
+    "issues",
+    "issue",
+    "issue_project_defaults",
+    "issue_people",
+    "search_threads",
+    "conversation_cards",
+    "proposals",
+    "evaluations",
+    "resolve_paths",
+    "read_file",
+    "list_folder",
+];
+/// What no device may ask for.
+const ONLY_THE_HOST: [&str; 11] = [
+    "remote_access",
+    "set_remote_access",
+    "open_pairing",
+    "cancel_pairing",
+    "pairing_qr",
+    "dismiss_paired_notice",
+    "set_device_level",
+    "remove_device",
+    "stop_agents_and_quit",
+    "restart_host",
+    "inspect_attachments",
+];
+/// The refusals `docs/remote-protocol.md` gives. A command that ran and then failed says
+/// something else.
+const REFUSALS: [&str; 4] = [
+    "View only: Studio Mac refuses changes from this device",
+    "Remote devices attach files by uploading them",
+    "Only Studio Mac itself can change remote access",
+    "Only Studio Mac itself can stop or restart Wiffletree's host",
+];
+fn refused(answer: &Value) -> bool {
+    answer["error"]
+        .as_str()
+        .is_some_and(|error| REFUSALS.contains(&error))
+}
+/// Whether the access table lets a device at `level` give the command, at all.
+fn allowed(tag: &str, level: AccessLevel) -> bool {
+    match level {
+        AccessLevel::ViewOnly => VIEW_ONLY.contains(&tag),
+        AccessLevel::Control => !ONLY_THE_HOST.contains(&tag),
+    }
+}
+fn tag_of(command: &Command) -> String {
+    serde_json::to_value(command).unwrap()["type"]
+        .as_str()
+        .unwrap()
+        .into()
+}
+
 #[derive(Clone, Debug)]
 enum Edit {
     /// Puts another value at a place in the command.
@@ -270,13 +373,7 @@ fn commands(target: &str, level: AccessLevel) {
     let held: RefCell<Option<Device>> = RefCell::new(None);
     let cases = std::cell::Cell::new(0u32);
     let reads: Vec<usize> = (0..tags.len())
-        .filter(|at| {
-            let sample = samples::sample(&tags[*at], &Ids::default());
-            let command = sample
-                .ok()
-                .and_then(|s| serde_json::from_value::<Command>(s).ok());
-            command.is_some_and(|command| command.is_read())
-        })
+        .filter(|at| VIEW_ONLY.contains(&tags[*at].as_str()))
         .collect();
     // Only a read gets past the access check at View only.
     let reading = if level == AccessLevel::ViewOnly { 4 } else { 1 };
@@ -310,35 +407,18 @@ fn commands(target: &str, level: AccessLevel) {
             let parsed = serde_json::from_str::<workspace_core::Request>(&request);
             if level == AccessLevel::Control
                 && let Ok(parsed) = &parsed
+                && NOT_RUN.contains(&tag_of(&parsed.command).as_str())
             {
-                let command = serde_json::to_value(&parsed.command).unwrap();
-                if NOT_RUN.contains(&command["type"].as_str().unwrap()) {
-                    return Ok(());
-                }
+                return Ok(());
             }
             let Some(answer) = reply(&mut device.connection, request.clone())? else {
                 *held = None;
                 return Ok(());
             };
-            if let Ok(parsed) = parsed {
-                let only_the_host = matches!(
-                    parsed.command,
-                    Command::RemoteAccess
-                        | Command::SetRemoteAccess { .. }
-                        | Command::OpenPairing
-                        | Command::CancelPairing
-                        | Command::PairingQr
-                        | Command::DismissPairedNotice { .. }
-                        | Command::SetDeviceLevel { .. }
-                        | Command::RemoveDevice { .. }
-                        | Command::StopAgentsAndQuit
-                        | Command::RestartHost { .. }
-                        | Command::InspectAttachments { .. }
-                );
-                let changes = level == AccessLevel::ViewOnly && !parsed.command.is_read();
-                if only_the_host || changes {
-                    prop_assert!(answer["error"].is_string(), "{request} ran: {answer}");
-                }
+            if let Ok(parsed) = parsed
+                && !allowed(&tag_of(&parsed.command), level)
+            {
+                prop_assert!(refused(&answer), "{request} was not refused: {answer}");
             }
             // Reading the state starts programs, so most cases leave it to a later one.
             if cases.get().is_multiple_of(8) {
@@ -364,4 +444,34 @@ fn paired_view_only_commands() {
 #[test]
 fn paired_control_commands() {
     commands("paired_control_commands", AccessLevel::Control);
+}
+
+/// Every command as its sample gives it, so the access table does not wait for chance. Nothing is
+/// edited, so each reply is to the command it names.
+#[test]
+fn every_command_is_allowed_or_refused_as_the_access_table_says() {
+    sandbox();
+    let studio = Studio::start(0);
+    studio.on();
+    for tag in VIEW_ONLY.iter().chain(&ONLY_THE_HOST) {
+        assert!(
+            samples::tags().iter().any(|t| t == tag),
+            "{tag} is not a command"
+        );
+    }
+    for level in [AccessLevel::ViewOnly, AccessLevel::Control] {
+        let key = KeyPair::generate().unwrap();
+        let mut device = paired(&studio, &key, level);
+        for tag in samples::tags() {
+            let allowed = allowed(&tag, level);
+            // At Control, what is allowed runs in the fuzz target.
+            if allowed && level == AccessLevel::Control {
+                continue;
+            }
+            let sample = samples::sample(&tag, &device.ids).unwrap();
+            let answer = reply(&mut device.connection, edited(&sample, &[])).unwrap();
+            let answer = answer.expect("the connection stays open");
+            assert_eq!(!refused(&answer), allowed, "{level:?} {tag}: {answer}");
+        }
+    }
 }
