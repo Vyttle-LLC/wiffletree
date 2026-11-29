@@ -970,7 +970,7 @@ impl Inbox {
         let dismiss = Command::DismissPairedNotice {
             device_id: notice.device_id.clone(),
         };
-        let (id, text) = (&notice.device_id, paired_text(&notice.device_name));
+        let (id, text) = (&notice.device_id, paired_text(notice));
         self.remote_card(id, "New device", text, dismiss, p, cx)
     }
     /// Something about terminals the human should know; `kind` says what.
@@ -1165,8 +1165,9 @@ pub(super) fn escalated_via(item: &Attention, project_id: &str) -> bool {
     matches!(&item.route, QuestionRoute::Escalated { parent_id, .. } if parent_id == project_id)
 }
 
-fn paired_text(device_name: &str) -> String {
-    format!("A phone was paired: {device_name}. Not you? Remove it in Remote access.")
+fn paired_text(notice: &PairedNotice) -> String {
+    let device = ShownName::of(&notice.device_name, &notice.device_id).text();
+    format!("A phone was paired: {device}. Not you? Remove it in Remote access.")
 }
 
 fn terminal_text(note: &TerminalNote) -> String {
@@ -1343,6 +1344,19 @@ mod tests {
     use super::{Settling, Settlings, escalated_from, escalated_via};
     use serde_json::json;
     use workspace_core::{Attention, Project, QuestionRoute};
+
+    #[test]
+    fn a_paired_phone_is_named_in_plain_text_with_its_short_id() {
+        let notice = workspace_core::PairedNotice {
+            device_id: "e4519b07".repeat(8),
+            device_name: "My\u{202e}\niPhone".into(),
+            paired_at: 0,
+        };
+        assert_eq!(
+            super::paired_text(&notice),
+            "A phone was paired: My iPhone (e4519b07). Not you? Remove it in Remote access."
+        );
+    }
 
     #[test]
     fn a_parent_lists_only_the_questions_it_sent_on_to_the_human() {
