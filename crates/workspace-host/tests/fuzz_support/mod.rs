@@ -46,6 +46,11 @@ fn fuzz_with<S: Strategy>(
 ) where
     S::Value: Debug,
 {
+    // Panics are the process's, so its targets take turns: each has stopped its host, which `test`
+    // holds, before the next one starts.
+    static TURN: Mutex<()> = Mutex::new(());
+    let _turn = TURN.lock().unwrap_or_else(|e| e.into_inner());
+    let test = test;
     sandbox();
     let number = |name| std::env::var(name).ok().and_then(|v| v.parse::<u64>().ok());
     let replay = number("WIFFLETREE_FUZZ_SEED");
