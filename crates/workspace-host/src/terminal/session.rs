@@ -11,7 +11,7 @@ use std::{
         atomic::{AtomicBool, Ordering},
     },
     thread::JoinHandle,
-    time::Duration,
+    time::{Duration, Instant},
 };
 use workspace_core::{
     TERMINAL_PIECE_BYTES, TerminalEndReason, TerminalMessage,
@@ -36,6 +36,8 @@ struct Attachment {
     connection: Arc<DeviceConnection>,
     /// Another connection attached, which this one is told.
     taken_over: AtomicBool,
+    /// No more output goes to it, what waits in the connection's queue included.
+    dropped: Arc<AtomicBool>,
 }
 
 struct State {
@@ -93,8 +95,6 @@ struct Shared {
     shell: ShellSession,
     state: Mutex<State>,
     changed: Condvar,
-    /// No more output goes to anyone, what waits in a connection's queue included.
-    dropped: Arc<AtomicBool>,
 }
 impl Shared {
     fn state(&self) -> MutexGuard<'_, State> {
@@ -127,8 +127,23 @@ pub(crate) struct Session {
 
 /// A thread that sends to a connection until `done` closes.
 struct Sender {
-    connection: Arc<DeviceConnection>,
+    attachment: Arc<Attachment>,
     done: async_channel::Receiver<()>,
+    /// When to close the connection if it still holds output, once it may have none.
+    until: Option<Instant>,
+}
+impl Sender {
+    /// Whether the connection holds some of the output: each message of it keeps `dropped` until
+    /// the network has it.
+    fn is_held(&self) -> bool {
+        Arc::strong_count(&self.attachment.dropped) > 1
+    }
+    fn is_open_and_held(&self) -> bool {
+        self.is_held() && !self.attachment.connection.is_closed()
+    }
+    fn is_going_out(&self) -> bool {
+        !self.done.is_closed() || self.is_open_and_held()
+    }
 }
 
 /// What became of input.
@@ -163,7 +178,6 @@ impl Session {
                 ended: None,
             }),
             changed: Condvar::new(),
-            dropped: Arc::default(),
         });
         for work in [read, write, resize] {
             let shared = shared.clone();
@@ -190,6 +204,7 @@ impl Session {
         let attachment = Arc::new(Attachment {
             connection: connection.clone(),
             taken_over: AtomicBool::new(false),
+            dropped: Arc::default(),
         });
         let mut state = self.shared.state();
         if from > state.end() {
@@ -207,15 +222,16 @@ impl Session {
         drop(state);
         self.shared.changed.notify_all();
         // What an earlier attachment of this connection is sending goes out before the answer.
-        let held = self.is_held();
-        self.senders
-            .retain(|sender| !sender.done.is_closed() || (held && !sender.connection.is_closed()));
+        self.senders.retain(Sender::is_going_out);
         let earlier = (self.senders.iter().rev())
-            .find(|sender| sender.connection.id == connection.id)
+            .find(|sender| sender.attachment.connection.id == connection.id)
             .map(|sender| sender.done.clone());
         let (working, done) = async_channel::bounded::<()>(1);
-        let connection = connection.clone();
-        self.senders.push(Sender { connection, done });
+        self.senders.push(Sender {
+            attachment: attachment.clone(),
+            done,
+            until: None,
+        });
         let (shared, answer) = (self.shared.clone(), answer(from, to, next_input));
         std::thread::spawn(move || {
             let _working = working;
@@ -306,7 +322,9 @@ impl Session {
         use TerminalEndReason::{Closed, Exited};
         let mut state = self.shared.state();
         if !matches!(reason, Exited | Closed) {
-            self.shared.dropped.store(true, Ordering::SeqCst);
+            for sender in &self.senders {
+                sender.attachment.dropped.store(true, Ordering::SeqCst);
+            }
         }
         state.ended = Some((reason, status));
         state.input.clear();
@@ -320,10 +338,20 @@ impl Session {
         })
     }
 
-    /// Sends no more output of a session that ended, which may still be going out.
-    pub(crate) fn drop_output(&self) {
+    /// Sends no more output to the connections `which` picks, attached or not, and gives each
+    /// until then to pass on what it holds.
+    pub(crate) fn drop_output(
+        &mut self,
+        until: Instant,
+        which: impl Fn(&DeviceConnection) -> bool,
+    ) {
         let state = self.shared.state();
-        self.shared.dropped.store(true, Ordering::SeqCst);
+        for sender in &mut self.senders {
+            if which(&sender.attachment.connection) {
+                sender.attachment.dropped.store(true, Ordering::SeqCst);
+                sender.until.get_or_insert(until);
+            }
+        }
         drop(state);
         self.shared.changed.notify_all();
     }
@@ -335,29 +363,25 @@ impl Session {
 
     /// Whether some of it may still be on its way to a connection.
     pub(crate) fn is_going_out(&self) -> bool {
-        let held = self.is_held();
-        (self.senders.iter())
-            .any(|sender| !sender.done.is_closed() || (held && !sender.connection.is_closed()))
-    }
-
-    /// Whether a connection holds some of its output: each message of it keeps `dropped` until
-    /// the network has it.
-    fn is_held(&self) -> bool {
-        Arc::strong_count(&self.shared.dropped) > 1
+        self.senders.iter().any(Sender::is_going_out)
     }
 
     /// Whether output of it, ended or not, has still to leave the host.
     pub(crate) fn has_output_left(&self) -> bool {
         let state = self.shared.state();
-        let unsent = state.attachment.is_some() && state.next < state.end();
-        self.is_held() || (unsent && !self.shared.dropped.load(Ordering::SeqCst))
+        let unsent = (state.attachment.as_ref()).is_some_and(|attachment| {
+            state.next < state.end() && !attachment.dropped.load(Ordering::SeqCst)
+        });
+        unsent || self.senders.iter().any(Sender::is_held)
     }
 
-    /// The open connections that may hold output of it, if any does.
-    pub(crate) fn holding(&self) -> Vec<u64> {
-        let open =
-            (self.senders.iter()).filter(|sender| self.is_held() && !sender.connection.is_closed());
-        open.map(|sender| sender.connection.id).collect()
+    /// The connections that had their time to pass on what they hold, and hold it still.
+    pub(crate) fn still_holding(&self, now: Instant) -> impl Iterator<Item = u64> {
+        (self.senders.iter())
+            .filter(move |sender| {
+                sender.is_open_and_held() && sender.until.is_some_and(|until| now >= until)
+            })
+            .map(|sender| sender.attachment.connection.id)
     }
 }
 
@@ -470,7 +494,7 @@ fn send_output(shared: &Shared, attachment: &Arc<Attachment>) {
                 true => Next::Closed(TerminalEndReason::TakenOver, None),
                 false => Next::Stop,
             }
-        } else if state.next < state.end() && !shared.dropped.load(Ordering::SeqCst) {
+        } else if state.next < state.end() && !attachment.dropped.load(Ordering::SeqCst) {
             let offset = state.next;
             let skip = (offset - state.start) as usize;
             let bytes: Vec<u8> = (state.ring.iter().skip(skip))
@@ -513,7 +537,7 @@ fn send_output(shared: &Shared, attachment: &Arc<Attachment>) {
         let outbox = &attachment.connection.outbox;
         let sent = match last {
             true => outbox.send(message),
-            false => outbox.send_unless(message, &shared.dropped),
+            false => outbox.send_unless(message, &attachment.dropped),
         };
         if sent.is_err() || last {
             return;
@@ -545,6 +569,7 @@ mod tests {
         Arc::new(Attachment {
             connection: DeviceConnection::for_tests(1, "phone"),
             taken_over: AtomicBool::new(false),
+            dropped: Arc::default(),
         })
     }
 

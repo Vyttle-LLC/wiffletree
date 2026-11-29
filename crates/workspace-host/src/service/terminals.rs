@@ -663,7 +663,8 @@ impl Actor {
     fn end_device_terminals(&mut self, device: &str) {
         let of_device = |open: &Open| open.device == device;
         self.end_terminals(TerminalEndReason::Revoked, of_device);
-        self.terminals.drop_output(|owner, _| owner == device);
+        self.terminals
+            .drop_output(|connection| connection.device == device);
         self.terminals.starting.retain(|_, starting| {
             let keep = starting.connection.device != device;
             if !keep {
@@ -676,7 +677,7 @@ impl Actor {
     /// Ends every terminal and voids those starting, as remote access turned off does.
     pub(super) fn end_all_terminals(&mut self) {
         self.end_terminals(TerminalEndReason::Revoked, |_| true);
-        self.terminals.drop_output(|_, _| true);
+        self.terminals.drop_output(|_| true);
         self.terminals.starting.clear();
     }
 
@@ -940,7 +941,7 @@ impl Actor {
             attached_outside(&open.session)
         });
         self.terminals
-            .drop_output(|_, session| attached_outside(session));
+            .drop_output(|connection| outside(connection.address));
         self.terminals.starting.retain(|_, starting| {
             let keep = !outside(starting.connection.address);
             if !keep {

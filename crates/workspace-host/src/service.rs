@@ -9953,6 +9953,114 @@ echo '{"type":"result","subtype":"success","is_error":false,"result":"SECRET REP
         }
     }
 
+    /// A connection whose queue holds all the output it was sent.
+    #[derive(Default)]
+    struct Holding(std::sync::Mutex<Vec<Arc<AtomicBool>>>);
+    impl Holding {
+        /// Whether each message it holds is still to be sent.
+        fn sends(&self) -> Vec<bool> {
+            let held = self.0.lock().unwrap();
+            held.iter().map(|d| !d.load(Ordering::SeqCst)).collect()
+        }
+    }
+    impl crate::socket::Outbox for Holding {
+        fn send(&self, _: Vec<u8>) -> Result<()> {
+            Ok(())
+        }
+        fn send_unless(&self, _: Vec<u8>, dropped: &Arc<AtomicBool>) -> Result<()> {
+            self.0.lock().unwrap().push(dropped.clone());
+            Ok(())
+        }
+    }
+
+    #[test]
+    fn a_removed_network_reaches_a_connection_from_it_that_was_taken_over_and_no_other() {
+        use TerminalEndReason::{AwayTooLong, Closed, Exited};
+        for ended in [None, Some(Exited), Some(Closed), Some(AwayTooLong)] {
+            let home = tempfile::tempdir().unwrap();
+            let (mut actor, ..) = idle_actor(Host::open_set_up(home.path()).unwrap());
+            let key = pairing::KeyPair::generate().unwrap();
+            let device = (actor.host)
+                .add_device(&key.public_key(), "iPhone", 1)
+                .unwrap();
+            give_host_key(&mut actor);
+            for network in ["127.0.0.1/32", "10.0.0.0/8"] {
+                let (network, allowed) = (network.into(), true);
+                let set = Command::TerminalSetNetwork { network, allowed };
+                actor.terminal_access_command(&set).unwrap();
+            }
+            std::fs::write(home.path().join(".profile"), "printf %1000s x; read line").unwrap();
+            let shell = workspace_core::login_shell::LoginShell::new("/bin/dash", home.path(), "t");
+            let size = workspace_core::login_shell::TerminalSize {
+                rows: 24,
+                columns: 80,
+            };
+            let shell = shell.start(home.path(), size).unwrap();
+            let session = actor.terminals.run("t", shell);
+            let open = terminal::Open {
+                device: device.id.clone(),
+                opened_at: 1,
+                session,
+                away_until: None,
+            };
+            actor.terminals.open.insert("t".into(), open);
+            let until = |done: &dyn Fn() -> bool| {
+                let deadline = Instant::now() + Duration::from_secs(20);
+                while !done() {
+                    assert!(Instant::now() < deadline);
+                    std::thread::sleep(Duration::from_millis(5));
+                }
+            };
+            until(&|| actor.terminals.open["t"].session.counts().1 == 1000);
+            // Each takes over from the one before, and the removed network is the first one's.
+            let addresses = [[127, 0, 0, 1], [10, 0, 0, 1], [10, 0, 0, 2]];
+            let held: Vec<_> = (1..)
+                .zip(addresses)
+                .map(|(id, address)| {
+                    let holding = Arc::new(Holding::default());
+                    let (device, outbox) = (device.id.clone(), holding.clone());
+                    let connection =
+                        remote::DeviceConnection::new(id, device, address.into(), outbox);
+                    let session = &mut actor.terminals.open.get_mut("t").unwrap().session;
+                    let attach = session.attach(&Arc::new(connection), 0, None, |_, _, _| {
+                        terminal::session::Answer {
+                            send: Box::new(|| {}),
+                            sent: async_channel::bounded(1).1,
+                        }
+                    });
+                    attach.unwrap();
+                    until(&|| !holding.sends().is_empty());
+                    holding
+                })
+                .collect();
+            if let Some(reason) = ended {
+                actor.end_terminal("t", reason, None);
+            }
+            let before: Vec<_> = held.iter().map(|held| held.sends()).collect();
+
+            let remove = Command::TerminalSetNetwork {
+                network: "127.0.0.1/32".into(),
+                allowed: false,
+            };
+            actor.terminal_access_command(&remove).unwrap();
+
+            assert!(!held[0].sends().contains(&true), "{ended:?}");
+            for other in [1, 2] {
+                assert_eq!(held[other].sends(), before[other], "{ended:?}");
+            }
+            let open = actor.terminals.open.get("t");
+            assert_eq!(open.is_some(), ended.is_none());
+            assert!(open.is_none_or(|open| open.session.is_attached_to(3)));
+            assert!(actor.terminals.still_holding().is_empty(), "in a moment");
+            std::thread::sleep(Duration::from_millis(1200));
+            assert_eq!(actor.terminals.still_holding(), [1], "{ended:?}");
+            // What it passed on by then would have kept it open.
+            held[0].0.lock().unwrap().clear();
+            assert!(actor.terminals.still_holding().is_empty());
+            actor.quit_terminals();
+        }
+    }
+
     /// A device's terminal command as the actor gets it, and its answer if it has one at once.
     fn terminal_command(
         actor: &mut Actor,
@@ -10237,7 +10345,7 @@ echo '{"type":"result","subtype":"success","is_error":false,"result":"SECRET REP
         terminals.expire(terminals.now());
         assert!(!rests(terminals), "going out");
         // Its connection holds none of its output, so taking access away does not close it.
-        terminals.drop_output(|_, _| true);
+        terminals.drop_output(|_| true);
         std::thread::sleep(Duration::from_millis(1200));
         assert_eq!(terminals.still_holding(), Vec::<u64>::new());
         drop(answering);
