@@ -58,9 +58,19 @@ impl TerminalMark {
             }
         })
         .detach();
+        let focus = cx.focus_handle();
+        // A key may give the focus to something else, such as the terminal pane. Not when a row
+        // that had it goes, nor when the window is no longer active: the focus has not moved then.
+        cx.on_focus_out(&focus, window, |mark, event, window, cx| {
+            let moved = (window.focused(cx)).is_some_and(|now| event.blurred != now);
+            if mark.listing && moved {
+                mark.close(window, cx);
+            }
+        })
+        .detach();
         Self {
             listing: false,
-            focus: cx.focus_handle(),
+            focus,
             mark_focus: cx.focus_handle().tab_stop(true),
             stop_focus: cx.focus_handle().tab_stop(true),
             before: None,

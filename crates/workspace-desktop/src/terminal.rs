@@ -11,7 +11,7 @@ use crate::hosts::{HostChoice, Hosts};
 use gpui::{prelude::*, *};
 use gpui_component::WindowExt as _;
 #[cfg(test)]
-pub(crate) use pane::tests::open_running_shell as open_running;
+pub(crate) use pane::tests::{install_with_fake_shells, open_running_shell as open_running};
 pub(crate) use pane::{Pane, Summoned, Terminals, Toggled};
 
 /// What bounds the terminal's shells, output, input, memory and time.

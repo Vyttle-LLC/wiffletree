@@ -605,6 +605,23 @@ pub(crate) fn open_running_shell(cx: &mut TestAppContext) -> impl Fn() -> bool +
     move || world.shell(0).is_hung_up()
 }
 
+/// Sets the app's pane up as `install` does, for tests elsewhere that draw the main window, with
+/// shells that only keep what is typed. What it gives says what the first was sent, once it runs.
+pub(crate) fn install_with_fake_shells(
+    cx: &mut gpui::App,
+) -> impl Fn(&gpui::App) -> Option<String> + use<> {
+    let world = real();
+    cx.bind_keys(terminal::bindings());
+    let starts = world.starts();
+    let pane = cx.new(|cx| Pane::with(starts, "/".into(), cx));
+    cx.set_global(terminal::Terminals(pane.clone()));
+    terminal::listen(crate::is_searching, cx);
+    move |cx| {
+        let tab = pane.read(cx).tabs.first()?;
+        matches!(tab.state, State::Running(_)).then(|| typed(&world))
+    }
+}
+
 /// Waits until the human is asked.
 fn asked(cx: &mut VisualTestContext) {
     until(cx, "it asks", |cx| cx.has_pending_prompt());

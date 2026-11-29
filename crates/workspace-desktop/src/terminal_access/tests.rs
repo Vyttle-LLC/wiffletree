@@ -104,11 +104,15 @@ impl Launch for Running {
 }
 impl Mac {
     pub(crate) fn start() -> Self {
+        Self::start_with(|_| {})
+    }
+    fn start_with(prepare: impl FnOnce(&mut Host)) -> Self {
         let data = tempfile::Builder::new().tempdir_in("/tmp").unwrap();
         let mut host = Host::open_set_up(data.path()).unwrap();
         let workspaces = data.path().join("workspaces");
         host.set_workspaces_dir(workspaces.to_str().unwrap())
             .unwrap();
+        prepare(&mut host);
         drop(host);
         std::fs::create_dir(data.path().join("home")).unwrap();
         let mut mac = Self {
@@ -418,6 +422,7 @@ pub(crate) fn main_window<'a>(
     set_up(mac, home, cx);
     let mut shell = None;
     let (_, cx) = cx.add_window_view(|window, cx| {
+        crate::terminal::watch_focus(window, cx);
         let view = cx.new(|cx| HostWindow::new(window, cx));
         cx.set_global(MainShell(Some(view.downgrade())));
         shell = Some(view.clone());
@@ -893,6 +898,211 @@ fn the_focus_goes_back_to_what_had_it_when_the_list_closes(cx: &mut TestAppConte
     }
     terminals.iter().for_each(|terminal| phone.close(terminal));
     await_mark(None, cx);
+}
+
+/// What the tab's shell was sent, once it runs.
+type Typed = Box<dyn Fn(&gpui::App) -> Option<String>>;
+
+/// The main window with a terminal tab that has the keyboard, and devices' terminals open too.
+struct Both<'a> {
+    cx: &'a mut VisualTestContext,
+    shell: Entity<HostWindow>,
+    typed: Typed,
+    _mac: Mac,
+    _phone: Phone,
+    _home: tempfile::TempDir,
+}
+impl<'a> Both<'a> {
+    fn new(devices: usize, cx: &'a mut TestAppContext) -> Self {
+        let mac = Mac::start_with(|host| {
+            let project = host.create_project("Tide alerts").unwrap();
+            host.set_live(&project.id, false).unwrap();
+        });
+        let home = tempfile::tempdir().unwrap();
+        let mut phone = mac.phone("iPhone");
+        let typed = cx.update(|cx| {
+            gpui_component::init(cx);
+            Box::new(crate::terminal::install_with_fake_shells(cx))
+        });
+        let (shell, cx) = main_window(&mac, home.path(), cx);
+        cx.update(|window, _| window.activate_window());
+        until("the conversation", cx, |cx| {
+            cx.update(|_, cx| {
+                let workspace = shell.read(cx).workspace.read(cx);
+                workspace.shared.selected_session().is_some()
+            })
+        });
+        for _ in 0..devices {
+            phone.open(&mac);
+        }
+        until("the mark", cx, |cx| {
+            cx.update(|_, cx| open(cx).len() == devices)
+        });
+        let mut both = Self {
+            cx,
+            shell,
+            typed,
+            _mac: mac,
+            _phone: phone,
+            _home: home,
+        };
+        both.cx.simulate_keystrokes("ctrl-`");
+        let typed = &both.typed;
+        until("the shell", both.cx, |cx| {
+            draw(cx);
+            cx.update(|_, cx| typed(cx).is_some())
+        });
+        both.assert_types(true, "at first");
+        both
+    }
+    /// Draws, and lets what waits for a draw or a timer be done.
+    fn settle(&mut self) {
+        for _ in 0..3 {
+            draw(self.cx);
+            self.cx.run_until_parked();
+        }
+    }
+    fn said(&mut self) -> String {
+        let typed = &self.typed;
+        self.cx.update(|_, cx| typed(cx)).unwrap()
+    }
+    /// Whether what is typed now reaches the tab. A tab takes what it is sent off this thread.
+    fn assert_types(&mut self, reaches: bool, when: &str) {
+        self.settle();
+        let before = self.said();
+        self.cx.simulate_input("z");
+        match reaches {
+            true => {
+                let typed = &self.typed;
+                until(when, self.cx, |cx| {
+                    cx.update(|_, cx| typed(cx)).unwrap() == format!("{before}z")
+                });
+            }
+            false => {
+                self.settle();
+                std::thread::sleep(Duration::from_millis(100));
+                assert_eq!(self.said(), before, "{when}");
+            }
+        }
+    }
+    fn listed(&mut self) -> bool {
+        self.settle();
+        drawn("terminal-list", self.cx)
+    }
+}
+
+#[gpui::test]
+fn a_tab_keeps_its_keys_and_the_mark_is_reached_once_it_gives_them_up(cx: &mut TestAppContext) {
+    let mut both = Both::new(1, cx);
+    let before = both.said();
+    // Tab and Escape are the shell's while it has the keyboard.
+    both.cx.simulate_keystrokes("tab escape");
+    let typed = &both.typed;
+    until("both keys", both.cx, |cx| {
+        cx.update(|_, cx| typed(cx)).unwrap() == format!("{before}\t\x1b")
+    });
+    let before = both.said();
+    both.cx.simulate_keystrokes("ctrl-`");
+    both.settle();
+    let shell = both.shell.clone();
+    tab_to_stop(&shell, both.cx);
+    // With the keyboard on Stop, the key shows the pane and gives it the keyboard.
+    both.cx.simulate_keystrokes("ctrl-`");
+    both.assert_types(true, "after the key");
+    both.cx.simulate_keystrokes("ctrl-`");
+    both.settle();
+    tab_to_stop(&shell, both.cx);
+    press_enter(both.cx);
+    await_mark(None, both.cx);
+    assert_eq!(both.said(), format!("{before}z"), "no key went to both");
+}
+
+#[gpui::test]
+fn a_press_outside_the_pane_takes_the_keyboard_from_the_tab_as_anywhere(cx: &mut TestAppContext) {
+    let mut both = Both::new(2, cx);
+    for pressed in ["the mark", "Stop", "the title bar"] {
+        both.assert_types(true, pressed);
+        match pressed {
+            "the mark" => click("terminal-mark", both.cx),
+            "Stop" => click("stop-terminals", both.cx),
+            _ => {
+                let at = gpui::point(gpui::px(500.), gpui::px(17.));
+                both.cx.simulate_click(at, Modifiers::default());
+            }
+        }
+        both.assert_types(false, pressed);
+        if pressed != "the title bar" {
+            assert!(both.listed(), "{pressed}");
+            both.cx.simulate_keystrokes("escape");
+            assert!(!both.listed(), "{pressed}");
+        }
+        both.assert_types(false, "it does not come back by itself");
+        both.cx.simulate_keystrokes("ctrl-`");
+        both.assert_types(true, "asked for again");
+    }
+}
+
+#[gpui::test]
+fn the_list_stays_when_the_row_with_the_focus_goes_or_the_window_is_not_active(
+    cx: &mut TestAppContext,
+) {
+    let mut both = Both::new(2, cx);
+    click("terminal-mark", both.cx);
+    assert!(both.listed());
+    both.cx.deactivate_window();
+    assert!(both.listed(), "another app is in front");
+    both.cx.update(|window, _| window.activate_window());
+    both.cx.simulate_keystrokes("tab");
+    both.settle();
+    press_enter(both.cx);
+    await_mark(Some("Terminal open on iPhone"), both.cx);
+    assert!(both.listed(), "the row that was stopped had the focus");
+}
+
+#[gpui::test]
+fn control_backtick_over_the_list_closes_it_and_gives_the_tab_the_keyboard(
+    cx: &mut TestAppContext,
+) {
+    let mut both = Both::new(2, cx);
+    click("terminal-mark", both.cx);
+    assert!(both.listed());
+    both.cx.simulate_keystrokes("ctrl-`");
+    both.assert_types(true, "asked for over the list");
+    assert!(!both.listed(), "a list without the keyboard");
+    both.assert_types(true, "once the list closed");
+}
+
+#[gpui::test]
+fn settings_gives_the_tab_its_keyboard_back_after_a_click_on_stop_or_the_title_bar(
+    cx: &mut TestAppContext,
+) {
+    let mut both = Both::new(1, cx);
+    for pressed in ["the title bar", "Stop"] {
+        both.cx.update(|_, cx| crate::settings::Settings::open(cx));
+        both.assert_types(false, "Settings is open");
+        match pressed {
+            "Stop" => {
+                click("stop-terminals", both.cx);
+                await_mark(None, both.cx);
+            }
+            _ => {
+                let at = gpui::point(gpui::px(500.), gpui::px(17.));
+                both.cx.simulate_click(at, Modifiers::default());
+            }
+        }
+        assert!(both.cx.update(|window, cx| window.has_active_dialog(cx)));
+        both.cx.simulate_keystrokes("ctrl-`");
+        both.settle();
+        both.cx.simulate_keystrokes("escape");
+        both.settle();
+        assert!(!both.cx.update(|window, cx| window.has_active_dialog(cx)));
+        // The dialog gives the focus back once it has faded.
+        for _ in 0..4 {
+            both.cx.executor().advance_clock(Duration::from_millis(250));
+            both.settle();
+        }
+        both.assert_types(true, pressed);
+    }
 }
 
 #[gpui::test]
