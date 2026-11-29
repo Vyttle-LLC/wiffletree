@@ -173,6 +173,8 @@ pub struct TerminalAccess {
     pub networks: Vec<String>,
     /// What the store holds that this host did not allow, and treats as absent.
     pub not_allowed: Vec<TerminalNotAllowed>,
+    /// How many more there are than are listed.
+    pub not_allowed_more: u64,
 }
 /// A key or a network the store holds that this host did not put there.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -260,6 +262,8 @@ pub struct TerminalChange {
     pub short_id: Option<String>,
     pub device_name: Option<String>,
     pub network: Option<String>,
+    /// For `NotAllowed` about more keys and networks than are listed, how many.
+    pub more: Option<u64>,
     /// The device that did it; `None` when it was done at the host.
     pub by: Option<String>,
     pub by_short_id: Option<String>,
@@ -302,6 +306,8 @@ pub struct TerminalNote {
     /// `Opened`, `TurnedOff` by another device, `KeyAllowed`, `NetworkAdded` or `NotAllowed`.
     pub kind: TerminalChangeKind,
     pub network: Option<String>,
+    /// For `NotAllowed` about more keys and networks than are listed, how many.
+    pub more: Option<u64>,
     /// The device that turned it off.
     pub turned_off_by: Option<String>,
     pub by_short_id: Option<String>,

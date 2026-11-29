@@ -1182,9 +1182,14 @@ fn terminal_text(note: &TerminalNote) -> String {
         }
         TerminalChangeKind::KeyAllowed => format!("Terminal was allowed on {device}"),
         TerminalChangeKind::NotAllowed => {
-            let what = match &note.network {
-                Some(network) => format!("the network {network}"),
-                None => format!("a Terminal key for {device}"),
+            let what = match (&note.network, note.more) {
+                (_, Some(more)) => {
+                    return format!(
+                        "Something put {more} more Terminal keys and networks in Wiffletree's store. They are not allowed on this Mac"
+                    );
+                }
+                (Some(network), _) => format!("the network {network}"),
+                (None, _) => format!("a Terminal key for {device}"),
             };
             format!("Something put {what} in Wiffletree's store. It is not allowed on this Mac")
         }

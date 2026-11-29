@@ -278,7 +278,7 @@ A note says in `kind` what it is, and the host's `terminal` event lists the kind
 
 ### Allowed networks
 
-Terminals work only from the IPv4 networks listed at the host, in CIDR form; with none listed, from nowhere. The check is on the peer address of the TCP connection. A peer at the connection's own local address counts as loopback: a program on the Mac that connects to its LAN address is not on that network. Only private networks (`10.0.0.0/8`, `172.16.0.0/12`, `192.168.0.0/16`), `100.64.0.0/10`, which Tailscale uses, link-local (`169.254.0.0/16`) and loopback ones (`127.0.0.0/8`) are accepted, since every other may hold public addresses. Loopback is for a VPN that ends in a program on the Mac, such as Tailscale's userspace networking, whose callers arrive from `127.0.0.1`. Listing it lets in whatever any program there forwards, so leave it out otherwise.
+Terminals work only from the IPv4 networks listed at the host, in CIDR form; with none listed, from nowhere. The check is on the peer address of the TCP connection. A peer address that is any of the Mac's own, or within `127.0.0.0/8`, counts as loopback and is shown as `127.0.0.1`, as decided when the connection is accepted, before TLS. So does one equal to the connection's own local address, and any while the Mac's addresses cannot be read. A program on the Mac is therefore not on the Mac's network, whichever address it binds or connects to. A VM or container with an address of its own is another host. Only private networks (`10.0.0.0/8`, `172.16.0.0/12`, `192.168.0.0/16`), `100.64.0.0/10`, which Tailscale uses, link-local (`169.254.0.0/16`) and loopback ones (`127.0.0.0/8`) are accepted, since every other may hold public addresses. Loopback is for a VPN that ends in a program on the Mac, such as Tailscale's userspace networking, whose callers arrive from `127.0.0.1`. Listing it lets in whatever any program there forwards, so leave it out otherwise.
 
 ### What the host keeps
 
@@ -290,7 +290,19 @@ A key and a network in the store count only with a tag, so that a program that w
 
 One without the right tag is as if absent. It is listed as not allowed, recorded and noted in the Inbox once while the host runs, and can be removed at the host. A host that cannot read its key treats every one as absent, notes none, and allows nothing new; turning off and removing still work. Only macOS has a Keychain: elsewhere the host has only the key it is started with, if any. A host given another key finds none of them allowed.
 
-It does not stop a program that drives the app's window, one that reads the Keychain item, one that puts back an old row that was once allowed, or one that changes a device's level in the store.
+At most 50 are listed, and `not_allowed_more` says how many more there are. Those are recorded and noted as one count, in `more`, whenever it rises. A device's key is read by its id. At most 1,000 networks are looked at, and with more in the store none is allowed.
+
+Taking access away acts on what is in memory first, so a damaged store cannot stop it: sessions end and connections close before the store is read or written, and what the store refused is reported last. An open session is listed though its device's row is gone, under the device's short id. Removing a network ends every attached or starting session when the networks cannot be read. A note or a history entry that does not read is left out, and names and networks are cleaned as they are read too.
+
+It stops a row written or copied into the store. It does not stop a program running as the user that:
+
+- drives the app's window;
+- reads the Keychain item, or plants it before the host first makes it;
+- runs the genuine host program at the same folder with a credential of its own;
+- swaps a device's pairing key in the store for a sign-in, or changes its level;
+- undoes deletions with database triggers;
+- writes the history and the notes, which carry no tag;
+- puts back an old row that was once allowed.
 
 ### Terminal test vectors
 

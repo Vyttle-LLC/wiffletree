@@ -16,12 +16,13 @@ impl Actor {
         match command {
             Command::RemoteAccess => {}
             Command::SetRemoteAccess { enabled } => {
+                if !enabled {
+                    self.end_all_terminals();
+                    self.remote.apply(false);
+                }
                 let mut settings = self.host.settings();
                 settings.remote_access = *enabled;
                 self.host.save_settings(&settings)?;
-                if !enabled {
-                    self.end_all_terminals();
-                }
                 self.remote.apply(*enabled);
             }
             Command::OpenPairing => self.remote.open_pairing()?,
@@ -31,16 +32,20 @@ impl Actor {
                 self.host.dismiss_paired_notice(device_id)?
             }
             Command::SetDeviceLevel { device_id, level } => {
-                if *level == AccessLevel::ViewOnly {
-                    self.turn_off_paired(device_id)?;
-                }
-                self.host.set_device_level(device_id, *level)?;
+                // What is in memory goes first, so that nothing the store does keeps it.
+                let forgotten = match level {
+                    AccessLevel::ViewOnly => self.turn_terminal_off(device_id, None).1,
+                    AccessLevel::Control => Ok(()),
+                };
                 self.remote.close_device(device_id);
+                self.host.set_device_level(device_id, *level)?;
+                forgotten?;
             }
             Command::RemoveDevice { device_id } => {
-                self.turn_off_paired(device_id)?;
-                self.host.remove_device(device_id)?;
+                let (_, forgotten) = self.turn_terminal_off(device_id, None);
                 self.remote.close_device(device_id);
+                self.host.remove_device(device_id)?;
+                forgotten?;
             }
             command => return self.terminal_access_command(command),
         }
@@ -133,8 +138,8 @@ impl Actor {
             } => {
                 // The exchange has taken its pairing mode already; one opened since stays open.
                 // A device paired again starts anew, so what it had of terminals goes.
-                let stored = self.turn_off_paired(&pairing::key_id(&key));
-                let stored = stored.and_then(|()| self.host.add_device(&key, &name, now()));
+                let (_, forgotten) = self.turn_terminal_off(&pairing::key_id(&key), None);
+                let stored = forgotten.and_then(|()| self.host.add_device(&key, &name, now()));
                 let stored = stored.and_then(|device| {
                     if by_qr {
                         self.host.note_paired(&device.id)?;
@@ -156,14 +161,6 @@ impl Actor {
         }
     }
 
-    /// Turns the Terminal of a device off, if it is paired.
-    fn turn_off_paired(&mut self, device: &str) -> Result<()> {
-        if let Some(device) = self.host.device(device)? {
-            self.turn_terminal_off(&device.into(), None)?;
-        }
-        Ok(())
-    }
-
     fn device_command(
         &mut self,
         connection: Arc<DeviceConnection>,
@@ -175,12 +172,17 @@ impl Actor {
         let stored = match self.host.device(device) {
             Ok(Some(stored)) => stored,
             Ok(None) => {
-                // Removed while connected: its connections close now if they have not.
+                // Removed while connected: its connections close now if they have not, and what
+                // it has of terminals goes if the host did not remove it.
+                if let Err(error) = self.turn_terminal_off(device, None).1 {
+                    eprintln!("Turning off the Terminal of a removed device: {error:#}");
+                }
                 self.remote.close_device(device);
                 let _ = reply.try_send(Err(UNPAIRED.into()));
                 return None;
             }
             Err(error) => {
+                self.end_own_terminals(device, &command);
                 let _ = reply.try_send(Err(format!("{error:#}")));
                 return None;
             }

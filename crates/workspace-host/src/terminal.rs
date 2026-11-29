@@ -114,6 +114,8 @@ pub(crate) struct Terminals {
     pub(crate) noted: Vec<TerminalChangeKind>,
     /// What the store holds that this host did not allow and has said so, by its content.
     pub(crate) not_allowed: HashSet<Vec<u8>>,
+    /// How many more than are listed it last found.
+    pub(crate) not_allowed_more: usize,
 }
 impl Terminals {
     /// What changed since the last time, if anything did: the notes raised, by kind.
@@ -137,6 +139,7 @@ impl Terminals {
             changed: false,
             noted: vec![],
             not_allowed: HashSet::new(),
+            not_allowed_more: 0,
         }
     }
     pub(crate) fn now(&self) -> Duration {

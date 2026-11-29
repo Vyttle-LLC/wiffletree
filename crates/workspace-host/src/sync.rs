@@ -1382,7 +1382,11 @@ impl Host {
             vec![]
         });
         let paired = self.paired_notices()?.into_iter();
-        let terminal = self.terminal_notes()?.into_iter();
+        let terminal = self.terminal_notes().unwrap_or_else(|error| {
+            eprintln!("Terminal notes: {error:#}");
+            vec![]
+        });
+        let terminal = terminal.into_iter();
         Ok((paired.map(WorkspaceNote::DevicePaired))
             .chain(terminal.map(WorkspaceNote::Terminal))
             .chain(self.issue_notes()?)

@@ -1,7 +1,7 @@
 ## ADDED Requirements
 
 ### Requirement: Only an allowed Control device on an allowed network uses a terminal
-The host SHALL list the `terminal` capability only to a paired device with Control, and SHALL check the device's level, its allowed key and the peer address of its TCP connection for every command that opens or uses a terminal. Every terminal command a device gives SHALL be refused on the host's own socket, with or without the app's credential, and no agent's tool SHALL reach one. A session SHALL be seen, attached to and closed only by the device that opened it, and another device's SHALL be answered as one that does not exist. The list of networks SHALL be empty at first, and a network holding public addresses SHALL be refused. A peer at the connection's own local address SHALL count as loopback. A device SHALL have at most 2 sessions and a host 4, those whose output is still going out included.
+The host SHALL list the `terminal` capability only to a paired device with Control, and SHALL check the device's level, its allowed key and the peer address of its TCP connection for every command that opens or uses a terminal. Every terminal command a device gives SHALL be refused on the host's own socket, with or without the app's credential, and no agent's tool SHALL reach one. A session SHALL be seen, attached to and closed only by the device that opened it, and another device's SHALL be answered as one that does not exist. The list of networks SHALL be empty at first, and a network holding public addresses SHALL be refused. A peer at any address of the host's own, within 127.0.0.0/8, or at the connection's own local address SHALL count as loopback from when it is accepted, and so SHALL any while the host's addresses cannot be read. A device SHALL have at most 2 sessions and a host 4, those whose output is still going out included.
 
 #### Scenario: The app's own socket
 - **WHEN** a client on the host's socket sends a terminal command, with the app's credential
@@ -45,7 +45,11 @@ The host SHALL keep the last 1 MiB of a session's output and replay it from wher
 - **THEN** it is typed once
 
 ### Requirement: A revoke ends a device's sessions at once
-Turning a device's Terminal off, allowing it another key, View only, Remove, pairing it again, removing the network it is attached from and turning remote access off SHALL end its sessions with `revoked`, and SHALL leave no window for a command already on its way to open or attach. Unless a session exited or its device closed it, no more of its output SHALL be sent once it ends, what waits for a slow device included. A connection that still holds output shortly after its device's access was taken away SHALL be closed. A session with no connection SHALL end after 10 minutes, and all SHALL end when the host stops. Any Control device SHALL be able to stop or turn off another's, and SHALL NOT be able to open, allow or turn on anything.
+Turning a device's Terminal off, allowing it another key, View only, Remove, pairing it again, removing the network it is attached from and turning remote access off SHALL end its sessions with `revoked`, and SHALL leave no window for a command already on its way to open or attach. Unless a session exited or its device closed it, no more of its output SHALL be sent once it ends, what waits for a slow device included. A connection that still holds output shortly after its device's access was taken away SHALL be closed. A session with no connection SHALL end after 10 minutes, and all SHALL end when the host stops. Any Control device SHALL be able to stop or turn off another's, and SHALL NOT be able to open, allow or turn on anything. Taking access away SHALL act on what is in memory first, so that a store that cannot be read or written does not stop it.
+
+#### Scenario: A damaged store
+- **WHEN** the keys cannot be read, or the device's row is gone, and the human stops or turns off its terminal
+- **THEN** the session ends, and what the store refused is reported after
 
 #### Scenario: An open on its way
 - **WHEN** a device is turned off while its shell is starting

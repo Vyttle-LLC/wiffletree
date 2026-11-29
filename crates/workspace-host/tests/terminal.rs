@@ -955,6 +955,126 @@ fn whatever_is_in_the_store_can_be_listed_and_removed() {
 }
 
 #[test]
+fn what_is_more_than_is_listed_is_recorded_as_one_count() {
+    let studio = studio();
+    let _phone = Phone::allowed(&studio, "iPhone");
+    dismiss_notes(&studio);
+    let many = |from: usize, to: usize| {
+        let sql = format!(
+            "WITH RECURSIVE n(i) AS (SELECT {from} UNION ALL SELECT i + 1 FROM n WHERE i < {to})
+             INSERT INTO terminal_networks (network) SELECT 'network ' || i FROM n"
+        );
+        store(&studio).execute_batch(&sql).unwrap();
+    };
+    let counts = || -> Vec<Option<u64>> {
+        let changes = history(&studio).changes.into_iter();
+        let not_allowed = changes.filter(|c| c.kind == TerminalChangeKind::NotAllowed);
+        not_allowed
+            .map(|c| c.more)
+            .filter(Option::is_some)
+            .collect()
+    };
+    many(1, 80);
+    for _ in 0..3 {
+        let access = access(&studio);
+        assert_eq!(
+            (access.not_allowed.len(), access.not_allowed_more),
+            (50, 30)
+        );
+    }
+    assert_eq!(not_allowed_records(&studio), (51, 51));
+    assert_eq!(counts(), [Some(30)], "once");
+    let notes: Vec<_> = notes(&studio).into_iter().filter_map(|n| n.more).collect();
+    assert_eq!(notes, [30]);
+    // A key behind as many as are listed is not hidden by them.
+    many(81, 81);
+    access(&studio);
+    assert_eq!(counts(), [Some(31), Some(30)]);
+    many(82, 1500);
+    assert_eq!(access(&studio).not_allowed_more, 1450);
+}
+
+#[test]
+fn more_than_is_looked_at_allows_no_network_and_hides_no_devices_key() {
+    let studio = studio();
+    let many = "PRAGMA foreign_keys = OFF;
+        WITH RECURSIVE n(i) AS (SELECT 1 UNION ALL SELECT i + 1 FROM n WHERE i < 1000)
+        INSERT INTO terminal_keys (device_id, public_key) SELECT 'device ' || i, x'00' FROM n;";
+    store(&studio).execute_batch(many).unwrap();
+    let mut phone = Phone::allowed(&studio, "iPhone");
+    assert!(phone.status().enabled, "its own row is read by its id");
+    let (terminal, token) = phone.open(&studio);
+    let add = |count: usize| {
+        let sql = format!(
+            "WITH RECURSIVE n(i) AS (SELECT 1 UNION ALL SELECT i + 1 FROM n WHERE i < {count})
+             INSERT OR IGNORE INTO terminal_networks (network) SELECT 'network ' || i FROM n"
+        );
+        store(&studio).execute_batch(&sql).unwrap();
+    };
+    add(998);
+    phone.attach(&terminal, 0, &token).unwrap();
+    add(999);
+    let refused = phone.attach(&terminal, 0, &token).unwrap_err();
+    assert!(refused.contains("too many networks"), "{refused}");
+    assert!(access(&studio).networks.is_empty());
+}
+
+#[test]
+fn a_record_something_else_wrote_is_cleaned_or_skipped_and_fails_nothing() {
+    let studio = studio();
+    let mut phone = Phone::allowed(&studio, "iPhone");
+    phone.open(&studio);
+    let before = (history(&studio), notes(&studio).len());
+    let count = || {
+        let snapshot = studio.host(Command::Snapshot).unwrap();
+        let snapshot: Snapshot = serde_json::from_value(snapshot).unwrap();
+        snapshot.workspace_notes.len()
+    };
+    let shown = count();
+    let odd = "INSERT INTO terminal_notes (id, at, kind) VALUES
+            ('blob kind', 1, x'ff'), ('odd time', 'x', 'opened'), (x'ff', 1, 'opened');
+        INSERT INTO terminal_notes (id, at, kind, device_name) VALUES ('odd name', 1, 'opened', x'ff');
+        INSERT INTO terminal_notes (id, at, kind, more) VALUES ('odd count', 1, 'not_allowed', -1);
+        INSERT INTO terminal_changes (at, kind) VALUES (9e15, x'ff'), ('x', 'stopped');
+        INSERT INTO terminal_changes (at, kind, network) VALUES (9000000000000000, 'stopped', x'ff');
+        INSERT INTO terminal_sessions (id, device_id, device_name, opened_at, bytes_in)
+            VALUES ('odd', 'd', 'n', 1, -1), ('type', x'ff', 'n', 1, 0), ('time', 'd', 'n', 'x', 0);";
+    store(&studio).execute_batch(odd).unwrap();
+    let after = history(&studio);
+    assert_eq!(after.changes, before.0.changes);
+    assert_eq!(after.sessions, before.0.sessions);
+    assert_eq!(notes(&studio).len(), before.1);
+    assert_eq!(count(), shown);
+
+    let dirty = "char(27) || '[2J' || char(8238) || 'x'";
+    let written = format!(
+        "INSERT INTO terminal_notes (id, at, kind, device_id, device_name, network, by_id, by_name)
+            VALUES ('n', 1, 'turned_off', {dirty}, {dirty}, {dirty}, {dirty}, {dirty});
+        INSERT INTO terminal_changes (at, kind, device_name, network, by_name)
+            VALUES (9000000000000000, 'stopped', {dirty}, {dirty}, {dirty});
+        INSERT INTO terminal_sessions (id, device_id, device_name, opened_at)
+            VALUES ('dirty', 'd', {dirty}, 1);"
+    );
+    store(&studio).execute_batch(&written).unwrap();
+    let note = notes(&studio).into_iter().find(|n| n.id == "n").unwrap();
+    assert_eq!(note.network.as_deref(), Some("[2Jx"));
+    for told in [
+        serde_json::to_string(&note).unwrap(),
+        serde_json::to_string(&history(&studio)).unwrap(),
+    ] {
+        assert!(told.contains("[2Jx"), "{told}");
+        assert!(
+            !told.contains("\\u001b") && !told.contains('\u{202e}'),
+            "{told}"
+        );
+    }
+    store(&studio)
+        .execute_batch("DROP TABLE terminal_notes")
+        .unwrap();
+    assert!(notes(&studio).is_empty(), "and the snapshot is read");
+}
+
+#[test]
 fn a_name_is_shown_without_what_could_make_it_read_as_another() {
     let studio = studio();
     let given = "\u{202e}enohPi\u{1b}[2J\u{2066}";
@@ -1983,6 +2103,165 @@ fn every_revoke_ends_the_running_session() {
             assert!(phone.line.closed(), "{name}");
         }
     }
+}
+
+/// A damaged store, as something else may have left it.
+const DAMAGES: [(&str, &str); 4] = [
+    (
+        "tables dropped",
+        "DROP TABLE terminal_keys; DROP TABLE terminal_networks;",
+    ),
+    (
+        "columns renamed",
+        "ALTER TABLE terminal_keys RENAME COLUMN tag TO was_tag;
+         ALTER TABLE terminal_networks RENAME COLUMN tag TO was_tag;",
+    ),
+    (
+        "row removed",
+        "PRAGMA foreign_keys = OFF; CREATE TABLE moved AS SELECT * FROM devices;
+         DELETE FROM devices WHERE name = 'iPhone';",
+    ),
+    (
+        "row unreadable",
+        "UPDATE devices SET paired_at = 'x' WHERE name = 'iPhone';",
+    ),
+];
+
+#[test]
+fn a_damaged_store_does_not_keep_access_from_being_taken_away() {
+    type Take = fn(&Studio, &mut Phone, &mut Phone, &str) -> Result<Value, String>;
+    let takes: [(&str, Take); 8] = [
+        ("stop", |studio, _, _, terminal| {
+            let stop = json!({"type": "terminal_stop", "terminal_id": terminal});
+            studio.host(command(stop))
+        }),
+        ("disable", |studio, phone, _, _| {
+            let id = phone.device.id();
+            studio.host(command(
+                json!({"type": "terminal_disable", "device_id": id}),
+            ))
+        }),
+        ("View only", |studio, phone, _, _| {
+            let (device_id, level) = (phone.device.id(), AccessLevel::ViewOnly);
+            studio.host(Command::SetDeviceLevel { device_id, level })
+        }),
+        ("Remove", |studio, phone, _, _| {
+            let device_id = phone.device.id();
+            studio.host(Command::RemoveDevice { device_id })
+        }),
+        ("network", |studio, _, _, _| {
+            let (network, allowed) = ("127.0.0.1/32".into(), false);
+            studio.host(Command::TerminalSetNetwork { network, allowed })
+        }),
+        ("another device", |_, phone, mac, _| {
+            let id = phone.device.id();
+            mac.call(json!({"type": "terminal_turn_off", "device_id": id, "terminal_id": null}))
+        }),
+        ("forget", |_, phone, _, _| {
+            phone.call(json!({"type": "terminal_forget"}))
+        }),
+        ("close", |_, phone, _, terminal| {
+            phone.call(json!({"type": "terminal_close", "terminal_id": terminal}))
+        }),
+    ];
+    for (damage, sql) in DAMAGES {
+        for (name, take) in takes {
+            let what = format!("{name}, {damage}");
+            let studio = studio();
+            let mut phone = Phone::allowed(&studio, "iPhone");
+            let mut mac = Phone::pair(&studio, "MacBook");
+            let (terminal, _) = phone.open(&studio);
+            phone.typed(&terminal, 1, "echo $$ >pid; mv pid shell\n");
+            let file = studio.home().join("shell");
+            until("the shell", || file.exists());
+            store(&studio).execute_batch(sql).unwrap();
+            let id = phone.device.id();
+            let listed = access(&studio).devices;
+            let listed = listed.iter().find(|device| device.device_id == id);
+            let listed = listed.unwrap_or_else(|| panic!("{what}: not listed"));
+            assert_eq!(listed.sessions.len(), 1, "{what}");
+            assert_eq!(listed.sessions[0].summary.terminal_id, terminal, "{what}");
+            let devices = mac.ok(json!({"type": "terminal_devices"})).to_string();
+            assert!(devices.contains(&terminal), "{what}: {devices}");
+
+            let answer = take(&studio, &mut phone, &mut mac, &terminal);
+
+            let open = access(&studio).devices;
+            assert!(
+                open.iter().all(|device| device.sessions.is_empty()),
+                "{what}: {answer:?}"
+            );
+            assert_ended(&file);
+            let keys_gone = damage == "tables dropped";
+            let deletes_key = ["disable", "another device", "forget"].contains(&name);
+            let error = answer.err();
+            match (name, damage) {
+                _ if keys_gone && (deletes_key || name == "Remove" || name == "View only") => {
+                    let error = error.unwrap_or_else(|| panic!("{what}: says nothing"));
+                    assert!(error.contains("terminal_keys"), "{what}: {error}");
+                }
+                ("network", "tables dropped") => assert!(error.is_some(), "{what}"),
+                ("stop" | "another device" | "network", _) | (_, "columns renamed") => {
+                    assert_eq!(error, None, "{what}");
+                }
+                _ => {}
+            }
+            let stored: Option<String> = store(&studio)
+                .query_row("SELECT level FROM devices WHERE id = ?1", [&id], |row| {
+                    row.get(0)
+                })
+                .ok();
+            if damage != "row removed" && name == "View only" {
+                assert_eq!(stored.as_deref(), Some("view_only"), "{what}");
+            }
+            if name == "Remove" {
+                assert_eq!(stored, None, "{what}");
+            }
+            if ["View only", "Remove"].contains(&name) {
+                assert!(phone.line.closed(), "{what}");
+            }
+        }
+    }
+}
+
+#[test]
+fn a_terminal_of_a_device_that_is_gone_is_ended_by_its_name_on_record() {
+    let studio = studio();
+    let mut phone = Phone::allowed(&studio, "iPhone");
+    let (terminal, _) = phone.open(&studio);
+    store(&studio).execute_batch(DAMAGES[2].1).unwrap();
+    let short = &phone.device.id()[..8];
+    let listed = access(&studio).devices;
+    assert_eq!((listed[0].name.as_str(), listed[0].enabled), (short, false));
+    assert_eq!(listed[0].level, AccessLevel::ViewOnly);
+    let stop = json!({"type": "terminal_stop", "terminal_id": terminal});
+    studio.host(command(stop)).unwrap();
+    let change = history(&studio).changes.remove(0);
+    assert_eq!(change.kind, TerminalChangeKind::Stopped);
+    assert_eq!(change.device_name.as_deref(), Some(short));
+    let disable = json!({"type": "terminal_disable", "device_id": "no such device"});
+    let refused = studio.host(command(disable));
+    assert_eq!(refused, Err("No paired device has that id".into()));
+}
+
+#[test]
+fn a_network_that_cannot_be_read_ends_a_terminal_still_starting() {
+    let studio = studio();
+    let mut phone = Phone::allowed(&studio, "iPhone");
+    let hold = studio.home().join("hold");
+    std::fs::write(&hold, "").unwrap();
+    let nonce = phone.nonce();
+    let signature = phone.signature(&studio, TERMINAL_OPEN, &nonce, "");
+    let id = phone.line.send(command(
+        json!({"type": "terminal_open", "nonce": BASE64.encode(nonce),
+                       "signature": signature, "cols": 80, "rows": 24}),
+    ));
+    let holding = studio.home().join("holding");
+    until("the shell to start", || holding.exists());
+    store(&studio).execute_batch(DAMAGES[1].1).unwrap();
+    network(&studio, "10.0.0.0/8", false);
+    std::fs::remove_file(hold).unwrap();
+    assert_eq!(phone.answer(&id)["error"], GONE);
 }
 
 #[test]

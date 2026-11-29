@@ -32,6 +32,7 @@ pub(crate) fn migrate(db: &Connection) -> Result<()> {
              device_id TEXT,
              device_name TEXT,
              network TEXT,
+             more INTEGER,
              by_id TEXT,
              by_name TEXT
          );
@@ -42,6 +43,7 @@ pub(crate) fn migrate(db: &Connection) -> Result<()> {
              device_id TEXT,
              device_name TEXT,
              network TEXT,
+             more INTEGER,
              by_id TEXT,
              by_name TEXT
          );",
@@ -82,24 +84,36 @@ pub(crate) struct Ended {
 }
 
 impl Host {
-    /// What the store says is allowed, which anything that can write to it may have said: the
-    /// caller checks each one's tag.
+    /// What the store says is allowed, at most `MAX_ROWS`, which anything that can write to it
+    /// may have said: the caller checks each one's tag.
     pub(crate) fn terminal_rows(&self, table: Table) -> Result<Vec<Row>> {
         let mut statement = self.db.prepare(match table {
-            Table::Keys => "SELECT rowid, device_id, public_key, tag FROM terminal_keys",
-            Table::Networks => "SELECT rowid, network, NULL, tag FROM terminal_networks",
+            Table::Keys => {
+                "SELECT rowid, device_id, public_key, tag FROM terminal_keys
+                 ORDER BY rowid LIMIT ?1"
+            }
+            Table::Networks => {
+                "SELECT rowid, network, NULL, tag FROM terminal_networks ORDER BY rowid LIMIT ?1"
+            }
         })?;
-        let rows = statement.query_map([], |row| {
-            Ok(Row {
-                table,
-                rowid: row.get(0)?,
-                of_text: row.get_ref(1)?.data_type() == Type::Text,
-                of: bytes(row.get_ref(1)?),
-                key: bytes(row.get_ref(2)?),
-                tag: bytes(row.get_ref(3)?),
-            })
-        })?;
+        let rows = statement.query_map([MAX_ROWS], |row| Row::read(table, row))?;
         Ok(rows.collect::<rusqlite::Result<_>>()?)
+    }
+    pub(crate) fn terminal_row_count(&self, table: Table) -> Result<usize> {
+        let sql = match table {
+            Table::Keys => "SELECT count(*) FROM terminal_keys",
+            Table::Networks => "SELECT count(*) FROM terminal_networks",
+        };
+        Ok(self.db.query_row(sql, [], |row| row.get(0))?)
+    }
+    /// The device's own row among the keys, its tag unchecked.
+    pub(crate) fn terminal_key_row(&self, device: &str) -> Result<Option<Row>> {
+        let sql = "SELECT rowid, device_id, public_key, tag FROM terminal_keys
+                   WHERE device_id = ?1 AND typeof(device_id) = 'text'";
+        Ok(self
+            .db
+            .query_row(sql, [device], |row| Row::read(Table::Keys, row))
+            .optional()?)
     }
     pub(crate) fn set_terminal_key(&self, device: &str, key: &[u8], tag: &[u8]) -> Result<()> {
         self.db.execute(
@@ -169,17 +183,18 @@ impl Host {
         by: Option<&PairedName>,
         at: i64,
     ) -> Result<()> {
-        let (device, network) = about.parts();
+        let (device, network, more) = about.parts();
         self.db.execute(
             "INSERT INTO terminal_changes
-             (at, kind, device_id, device_name, network, by_id, by_name)
-             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)",
+             (at, kind, device_id, device_name, network, more, by_id, by_name)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)",
             params![
                 at,
                 tag(&kind)?,
                 device.map(|device| &device.id),
                 device.map(|device| &device.name),
                 network,
+                more,
                 by.map(|by| &by.id),
                 by.map(|by| &by.name)
             ],
@@ -194,7 +209,7 @@ impl Host {
         by: Option<&PairedName>,
         at: i64,
     ) -> Result<()> {
-        let (device, network) = about.parts();
+        let (device, network, more) = about.parts();
         let device_id = device.map(|device| &device.id);
         let by_id = by.map(|by| &by.id);
         let kind = tag(&kind)?;
@@ -203,8 +218,8 @@ impl Host {
         let id: Vec<_> = id.into_iter().flatten().collect();
         self.db.execute(
             "INSERT OR REPLACE INTO terminal_notes
-             (id, at, kind, device_id, device_name, network, by_id, by_name)
-             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)",
+             (id, at, kind, device_id, device_name, network, more, by_id, by_name)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9)",
             params![
                 id.join(":"),
                 at,
@@ -212,6 +227,7 @@ impl Host {
                 device_id,
                 device.map(|device| &device.name),
                 network,
+                more,
                 by_id,
                 by.map(|by| &by.name)
             ],
@@ -225,7 +241,7 @@ impl Host {
     }
     pub(crate) fn terminal_notes(&self) -> Result<Vec<TerminalNote>> {
         let mut statement = self.db.prepare(
-            "SELECT id, at, kind, device_id, device_name, network, by_id, by_name
+            "SELECT id, at, kind, device_id, device_name, network, more, by_id, by_name
              FROM terminal_notes ORDER BY at, id",
         )?;
         let notes = statement.query_map([], |row| {
@@ -234,15 +250,17 @@ impl Host {
                 at: row.get(1)?,
                 kind: named(row.get(2)?).unwrap_or(TerminalChangeKind::Unknown),
                 short_id: short_id(row.get(3)?).unwrap_or_default(),
-                device_name: row.get::<_, Option<String>>(4)?.unwrap_or_default(),
-                network: row.get(5)?,
-                by_short_id: short_id(row.get(6)?),
-                turned_off_by: row.get(7)?,
+                device_name: shown(row.get(4)?).unwrap_or_default(),
+                network: shown(row.get(5)?),
+                more: row.get(6)?,
+                by_short_id: short_id(row.get(7)?),
+                turned_off_by: shown(row.get(8)?),
             })
         })?;
-        let mut notes = notes.collect::<rusqlite::Result<Vec<_>>>()?;
-        notes.retain(|note| note.kind != TerminalChangeKind::Unknown);
-        Ok(notes)
+        // One that does not read, as something else may have written it, is left out.
+        Ok((notes.flatten())
+            .filter(|note| note.kind != TerminalChangeKind::Unknown)
+            .collect())
     }
     /// The history of the last 30 days, with the terminals open longer.
     pub(crate) fn terminal_history(&self, at: i64) -> Result<TerminalHistory> {
@@ -256,9 +274,9 @@ impl Host {
             let device_id: String = row.get(1)?;
             Ok(TerminalRecord {
                 terminal_id: row.get(0)?,
-                short_id: pairing::name_id(&device_id),
+                short_id: pairing::shown_name(&pairing::name_id(&device_id)),
                 device_id,
-                device_name: row.get(2)?,
+                device_name: pairing::shown_name(&row.get::<_, String>(2)?),
                 opened_at: row.get(3)?,
                 closed_at: row.get(4)?,
                 reason: named(row.get(5)?),
@@ -268,7 +286,7 @@ impl Host {
             })
         })?;
         let mut statement = self.db.prepare(
-            "SELECT at, kind, device_id, device_name, network, by_id, by_name
+            "SELECT at, kind, device_id, device_name, network, more, by_id, by_name
              FROM terminal_changes WHERE at >= ?1 ORDER BY at DESC, id DESC",
         )?;
         let changes = statement.query_map([oldest], |row| {
@@ -278,26 +296,37 @@ impl Host {
                 kind: named(Some(kind)).unwrap_or(TerminalChangeKind::Unknown),
                 device_id: row.get(2)?,
                 short_id: short_id(row.get(2)?),
-                device_name: row.get(3)?,
-                network: row.get(4)?,
-                by: row.get(5)?,
-                by_short_id: short_id(row.get(5)?),
-                by_name: row.get(6)?,
+                device_name: shown(row.get(3)?),
+                network: shown(row.get(4)?),
+                more: row.get(5)?,
+                by: row.get(6)?,
+                by_short_id: short_id(row.get(6)?),
+                by_name: shown(row.get(7)?),
             })
         })?;
-        // One written by a newer version, with a kind this one does not know, is left out.
-        let mut changes = changes.collect::<rusqlite::Result<Vec<_>>>()?;
-        changes.retain(|change| change.kind != TerminalChangeKind::Unknown);
+        // One written by a newer version, with a kind this one does not know, is left out, and
+        // so is one that does not read.
+        let changes = (changes.flatten())
+            .filter(|change| change.kind != TerminalChangeKind::Unknown)
+            .collect();
         Ok(TerminalHistory {
-            sessions: sessions.collect::<rusqlite::Result<_>>()?,
+            sessions: sessions.flatten().collect(),
             changes,
         })
     }
 }
 
-fn short_id(id: Option<String>) -> Option<String> {
-    id.map(|id| pairing::name_id(&id))
+/// As a person is shown it: cleaned when written, but something else may have written it.
+fn shown(text: Option<String>) -> Option<String> {
+    text.map(|text| pairing::shown_name(&text))
 }
+
+fn short_id(id: Option<String>) -> Option<String> {
+    shown(id.map(|id| pairing::name_id(&id)))
+}
+
+/// The most keys, and the most networks, that are looked at.
+pub(crate) const MAX_ROWS: usize = 1000;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum Table {
@@ -316,6 +345,16 @@ pub(crate) struct Row {
     pub(crate) tag: Vec<u8>,
 }
 impl Row {
+    fn read(table: Table, row: &rusqlite::Row) -> rusqlite::Result<Self> {
+        Ok(Self {
+            table,
+            rowid: row.get(0)?,
+            of_text: row.get_ref(1)?.data_type() == Type::Text,
+            of: bytes(row.get_ref(1)?),
+            key: bytes(row.get_ref(2)?),
+            tag: bytes(row.get_ref(3)?),
+        })
+    }
     pub(crate) fn id(&self) -> String {
         let table = match self.table {
             Table::Keys => "key",
@@ -359,12 +398,15 @@ fn bytes(value: ValueRef) -> Vec<u8> {
 pub(crate) enum About<'a> {
     Device(&'a PairedName),
     Network(String),
+    /// More keys and networks than are listed.
+    More(usize),
 }
 impl About<'_> {
-    fn parts(&self) -> (Option<&PairedName>, Option<&String>) {
+    fn parts(&self) -> (Option<&PairedName>, Option<&String>, Option<usize>) {
         match self {
-            Self::Device(device) => (Some(device), None),
-            Self::Network(network) => (None, Some(network)),
+            Self::Device(device) => (Some(device), None, None),
+            Self::Network(network) => (None, Some(network), None),
+            Self::More(count) => (None, None, Some(*count)),
         }
     }
 }

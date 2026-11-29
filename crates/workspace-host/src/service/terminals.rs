@@ -6,7 +6,7 @@ use crate::terminal::{
     AWAY_LIFE, ENDING_LIFE, Ending, GONE, LastWords, MAX_PER_DEVICE, MAX_PER_HOST, Open, Starting,
     networks::Network,
     session::{self, Answer, Typed},
-    store::{About, Ended, PairedName, Row, Table},
+    store::{About, Ended, MAX_ROWS, PairedName, Row, Table},
 };
 use crate::*;
 use base64::{Engine as _, engine::general_purpose::STANDARD as BASE64};
@@ -159,7 +159,8 @@ impl Actor {
             }
             Command::TerminalForget => {
                 let device = PairedName::from(device);
-                self.turn_terminal_off(&device, Some(&device))?;
+                let (_, forgotten) = self.turn_terminal_off(&device.id, Some(&device));
+                forgotten?;
                 Ok(json!({}))
             }
             Command::TerminalNonce => {
@@ -211,24 +212,29 @@ impl Actor {
                 Ok(json!({}))
             }
             Command::TerminalClose { terminal_id } => {
-                self.terminal_allowed(connection, &device)?;
+                // It only takes away, so a store that cannot be read does not stop it.
+                if self.terminal_key(&device).is_ok() && self.terminal_networks().is_ok() {
+                    self.terminal_allowed(connection, &device)?;
+                }
                 self.terminals.of_device(&terminal_id, &device.id)?;
                 self.end_terminal(&terminal_id, TerminalEndReason::Closed, None);
                 Ok(json!({}))
             }
             Command::TerminalDevices => {
-                let devices = self.host.devices()?.into_iter();
-                let devices = devices
-                    .filter(|device| device.level == AccessLevel::Control)
+                let devices = (self.devices_and_open().into_iter())
                     .map(|device| {
-                        Ok(TerminalDevice {
-                            enabled: self.terminal_key(&device)?.is_some(),
+                        let control = device.level == AccessLevel::Control;
+                        let listed = TerminalDevice {
+                            enabled: or_default(self.terminal_key(&device)).is_some(),
                             sessions: self.terminal_summaries(&device.id),
                             device_id: device.id,
                             name: pairing::shown_name(&device.name),
-                        })
+                        };
+                        (control, listed)
                     })
-                    .collect::<Result<_>>()?;
+                    .filter(|(control, listed)| *control || !listed.sessions.is_empty())
+                    .map(|(_, listed)| listed)
+                    .collect();
                 Ok(serde_json::to_value(TerminalDevices { devices })?)
             }
             Command::TerminalTurnOff {
@@ -236,15 +242,21 @@ impl Actor {
                 terminal_id,
             } => {
                 let by = PairedName::from(device);
-                let device = self.paired(&device_id)?;
-                let changed = match terminal_id {
-                    Some(id) => self.stop_terminal(&id, &device, Some(&by)).map(|()| true)?,
-                    None => self.turn_terminal_off(&device, Some(&by))?,
+                let (changed, taken) = match terminal_id {
+                    Some(id) => {
+                        self.terminals.of_device(&id, &device_id)?;
+                        (true, self.stop_terminal(&id, &device_id, Some(&by)))
+                    }
+                    None => self.turn_terminal_off(&device_id, Some(&by)),
                 };
                 if changed {
+                    let device = self.named(&device_id);
                     let (kind, about) = (TerminalChangeKind::TurnedOff, About::Device(&device));
-                    self.note_terminal_change(kind, &about, Some(&by))?;
+                    log(self.note_terminal_change(kind, &about, Some(&by)));
+                } else {
+                    self.paired(&device_id)?;
                 }
+                taken?;
                 Ok(json!({}))
             }
             _ => bail!("Not a terminal command"),
@@ -271,14 +283,18 @@ impl Actor {
 
     /// The device's key in force: one this host allowed, for this very device.
     fn terminal_key(&self, device: &Device) -> Result<Option<Vec<u8>>> {
-        let rows = self.host.terminal_rows(Table::Keys)?.into_iter();
-        let mut of_device = rows.filter(|row| row.of() == Some(&device.id));
-        let in_force = of_device.find(|row| self.key_allowed(row, device));
+        let row = self.host.terminal_key_row(&device.id)?;
+        let in_force = row.filter(|row| self.key_allowed(row, device));
         Ok(in_force.map(|row| row.key))
     }
 
+    /// The networks in force. Refuses a store with more than are looked at.
     fn terminal_networks(&self) -> Result<Vec<Network>> {
         let rows = self.host.terminal_rows(Table::Networks)?;
+        ensure!(
+            rows.len() < MAX_ROWS,
+            "Wiffletree's store has too many networks for Terminal"
+        );
         let mut networks: Vec<_> = rows
             .iter()
             .filter_map(|row| self.network_allowed(row))
@@ -311,14 +327,21 @@ impl Actor {
         face_id::same_bytes(&row.tag, &tag).then_some(network)
     }
 
-    /// What the store holds that this host did not allow, with the device a key is for.
-    fn rows_not_allowed(&self) -> Result<Vec<(Row, Option<PairedName>)>> {
+    /// What the store holds that this host did not allow, with the device a key is for: as many
+    /// as are listed, and how many more.
+    fn rows_not_allowed(&self) -> Result<NotAllowed> {
         let mut found = vec![];
-        for row in self.host.terminal_rows(Table::Keys)? {
-            let device = match row.of() {
-                Some(id) => self.host.device(id)?,
-                None => None,
-            };
+        let mut more = 0;
+        let keys = self.host.terminal_rows(Table::Keys)?;
+        let networks = self.host.terminal_rows(Table::Networks)?;
+        for (table, read) in [(Table::Keys, &keys), (Table::Networks, &networks)] {
+            // Those not looked at count too.
+            if read.len() == MAX_ROWS {
+                more += self.host.terminal_row_count(table)? - read.len();
+            }
+        }
+        for row in keys {
+            let device = row.of().and_then(|id| self.host.device(id).ok().flatten());
             if !(device.as_ref()).is_some_and(|device| self.key_allowed(&row, device)) {
                 let unknown = || PairedName {
                     id: row.shown(),
@@ -328,34 +351,46 @@ impl Actor {
                 found.push((row, Some(device)));
             }
         }
-        for row in self.host.terminal_rows(Table::Networks)? {
+        for row in networks {
             if self.network_allowed(&row).is_none() {
                 found.push((row, None));
             }
         }
         // However many something put there, a person is shown a list they can read.
+        more += found.len().saturating_sub(MAX_NOT_ALLOWED);
         found.truncate(MAX_NOT_ALLOWED);
-        Ok(found)
+        Ok(NotAllowed {
+            listed: found,
+            more,
+        })
     }
 
     /// Records and notes what the store holds that this host did not allow, each once while it
-    /// runs. Says nothing while the host has not read the key it would tell that by.
+    /// runs, and what is more than is listed as one count whenever that rises. Says nothing while the host has not read the key it would tell that by.
     fn note_not_allowed(&mut self) -> Result<()> {
         if self.remote.host_id().is_empty() {
             return Ok(());
         }
-        for (row, device) in self.rows_not_allowed()? {
+        let NotAllowed { listed, more } = self.rows_not_allowed()?;
+        for (row, device) in listed {
             if self.terminals.not_allowed.insert(row.content()) {
                 let about = match &device {
                     Some(device) => About::Device(device),
                     None => About::Network(row.shown()),
                 };
-                let (kind, at) = (TerminalChangeKind::NotAllowed, self.remote.now());
-                self.host.record_terminal_change(kind, &about, None, at)?;
-                self.note_terminal_change(kind, &about, None)?;
+                self.record_not_allowed(&about)?;
             }
         }
+        if more > std::mem::replace(&mut self.terminals.not_allowed_more, more) {
+            self.record_not_allowed(&About::More(more))?;
+        }
         Ok(())
+    }
+
+    fn record_not_allowed(&mut self, about: &About) -> Result<()> {
+        let (kind, at) = (TerminalChangeKind::NotAllowed, self.remote.now());
+        self.host.record_terminal_change(kind, about, None, at)?;
+        self.note_terminal_change(kind, about, None)
     }
 
     fn attached_terminal(
@@ -597,10 +632,8 @@ impl Actor {
         self.end_terminals(TerminalEndReason::AwayTooLong, away);
         for device in self.terminals.setups.expire(now) {
             self.terminals.changed = true;
-            let recorded = self.paired(&device).and_then(|device| {
-                self.record_terminal_change(TerminalChangeKind::Expired, &device, None)
-            });
-            log(recorded);
+            let device = self.named(&device);
+            log(self.record_terminal_change(TerminalChangeKind::Expired, &device, None));
         }
         self.terminals.expire(now);
         for connection in self.terminals.still_holding() {
@@ -692,37 +725,50 @@ impl Actor {
         self.terminals.finish(ended);
     }
 
-    /// Forgets the device's key and request, and ends its terminals. Says whether there was
-    /// anything to turn off.
+    /// Ends the device's terminals and forgets its request and key. Says whether there was
+    /// anything to turn off, and whether the store took it in: what is in memory ends first,
+    /// whatever the store does.
     pub(super) fn turn_terminal_off(
         &mut self,
-        device: &PairedName,
+        device: &str,
         by: Option<&PairedName>,
-    ) -> Result<bool> {
-        let (of_device, _) = self.terminals.count(&device.id);
-        // The store can fail, and these end all the same.
-        self.end_device_terminals(&device.id);
-        self.terminals.forget_tokens(&device.id);
+    ) -> (bool, Result<()>) {
+        let (of_device, _) = self.terminals.count(device);
+        self.end_device_terminals(device);
+        self.terminals.forget_tokens(device);
         let now = self.terminals.now();
-        let code = self.terminals.setups.forget(&device.id, now);
+        let code = self.terminals.setups.forget(device, now);
         self.terminals.changed = true;
-        let was_on = self.host.forget_terminal_key(&device.id)?;
+        let forgotten = self.host.forget_terminal_key(device);
+        let was_on = matches!(forgotten, Ok(true));
         let changed = was_on || code.is_some() || of_device > 0;
-        if changed {
-            self.record_terminal_change(TerminalChangeKind::TurnedOff, device, by)?;
-        }
-        Ok(changed)
+        let recorded = match changed {
+            true => {
+                let name = self.named(device);
+                self.record_terminal_change(TerminalChangeKind::TurnedOff, &name, by)
+            }
+            false => Ok(()),
+        };
+        (changed, forgotten.map(drop).and(recorded))
     }
 
-    fn stop_terminal(
-        &mut self,
-        id: &str,
-        device: &PairedName,
-        by: Option<&PairedName>,
-    ) -> Result<()> {
-        self.terminals.of_device(id, &device.id)?;
+    fn stop_terminal(&mut self, id: &str, device: &str, by: Option<&PairedName>) -> Result<()> {
         self.end_terminal(id, TerminalEndReason::Stopped, None);
-        self.record_terminal_change(TerminalChangeKind::Stopped, device, by)
+        let name = self.named(device);
+        self.record_terminal_change(TerminalChangeKind::Stopped, &name, by)
+    }
+
+    /// Ends what a device whose row cannot be read asked to end, when it is its own.
+    pub(super) fn end_own_terminals(&mut self, device: &str, command: &Command) {
+        match command {
+            Command::TerminalForget => log(self.turn_terminal_off(device, None).1),
+            Command::TerminalClose { terminal_id }
+                if self.terminals.of_device(terminal_id, device).is_ok() =>
+            {
+                self.end_terminal(terminal_id, TerminalEndReason::Closed, None);
+            }
+            _ => {}
+        }
     }
 
     fn record_terminal_change(
@@ -751,6 +797,33 @@ impl Actor {
     fn paired(&self, device: &str) -> Result<PairedName> {
         let device = self.host.device(device)?;
         Ok(device.context("No paired device has that id")?.into())
+    }
+
+    /// The device as records name it, by its short id when the store does not have its name.
+    fn named(&self, device: &str) -> PairedName {
+        self.paired(device).unwrap_or_else(|_| PairedName {
+            id: device.into(),
+            name: pairing::shown_name(&pairing::name_id(device)),
+        })
+    }
+
+    /// The paired devices, and those with an open terminal the store does not have, which may do
+    /// nothing.
+    fn devices_and_open(&self) -> Vec<Device> {
+        let mut devices = or_default(self.host.devices());
+        for open in self.terminals.open.values() {
+            if !devices.iter().any(|device| device.id == open.device) {
+                devices.push(Device {
+                    name: pairing::name_id(&open.device),
+                    id: open.device.clone(),
+                    public_key: vec![],
+                    level: AccessLevel::ViewOnly,
+                    paired_at: 0,
+                    last_connected_at: None,
+                });
+            }
+        }
+        devices
     }
 
     /// A moment on the uptime clock in Unix milliseconds.
@@ -791,7 +864,7 @@ impl Actor {
             let keys = self.host.terminal_rows(Table::Keys)?;
             Ok(!keys.is_empty() || !self.host.terminal_rows(Table::Networks)?.is_empty())
         };
-        if rows()? {
+        if or_default(rows()) {
             log(self.remote.read_key().map(drop));
             log(self.note_not_allowed());
         }
@@ -812,7 +885,7 @@ impl Actor {
                 );
                 let host_id = self.remote.host_id();
                 ensure!(!host_id.is_empty(), "Turn on remote access first");
-                self.withdraw_request(&device.into())?;
+                self.withdraw_request(device_id)?;
                 let now = self.terminals.now();
                 let secret = self.terminals.setups.open(device_id, now)?;
                 self.terminals.tick();
@@ -828,8 +901,7 @@ impl Actor {
                 })?);
             }
             Command::TerminalEnrollClose { device_id } => {
-                let device = self.paired(device_id)?;
-                self.withdraw_request(&device)?;
+                self.withdraw_request(device_id)?;
             }
             Command::TerminalAllow { device_id, key_id } => {
                 let device = self.host.device(device_id)?;
@@ -855,45 +927,58 @@ impl Actor {
                 self.terminals.changed = true;
             }
             Command::TerminalDecline { device_id, key_id } => {
-                let device = self.paired(device_id)?;
                 let now = self.terminals.now();
                 self.terminals.setups.take(device_id, key_id, now)?;
+                let device = self.named(device_id);
                 self.record_terminal_change(TerminalChangeKind::Declined, &device, None)?;
                 self.terminals.changed = true;
             }
             Command::TerminalDisable { device_id } => {
-                let device = self.paired(device_id)?;
-                self.turn_terminal_off(&device, None)?;
+                let (changed, taken) = self.turn_terminal_off(device_id, None);
+                if !changed {
+                    self.paired(device_id)?;
+                }
+                taken?;
             }
             Command::TerminalStop { terminal_id } => {
                 let open = self.terminals.open.get(terminal_id).context(GONE)?;
                 let device = open.device.clone();
-                let device = self.paired(&device)?;
                 self.stop_terminal(terminal_id, &device, None)?;
             }
-            Command::TerminalSetNetwork { network, allowed } => {
+            Command::TerminalSetNetwork {
+                network,
+                allowed: true,
+            } => {
                 let network = Network::parse(network)?;
                 let was_allowed = self.terminal_networks()?.contains(&network);
-                let changed = was_allowed != *allowed;
-                if *allowed {
-                    self.remote.read_key()?;
-                    let tag = self.network_tag(network).context("No key to allow with")?;
-                    self.host.add_terminal_network(network, &tag)?;
-                } else {
-                    self.host.remove_terminal_network(network)?;
-                }
-                self.end_terminals_outside_networks()?;
+                self.remote.read_key()?;
+                let tag = self.network_tag(network).context("No key to allow with")?;
+                self.host.add_terminal_network(network, &tag)?;
                 self.terminals.changed = true;
-                if changed {
+                if !was_allowed {
                     let (about, at) = (About::Network(network.to_string()), self.remote.now());
-                    let kind = match allowed {
-                        true => TerminalChangeKind::NetworkAdded,
-                        false => TerminalChangeKind::NetworkRemoved,
-                    };
+                    let kind = TerminalChangeKind::NetworkAdded;
                     (self.host).record_terminal_change(kind, &about, None, at)?;
-                    if *allowed {
-                        self.note_terminal_change(kind, &about, None)?;
-                    }
+                    self.note_terminal_change(kind, &about, None)?;
+                }
+            }
+            Command::TerminalSetNetwork {
+                network,
+                allowed: false,
+            } => {
+                let network = Network::parse(network)?;
+                let networks = self.terminal_networks();
+                let was_allowed = (networks.as_ref()).map_or(true, |all| all.contains(&network));
+                // With none that can be read, nothing attached is from an allowed one.
+                let mut left = or_default(networks);
+                left.retain(|other| *other != network);
+                self.end_terminals_outside(&left);
+                self.terminals.changed = true;
+                self.host.remove_terminal_network(network)?;
+                if was_allowed {
+                    let (about, at) = (About::Network(network.to_string()), self.remote.now());
+                    let kind = TerminalChangeKind::NetworkRemoved;
+                    (self.host).record_terminal_change(kind, &about, None, at)?;
                 }
             }
             Command::TerminalDismissNote { note_id } => {
@@ -901,7 +986,7 @@ impl Actor {
                 self.state_changed();
             }
             Command::TerminalRemoveNotAllowed { id } => {
-                let found = self.rows_not_allowed()?.into_iter();
+                let found = self.rows_not_allowed()?.listed;
                 let (row, device) = (found.into_iter())
                     .find(|(row, _)| row.id() == *id)
                     .context("That is no longer there")?;
@@ -916,23 +1001,23 @@ impl Actor {
             }
             _ => bail!("Not a command about terminals"),
         }
-        Ok(serde_json::to_value(self.terminal_access()?)?)
+        Ok(serde_json::to_value(self.terminal_access())?)
     }
 
     /// Forgets the device's setup code, and records it when a request goes with it.
-    fn withdraw_request(&mut self, device: &PairedName) -> Result<()> {
+    fn withdraw_request(&mut self, device: &str) -> Result<()> {
         self.terminals.changed = true;
         let now = self.terminals.now();
-        let code = self.terminals.setups.forget(&device.id, now);
+        let code = self.terminals.setups.forget(device, now);
         if code.is_some_and(|code| code.request.is_some()) {
-            self.record_terminal_change(TerminalChangeKind::Withdrawn, device, None)?;
+            let device = self.named(device);
+            self.record_terminal_change(TerminalChangeKind::Withdrawn, &device, None)?;
         }
         Ok(())
     }
 
-    /// Ends the terminals attached, or being opened, from a network that is no longer allowed.
-    fn end_terminals_outside_networks(&mut self) -> Result<()> {
-        let networks = self.terminal_networks()?;
+    /// Ends the terminals attached, or being opened, from outside the networks.
+    fn end_terminals_outside(&mut self, networks: &[Network]) {
         let outside = |address: Ipv4Addr| !networks.iter().any(|network| network.holds(address));
         let attached_outside = |session: &session::Session| {
             (session.attached()).is_some_and(|connection| outside(connection.address))
@@ -949,12 +1034,13 @@ impl Actor {
             }
             keep
         });
-        Ok(())
     }
 
-    fn terminal_access(&self) -> Result<TerminalAccess> {
-        let devices = self.host.devices()?.into_iter().map(|device| {
-            let key = self.terminal_key(&device)?;
+    /// Who may use a terminal. What cannot be read allows nothing, and what is open is listed
+    /// all the same, so that it can be ended.
+    fn terminal_access(&self) -> TerminalAccess {
+        let devices = self.devices_and_open().into_iter().map(|device| {
+            let key = or_default(self.terminal_key(&device));
             let setup = self.terminals.setups.get(&device.id).map(|setup| {
                 let request = setup.request.as_ref();
                 TerminalSetup {
@@ -974,7 +1060,7 @@ impl Actor {
                 summary: self.terminal_summary(id, open),
                 address: (open.session.attached()).map(|from| from.address.to_string()),
             });
-            Ok(TerminalAccessDevice {
+            TerminalAccessDevice {
                 sessions: sessions.collect(),
                 short_id: pairing::name_id(&device.id),
                 device_id: device.id,
@@ -983,10 +1069,11 @@ impl Actor {
                 enabled: key.is_some(),
                 key_id: key.map(|key| pairing::key_id(&key)),
                 setup,
-            })
+            }
         });
-        let networks = self.terminal_networks()?;
-        let not_allowed = (self.rows_not_allowed()?.into_iter()).map(|(row, device)| {
+        let networks = or_default(self.terminal_networks());
+        let NotAllowed { listed, more } = or_default(self.rows_not_allowed());
+        let not_allowed = listed.into_iter().map(|(row, device)| {
             let network = device.is_none().then(|| row.shown());
             let (device_id, device_name) = device.map(|device| (device.id, device.name)).unzip();
             TerminalNotAllowed {
@@ -997,12 +1084,29 @@ impl Actor {
                 network,
             }
         });
-        Ok(TerminalAccess {
+        TerminalAccess {
             not_allowed: not_allowed.collect(),
-            devices: devices.collect::<Result<_>>()?,
+            not_allowed_more: more as u64,
+            devices: devices.collect(),
             networks: networks.iter().map(ToString::to_string).collect(),
-        })
+        }
     }
+}
+
+/// What the store holds that this host did not allow.
+#[derive(Default)]
+struct NotAllowed {
+    /// With the device a key is for.
+    listed: Vec<(Row, Option<PairedName>)>,
+    more: usize,
+}
+
+/// What was read, or nothing when the store could not be.
+fn or_default<T: Default>(read: Result<T>) -> T {
+    read.unwrap_or_else(|error| {
+        eprintln!("Reading about terminals: {error:#}");
+        T::default()
+    })
 }
 
 /// What to attach to, and how.

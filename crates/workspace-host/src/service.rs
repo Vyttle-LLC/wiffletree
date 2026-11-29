@@ -9848,7 +9848,7 @@ echo '{"type":"result","subtype":"success","is_error":false,"result":"SECRET REP
         let exit = |actor: &mut Actor| actor.terminal_exited("t", Some(0));
         assert_eq!(sent_after(|actor, _| exit(actor)), (all, "exited".into()));
         let revoked = |actor: &mut Actor, device: &terminal::store::PairedName| {
-            actor.turn_terminal_off(device, None).map(drop).unwrap()
+            actor.turn_terminal_off(&device.id, None).1.unwrap()
         };
         assert_eq!(sent_after(revoked), (0, "revoked".into()));
         let stopped = |actor: &mut Actor, _: &_| {
