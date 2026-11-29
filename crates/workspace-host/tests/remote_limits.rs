@@ -105,6 +105,57 @@ fn a_connection_that_collects_nothing_closes_and_others_go_on() {
 }
 
 #[test]
+fn a_device_shares_what_it_may_hold_among_its_connections_and_another_has_its_own() {
+    let studio = Studio::start(0);
+    studio.on();
+    let device = paired(&studio);
+    let [mut one, mut two] = [0, 1].map(|_| studio.connect(&device).unwrap());
+    let mut other = studio.connect(&paired(&studio)).unwrap();
+    for client in [&mut one, &mut other] {
+        client.socket.socket.set_config(|config| {
+            config.max_message_size = None;
+            config.max_frame_size = None;
+        });
+    }
+    let (large, small) = (
+        file(&studio, MAX_ATTACHMENT_BYTES as usize),
+        file(&studio, 1),
+    );
+    one.send(large.clone());
+    // Another device is served meanwhile, in time for the first reply to be held.
+    other.call(large).unwrap();
+    two.send(small);
+    let stream = two.socket.socket.get_ref().sock.try_clone().unwrap();
+    (stream.set_read_timeout(Some(Duration::from_secs(2)))).unwrap();
+    let early = two.socket.receive::<Value>();
+    assert!(early.is_err(), "answered before the first was collected");
+    stream.set_read_timeout(None).unwrap();
+    let read: Response = one.socket.receive().unwrap();
+    assert!(read.result.is_some(), "{:?}", read.error);
+    let read: Response = two.socket.receive().unwrap();
+    assert!(read.result.is_some(), "{:?}", read.error);
+}
+
+#[test]
+fn large_replies_on_two_connections_of_one_device_are_both_collected() {
+    let studio = Studio::start(0);
+    studio.on();
+    let device = paired(&studio);
+    let read = file(&studio, MAX_ATTACHMENT_BYTES as usize);
+    std::thread::scope(|scope| {
+        for _ in 0..2 {
+            let mut client = studio.connect(&device).unwrap();
+            client.socket.socket.set_config(|config| {
+                config.max_message_size = None;
+                config.max_frame_size = None;
+            });
+            let read = read.clone();
+            scope.spawn(move || client.call(read).unwrap());
+        }
+    });
+}
+
+#[test]
 fn tries_from_one_address_are_spaced_and_the_third_wrong_one_still_closes_pairing() {
     let wrong_try = Duration::from_secs(1);
     let studio = Studio::start_within(

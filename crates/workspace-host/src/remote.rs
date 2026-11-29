@@ -5,6 +5,7 @@ pub(crate) mod access;
 #[cfg(target_os = "macos")]
 pub mod bonjour;
 pub(crate) mod devices;
+mod held;
 mod listener;
 mod pairing;
 mod slots;
@@ -173,6 +174,7 @@ pub(crate) struct Shared {
     clock: Clock,
     pairing: Mutex<Option<Mode>>,
     connections: Mutex<slots::Slots>,
+    held: held::Devices,
     limits: Limits,
     next: AtomicU64,
     replying: Arc<AtomicUsize>,
@@ -268,6 +270,7 @@ impl Remote {
             clock: options.clock.clone(),
             pairing: Mutex::default(),
             connections: Mutex::default(),
+            held: held::Devices::default(),
             limits: options.limits,
             next: AtomicU64::new(1),
             replying: Arc::default(),

@@ -2,10 +2,11 @@
 //! message per text frame, until either side closes it.
 use super::{
     Identity, Shared, ToActor,
+    held::{IDLE_BYTES, Share},
     listener::{self, ServerSocket, Tracked},
     slots::Holder,
 };
-use crate::socket::{Outbox, Peer, Session};
+use crate::socket::{Outbox, Peer, Permit, Session};
 use anyhow::{Result, bail};
 use base64::{Engine as _, engine::general_purpose::STANDARD as BASE64};
 use serde::{Serialize, de::DeserializeOwned};
@@ -14,7 +15,7 @@ use std::{
     fs::File,
     io::{ErrorKind, Read, Write},
     os::fd::{AsRawFd, FromRawFd},
-    sync::{Arc, Condvar, Mutex, MutexGuard},
+    sync::{Arc, Mutex},
     thread::ThreadId,
     time::{Duration, Instant},
 };
@@ -91,7 +92,7 @@ pub(super) fn serve(
     };
     tracked.advance(Holder::Device(answer.device_id.clone()))?;
     send(&mut socket, &ChallengeVerdict::Accepted { level })?;
-    let served = pump(socket, answer.device_id, shared);
+    let served = pump(socket, tracked.id, answer.device_id, shared);
     let _ = shared.requests.tell(ToActor::Changed);
     served
 }
@@ -126,12 +127,6 @@ fn close(socket: &mut ServerSocket, code: CloseCode, reason: &str) {
 /// device that sends that many requests the connection answers itself, such as `Ping`, without
 /// reading their replies.
 const OWN_REPLIES: usize = 1024;
-/// The most a connection holds of replies the device has not collected. It fits the largest, a
-/// `ReadFile` of `MAX_ATTACHMENT_BYTES` in base64 (about 67 MiB), with room for others beside it.
-pub(super) const REPLY_BYTES: usize = 96 << 20;
-/// What a device may leave uncollected for as long as it likes. Over it, the next request whose
-/// reply can be large waits, and the device must keep collecting.
-const IDLE_BYTES: usize = 4 << 20;
 /// What a device over `IDLE_BYTES` collects in each `Limits::collect`, or it is closed as stuck.
 const COLLECTED_BYTES: u64 = 256 << 10;
 /// Messages read from the device before what waits for it is written.
@@ -145,72 +140,36 @@ struct Frames {
     own: Mutex<VecDeque<Vec<u8>>>,
     io_thread: ThreadId,
     wake: File,
-    held: Mutex<Held>,
-    room: Condvar,
-}
-/// What a connection holds for the device until the network takes it.
-#[derive(Default)]
-struct Held {
-    bytes: usize,
-    /// A request whose reply can be large is being answered.
-    large: bool,
-    closed: bool,
+    held: Share,
 }
 impl Outbox for Frames {
     fn send(&self, message: Vec<u8>) -> Result<()> {
         if std::thread::current().id() == self.io_thread {
             let mut own = self.own.lock().unwrap_or_else(|e| e.into_inner());
             anyhow::ensure!(
-                own.len() < OWN_REPLIES && self.reserve(message.len()),
+                own.len() < OWN_REPLIES && self.held.reserve(message.len()),
                 "The device sends requests without reading their replies"
             );
             own.push_back(message);
             return Ok(());
         }
-        self.held().bytes += message.len();
+        self.held.add(message.len());
         self.queue(message)
     }
-    fn reply(&self, message: Vec<u8>) -> Result<bool> {
-        if !self.reserve(message.len()) {
+    fn reply(&self, message: Vec<u8>, large: Option<Permit>) -> Result<bool> {
+        let fits = self.held.reserve(message.len());
+        // Before it is queued, which can wait on this connection, so no other waits on it.
+        drop(large);
+        if !fits {
             return Ok(false);
         }
         self.queue(message).map(|()| true)
     }
-    fn begin_large(&self) -> bool {
-        let waits = |held: &mut Held| !held.closed && (held.large || held.bytes > IDLE_BYTES);
-        let mut held =
-            (self.room.wait_while(self.held(), waits)).unwrap_or_else(|e| e.into_inner());
-        held.large = !held.closed;
-        held.large
-    }
-    fn end_large(&self) {
-        self.held().large = false;
-        self.room.notify_all();
+    fn begin_large(&self) -> Option<Permit> {
+        Some(Box::new(self.held.begin_large()?))
     }
 }
 impl Frames {
-    fn held(&self) -> MutexGuard<'_, Held> {
-        self.held.lock().unwrap_or_else(|e| e.into_inner())
-    }
-    /// Counts `bytes` as held, unless that passes what the connection may hold.
-    fn reserve(&self, bytes: usize) -> bool {
-        let mut held = self.held();
-        let fits = held.bytes + bytes <= REPLY_BYTES;
-        if fits {
-            held.bytes += bytes;
-        }
-        fits
-    }
-    /// The network took `bytes`.
-    fn release(&self, bytes: usize) {
-        self.held().bytes -= bytes;
-        self.room.notify_all();
-    }
-    /// Ends every wait for room once the connection has closed.
-    fn close(&self) {
-        self.held().closed = true;
-        self.room.notify_all();
-    }
     /// Queues a message already counted as held.
     fn queue(&self, message: Vec<u8>) -> Result<()> {
         self.queue
@@ -232,7 +191,12 @@ impl Frames {
 
 /// Reads requests and writes replies and events on one thread, with the socket non-blocking,
 /// until the device or the host closes the connection.
-fn pump(mut socket: ServerSocket, device: String, shared: &Arc<Shared>) -> Result<()> {
+fn pump(
+    mut socket: ServerSocket,
+    connection: u64,
+    device: String,
+    shared: &Arc<Shared>,
+) -> Result<()> {
     let (wake_read, wake_write) = pipe()?;
     let (queue, queued) = async_channel::bounded(64);
     let outbox = Arc::new(Frames {
@@ -240,8 +204,7 @@ fn pump(mut socket: ServerSocket, device: String, shared: &Arc<Shared>) -> Resul
         own: Mutex::default(),
         io_thread: std::thread::current().id(),
         wake: wake_write,
-        held: Mutex::default(),
-        room: Condvar::new(),
+        held: shared.held.open(&device, connection),
     });
     let mut session = Session::new(
         shared.requests.clone(),
@@ -283,7 +246,7 @@ fn pump(mut socket: ServerSocket, device: String, shared: &Arc<Shared>) -> Resul
                     }
                     Err(error) => return closed_or_failed(error),
                 }
-                outbox.release(std::mem::take(&mut writing));
+                outbox.held.release(std::mem::take(&mut writing));
                 pings = 0;
                 let Some(message) = outbox.next(&queued) else {
                     break false;
@@ -305,7 +268,7 @@ fn pump(mut socket: ServerSocket, device: String, shared: &Arc<Shared>) -> Resul
                 "The device does not collect its replies"
             );
             let written = socket.get_ref().sock.written;
-            if outbox.held().bytes <= IDLE_BYTES || written - collected >= COLLECTED_BYTES {
+            if outbox.held.bytes() <= IDLE_BYTES || written - collected >= COLLECTED_BYTES {
                 (collecting_since, collected) = (now, written);
             }
             anyhow::ensure!(
@@ -322,8 +285,11 @@ fn pump(mut socket: ServerSocket, device: String, shared: &Arc<Shared>) -> Resul
             wait(socket.get_ref().sock.as_raw_fd(), blocked, &wake_read, idle);
         }
     })();
+    // What was held is gone before its room is the device's again.
+    drop(socket);
     queued.close();
-    outbox.close();
+    while queued.try_recv().is_ok() {}
+    outbox.held.close();
     served
 }
 
@@ -395,7 +361,10 @@ pub(super) fn pipe() -> Result<(File, File)> {
 
 #[cfg(test)]
 mod tests {
-    use super::*;
+    use super::{
+        super::held::{Devices, REPLY_BYTES},
+        *,
+    };
 
     fn frames(io_thread: ThreadId) -> (Arc<Frames>, async_channel::Receiver<Vec<u8>>) {
         let (queue, queued) = async_channel::bounded(64);
@@ -404,8 +373,7 @@ mod tests {
             own: Mutex::default(),
             io_thread,
             wake: pipe().unwrap().1,
-            held: Mutex::default(),
-            room: Condvar::new(),
+            held: Devices::default().open("a", 1),
         };
         (Arc::new(frames), queued)
     }
@@ -419,11 +387,11 @@ mod tests {
     fn a_reply_over_what_the_connection_may_hold_is_not_queued_until_there_is_room() {
         let (frames, queued) = queued_frames();
         let most = vec![b' '; REPLY_BYTES];
-        assert!(frames.reply(most).unwrap());
-        assert!(!frames.reply(vec![b' ']).unwrap());
+        assert!(frames.reply(most, None).unwrap());
+        assert!(!frames.reply(vec![b' '], None).unwrap());
         assert_eq!(queued.len(), 1);
-        frames.release(1);
-        assert!(frames.reply(vec![b' ']).unwrap());
+        frames.held.release(1);
+        assert!(frames.reply(vec![b' '], None).unwrap());
     }
 
     #[test]
@@ -431,32 +399,6 @@ mod tests {
         let (frames, _queued) = frames(std::thread::current().id());
         frames.send(vec![b' '; REPLY_BYTES]).unwrap();
         assert!(frames.send(vec![b' ']).is_err());
-    }
-
-    #[test]
-    fn a_large_answer_waits_for_the_one_before_it_to_be_collected() {
-        let (frames, _queued) = queued_frames();
-        assert!(frames.begin_large());
-        let reply = vec![b' '; IDLE_BYTES + 1];
-        assert!(frames.reply(reply).unwrap());
-        let (begun, next) = std::sync::mpsc::channel();
-        let waiting = std::thread::spawn({
-            let frames = frames.clone();
-            move || {
-                for _ in 0..2 {
-                    begun.send(frames.begin_large()).unwrap();
-                }
-            }
-        });
-        let soon = Duration::from_millis(100);
-        assert!(next.recv_timeout(soon).is_err(), "one is being answered");
-        frames.end_large();
-        assert!(next.recv_timeout(soon).is_err(), "its reply is uncollected");
-        frames.release(IDLE_BYTES + 1);
-        assert!(next.recv().unwrap());
-        frames.close();
-        assert!(!next.recv().unwrap(), "the connection closed");
-        waiting.join().unwrap();
     }
 
     #[test]

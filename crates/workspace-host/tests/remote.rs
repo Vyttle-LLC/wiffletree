@@ -1066,6 +1066,52 @@ fn a_device_pairs_while_another_exchange_is_unfinished() {
 }
 
 #[test]
+fn no_try_is_checked_after_the_third_wrong_one() {
+    let studio = Studio::start(0);
+    studio.on();
+    let code = studio.open_pairing();
+    let device = KeyPair::generate().unwrap();
+    let (exchange, message) = pairing::CodeExchange::start(pairing::Side::Device, &code).unwrap();
+    let mut begun = raw_pair_socket(&studio.address());
+    let start = PairStart {
+        method: PAIR_METHOD_CODE.into(),
+        device_name: "iPad".into(),
+        device_key: base64(&device.public_key()),
+        spake: Some(base64(&message)),
+        proof: None,
+    };
+    put(&mut begun, &start);
+    let PairReply::Spake { spake, host_name } = take(&mut begun) else {
+        panic!("no exchange began");
+    };
+    let wrong = format!("{:04}", (code.parse::<u32>().unwrap() + 1) % 10_000);
+    let other = KeyPair::generate().unwrap();
+    for _ in 0..PAIRING_TRIES {
+        let tried = remote_client::pair(&studio.address(), &wrong, &other, "MacBook");
+        assert!(matches!(tried, Err(RemoteError::Refused(_))), "{tried:?}");
+    }
+    // The right code, in an exchange begun while pairing was open.
+    let key = exchange.finish(&decode(&spake)).unwrap();
+    let transcript = pairing::transcript(
+        &studio.key.public_key(),
+        &device.public_key(),
+        "iPad",
+        &host_name,
+    );
+    let confirm = pairing::confirmation(&key, pairing::Side::Device, &transcript);
+    let confirm = PairConfirm {
+        confirm: base64(&confirm),
+    };
+    put(&mut begun, &confirm);
+    let refused: PairReply = take(&mut begun);
+    assert!(
+        matches!(&refused, PairReply::Refused { reason } if reason.contains("Pairing closed")),
+        "{refused:?}"
+    );
+    assert!(studio.devices().is_empty());
+}
+
+#[test]
 fn a_device_answering_with_a_malformed_id_is_unpaired() {
     let studio = Studio::start(0);
     studio.on();

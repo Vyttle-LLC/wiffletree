@@ -210,7 +210,7 @@ fn tls_config(identity: &Identity) -> Result<ServerConfig> {
 }
 
 /// The most a connection buffers for the device: more than the largest message queued for it.
-const MAX_WRITE_BUFFER: usize = websocket::REPLY_BYTES + (1 << 20);
+const MAX_WRITE_BUFFER: usize = super::held::REPLY_BYTES + (1 << 20);
 
 /// The WebSocket limits: requests are bounded as on the socket, replies only by the buffer.
 fn websocket_config() -> WebSocketConfig {

@@ -182,24 +182,25 @@ pub(crate) enum Peer {
 pub(crate) trait Outbox: Send + Sync {
     fn send(&self, message: Vec<u8>) -> Result<()>;
     /// Sends a request's reply; `false`, sending nothing, when the client has left too much
-    /// uncollected for it.
-    fn reply(&self, message: Vec<u8>) -> Result<bool> {
+    /// uncollected for it. `large` is what `begin_large` gave for it.
+    fn reply(&self, message: Vec<u8>, _large: Option<Permit>) -> Result<bool> {
         self.send(message).map(|()| true)
     }
-    /// Waits until a request whose reply can be large may be answered; `false` once the
-    /// connection has closed. `end_large` follows each `true`, once the reply is sent.
-    fn begin_large(&self) -> bool {
-        true
+    /// Waits until a request whose reply can be large may be answered; `None` once the
+    /// connection has closed.
+    fn begin_large(&self) -> Option<Permit> {
+        Some(Box::new(()))
     }
-    fn end_large(&self) {}
 }
+/// Lets one reply that can be large be made, until it is dropped.
+pub(crate) type Permit = Box<dyn Send>;
 
 /// The answer to a request whose reply is more than its connection may hold.
 const TOO_MUCH_WAITING: &str =
     "Too much is waiting to be read on this connection for this answer. Read it, then ask again.";
 
-/// Whether a reply can be large for how small its request is, so a device's connection answers
-/// one at a time and the next waits until the device has collected it.
+/// Whether a reply can be large for how small its request is, so a device's are answered
+/// one at a time and the next waits until the device has collected enough.
 fn answers_large(command: &Command) -> bool {
     matches!(
         command,
@@ -380,9 +381,9 @@ impl Session {
         let (replying, read_at) = (self.replying.clone(), self.read_at);
         replying.fetch_add(1, Ordering::Relaxed);
         std::thread::spawn(move || {
-            let begun = large && outbox.begin_large();
+            let permit = large.then(|| outbox.begin_large()).flatten();
             let sent = match ask {
-                Some(_) if !begun => None,
+                Some(_) if permit.is_none() => None,
                 Some(ask) => Some(ask()),
                 None => asked,
             };
@@ -412,13 +413,10 @@ impl Session {
                 serde_json::to_vec(&answer)
             };
             if let Ok(reply) = message(id.clone(), result)
-                && matches!(outbox.reply(reply), Ok(false))
+                && matches!(outbox.reply(reply, permit), Ok(false))
                 && let Ok(refusal) = message(id, Err(TOO_MUCH_WAITING.into()))
             {
                 let _ = outbox.send(refusal);
-            }
-            if begun {
-                outbox.end_large();
             }
             in_flight.fetch_sub(1, Ordering::Relaxed);
             replying.fetch_sub(1, Ordering::Relaxed);
