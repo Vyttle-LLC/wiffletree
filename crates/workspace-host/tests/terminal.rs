@@ -200,13 +200,11 @@ impl Phone {
             if left.is_zero() {
                 return None;
             }
-            let tcp = |line: &mut Connection, time| {
-                let sock = &line.socket.socket.get_mut().sock;
-                sock.set_read_timeout(time).unwrap();
-            };
-            tcp(&mut self.line, Some(left));
+            // Not set on a connection the host has shut down, which waits for nothing: what came
+            // before is still read.
+            self.line.set_read_timeout(Some(left));
             let message = self.line.socket.receive::<Value>();
-            tcp(&mut self.line, None);
+            self.line.set_read_timeout(None);
             self.line.received.push(message.ok()?.to_string());
         }
     }
@@ -1847,8 +1845,28 @@ fn fill(studio: &Studio, phone: &mut Phone) -> String {
     narrow(&mut phone.line);
     phone.attach(&terminal, 0, &token).unwrap();
     phone.seen = phone.line.received.len();
-    std::thread::sleep(Duration::from_millis(300));
+    await_full(&phone.line);
     terminal
+}
+/// Waits until a connection that reads nothing is sent nothing more, as its network is full.
+fn await_full(line: &Connection) {
+    use std::os::fd::AsRawFd;
+    let socket = line.socket.socket.get_ref().sock.as_raw_fd();
+    let arrived = || {
+        let mut count: libc::c_int = 0;
+        // SAFETY: it fills one `c_int`.
+        let read = unsafe { libc::ioctl(socket, libc::FIONREAD, &raw mut count) };
+        assert_eq!(read, 0);
+        count
+    };
+    let (mut last, mut since) = (arrived(), Instant::now());
+    until("the network to be full", || {
+        let now = arrived();
+        if now != last {
+            (last, since) = (now, Instant::now());
+        }
+        last > 0 && since.elapsed() > Duration::from_secs(1)
+    });
 }
 
 #[test]

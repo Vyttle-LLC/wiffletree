@@ -314,14 +314,20 @@ impl Connection {
             }
         }
     }
+    /// Whether a read waits for `time` at most: macOS refuses that for a socket its peer has
+    /// shut down, where a read waits for nothing.
+    pub fn set_read_timeout(&mut self, time: Option<Duration>) -> bool {
+        let stream = &self.socket.socket.get_mut().sock;
+        match stream.set_read_timeout(time) {
+            Ok(()) => true,
+            Err(e) if e.kind() == std::io::ErrorKind::InvalidInput => false,
+            Err(e) => panic!("{e}"),
+        }
+    }
     /// Whether the host has closed the connection.
     pub fn closed(&mut self) -> bool {
-        let stream = &self.socket.socket.get_mut().sock;
-        match stream.set_read_timeout(Some(Duration::from_secs(5))) {
-            Ok(()) => {}
-            // What macOS answers for a socket its peer has shut down.
-            Err(e) if e.kind() == std::io::ErrorKind::InvalidInput => return true,
-            Err(e) => panic!("{e}"),
+        if !self.set_read_timeout(Some(Duration::from_secs(5))) {
+            return true;
         }
         loop {
             match self.socket.socket.read() {
