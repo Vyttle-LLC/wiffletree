@@ -213,6 +213,12 @@ impl Actor {
         reply: Reply,
         sent: async_channel::Receiver<()>,
     ) -> Option<Event> {
+        if command.is_device_terminal()
+            && let Err(refusal) = self.terminals.refuse_if_off(&command)
+        {
+            let _ = reply.try_send(Err(refusal.to_string()));
+            return None;
+        }
         let device = &connection.device;
         let stored = match self.host.device(device) {
             Ok(Some(stored)) => stored,

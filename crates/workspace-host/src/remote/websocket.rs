@@ -268,6 +268,7 @@ fn pump(
         Peer::Device {
             connection: device.clone(),
             level,
+            terminals: shared.terminals_on,
         },
         shared.binary.clone(),
         outbox.clone(),
@@ -529,6 +530,7 @@ mod tests {
                     Peer::Device {
                         connection: DeviceConnection::for_tests(1, "a"),
                         level: AccessLevel::Control,
+                        terminals: true,
                     },
                     Default::default(),
                     frames.clone(),

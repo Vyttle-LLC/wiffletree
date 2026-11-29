@@ -15,6 +15,20 @@ pub const TERMINAL_PIECE_BYTES: usize = 64 * 1024;
 /// The most rows or columns a terminal has.
 pub const MAX_TERMINAL_SIDE: u16 = 1000;
 
+/// Whether releases have terminals.
+const TERMINALS_IN_RELEASES: bool = false;
+/// Whether a build has terminals. It guards against a mistake, not against a program running as
+/// the user: a local build has them.
+pub const fn terminals_on(release: bool) -> bool {
+    !release || TERMINALS_IN_RELEASES
+}
+/// Whether this build does. The beta is a release too.
+pub const TERMINALS_ON: bool = terminals_on(
+    option_env!("WIFFLETREE_VERSION").is_some() || option_env!("WIFFLETREE_CHANNEL").is_some(),
+);
+/// What a host without terminals answers a command about them.
+pub const TERMINALS_OFF: &str = "Terminal is not available in this version of Wiffletree";
+
 /// Why a terminal ended, or left a connection.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
@@ -317,4 +331,21 @@ pub struct TerminalNote {
     /// The device that turned it off.
     pub turned_off_by: Option<String>,
     pub by_short_id: Option<String>,
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// Only who decides that releases have terminals changes this.
+    #[test]
+    fn a_release_has_no_terminals_and_a_local_build_does() {
+        assert!(!terminals_on(true));
+        assert!(terminals_on(false));
+        let (version, channel) = (
+            option_env!("WIFFLETREE_VERSION"),
+            option_env!("WIFFLETREE_CHANNEL"),
+        );
+        assert_eq!(TERMINALS_ON, version.is_none() && channel.is_none());
+    }
 }

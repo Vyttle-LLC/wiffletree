@@ -82,6 +82,13 @@ impl Studio {
         Self::start_within(port, LIMITS)
     }
     pub fn start_within(port: u16, limits: remote::Limits) -> Self {
+        Self::start_with(port, limits, true)
+    }
+    /// A host without terminals, as a release is.
+    pub fn without_terminals() -> Self {
+        Self::start_with(0, LIMITS, false)
+    }
+    fn start_with(port: u16, limits: remote::Limits, terminals: bool) -> Self {
         no_providers();
         let data = tempfile::tempdir().unwrap();
         let mut host = Host::open_set_up(data.path()).unwrap();
@@ -96,16 +103,17 @@ impl Studio {
         host.request_attention(&coordinator, "host", "Merge", "Merge the alerts PR?", &[])
             .unwrap();
         drop(host);
-        Self::within(data, port, coordinator, limits)
+        Self::within(data, port, coordinator, limits, terminals)
     }
     pub fn from(data: tempfile::TempDir, port: u16, coordinator: String) -> Self {
-        Self::within(data, port, coordinator, LIMITS)
+        Self::within(data, port, coordinator, LIMITS, true)
     }
     fn within(
         data: tempfile::TempDir,
         port: u16,
         coordinator: String,
         limits: remote::Limits,
+        terminals: bool,
     ) -> Self {
         let key = KeyPair::generate().unwrap();
         let clock = Arc::new(AtomicI64::new(workspace_host::now()));
@@ -127,6 +135,7 @@ impl Studio {
             binary: env!("CARGO_BIN_EXE_wiffletree-host").into(),
             limits,
             terminal: terminal::Options {
+                on: terminals,
                 uptime: Arc::new({
                     let uptime = uptime.clone();
                     move || Duration::from_millis(uptime.load(Ordering::SeqCst))

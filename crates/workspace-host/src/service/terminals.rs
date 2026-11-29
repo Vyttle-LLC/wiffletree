@@ -233,8 +233,11 @@ impl Actor {
                 Ok(json!({}))
             }
             Command::TerminalClose { terminal_id } => {
-                // It only takes away, so a store that cannot be read does not stop it.
-                if self.terminal_key(&device).is_ok() && self.terminal_networks().is_ok() {
+                // It only takes away, so a store that cannot be read does not stop it, nor does a
+                // host without terminals.
+                let readable =
+                    self.terminal_key(&device).is_ok() && self.terminal_networks().is_ok();
+                if self.terminals.options.on && readable {
                     self.terminal_allowed(connection, &device)?;
                 }
                 self.terminals.of_device(&terminal_id, &device.id)?;
@@ -246,7 +249,7 @@ impl Actor {
                     .map(|device| {
                         let control = device.level == AccessLevel::Control;
                         let listed = TerminalDevice {
-                            enabled: or_default(self.terminal_key(&device)).is_some(),
+                            enabled: or_default(self.allowed_key(&device)).is_some(),
                             sessions: self.terminal_summaries(&device.id),
                             device_id: device.id,
                             name: pairing::shown_name(&device.name),
@@ -299,12 +302,24 @@ impl Actor {
     }
 
     fn terminal_network_allowed(&self, address: Ipv4Addr) -> Result<bool> {
+        if !self.terminals.options.on {
+            return Ok(false);
+        }
         let networks = self.terminal_networks()?;
         Ok(networks.iter().any(|network| network.holds(address)))
     }
 
-    /// The device's key in force: one this host allowed, for this very device.
+    /// The device's key in force: none while this host has no terminals.
     fn terminal_key(&self, device: &Device) -> Result<Option<Vec<u8>>> {
+        match self.terminals.options.on {
+            true => self.allowed_key(device),
+            false => Ok(None),
+        }
+    }
+
+    /// The key this host allowed, for this very device. It is listed even by a host without
+    /// terminals, so that it can be taken away.
+    fn allowed_key(&self, device: &Device) -> Result<Option<Vec<u8>>> {
         if self.terminals.denies(&device.id) {
             return Ok(None);
         }
@@ -1078,6 +1093,7 @@ impl Actor {
 
     /// Runs one of the host's own commands about terminals.
     pub(super) fn terminal_access_command(&mut self, command: &Command) -> Result<Value> {
+        self.terminals.refuse_if_off(command)?;
         self.expire_terminals();
         // Remote access may be off, and its key not read yet. Without it nothing is allowed, and
         // what takes access away works all the same.
@@ -1272,7 +1288,7 @@ impl Actor {
     /// all the same, so that it can be ended.
     fn terminal_access(&self) -> TerminalAccess {
         let devices = self.devices_and_open().into_iter().map(|device| {
-            let key = or_default(self.terminal_key(&device));
+            let key = or_default(self.allowed_key(&device));
             let setup = self.terminals.setups.get(&device.id).map(|setup| {
                 let request = setup.request.as_ref();
                 TerminalSetup {

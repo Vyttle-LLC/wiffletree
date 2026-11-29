@@ -88,7 +88,7 @@ A client never sends a command for a capability the host did not list.
 | `resubscribe` | `subscribe` again on a subscribed connection, to change its `kinds` |
 | `terminal` | the terminal commands a device gives; listed only for a remote device with Control. In a client's `Hello` it asks for the `terminal` event and for the `terminal` notes in `snapshot`, which an older client could not read. Standard input has no `Hello`, so its snapshots leave them out |
 
-This host lists `events`, `files`, `folders`, `restart-when-idle`, `uploads`, `attention`, `resubscribe` and `discard-uncommitted`, and to a remote device with Control also `terminal`. It refuses a command whose capability it does not list.
+This host lists `events`, `files`, `folders`, `restart-when-idle`, `uploads`, `attention`, `resubscribe` and `discard-uncommitted`, and to a remote device with Control also `terminal`, except in a release, the beta included, which has no terminals for now and refuses what gives access to one ([General](remote-protocol.md#general)). It refuses a command whose capability it does not list.
 
 ### Ending the host
 

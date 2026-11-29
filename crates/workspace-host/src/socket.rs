@@ -181,6 +181,8 @@ pub(crate) enum Peer {
     Device {
         connection: Arc<DeviceConnection>,
         level: AccessLevel,
+        /// Whether this host has terminals.
+        terminals: bool,
     },
 }
 impl Peer {
@@ -189,6 +191,7 @@ impl Peer {
         let terminal = match self {
             Self::Device {
                 level: AccessLevel::Control,
+                terminals: true,
                 ..
             } => Some(capability::TERMINAL),
             _ => None,

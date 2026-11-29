@@ -56,12 +56,15 @@ pub type Shell = Arc<dyn Fn() -> Result<LoginShell> + Send + Sync>;
 /// How terminals run, which a test replaces.
 #[derive(Clone)]
 pub struct Options {
+    /// Off, nothing gives access or runs a terminal.
+    pub on: bool,
     pub uptime: Uptime,
     pub shell: Shell,
 }
 impl Default for Options {
     fn default() -> Self {
         Self {
+            on: workspace_core::TERMINALS_ON,
             uptime: Arc::new(uptime),
             shell: Arc::new(LoginShell::of_current_user),
         }
@@ -176,6 +179,14 @@ impl Terminals {
     /// Whether something taken from the device was not saved.
     pub(crate) fn denies(&self, device: &str) -> bool {
         (self.unsaved.iter()).any(|unsaved| unsaved.device() == Some(device))
+    }
+    /// Refuses a command about terminals that this host, without them, does not run.
+    pub(crate) fn refuse_if_off(&self, command: &workspace_core::Command) -> Result<()> {
+        anyhow::ensure!(
+            self.options.on || command.works_without_terminals(),
+            workspace_core::TERMINALS_OFF
+        );
+        Ok(())
     }
     pub(crate) fn denies_network(&self, network: Network) -> bool {
         self.unsaved.contains(&Unsaved::Network(network))

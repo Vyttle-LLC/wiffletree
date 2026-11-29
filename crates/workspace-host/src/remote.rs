@@ -266,6 +266,7 @@ pub(crate) struct Shared {
     connections: Mutex<slots::Slots>,
     held: held::Devices,
     limits: Limits,
+    terminals_on: bool,
     next: AtomicU64,
     replying: Arc<AtomicUsize>,
     /// When a failed connection was last logged.
@@ -377,6 +378,7 @@ impl Remote {
             connections: Mutex::default(),
             held: held::Devices::new(options.limits.turn),
             limits: options.limits,
+            terminals_on: options.terminal.on,
             next: AtomicU64::new(1),
             replying: Arc::default(),
             logged: Mutex::default(),

@@ -5324,6 +5324,27 @@ impl Command {
                 | Self::TerminalTurnOff { .. }
         )
     }
+    /// The commands about terminals that a host without them still runs: what only reads, and
+    /// what only takes away, so a store that already holds keys can be cleared.
+    pub fn works_without_terminals(&self) -> bool {
+        matches!(
+            self,
+            Self::TerminalStatus
+                | Self::TerminalDevices
+                | Self::TerminalForget
+                | Self::TerminalClose { .. }
+                | Self::TerminalTurnOff { .. }
+                | Self::TerminalAccess
+                | Self::TerminalHistory
+                | Self::TerminalEnrollClose { .. }
+                | Self::TerminalDecline { .. }
+                | Self::TerminalDisable { .. }
+                | Self::TerminalStop { .. }
+                | Self::TerminalSetNetwork { allowed: false, .. }
+                | Self::TerminalDismissNote { .. }
+                | Self::TerminalRemoveNotAllowed { .. }
+        )
+    }
     /// The capability a host lists when it answers this command.
     pub fn capability(&self) -> Option<&'static str> {
         match self {

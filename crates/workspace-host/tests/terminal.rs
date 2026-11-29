@@ -535,6 +535,45 @@ fn a_view_only_device_is_refused_and_offered_nothing() {
 }
 
 #[test]
+fn a_host_without_terminals_offers_none_and_refuses_what_gives_access() {
+    let studio = Studio::without_terminals();
+    studio.on();
+    let mut phone = Phone::pair(&studio, "iPhone");
+    assert!(!phone.line.capabilities.contains(&"terminal".to_owned()));
+    // What the store holds is neither read nor written for these: without its tables they are
+    // refused in the same words.
+    store(&studio)
+        .execute_batch("DROP TABLE terminal_keys; DROP TABLE terminal_networks")
+        .unwrap();
+    let device_works = [
+        "terminal_status",
+        "terminal_forget",
+        "terminal_close",
+        "terminal_devices",
+        "terminal_turn_off",
+    ];
+    let mut refused = 0;
+    for json in device_commands() {
+        let off = phone.call(json.clone()) == Err(TERMINALS_OFF.into());
+        let works = device_works.contains(&json["type"].as_str().unwrap());
+        assert_eq!(off, !works, "{json}");
+        refused += usize::from(off);
+    }
+    let gives = [
+        "terminal_enroll_open",
+        "terminal_allow",
+        "terminal_set_network",
+    ];
+    for json in admin_commands() {
+        let off = studio.host(command(json.clone())) == Err(TERMINALS_OFF.into());
+        let gives = gives.contains(&json["type"].as_str().unwrap());
+        assert_eq!(off, gives, "{json}");
+        refused += usize::from(off);
+    }
+    assert_eq!(refused, 10);
+}
+
+#[test]
 fn a_device_not_set_up_or_turned_off_is_refused() {
     let studio = studio();
     let mut phone = Phone::pair(&studio, "iPhone");

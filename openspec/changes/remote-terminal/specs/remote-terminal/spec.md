@@ -66,6 +66,17 @@ A key and a network in the store SHALL count only with a tag that this host's ke
 - **WHEN** a key is in the store with a tag made for another device, key, kind or host
 - **THEN** it is treated as absent
 
+### Requirement: Releases have no terminals until they are turned on
+One constant SHALL decide whether a release, the beta included, has terminals, and SHALL be off; a local build SHALL have them. A host without them SHALL NOT offer `terminal`, count a key or start a session, and SHALL refuse every command that gives access or uses a terminal before it reads or writes anything. What only reads and what only takes access away SHALL work. This guards against a mistake, not against a program running as the user, who can run a local build.
+
+#### Scenario: A release asked for a setup code
+- **WHEN** the human at a release asks to set up Terminal for a device
+- **THEN** it is refused with "Terminal is not available in this version of Wiffletree" and nothing changes
+
+#### Scenario: A store that already holds keys
+- **WHEN** a release opens a store a local build allowed a key in
+- **THEN** the key is listed and counts for nothing, and can be turned off
+
 ### Requirement: What is typed and shown is kept nowhere
 What is typed or shown, nonces, tokens, secrets and signatures SHALL be in no event, snapshot, store, log or error. The host SHALL keep a history of sessions and changes, of keys and networks too, for 30 days, which stays when a device is removed, and SHALL note each open, each key allowed, each network added and each stop or turn-off by a device in the Inbox. Names in them and in refusals SHALL have no control or bidirectional characters. A client that does not list the `terminal` capability SHALL be sent no event or note it could not read. The documentation SHALL say that programs running as the same user, agents included, can read a session.
 

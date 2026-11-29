@@ -6402,7 +6402,13 @@ echo '{"type":"result","subtype":"success","is_error":false,"result":"SECRET REP
             storage_paces: Default::default(),
             pull_scans: Default::default(),
             brain_paces: Default::default(),
-            terminals: terminal::Terminals::new(Default::default(), requests.clone()),
+            terminals: terminal::Terminals::new(
+                terminal::Options {
+                    on: true,
+                    ..Default::default()
+                },
+                requests.clone(),
+            ),
             remote: remote::Remote::new(remote::Options::default(), requests),
             attention: None,
         };
@@ -11138,6 +11144,103 @@ echo '{"type":"result","subtype":"success","is_error":false,"result":"SECRET REP
     }
 
     #[test]
+    fn a_host_without_terminals_counts_no_key_and_clears_what_the_store_holds() {
+        let home = tempfile::tempdir().unwrap();
+        let (mut actor, phone, mac) = allowed_phone(home.path());
+        let status = |actor: &mut Actor| {
+            let status = terminal_command(actor, &phone, Command::TerminalStatus);
+            serde_json::from_value::<TerminalStatus>(status.unwrap().unwrap()).unwrap()
+        };
+        let on = status(&mut actor);
+        assert!(on.enabled && on.network_allowed && on.key_id.is_some());
+        let nonce = terminal_command(&mut actor, &phone, Command::TerminalNonce).unwrap();
+        assert!(nonce.is_ok(), "with terminals the key counts");
+        let key_id = settled_request(&mut actor, &phone.device);
+
+        actor.terminals.options.on = false;
+        let off = status(&mut actor);
+        assert!(!off.enabled && !off.network_allowed && off.key_id.is_none());
+        let device_id = phone.device.clone();
+        let (network, allowed) = ("10.0.0.0/8".into(), true);
+        let changes_before = changes(&actor).len();
+        let nonce = terminal_command(&mut actor, &phone, Command::TerminalNonce).unwrap();
+        assert_eq!(nonce, Err(TERMINALS_OFF.into()));
+        for gives in [
+            Command::TerminalEnrollOpen {
+                device_id: device_id.clone(),
+            },
+            Command::TerminalAllow {
+                device_id: device_id.clone(),
+                key_id,
+            },
+            Command::TerminalSetNetwork { network, allowed },
+        ] {
+            let refused = actor.remote_access(&gives).unwrap_err();
+            assert_eq!(refused.to_string(), TERMINALS_OFF);
+        }
+        assert_eq!(changes(&actor).len(), changes_before);
+
+        // What is there is listed, and may be cleared.
+        let access = |actor: &mut Actor, command| {
+            let access = actor.remote_access(&command).unwrap();
+            serde_json::from_value::<TerminalAccess>(access).unwrap()
+        };
+        let listed = access(&mut actor, Command::TerminalAccess);
+        let device = (listed.devices.iter()).find(|d| d.device_id == device_id);
+        assert!(device.is_some_and(|d| d.enabled && d.key_id.is_some()));
+        assert_eq!(listed.networks, ["127.0.0.1/32"]);
+        let others = terminal_command(&mut actor, &mac, Command::TerminalDevices).unwrap();
+        let others: TerminalDevices = serde_json::from_value(others.unwrap()).unwrap();
+        assert!((others.devices.iter()).any(|d| d.device_id == device_id && d.enabled));
+        let (network, allowed) = ("127.0.0.1/32".into(), false);
+        let remove = Command::TerminalSetNetwork { network, allowed };
+        assert!(access(&mut actor, remove).networks.is_empty());
+        assert!(actor.remote_access(&Command::TerminalHistory).is_ok());
+        let (tag, network) = ([0; 32], terminal::networks::Network::parse("10.0.0.0/8"));
+        (actor.host)
+            .add_terminal_network(network.unwrap(), &tag)
+            .unwrap();
+        let planted = access(&mut actor, Command::TerminalAccess).not_allowed;
+        let id = planted[0].id.clone();
+        let remove = Command::TerminalRemoveNotAllowed { id };
+        assert!(access(&mut actor, remove).not_allowed.is_empty());
+        let disable = Command::TerminalDisable {
+            device_id: device_id.clone(),
+        };
+        access(&mut actor, disable);
+        for table in [
+            terminal::store::Table::Keys,
+            terminal::store::Table::Networks,
+        ] {
+            assert!(actor.host.terminal_rows(table).unwrap().0.is_empty());
+        }
+
+        // Refused before the device's row is read, which cannot be here.
+        (actor.host.db)
+            .execute_batch("UPDATE devices SET paired_at = 'x'")
+            .unwrap();
+        let nonce = terminal_command(&mut actor, &phone, Command::TerminalNonce).unwrap();
+        assert_eq!(nonce, Err(TERMINALS_OFF.into()));
+        let open = Command::TerminalEnrollOpen { device_id };
+        let refused = actor.remote_access(&open).unwrap_err();
+        assert_eq!(refused.to_string(), TERMINALS_OFF);
+    }
+
+    #[test]
+    fn each_way_of_taking_access_away_works_on_a_host_without_terminals() {
+        for (name, _, take) in ways_of_taking_away() {
+            let home = tempfile::tempdir().unwrap();
+            let (mut actor, phone, mac) = allowed_phone(home.path());
+            actor.terminals.options.on = false;
+            assert!(take(&mut actor, &phone, &mac).is_ok(), "{name}");
+            let keys = actor.host.terminal_rows(terminal::store::Table::Keys);
+            let networks = actor.host.terminal_rows(terminal::store::Table::Networks);
+            let left = (keys.unwrap().0.len(), networks.unwrap().0.len());
+            assert!(left == (0, 1) || left == (1, 0), "{name}: {left:?}");
+        }
+    }
+
+    #[test]
     fn the_note_of_what_was_not_saved_stays_until_everything_it_is_about_is() {
         use terminal::Unsaved::{Key, Level, Row};
         let home = tempfile::tempdir().unwrap();
@@ -11426,6 +11529,7 @@ echo '{"type":"result","subtype":"success","is_error":false,"result":"SECRET REP
         };
         let time = Arc::new(std::sync::atomic::AtomicU64::new(1000));
         let options = terminal::Options {
+            on: true,
             uptime: Arc::new({
                 let time = time.clone();
                 move || Duration::from_secs(time.load(Ordering::SeqCst))
