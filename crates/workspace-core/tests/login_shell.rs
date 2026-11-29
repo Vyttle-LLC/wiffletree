@@ -466,6 +466,24 @@ fn a_dropped_session_is_killed_at_once() {
 }
 
 #[test]
+fn a_program_in_the_foreground_is_told_apart_from_the_shell() {
+    let home = home();
+    let script = "set -m; echo ready; read go; /bin/sh -c 'echo inner=$$; read stop'; echo back; \
+         read end; sleep 60";
+    let session = start_script(&home, script);
+    read_until(&session, READY);
+    assert_eq!(session.foreground_program().unwrap(), None);
+    (&mut &session).write_all(b"go\n").unwrap();
+    let inner = number(&read_until(&session, "inner="), "inner");
+    assert_eq!(session.foreground_program().unwrap(), Some(inner));
+    (&mut &session).write_all(b"stop\n").unwrap();
+    read_until(&session, "back");
+    assert_eq!(session.foreground_program().unwrap(), None);
+    session.hang_up().unwrap();
+    session.foreground_program().unwrap_err();
+}
+
+#[test]
 fn a_shell_that_cannot_start_is_an_error() {
     let shell = LoginShell::new("/bin/sh", "/", "tester");
     assert!(shell.start(Path::new("/nonexistent"), SIZE).is_err());
