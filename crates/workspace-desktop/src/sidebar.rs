@@ -1930,6 +1930,12 @@ impl Sidebar {
         let movable = tree::Movable(project_id.clone());
         let filing_target =
             reorder.is_some_and(|r| r.target == Some(tree::Drop::Under(project_id.clone())));
+        // A parent's name keeps room for its ellipsis, and the box around it room for the chevron
+        // too, so a crowded row wraps rather than clip the chevron.
+        let (name_floor, floor) = match children {
+            Some(_) => (px(14.), px(36.)),
+            None => (px(0.), px(0.)),
+        };
         // Names a part of this row, for tests that read where it is drawn.
         let part = |part: &str| {
             let name = format!("{part}-{project_id}");
@@ -1970,7 +1976,7 @@ impl Sidebar {
                     .text_color(if selected { p.text } else { p.subtle })
                     .child(icon(if child { "git" } else { "project" })),
             )
-            .child(div().flex_1().min_w_0().child(if let Some(edit) = edit {
+            .child(div().flex_1().min_w(floor).child(if let Some(edit) = edit {
                 div()
                     .w_full()
                     .py_1()
@@ -2003,7 +2009,7 @@ impl Sidebar {
                     .child(
                         div()
                             .debug_selector(part("name"))
-                            .min_w_0()
+                            .min_w(name_floor)
                             .text_ellipsis()
                             .font_weight(FontWeight::SEMIBOLD)
                             .text_color(if selected { p.text } else { p.subtle })
@@ -3198,19 +3204,22 @@ mod row_tests {
     use crate::bridge::{Bridge, RemoteName};
     use crate::hosts::Hosts;
     use crate::preferences::{Lens, Preferences};
+    use crate::progress::ProgressBoard;
     use crate::shared::{Intent, Shared};
     use gpui::{
         AppContext as _, Bounds, Entity, IntoElement, Modifiers, MouseButton, ParentElement as _,
         Pixels, Styled as _, TestAppContext, VisualTestContext, Window, div, point, px,
     };
     use std::{cell::Cell, rc::Rc};
-    use workspace_core::{Role, Session, Status, WorkspaceIndex};
+    use workspace_core::{ProgressPage, Role, Session, Snapshot, Status, WorkspaceIndex};
 
-    /// The sidebar at its default width.
-    struct Column(Entity<Sidebar>);
+    struct Column {
+        sidebar: Entity<Sidebar>,
+        width: Pixels,
+    }
     impl gpui::Render for Column {
         fn render(&mut self, _: &mut Window, _: &mut gpui::Context<Self>) -> impl IntoElement {
-            div().w(px(264.)).h(px(900.)).child(self.0.clone())
+            div().w(self.width).h(px(900.)).child(self.sidebar.clone())
         }
     }
 
@@ -3225,7 +3234,11 @@ mod row_tests {
     /// each with one agent working so it has an agents line.
     struct Tree<'a> {
         sidebar: Entity<Sidebar>,
+        /// Holds the sidebar at its default width.
+        column: Entity<Column>,
         cx: &'a mut VisualTestContext,
+        snapshot: Snapshot,
+        progress: ProgressPage,
         parent: String,
         child: String,
         loose: String,
@@ -3254,7 +3267,7 @@ mod row_tests {
                 })
                 .collect();
             snapshot.sessions.extend(agents);
-            let index = Rc::new(WorkspaceIndex::new(snapshot, Rc::default()));
+            let progress = host.progress(0).unwrap();
 
             cx.update(|cx| {
                 gpui_component::init(cx);
@@ -3262,34 +3275,88 @@ mod row_tests {
                 cx.set_global(super::PendingUpdate(None));
                 cx.set_global(Hosts::new(unreachable(), &[], crate::browse::hosts()));
             });
-            let (column, cx) = cx.add_window_view(|window, cx| {
-                Column(cx.new(|cx| Sidebar::new(unreachable(), window, cx)))
+            let (column, cx) = cx.add_window_view(|window, cx| Column {
+                sidebar: cx.new(|cx| Sidebar::new(unreachable(), window, cx)),
+                width: px(264.),
             });
-            let sidebar = column.read_with(cx, |column, _| column.0.clone());
+            let sidebar = column.read_with(cx, |column, _| column.sidebar.clone());
             let selects = Rc::new(Cell::new(false));
             let heard = selects.clone();
-            cx.update(|window, cx| {
+            cx.update(|_, cx| {
                 cx.subscribe(&sidebar, move |_, intent: &Intent, _| {
                     heard.set(heard.get() || matches!(intent, Intent::Select(_)))
                 })
                 .detach();
-                let shared = Shared {
-                    index: Some(index),
-                    ..Default::default()
-                };
-                sidebar.update(cx, |sidebar, cx| sidebar.share(shared, window, cx));
             });
             let mut tree = Self {
                 sidebar,
+                column,
                 cx,
+                snapshot: snapshot.clone(),
+                progress,
                 parent,
                 child,
                 loose,
                 selects,
                 _home: home,
             };
-            tree.draw();
+            tree.share(Shared {
+                index: Some(Rc::new(WorkspaceIndex::new(snapshot, Rc::default()))),
+                ..Default::default()
+            });
             tree
+        }
+
+        fn share(&mut self, shared: Shared) {
+            self.cx.update(|window, cx| {
+                self.sidebar
+                    .update(cx, |sidebar, cx| sidebar.share(shared, window, cx))
+            });
+            self.draw();
+        }
+
+        /// Gives the parent's row all it can hold beside its name: the menu of a selected row, a
+        /// full figure, and once collapsed "+1" and the "1 agent stuck" rollup.
+        fn crowd(&mut self) {
+            let mut snapshot = self.snapshot.clone();
+            let coordinator = (snapshot.sessions.iter())
+                .find(|s| s.project_id == self.parent && s.parent_id.is_none())
+                .map(|s| s.id.clone())
+                .unwrap();
+            let agent = format!("{coordinator}-agent");
+            let stuck = snapshot.sessions.iter_mut().find(|s| s.id == agent);
+            stuck.unwrap().status = Status::Disconnected;
+            let mut page = self.progress.clone();
+            let own = page
+                .projects
+                .iter_mut()
+                .find(|p| p.project_id == self.parent);
+            own.unwrap().position = Some(10_000);
+            let mut progress = ProgressBoard::default();
+            progress.merge(page);
+            self.share(Shared {
+                index: Some(Rc::new(WorkspaceIndex::new(snapshot, Rc::default()))),
+                selected: Some(coordinator),
+                progress: Rc::new(progress),
+                ..Default::default()
+            });
+        }
+
+        fn collapse_parent(&mut self) {
+            self.sidebar.update(self.cx, |sidebar, cx| {
+                if !sidebar.folds(Lens::Outcome).parents.contains(&self.parent) {
+                    sidebar.toggle_parent(&self.parent, cx);
+                }
+            });
+            self.draw();
+        }
+
+        fn resize(&mut self, width: Pixels) {
+            self.column.update(self.cx, |column, cx| {
+                column.width = width;
+                cx.notify();
+            });
+            self.draw();
         }
 
         fn draw(&mut self) {
@@ -3361,6 +3428,33 @@ mod row_tests {
         assert_eq!(row.size.height, tree.at("row", &loose).size.height);
         tree.assert_chevron_follows_name();
         assert!(chevron.right() < row.right() && row.right() <= px(264.));
+    }
+
+    #[gpui::test]
+    fn a_crowded_parents_chevron_stays_whole_and_clickable(cx: &mut TestAppContext) {
+        let mut tree = Tree::draw_named("A parent with a long name", cx);
+        let parent = tree.parent.clone();
+        tree.crowd();
+
+        // From the sidebar's minimum width up. Where the rest of the line only just fits, the
+        // name gets the least room, and where that happens depends on the font.
+        for width in (240..=400).step_by(2).map(|width| px(width as f32)) {
+            tree.resize(width);
+            // Both edges, so none of it is clipped away.
+            for across in [px(1.), px(17.)] {
+                tree.collapse_parent();
+                let (row, chevron) = (tree.at("row", &parent), tree.at("toggle", &parent));
+                assert!(chevron.right() <= row.right());
+                let at = point(chevron.left() + across, chevron.center().y);
+                tree.cx.simulate_click(at, Modifiers::default());
+                tree.draw();
+                assert!(
+                    !tree.parent_is_collapsed(),
+                    "a click {across:?} into the chevron expands at {width:?}"
+                );
+            }
+        }
+        assert!(!tree.selects.get(), "the chevron selects nothing");
     }
 
     #[gpui::test]
