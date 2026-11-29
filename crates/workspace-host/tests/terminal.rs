@@ -2265,6 +2265,39 @@ fn a_network_that_cannot_be_read_ends_a_terminal_still_starting() {
 }
 
 #[test]
+fn remote_access_off_voids_every_code_and_request() {
+    let studio = studio();
+    let mut asked = Phone::pair(&studio, "iPhone");
+    let mut shown = Phone::pair(&studio, "iPad");
+    let secret = setup_code(&studio, &asked.device);
+    let key = asked.face.public_key();
+    asked.offer(&studio, &secret, &key);
+    let unused = setup_code(&studio, &shown.device);
+    studio.pass(SETTLE);
+    let off = || Command::SetRemoteAccess { enabled: false };
+    studio.host(off()).unwrap();
+    assert!(access(&studio).devices.iter().all(|d| d.setup.is_none()));
+    let allow = |phone: &Phone| allow_now(&studio, &phone.device, &phone.face.id());
+    let refused = Err("Turn on remote access first".to_owned());
+    assert_eq!(allow(&asked), refused);
+    let open = json!({"type": "terminal_enroll_open", "device_id": asked.device.id()});
+    assert_eq!(studio.host(command(open)), refused);
+    let kinds: Vec<_> = history(&studio).changes.iter().map(|c| c.kind).collect();
+    assert_eq!(kinds, [TerminalChangeKind::Withdrawn], "the one that asked");
+
+    studio.on();
+    assert!(allow(&asked).unwrap_err().contains("no longer waiting"));
+    for (phone, secret) in [(&mut asked, secret), (&mut shown, unused)] {
+        phone.line = studio.connect(&phone.device).unwrap();
+        let key = phone.face.public_key();
+        let refused = phone.try_offer(&studio, &secret, &key).unwrap_err();
+        assert!(refused.contains("no longer works"), "{refused}");
+        assert!(allow_now(&studio, &phone.device, &phone.face.id()).is_err());
+        assert!(!phone.status().enabled);
+    }
+}
+
+#[test]
 fn a_revoke_beats_an_open_and_an_attach_on_their_way() {
     let studio = studio();
     let mut phone = Phone::allowed(&studio, "iPhone");

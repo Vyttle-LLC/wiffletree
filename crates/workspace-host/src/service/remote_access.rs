@@ -16,13 +16,17 @@ impl Actor {
         match command {
             Command::RemoteAccess => {}
             Command::SetRemoteAccess { enabled } => {
+                let mut withdrawn = vec![];
                 if !enabled {
-                    self.end_all_terminals();
+                    withdrawn = self.end_all_terminals();
                     self.remote.apply(false);
                 }
                 let mut settings = self.host.settings();
                 settings.remote_access = *enabled;
                 self.host.save_settings(&settings)?;
+                for device in withdrawn {
+                    self.record_withdrawn(&device)?;
+                }
                 self.remote.apply(*enabled);
             }
             Command::OpenPairing => self.remote.open_pairing()?,

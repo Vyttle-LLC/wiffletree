@@ -9730,6 +9730,7 @@ echo '{"type":"result","subtype":"success","is_error":false,"result":"SECRET REP
     fn give_host_key(actor: &mut Actor) {
         let key = pairing::KeyPair::generate().unwrap();
         let options = remote::Options {
+            port: 0,
             key: Box::new(move || Ok(key.clone())),
             name: Some("Studio Mac".into()),
             ..Default::default()
@@ -9896,6 +9897,7 @@ echo '{"type":"result","subtype":"success","is_error":false,"result":"SECRET REP
         });
         assert_eq!(paired_again, (0, "revoked".into()));
         let replaced = sent_after(|actor, device| {
+            actor.remote.apply(true);
             let key = pairing::KeyPair::generate().unwrap();
             let (id, now) = (&device.id, actor.terminals.now());
             let secret = actor.terminals.setups.open(id, now).unwrap();
@@ -9937,7 +9939,9 @@ echo '{"type":"result","subtype":"success","is_error":false,"result":"SECRET REP
                 &revoked as &dyn Fn(&mut Actor, &terminal::store::PairedName),
             ),
             ("off its network", &network_gone),
-            ("remote access off", &|actor, _| actor.end_all_terminals()),
+            ("remote access off", &|actor, _| {
+                actor.end_all_terminals();
+            }),
         ] {
             for (first, name) in [
                 (TerminalEndReason::Exited, "exited"),

@@ -703,11 +703,19 @@ impl Actor {
         });
     }
 
-    /// Ends every terminal and voids those starting, as remote access turned off does.
-    pub(super) fn end_all_terminals(&mut self) {
+    /// Ends every terminal and voids those starting and every setup code, as remote access turned
+    /// off does. Returns the devices whose request it withdrew, to record.
+    pub(super) fn end_all_terminals(&mut self) -> Vec<String> {
         self.end_terminals(TerminalEndReason::Revoked, |_| true);
         self.terminals.drop_output(|_| true);
         self.terminals.starting.clear();
+        self.terminals.changed = true;
+        self.terminals.setups.forget_all(self.terminals.now())
+    }
+
+    pub(super) fn record_withdrawn(&self, device: &str) -> Result<()> {
+        let device = self.named(device);
+        self.record_terminal_change(TerminalChangeKind::Withdrawn, &device, None)
     }
 
     /// Ends every terminal as the host stops, and waits for their shells.
@@ -880,8 +888,8 @@ impl Actor {
                     "{} needs Control to use a terminal",
                     pairing::shown_name(&device.name)
                 );
+                ensure!(self.remote.port().is_some(), "Turn on remote access first");
                 let host_id = self.remote.host_id();
-                ensure!(!host_id.is_empty(), "Turn on remote access first");
                 self.withdraw_request(device_id)?;
                 let now = self.terminals.now();
                 let secret = self.terminals.setups.open(device_id, now)?;
@@ -908,6 +916,7 @@ impl Actor {
                     "{} needs Control to use a terminal",
                     pairing::shown_name(&device.name)
                 );
+                ensure!(self.remote.port().is_some(), "Turn on remote access first");
                 self.remote.read_key()?;
                 let now = self.terminals.now();
                 let key = self.terminals.setups.allow(device_id, key_id, now)?;
@@ -1007,8 +1016,7 @@ impl Actor {
         let now = self.terminals.now();
         let code = self.terminals.setups.forget(device, now);
         if code.is_some_and(|code| code.request.is_some()) {
-            let device = self.named(device);
-            self.record_terminal_change(TerminalChangeKind::Withdrawn, &device, None)?;
+            self.record_withdrawn(device)?;
         }
         Ok(())
     }

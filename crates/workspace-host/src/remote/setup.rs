@@ -81,6 +81,13 @@ impl Setups {
     pub(crate) fn forget(&mut self, device: &str, now: Duration) -> Option<Setup> {
         (self.of.remove(device)).filter(|setup| now < setup.expires_at())
     }
+    /// Forgets every code and request, and returns the devices whose request had not expired.
+    pub(crate) fn forget_all(&mut self, now: Duration) -> Vec<String> {
+        (self.of.drain())
+            .filter(|(_, setup)| setup.request.is_some() && now < setup.expires_at())
+            .map(|(device, _)| device)
+            .collect()
+    }
     /// Forgets what is past its time, and returns the devices that had a request.
     pub(crate) fn expire(&mut self, now: Duration) -> Vec<String> {
         let mut expired = vec![];
