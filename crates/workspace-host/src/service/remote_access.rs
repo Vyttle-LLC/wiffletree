@@ -5,6 +5,10 @@ use crate::host_files::{self, Reader};
 use crate::remote::{ToActor, access};
 use crate::*;
 
+/// The most places one `ResolvePaths` of a device's looks in, each reference in each base: about
+/// a second's work, and more than the longest request the app sends.
+const MAX_DEVICE_PATHS: usize = 250_000;
+
 impl Actor {
     /// Runs a remote-access command from the host itself.
     pub(super) fn remote_access(&mut self, command: &Command) -> Result<Value> {
@@ -140,6 +144,12 @@ impl Actor {
         }
         let reader = Reader::Device(level);
         match command {
+            Command::ResolvePaths { references, bases }
+                if references.len().saturating_mul(bases.len()) > MAX_DEVICE_PATHS =>
+            {
+                let _ = reply.try_send(Err("Ask for fewer paths at once".into()));
+                None
+            }
             Command::ResolvePaths { references, bases } => {
                 self.files_off_thread(reply, move |roots| {
                     let home = std::env::var_os("HOME").map(PathBuf::from);

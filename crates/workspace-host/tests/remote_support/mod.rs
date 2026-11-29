@@ -28,6 +28,13 @@ pub fn no_providers() {
     });
 }
 
+/// The host's own limits, with no wait between wrong pairing tries, so tests do not wait it out.
+pub const LIMITS: remote::Limits = remote::Limits {
+    hello: Duration::from_secs(30),
+    collect: Duration::from_secs(60),
+    wrong_try: Duration::ZERO,
+};
+
 /// What the host advertises: its name, port and TXT fields, while it advertises.
 pub type Advertised = Arc<Mutex<Option<(String, u16, Vec<(String, String)>)>>>;
 
@@ -56,6 +63,9 @@ pub struct Studio {
 }
 impl Studio {
     pub fn start(port: u16) -> Self {
+        Self::start_within(port, LIMITS)
+    }
+    pub fn start_within(port: u16, limits: remote::Limits) -> Self {
         no_providers();
         let data = tempfile::tempdir().unwrap();
         let mut host = Host::open_set_up(data.path()).unwrap();
@@ -70,9 +80,17 @@ impl Studio {
         host.request_attention(&coordinator, "host", "Merge", "Merge the alerts PR?", &[])
             .unwrap();
         drop(host);
-        Self::from(data, port, coordinator)
+        Self::within(data, port, coordinator, limits)
     }
     pub fn from(data: tempfile::TempDir, port: u16, coordinator: String) -> Self {
+        Self::within(data, port, coordinator, LIMITS)
+    }
+    fn within(
+        data: tempfile::TempDir,
+        port: u16,
+        coordinator: String,
+        limits: remote::Limits,
+    ) -> Self {
         let key = KeyPair::generate().unwrap();
         let clock = Arc::new(AtomicI64::new(workspace_host::now()));
         let advertised = Advertised::default();
@@ -89,6 +107,7 @@ impl Studio {
                 move || clock.load(Ordering::Relaxed)
             }),
             binary: env!("CARGO_BIN_EXE_wiffletree-host").into(),
+            limits,
         };
         let service = Service::start_with_disk(
             data.path().into(),

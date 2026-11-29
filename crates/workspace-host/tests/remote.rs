@@ -1032,6 +1032,40 @@ fn an_exchange_begun_before_pairing_reopened_cannot_complete() {
 }
 
 #[test]
+fn a_device_pairs_while_another_exchange_is_unfinished() {
+    let studio = Studio::start(0);
+    studio.on();
+    let code = studio.open_pairing();
+    let (_, message) = pairing::CodeExchange::start(pairing::Side::Device, &code).unwrap();
+    let waiting = KeyPair::generate().unwrap();
+    let mut unfinished = raw_pair_socket(&studio.address());
+    let start = PairStart {
+        method: PAIR_METHOD_CODE.into(),
+        device_name: "iPad".into(),
+        device_key: base64(&waiting.public_key()),
+        spake: Some(base64(&message)),
+        proof: None,
+    };
+    put(&mut unfinished, &start);
+    assert!(matches!(
+        take::<PairReply>(&mut unfinished),
+        PairReply::Spake { .. }
+    ));
+    let device = KeyPair::generate().unwrap();
+    remote_client::pair(&studio.address(), &code, &device, "iPhone").unwrap();
+    // The code works once: the exchange begun first no longer completes.
+    let confirm = PairConfirm {
+        confirm: base64(&[0; 32]),
+    };
+    put(&mut unfinished, &confirm);
+    assert!(matches!(
+        take::<PairReply>(&mut unfinished),
+        PairReply::Refused { .. }
+    ));
+    assert_eq!(studio.devices().len(), 1);
+}
+
+#[test]
 fn a_device_answering_with_a_malformed_id_is_unpaired() {
     let studio = Studio::start(0);
     studio.on();

@@ -181,6 +181,30 @@ pub(crate) enum Peer {
 /// a WebSocket.
 pub(crate) trait Outbox: Send + Sync {
     fn send(&self, message: Vec<u8>) -> Result<()>;
+    /// Sends a request's reply; `false`, sending nothing, when the client has left too much
+    /// uncollected for it.
+    fn reply(&self, message: Vec<u8>) -> Result<bool> {
+        self.send(message).map(|()| true)
+    }
+    /// Waits until a request whose reply can be large may be answered; `false` once the
+    /// connection has closed. `end_large` follows each `true`, once the reply is sent.
+    fn begin_large(&self) -> bool {
+        true
+    }
+    fn end_large(&self) {}
+}
+
+/// The answer to a request whose reply is more than its connection may hold.
+const TOO_MUCH_WAITING: &str =
+    "Too much is waiting to be read on this connection for this answer. Read it, then ask again.";
+
+/// Whether a reply can be large for how small its request is, so a device's connection answers
+/// one at a time and the next waits until the device has collected it.
+fn answers_large(command: &Command) -> bool {
+    matches!(
+        command,
+        Command::ReadFile { .. } | Command::ResolvePaths { .. } | Command::ListFolder { .. }
+    )
 }
 
 /// The event kinds a subscription sends; every kind when `None`.
@@ -338,24 +362,37 @@ impl Session {
         // so are the assistant's threads and conversation, the user's jobs and UI evaluator
         // runs, whose reasons can quote what an evaluator said.
         let hides_space_locals = local && !human && matches!(command, Command::Snapshot);
-        let sent = match &self.peer {
-            Peer::Local { .. } => self.requests.request(command),
-            Peer::Device { id } => self.requests.request_from(id, command),
+        let large = !local && answers_large(&command);
+        let (requests, device) = match &self.peer {
+            Peer::Local { .. } => (self.requests.clone(), None),
+            Peer::Device { id } => (self.requests.clone(), Some(id.clone())),
         };
-        let receive = match sent {
-            Ok(receive) => receive,
-            Err(error) => {
-                self.in_flight.fetch_sub(1, Ordering::Relaxed);
-                return self.reply(version, id, Err(error));
-            }
+        let ask = move || match &device {
+            None => requests.request(command),
+            Some(device) => requests.request_from(device, command),
+        };
+        // A large one is asked only in its turn; every other at once, so they keep their order.
+        let (asked, ask) = match large {
+            true => (None, Some(ask)),
+            false => (Some(ask()), None),
         };
         let (outbox, in_flight) = (self.outbox.clone(), self.in_flight.clone());
         let (replying, read_at) = (self.replying.clone(), self.read_at);
         replying.fetch_add(1, Ordering::Relaxed);
         std::thread::spawn(move || {
-            let mut result = receive
-                .recv_blocking()
-                .unwrap_or_else(|_| Err("Workspace stopped".into()));
+            let begun = large && outbox.begin_large();
+            let sent = match ask {
+                Some(_) if !begun => None,
+                Some(ask) => Some(ask()),
+                None => asked,
+            };
+            let mut result = match sent {
+                Some(Ok(receive)) => receive
+                    .recv_blocking()
+                    .unwrap_or_else(|_| Err("Workspace stopped".into())),
+                Some(Err(error)) => Err(error),
+                None => Err("The connection closed".into()),
+            };
             if hides_space_locals
                 && let Ok(snapshot) = &mut result
                 && let Some(fields) = snapshot.as_object_mut()
@@ -368,10 +405,20 @@ impl Session {
                 fields.remove("evaluations");
                 fields.remove("evaluator_permissions");
             }
-            let mut answer = response(version, id, result);
-            answer.host_ms = Some(read_at.elapsed().as_millis() as u64);
-            if let Ok(message) = serde_json::to_vec(&answer) {
-                let _ = outbox.send(message);
+            // Dropped before it is sent, so only the message is held while the client collects.
+            let message = |id, result| {
+                let mut answer = response(version, id, result);
+                answer.host_ms = Some(read_at.elapsed().as_millis() as u64);
+                serde_json::to_vec(&answer)
+            };
+            if let Ok(reply) = message(id.clone(), result)
+                && matches!(outbox.reply(reply), Ok(false))
+                && let Ok(refusal) = message(id, Err(TOO_MUCH_WAITING.into()))
+            {
+                let _ = outbox.send(refusal);
+            }
+            if begun {
+                outbox.end_large();
             }
             in_flight.fetch_sub(1, Ordering::Relaxed);
             replying.fetch_sub(1, Ordering::Relaxed);
@@ -458,6 +505,9 @@ impl Session {
         }
         *wanted.lock().unwrap_or_else(|e| e.into_inner()) = kinds;
         self.reply(version, id, Ok(serde_json::Value::Null))
+    }
+    pub(crate) fn awaits_hello(&self) -> bool {
+        matches!(self.stage, Stage::AwaitingHello)
     }
     fn protocol(&self) -> u32 {
         match self.stage {
