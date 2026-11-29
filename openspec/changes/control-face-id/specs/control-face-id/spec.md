@@ -61,18 +61,26 @@ A key, an exemption and a recovery code in the store SHALL count only with a tag
 - **THEN** the switch is on
 
 ### Requirement: Taking access away acts on memory first
-Remove, View only, forgetting, ending an exemption, a replacement key, pairing again and turning remote access off SHALL end the device's check, token, nonces, code and request in memory before the store is read or written, and SHALL be complete there when the store fails. What the store refused SHALL stay denied for every command and at sign-in until it is saved or the host restarts, and the answer SHALL say so. Access that is given SHALL be stored before it counts.
+Remove, View only, forgetting, ending an exemption, pairing again and turning remote access off SHALL end the device's check, token, nonces, code and request in memory before the store is read or written, and SHALL be complete there when the store fails. A level or a row the store refused to change SHALL deny every command, and a row the sign-in too; a Control key or exemption it refused to delete SHALL deny Control only; and each SHALL stay denied until it is saved or the host restarts, and the answer SHALL say so. Remove and View only SHALL delete, or deny, the key and the exemption by themselves beside the row or level. Access that is given SHALL be stored before it counts. A key that replaces another SHALL end the device's check, token and nonces in memory first, and a write of it that fails SHALL deny nothing, be tried again by no one, and leave the old key and its code as they were.
 
 #### Scenario: A store that refuses
 - **WHEN** the human forgets a checked device's key and the store refuses the write
-- **THEN** the device's next change is refused, so are a new check, a resume and a recovery on a new connection, and the answer says what was not saved
+- **THEN** the device's next change is refused, so are a new check, a resume and a recovery on a new connection, where it still signs in, reads and has Terminal, and the answer says what was not saved
+
+#### Scenario: Control set after a removal that failed
+- **WHEN** the store refuses to delete an exempt device's row alone, and the human then sets it to Control
+- **THEN** it has no key, code or exemption, and its changes are refused
+
+#### Scenario: A replacement the store refuses
+- **WHEN** the store refuses the write of an Allow or a recovery
+- **THEN** the device signs in and checks with the old key, and the code still recovers
 
 ### Requirement: A recovery code replaces the key once
 Only the Mac SHALL make a code, show it once, and store it only as a tag that covers the device, its keys and the code. Recovering SHALL replace the key, remove the code, and write the history and the note in one transaction, or none of them. Forgetting, View only, Remove, pairing again and a replacement key SHALL remove it. Wrong codes SHALL all be answered alike and not limited. The note SHALL be dismissed only at the Mac and SHALL outlive the device.
 
 #### Scenario: A lost reply
 - **WHEN** a recovery is stored and its reply is lost
-- **THEN** `control_status` gives the new key's id, and the code recovers nothing more
+- **THEN** `control_status` gives the new key's id, and the code recovers nothing more while that row stays
 
 #### Scenario: The note cannot be written
 - **WHEN** the store refuses the note
@@ -83,14 +91,14 @@ Only the Mac SHALL make a code, show it once, and store it only as a tag that co
 - **THEN** it is refused as a change of remote access
 
 ### Requirement: The Mac can always undo it
-Nothing about Face ID for Control SHALL refuse a command on the host's own socket. The switch SHALL go on only while some Control device's key is in force. A failed change to the switch SHALL leave it, and the host's key, as they were.
+No command on the host's own socket SHALL need a check; only the commands that are a device's own are refused there. The switch SHALL go on only while some Control device's key is in force. A failed change to the switch SHALL leave it, and the host's key, as they were.
 
 #### Scenario: Every key is dead
 - **WHEN** no device can make a check
 - **THEN** the human at the Mac turns the switch off or sets a device up
 
 ### Requirement: Older and newer versions read each other
-A refusal SHALL be an ordinary error with an optional `code`. A client from before `control-check` SHALL be sent no note it could not read. A device SHALL be told to prompt only by the code `face_id_needed`.
+A refusal SHALL be an ordinary error with an optional `code`. A client from before `control-check` SHALL be sent no note it could not read. A device SHALL be told to prompt only by the code `face_id_needed`. A command whose reply was lost SHALL be sent again by itself only where the host answers it once: a message with its id, and a piece of an upload.
 
 #### Scenario: An old phone
 - **WHEN** an app that does not know `code` sends a message while the switch is on

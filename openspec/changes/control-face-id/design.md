@@ -20,9 +20,9 @@ Each has its cost and what it does not stop. Those marked **(M)** are built as w
 
 **4. A device's sign-in is refused when its stored key is not its id.** A device's id is the hash of its pairing key when it is stored [E22], but signing in checks the signature against whatever key the row holds and never compares the two [E23]. So a program could put its own key in the row of an *exempt* Mac, sign in as it, and put the right key back, and the exemption's tag would then hold for a connection it never belonged to. H2 compares the two at sign-in and leaves a mismatch unanswered, as for a store that cannot be read: answering `unpaired` would have the device forget the host. It closes "a pairing key swapped for a sign-in", which the terminal's documentation lists as open, for both. *Cost:* three lines. *Does not stop:* a new row under the program's own id, which has no key and no exemption.
 
-**5. The recovery code is stored as its own tag.** pending.md asked for a tag on the code's hash. An HMAC under the host's key over the device, both its keys and the code is the hash and the tag at once, and sits in the key's own row, so that one `DELETE` takes both. *Cost:* a code dies with a replaced key. *Does not stop:* a row from before the code was spent, put back with the old key: that restores the old key too, which the old face alone can use.
+**5. The recovery code is stored as its own tag.** pending.md asked for a tag on the code's hash. An HMAC under the host's key over the device, both its keys and the code is the hash and the tag at once, and sits in the key's own row, so that one `DELETE` takes both. *Cost:* a code dies with a replaced key. *Does not stop:* a row from before the code was spent, put back with the old key: it restores the old key, which the old face alone can use, **and the spent code, which needs no face**: whoever has that code and the pairing key recovers again, with a key of their own. Nothing outside the store records that a code was spent (For Michael, 7).
 
-**6. Every revocation is memory first, and fails closed while the host runs.** Contract section 7. #320 built this for Terminal [E24, E25]; Control takes the same list, and H2 makes it deny every command and the sign-in, because today it denies Terminal alone [E11]. *Cost:* after a failed write a device is refused until the host restarts, though the human may only have meant a level. *Does not stop:* after a restart the stored row decides. For an exemption that could not be deleted, that is Control without a face.
+**6. Every revocation is memory first, and fails closed while the host runs.** Contract section 7. #320 built this for Terminal [E24, E25]; Control takes the same list with kinds of its own: a denied level or row denies every command, a row the sign-in too, where today either denies Terminal alone [E11]; a denied Control key or exemption denies Control alone. *Cost:* after a failed write what was to go is refused until the host restarts. *Does not stop:* after a restart the stored row decides. For an exemption that could not be deleted, that is Control without a face. And a trigger that puts the row back, or ignores the delete, fails nothing: no denial, no note, and the row counts at once.
 
 **7. The mark is in the actor's memory, for one connection of each device.** The host already knows the connection of every command [E26]. The mark is `(device, connection, until)`; the token is kept by device. *Cost:* a phone and a second phone-like client under one pairing key would take the mark from each other. *Does not stop:* whatever code runs inside the app while it is checked.
 
@@ -49,17 +49,17 @@ What stops each, and what is left, in plain words. "As the user" means a program
 | It resumes with a guessed or old token | 256 bits, in memory, dead with the check | Nothing |
 | It sends wrong checks to end yours | A failure ends nothing | Nothing |
 | It forgets your key | Forget needs a check | Nothing |
-| It spends your recovery code | It does not have it; tries cost nothing and gain nothing | Whoever has the code and the pairing key has Control |
+| It spends your recovery code | It does not have it; tries cost nothing and gain nothing | Whoever has the code and the pairing key has Control, a **spent** code too once an old row or store is put back |
 | A rogue phone pairs by a photographed QR code | No key; the pairing note | Reading, and turning Terminal off |
 | A recorded or relayed signature | Nonce, connection, host and device in the message | Nothing |
 | A Terminal signature, proof, token, nonce or tag used here, or the reverse | Labels, slots, maps and derived keys differ (contract section 2) | Nothing. An allowed Terminal key is a shell, and so is as much as Control, under its own face |
 | A page or message makes the phone prompt | Only a tapped request prompts; `list_folder` never answers the code | A tap on something misleading |
 | A person in the network | Pinned TLS, as today | Nothing new |
-| A row for a key, exemption or code written or copied into the store | Its tag | A row that was valid once, put back |
+| A row for a key, exemption or code written or copied into the store | Its tag | A row that was valid once, put back: a key needs its face; an exemption and a code, spent or not, need none |
 | The switch's row edited or deleted | There is no row | The Keychain item (decision 2) |
 | The level changed in the store | It gives nothing with the switch on (decision 3) | With it off, everything, as today |
 | The pairing key swapped in the store | Refused at sign-in (decision 4) | Nothing; a new row has no key |
-| A delete undone by a database trigger | Memory, until the host restarts | The stored row, after that |
+| A delete undone or ignored by a database trigger | **Nothing**, but that the check and token in memory end. The delete reports no error, so nothing is denied and no note is made | The stored row, at once: a key needs its face, an exemption and an unused code need none |
 | A store whose reads or writes fail | Memory first, then refused | A key needs its face after a restart; an exemption needs none |
 | As the user: edits messages and tickets, runs agents, drives the app, draws over the card, captures the code, reads the Keychain item or the host's memory, runs the host at the same folder | **Nothing** | **Everything.** Face ID for Control does not limit programs on the Mac |
 | As the user: deletes the history or the note | Nothing | The note is likely seen, and is not proof |
@@ -85,7 +85,7 @@ What stops each, and what is left, in plain words. "As the user" means a program
 | 8 | View only, Remove, or pairing again by mistake | reading, or nothing | none | SS |
 | 9 | Remote access turned off | nothing | none | SS |
 | 10 | Set-up cut off before Allow | all as before | begin again at the Mac | |
-| 11 | Allow or recovery, the store's write failed | as before: old key, and the code unspent | check with the old key, or the same code again | SS |
+| 11 | Allow or recovery, the store's write failed (nothing is denied) | as before: old key, and the code unspent | check with the old key, or the same code again | SS |
 | 12 | Between Allow and the phone hearing of it | as before | the phone kept both keys | |
 | 13 | Switched on, and the phone cannot check after all | reading | recovery code if saved | SS: the switch off, which is why the session stays open until one message was sent |
 | 14 | A revocation that was not saved, then regretted | reading | none | SS: do it again, then set up; or restart the host |
@@ -113,7 +113,7 @@ The order in which things fail keeps these true: access that is **given** (Allow
 | 205 commands: 49, 145 and 11 | 228: 49, 145, 22, and 12 of Terminal's own | contract section 12 |
 | "The actor is told the device but not the connection" (S2) | #320 passes the connection [E26] | no new ids are needed |
 | `set_device_level` and `remove_device` write the store first; H2 reverses them (S20) | #320 reversed them [E24] | H2 adds Control's part |
-| After a failed write "the stored key could be checked again on a new connection, until the write succeeds" | Terminal fails closed in memory until saved or restarted [E6, E25] | Control does the same, for every command |
+| After a failed write "the stored key could be checked again on a new connection, until the write succeeds" | Terminal fails closed in memory until saved or restarted [E6, E25] | Control does the same: a level or row for every command, a key or exemption for Control |
 | pending.md: "The contract doesn't say what happens then" | Revision 6.3 does | above |
 | The row tag is "planned, not built" | built [E4] | shared |
 | The new table raises the schema, and an older host refuses to open it (S12) | Terminal's tables raise nothing [E27]; raising it stops the whole host, its own app too | decision 2 and 12 |
@@ -146,8 +146,8 @@ Nothing here stops H1. Each is built as recommended unless you say otherwise.
 3. **What a release needs before it has terminals.** That the check is in it, or that the check is switched on for that Mac. **Recommended: in it.** Terminal has its own face and its own networks, and tying it to the switch would make a Mac with no Control set-up unable to use it.
 4. **A note in the Inbox** when a key is allowed, a device is exempted, or the switch is turned off. Terminal notes a key allowed. The approved design has the recovery note only. **Recommended: yes, all three.** Until you answer, they are in the history alone.
 5. **A command held back for a checkout whose 5 minutes end meanwhile:** run it, or refuse it. **Recommended: run it,** since you tapped and were checked; refuse it only if the device was revoked meanwhile.
-6. **An exemption that could not be deleted** counts again after a restart, with no face. **Recommended: accept it** with the note, since the alternative is a second list kept outside the store.
-7. **An old row put back** (a key, code or exemption that was valid once). Terminal accepts this. **Recommended: accept it.** A counter in the Keychain item would stop it, at the cost of writing that item at every revocation.
+6. **An exemption that could not be deleted** counts again after a restart, with no face. **Recommended: accept it** with the note, since the alternative is a second list kept outside the store. This is where the store said it failed. A trigger that undoes the delete without an error makes it count at once, with no note.
+7. **An old row put back** (a key, code or exemption that was valid once), or a delete a trigger undoes. An old exemption needs no face. **An old row brings a spent recovery code back:** whoever kept that code and has the pairing key gets Control with a new key and no face. Terminal accepts old rows, and has no such code. Whatever you choose, a used code should be destroyed. **Recommended: accept it.** A counter in the Keychain item would stop it, at the cost of writing that item at every revocation.
 
 ## Not verified
 
@@ -198,3 +198,8 @@ At `27b92117`. Each quoted fragment is on one of the named lines; a script check
 | E31 | `crates/workspace-host/src/service/terminals.rs:264-286` | `None => self.turn_terminal_off(&device_id, Some(&by)),` | from any Control device, before any network is asked about |
 | E32 | `crates/workspace-host/src/remote.rs:179-190` | `fn caller(peer: Ipv4Addr, local: IpAddr, own: Option<Vec<Ipv4Addr>>) -> Ipv4Addr {` | what counts as loopback |
 | E33 | `crates/workspace-host/src/service/remote_access.rs:173-196` | `let stored = forgotten.and_then(\|()\| self.host.add_device(&key, &name, now()));` | pairing again forgets first |
+| E34 | `crates/workspace-host/src/lib.rs:1440-1470` | `"Message ID reused with a different payload"` | a message sent again is answered from the store; `:2119-2135` with uploads |
+| E35 | `crates/workspace-host/src/remote/uploads.rs:82-92` | `/// Stores a piece where the upload ends; a piece elsewhere, such as one sent again after a` | a piece again changes nothing |
+| E36 | `crates/workspace-host/src/lib.rs:1667-1677` | `"Request already resolved; stale answer rejected"` | refused the second time; `:1710-1730` dismissing goes the same way |
+| E37 | `crates/workspace-host/src/jobs.rs:1105-1120` | `ensure!(!running, "The job is running now");` | only while one is running |
+| E38 | `crates/workspace-core/src/lib.rs:1509-1533` | `#[serde(tag = "note", rename_all = "snake_case")]` | an unknown tag is an error; no fallback |

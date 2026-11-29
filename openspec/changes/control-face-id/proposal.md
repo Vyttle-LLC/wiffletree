@@ -11,7 +11,7 @@ This change is the contract that the host's and the iPhone's tickets are built f
 - **A resume token** in memory only, so that reconnecting does not ask again.
 - **A recovery code**, for one device on one Mac, shown once and spent once, with a note that only the Mac dismisses.
 - **Exemptions**, chosen for each device and shown as what they are.
-- **Taking access away acts on memory first**, and a failed write denies every command, where today it denies only Terminal's.
+- **Taking access away acts on memory first.** A level or removal the store refused denies every command, where today it denies only Terminal's; a key or exemption it refused denies Control.
 - **One release decision** for Terminal and Control, with a test that fails if terminals are on and the check is not made.
 
 ## Capabilities
@@ -22,7 +22,7 @@ This change is the contract that the host's and the iPhone's tickets are built f
 
 ### Modified Capabilities
 
-- `remote-access`: levels per command, and signing in.
+- `remote-access`: levels per command, what an unchecked device may list, and signing in.
 - `remote-terminal`: the release decision, and what a change that was not saved denies. It is a pending change of its own (`remote-terminal`), archived before this one.
 
 ## Impact
