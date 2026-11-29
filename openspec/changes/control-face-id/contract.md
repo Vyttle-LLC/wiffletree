@@ -1,14 +1,16 @@
 # Face ID for Control: wire contract, v1
 
-What the host (H1, H2, H3) and the iPhone (K1, A2) both build against. It wins over the approved design where they differ. Revision 1, 29 Nov 2026. Change it only through the coordinator, so that both sides hear.
+What the host (H1, H2, H3) and the iPhone (K1, A2) both build against. It wins over the approved design where they differ. Revision 2, 29 Nov 2026: the switch is a sealed row in the store, and no longer in the Keychain. Change it only through the coordinator, so that both sides hear.
 
-`[E12]` names a line of the evidence table in `openspec/changes/control-face-id/design.md` of the wiffletree repository, which quotes the host's code at `d08ac1e8`. "The host" is the Mac's `wiffletree-host`. "The device" is a paired device. **Nothing here is built yet.** A statement about code that exists has an `[E…]`; every other statement is what must be built.
+`[E12]` names a line of the evidence table in `openspec/changes/control-face-id/design.md` of the wiffletree repository, which quotes the host's code at `6dc0f91c`. "The host" is the Mac's `wiffletree-host`. "The device" is a paired device. **Nothing here is built yet.** A statement about code that exists has an `[E…]`; every other statement is what must be built.
 
 ## 1. What it is
 
 With **Require Face ID for Control** on, a device with Control may read, and may give a command that changes something only while its connection is *checked*: within 5 minutes of a signature by that device's Control key, which the iPhone keeps in the Secure Enclave behind Face ID. The Mac's own app and socket are the host itself and are never checked, whatever the switch says.
 
 The host sees a public key. It cannot tell whether the key is in an Enclave or needs a face.
+
+**The switch is in the store, and a program on the Mac that can edit the store can turn it off** (section 10). It is for someone with the phone or a copy of its pairing key, not for a program on the Mac.
 
 ## 2. What is shared with Terminal, and what is not
 
@@ -53,8 +55,18 @@ Bytes count from 0. No label begins another. Every signed message of Control the
 | A device's Control key | `key`, device id (64 hex characters), pairing public key (65), Control public key (65) |
 | An exempt device | `exempt`, device id (64), pairing public key (65) |
 | A recovery code | `code`, device id (64), pairing public key (65), Control public key (65), the code (16) |
+| The switch | `switch`, the state (`required`, 8, or `not_required`, 12), its number (8, big-endian), its change id (16) |
 
-The first field and the number of fields differ, and lengths are inside the MAC, so no tag of one kind is one of another kind, device, key or host.
+`framed("", fields)` has no label, so the message begins with the first field's length and then the field. Byte by byte:
+
+| Row | Bytes 0 to 3 | Byte 4 | The message |
+| --- | --- | --- | --- |
+| Key | `00000003` | `6b` k | 213 bytes |
+| Code | `00000004` | `63` c | 234 bytes |
+| Exempt | `00000006` | `65` e | 147 bytes |
+| Switch | `00000006` | `73` s | 54 or 58 bytes: `00000006` `737769746368`, `00000008` `7265717569726564` or `0000000c` `6e6f745f7265717569726564`, `00000008` and 8 number bytes, `00000010` and 16 change bytes |
+
+No message of one kind begins as one of another: the lengths part key and code from the rest, and byte 4 parts an exemption from the switch. So no tag of one kind is one of another kind, device, key or host. The derived key is no other use's, so no tag of Terminal's, no setup proof and no pairing transcript is one of these.
 
 - **Nonces.** `control_nonce` has a slot of its own on the connection. A Terminal nonce checks nothing here: it is in another slot.
 - **Tokens.** Control's is kept by device, Terminal's by terminal [E8]. Neither map is read for the other.
@@ -80,7 +92,7 @@ All need Control, from any network. None needs a check unless it says so. While 
 
 | Command | Fields | Reply |
 | --- | --- | --- |
-| `control_status` | none | `{required, available, standing, key_id, pending_key_id, ends_in_ms, code_made}`, this device's only |
+| `control_status` | none | `{required, switch_number, switch_change, available, standing, key_id, pending_key_id, ends_in_ms, code_made}`, this device's only |
 | `control_enroll` | `public_key`, `proof` | `{"waiting": {}}` for this key, `{"already_used": {}}` for another; a wrong proof is an error |
 | `control_nonce` | none | `{nonce}`, 32 bytes |
 | `control_check` | `nonce`, `signature` | `{"checked": {"resume_token", "ends_in_ms"}}` or `{"face_id_needed": {}}` |
@@ -88,7 +100,9 @@ All need Control, from any network. None needs a check unless it says so. While 
 | `control_recover` | `code`, `public_key` | `{"recovered": {"key_id"}}`; every failure is one same error |
 | `control_forget` | none | `{}`; **needs a check on this connection**, even while the switch is off |
 
-- `required`: the switch. `available`: whether this build sets Face ID up (section 11). `standing`: `face_id` (its key is in force), `no_key`, or `not_required` (exempted). `key_id`: the key in force, never the pending one. `pending_key_id`: the full id of the key its request waits with, null when none. `ends_in_ms`: the milliseconds left of the check of **this** connection, null when it is not checked. `code_made`: whether an unused recovery code is stored for this device's key, never the code.
+- `required`: the switch. `available`: whether this build sets Face ID up (section 11). `standing`: `face_id` (its key is in force), `no_key`, or `not_required` (exempted). `key_id`: the key in force, never the pending one. `pending_key_id`: the full id of the key its request waits with, null when none. `ends_in_ms`: the milliseconds left of the check of **this** connection, null when it is not checked. `code_made`: whether an unused recovery code is stored for this device's key in force, never the code.
+- `switch_number`: the number of the switch's row, a JSON integer without a unit. The first row has 1, each change of the switch raises it by one, and it starts over at 1 when no good row was left. It is 0 while the host holds none, that is, until it has read or written a good one. `switch_change`: that row's change id, 32 lowercase hex characters, null while the number is 0. Both are of what the host holds in memory (section 10), and both come with H2: H1's status has neither. They are for the phone to compare (section 13) and help no one make a row: that takes the host's key.
+- **In force.** A device's key is *in force* when it is stored with its tag, and neither the device's level or row, nor its key, nor its exemption is denied (section 7). An exemption counts by the same rule. A denied key or exemption is therefore no key: `standing` is `no_key`, `key_id` null, `code_made` false, `control_nonce` and a command that needs a check get `face_id_not_set_up`, and the phone never prompts for it. Everywhere else in this contract "in force" is this.
 - A status whose store read fails is an error, and the phone then vouches for nothing.
 - `control_nonce` with no key in force is refused with the code `face_id_not_set_up` (section 9).
 
@@ -143,7 +157,7 @@ The frame's `id` only matches a reply to its request. The host keeps nothing by 
 3. A missing, wrong, expired or voided proof, or a key that is not a P-256 point of 65 bytes, changes and shows nothing and answers `That code no longer works. Show a new one on <host>`. The first right proof makes the request. The same key again answers `waiting`; another key with a right proof answers `already_used` and marks the request for good. A key equal to the device's pairing key, or to its Terminal key in force, is refused with `Use a new key for Face ID for Control`, checked after the proof: the app must have used the wrong key, and it would otherwise look protected.
 4. The phone says `<host> has this iPhone's key` only after `waiting`, and only while the latest `control_status` gives its own full key id as `pending_key_id` and is at most 4.5 s old by the phone's `ContinuousClock`, counted from when it **sent** the request. It asks every 2 s. Another id, or `already_used`: `Decline on <host>`. Null: the request ended.
 5. The card asks nothing for 6 s after the request appeared, and then asks what the phone says. `control_allow {device_id, key_id}` is refused, in the host's one thread, unless the device is Control, not denied, remote access is on, the pending request is for exactly that full key id, 6 s passed, no other key was offered, and its 10 minutes have not passed.
-6. Allowing ends the device's check, token and nonce **first**, then stores the new key with its tag and no recovery code. If the store refuses, nothing is allowed, the request is gone, and the key before it stays in force. The phone keeps both keys until `control_status.key_id` is the new one.
+6. Allowing ends the device's check, token and nonce **first**, then stores the new key with its tag and no recovery code, and the switch's row where section 10 says, in one transaction. If the store refuses either, nothing is allowed, the request is gone, and the key before it stays in force. The phone keeps both keys until `control_status.key_id` is the new one.
 7. Decline, 10 minutes, and a host restart forget the request and the secret. Wrong proofs are not limited.
 
 **The attacker at each step.** Each has a copy of the pairing key unless it says otherwise.
@@ -176,6 +190,8 @@ Every one of these takes access away, and acts **on memory first, then on the st
 | Remote access off | every device's; every connection closes | the setting |
 | The host stops or restarts | all of it is memory, so all of it | nothing |
 
+**Each write is a transaction of its own**, and one that deletes a key or an exemption, by a cascade too [E47], also writes the switch's row if there is none, from H2 on (section 10; H1 needs none). If that part fails the whole write fails, and what it would have removed is denied and tried again as below. A write that deletes neither, such as View only's level or setting Control, never touches the switch's row.
+
 **A key allowed or recovered in place of one** takes nothing away that a failure must keep away. The device's check, token and nonces end in memory first, and its revocation number rises. Then one write replaces the key and removes the code. **If it fails, nothing is denied and nothing is tried again by itself:** the old key stays in force and its code unspent, the answer says it failed, and the phone checks with the old key or the human begins again.
 
 **When a write of the table fails.** What that write would have removed stays denied **in memory** until the same change is saved or the host restarts. A denied key: no check, resume, recovery, setup or Allow. A denied exemption denies Control as a denied key does, so the device is not exempt and, with a key or without, has no check, resume, recovery, setup or Allow, until the same end of the exemption is saved or the host restarts. A denied level counts as View only for **every** command, and a denied row as unpaired, at sign-in too. The host tries again every 5 s, says in the answer that access is refused only until it restarts, and records and notes it once. This is Terminal's rule [E6] made to cover Control: today Terminal alone is denied, and such a device could reconnect and give every other Control command [E11].
@@ -192,15 +208,15 @@ Every one of these takes access away, and acts **on memory first, then on the st
 
 **A new connection that could use a key still stored** is refused while the host runs: the denial is asked about in memory before the key is read. The sign-in of a denied row is answered `unpaired`. **Pairing again** is refused if the old key, code or exemption cannot be deleted, as Terminal's is [E33].
 
-**Switching on is not a revocation from memory first.** It takes nothing from a device that has been checked, and the person is there to see it fail. It writes the Keychain item, reads it back, and only then changes memory, where every device's revocation number rises. If that fails it says so and stays off. **Switching off gives access, so it also writes first**, and stays on if that fails.
+**Switching on is not a revocation from memory first.** It takes nothing from a device that has been checked, and the person is there to see it fail. It writes the switch's row, and only then changes memory, where every device's revocation number rises. If that fails it says so and stays off. **Switching off writes first too, and goes off even if that fails**, until the host restarts (section 10): the Mac is always the way back. It is the one thing given that a failed write does not keep back, and it is asked for at the Mac only. It ends no check.
 
 ## 8. Recovery code
 
 - 16 random bytes. Shown as 26 characters of `0123456789ABCDEFGHJKMNPQRSTVWXYZ`, 5 bits each from the first bit on, the last two bits zero, in groups of four: `TMTP-N2N9-FJVY-0BMF-XDKP-ME9Y-YR`. The phone takes any case, drops spaces and hyphens, reads `O` as `0` and `I` or `L` as `1`, and refuses anything that is not 26 such characters or whose last two bits are not zero. On the wire it is base64 of the 16 bytes.
-- `control_make_code {device_id}`, the Mac only, for a device whose key is in force. It is shown once, in that answer, and only after it was stored. A new one replaces the old. Each device may have one of its own. **The switch goes on only once at least one device has both a key in force and a code** (section 10); nothing offers to skip it.
+- `control_make_code {device_id}`, the Mac only, for a device whose key is in force. It is shown once, in that answer, and only after it was stored. A new one replaces the old. Each device may have one of its own. **The human can turn the switch on only once at least one device has both a key in force and a code** (section 10); nothing offers to skip it.
 - **Stored only as its tag** (section 2), in the key's own row. There is no separate hash: the tag is a keyed hash, and it covers the device, its pairing key and the Control key in force. A hash planted in the store has no tag; a tag copied from another device or key does not fit. It needs no slow hash, since 128 random bits cannot be searched.
 - `control_recover` works only for a Control device, not denied, whose stored key has its tag, whose row has a code, and whose `public_key` is new. Wrong code, no code, no key, denied, or a code already spent: one same error, `That recovery code doesn't work`. A public key that is not one, or is the pairing or Terminal key: `Use a new key for Face ID for Control`, before the code is looked at, so it spends nothing.
-- **Spent atomically.** Memory first (section 7). Then one transaction: the key replaced, the code removed, the history entry and the note written. All or none. If it fails, the code is not spent, the old key stays, and the answer is an error. There is no state with a new key and no note, or a spent code and the old key.
+- **Spent atomically.** Memory first (section 7). Then one transaction: the key replaced, the code removed, the switch's row written if there is none (from H2 on), the history entry and the note written. All or none. If it fails, the code is not spent, the old key stays, and the answer is an error. There is no state with a new key and no note, or a spent code and the old key.
 - It does not check the connection. The phone then checks with the new key.
 - **A lost reply.** The phone keeps the new key, asks `control_status`, and has recovered if `key_id` is the new key's. It must not delete the new key, or call the code used up, before it has asked.
 - **No limit on tries.** 2^128, and a limit would let anyone with the pairing key lock the code.
@@ -220,7 +236,7 @@ A refused command answers the ordinary response with `"result": null`, `error`, 
 | When | `error` | `code` |
 | --- | --- | --- |
 | Needs a check; the device's key is in force; not checked | `Face ID is needed for this on <host>` | `face_id_needed` |
-| Needs a check; the device has no key in force | `<host> needs Face ID for this, and this device isn't set up for it. Set it up on <host>` | `face_id_not_set_up` |
+| Needs a check; the device has no key in force, a denied one among them (section 4) | `<host> needs Face ID for this, and this device isn't set up for it. Set it up on <host>` | `face_id_not_set_up` |
 | The store could not be read to tell which | the read's own error | none |
 | `control_forget`, not checked, with and without a key | as the first two | as the first two |
 | `control_nonce`, no key | as the second | `face_id_not_set_up` |
@@ -232,6 +248,8 @@ A refused command answers the ordinary response with `"result": null`, `error`, 
 | The connection is closed (step 4), or a command held back was revoked | `The connection closed` | none |
 | Switching on, no Control device's key in force | `Set up Face ID for a device first` | none |
 | Switching on, a key in force but no recovery code for any such device | `Make a recovery code for a device first` | none |
+| Switching on, and the row could not be written | `Require Face ID could not be saved, so it is still off` | none |
+| Switching off, and the row could not be written. **It is off** | `Require Face ID could not be saved, so it is off only until Wiffletree restarts` | none |
 | An unknown command | `Invalid command: …`, as today [E9] | none |
 | `list_folder` of the home folder, not checked | View only's own: `View only lists folders within what the host serves, not its home folder`, or `… is outside what the host serves` | **none, ever** |
 
@@ -252,7 +270,7 @@ On the local socket, with the app's credential, and refused to every device with
 
 | Command | Fields | What it does |
 | --- | --- | --- |
-| `control_access` | none | `{required, available, devices: [{device_id, short_id, name, level, standing, key_id, code_made, ends_in_ms, setup}], not_allowed, not_allowed_more}`. `ends_in_ms` is of the device's checked connection, null when it has none. `setup` is Terminal's shape [E7], whose `shown_at`, `expires_at`, `asked_at` and `allow_at` are Unix milliseconds |
+| `control_access` | none | `{required, switch_problem, available, devices: [{device_id, short_id, name, level, standing, key_id, code_made, ends_in_ms, setup}], not_allowed, not_allowed_more}`. `switch_problem` is null, `missing`, `not_sealed` or `unreadable` (why it is on, as below), or `not_saved` (off only until the host restarts); it comes with H2. `ends_in_ms` is of the device's checked connection, null when it has none. `setup` is Terminal's shape [E7], whose `shown_at`, `expires_at`, `asked_at` and `allow_at` are Unix milliseconds |
 | `control_history` | none | The last 30 days; each entry's `at` is Unix milliseconds |
 | `control_enroll_open` | `device_id` | `{payload, expires_at}`; `expires_at` is Unix milliseconds |
 | `control_enroll_close` | `device_id` | Voids the code and request |
@@ -261,13 +279,71 @@ On the local socket, with the app's credential, and refused to every device with
 | `control_disable` | `device_id` | Forget key |
 | `control_exempt` | `device_id`, `exempt` | Not required, or no longer. `true` only for a Control device that is not denied |
 | `control_make_code` | `device_id` | `{code}`, as it is shown, once |
-| `control_set_required` | `required` | The switch. On, in this order: refused before the check is made there, in any build, and by the gate (section 11); answered as it is when it is on already, code or not; refused unless some Control device, not denied, has a key in force: `Set up Face ID for a device first`; refused unless one such device has a code: `Make a recovery code for a device first`. An exempt device counts only for a key and code of its own. Off is never refused for any of these |
+| `control_set_required` | `required` | The switch. Before H2 both are refused, in every build (section 11). On, in this order: refused by the gate; answered as it is when it is on already, code or not; refused unless some Control device, not denied, has a key in force: `Set up Face ID for a device first`; refused unless one such device has a code: `Make a recovery code for a device first`. An exempt device counts only for a key and code of its own. Off is never refused from H2 on, gate or not; it writes nothing when it is off already with no `switch_problem` |
 | `control_dismiss_note` | `note_id` | |
 | `control_remove_not_allowed` | `id` | Deletes a row without its tag |
 
-**Where the switch is.** Not in the store. The Keychain item that holds the host's key holds the 64 lowercase hex characters of its secret for off, and the same followed by `:face-id-required` for on. Anything else in it is an error, and the host then has no remote access. Why is decision 2 in `openspec/changes/control-face-id/design.md` of the wiffletree repository.
+### The switch's row
 
-History kinds: `key_allowed`, `declined`, `expired`, `withdrawn`, `forgotten`, `recovered`, `code_made`, `exempted`, `exemption_ended`, `required_on`, `required_off`, `not_allowed`, `not_allowed_removed`, `not_saved`, `not_recorded`. A note is an entry of the snapshot's `workspace_notes`, beside the others, told apart by `note` as they are [E38]:
+The table `control_switch` has one row: `id` 1, `state` (text, `required` or `not_required`), `number` (blob, 8 bytes big-endian, 1 or more), `change` (blob, 16 random bytes) and `tag` (blob, 32 bytes, section 2). A row is *good* when it is the only one, each value has exactly that type and length, and its tag fits; the same bytes as text where a blob is meant are not. The host key's Keychain item is never written for this, or changed at all. Why the switch is here is decision 2 in `openspec/changes/control-face-id/design.md` of the wiffletree repository.
+
+**Read once,** from H2 on, when the host first reads its own key, without which no tag can be checked [E43], and before it listens: at its start if remote access is on, else when that is turned on [E45], or at a `control_*` command, Remove or View only of the Mac while any of `control_keys`, `control_exempt` and `control_switch` has a row or cannot be read, as Terminal does [E44]. Until then no device is connected, and `required` is false. If the key cannot be read there is no remote access, as today [E45]; if one of those tables has a row or cannot be read, `required` is then true and `switch_problem` `unreadable`, until the key is read. What was read is held in memory and nothing that happens to the store changes it, until the host restarts.
+
+| The row, when it is read | No tagged key or exemption | A tagged key or exemption | `switch_problem` |
+| --- | --- | --- | --- |
+| Good, `required` | on | on | null |
+| Good, `not_required` | off | off | null |
+| There, and not good: no tag or another's, damaged, two rows | **on** | **on** | `not_sealed` |
+| The table cannot be read, or has other columns | **on** | **on** | `unreadable` |
+| None | off | **on** | null, or `missing` |
+
+- *A tagged key or exemption* is one whose tag fits with its device's row, whatever that device's level. It **counts as there** when either table, or `devices`, cannot be read, and when either table has more than the 1,000 rows that are looked at: rows planted first must not hide one [E46, E48].
+- None, with no tagged key or exemption, is every host from before this, and one that never used it. That is why it is off. Some of the ways off below look the same, and cannot be told apart from it.
+
+**Written,** from H2 on (H1 is below):
+
+| When | What is written |
+| --- | --- |
+| A transaction that stores, replaces or deletes a key or an exemption (Allow, recovery, `control_exempt` both ways, Forget, and each of the deletes of Remove, View only and pairing again, a cascade of the device's row included) | **Only if there is no row:** one, in that transaction, in the state that memory holds, but **`required` while `switch_problem` is `not_saved`**, with memory's number and change id, or 1 and a new one if memory has none. After the commit memory has that number and change id, its state is as it was, and `missing` becomes null; every other `switch_problem` stays, `not_saved` too. A row that is there, good or not, or that cannot be read, is left |
+| `control_set_required`, when that changes it | In one transaction the table is dropped and made again, and one row written: the new state, a new change id, and a number one above the higher of memory's and that of a good row in the store. Made again, so that neither other columns nor a trigger on it can keep the old one |
+| Anything else: the level, removing what is not allowed, a code made | Nothing |
+
+- **Allow's and the exemption's row is not for H2 alone.** H1 writes it, `not_required`, with the first key or exemption, so that the update to H2 finds a good row and is off. If it cannot be written, nothing is allowed or exempted.
+- **Deleting needs it too.** With no row there, the last tagged key's deletion would turn a switch that is on off at the next start. A delete whose row cannot be written, or cannot be sealed for want of the host's key, has not happened: what it would have removed is denied in memory and tried again (section 7).
+- A delete that finds no key or exemption to delete writes no row, so a host that never used Control is not touched.
+- Each is one transaction, begun with `BEGIN IMMEDIATE`, that looks for the row inside it, as Terminal's records are one [E49]. It waits about 0.2 s for another's lock, as today [E50]. Memory changes only after the commit.
+- **Switching off goes off even if the write fails**, for any reason, the host's key included: memory says off, `switch_problem` is `not_saved`, the number and change id stay, and the answer says so (section 9). It is not read or tried again. No other transaction saves it. The restart reads what is stored. Clicking again tries again.
+- **Switching on that fails** changes nothing.
+- There is no read-back. A write that reports success is believed, as in section 7.
+
+**A false on.** Damage, or a program, can turn it on where no one did. Every device keeps all 49 reads (`list_folder` as section 12 says for the switch on), its Terminal and its own rules; its changes need a check, or are refused with `face_id_not_set_up`. A device with a key in force can check. The Mac's own app works, says why (`switch_problem`), and can always turn it off.
+
+**What still turns it off.** A tag shows that this host once wrote a row, and not that it is the latest:
+
+1. **An older good row put back,** and the host started again. One `not_required` row exists from the first Allow on, and whoever copied it then can put it back later.
+2. **The whole store from before** put back.
+3. **The row deleted together with every key and exemption**, and the host started again. They can be put back once it has started, and then nothing looks different but `required`.
+4. **The row deleted, and the tag of every key and exemption damaged or made not to fit**, such as by editing `devices.public_key`, and the host started again. These can be mended afterwards too.
+5. **The row alone deleted or lost, by a program or by damage, once no tagged key or exemption is left:** the last one gone by Forget, Remove, View only, pairing again or an ended exemption. That leaves the switch on, and only the row then says so.
+6. **A trigger that ignores the write of a row** where there was none, and the last key or exemption then gone.
+7. **A build from before H2 started on that data,** H1 among them. It checks nothing, and everything is open while it runs. It leaves the row, so H2 finds it as it was; but where there is no row and it removes the last tagged key and exemption, H2 finds the switch off.
+8. **Whatever can give the Mac's own commands,** such as the genuine host run at the same folder with a credential of its starter's choice [E21].
+
+This is the one list of them, and every other place points to it by number. In 1 to 6 the switch is off from the next start on, with full Control and no face for every Control device, and **the Mac raises no note of the switch**: nothing in the store tells them from the truth. A key or exemption whose tag no longer fits raises its own `not_allowed`, if it is still so when the host looks. Tests pin 1 to 6 as the limits they are, and H2 shows 7 by hand, so that no one later says one is closed. The phone may say that something changed (section 13), and that stops nothing.
+
+**H1 writes it and never acts on it.** H1 has the table and no switch. It reads nothing from the row, at its start or later, and all this section says of reading, of `control_set_required`, of memory and of the notes `required_off` and `switch_lost` begins with H2. Its only write is this: the transaction of an Allow or an exemption adds a sealed `not_required` row with number 1 and a new change id, when there is **no row and no tagged key or exemption**, or does neither. What *counts as there* is as above, so keys it cannot read are keys. It looks only whether there is a row, never at what it holds.
+
+| Under H1 | No row | A row, whatever it holds, or a table that cannot be read |
+| --- | --- | --- |
+| Allow or an exemption, with no tagged key or exemption | the sealed `not_required` is written with it | left as it is |
+| Allow, a replacement or an exemption, beside a tagged one | none is written: H2 would give on, and H1 must not lower that | left |
+| Forget, Remove, View only, pairing again, an exemption ended, a recovery, and everything else | none is written, and none is needed for it to be saved | left |
+
+So what H2 left is what H2 finds, but for a missing row whose last tagged key and exemption H1 removed (7).
+
+### History and notes
+
+History kinds: `key_allowed`, `declined`, `expired`, `withdrawn`, `forgotten`, `recovered`, `code_made`, `exempted`, `exemption_ended`, `required_on`, `required_off`, `switch_lost`, `not_allowed`, `not_allowed_removed`, `not_saved`, `not_recorded`. A note is an entry of the snapshot's `workspace_notes`, beside the others, told apart by `note` as they are [E38]:
 
 ```json
 {"note": "control", "id": "recovered:6d23aaa2769b03ede587f79616627e40ba12f88ef0d9033a767195266ce007c2", "kind": "recovered", "device_name": "iPhone", "short_id": "6d23aaa2", "at": 1795980000000, "more": null}
@@ -277,12 +353,12 @@ History kinds: `key_allowed`, `declined`, `expired`, `withdrawn`, `forgotten`, `
 | --- | --- |
 | `note` | `control`, always; what the filters match on, for a client whose `Hello` does not list `control-check` and for a script, which has no `Hello` [E42] |
 | `id` | a string to dismiss it by; nothing is read out of it. A later note with the same id takes the earlier one's place |
-| `kind` | `recovered`, `key_allowed`, `exempted`, `required_off`, `not_allowed` or `not_saved`, or one of a later version, for which nothing is shown |
-| `device_name`, `short_id` | strings, both empty when it is about no one device, as for `required_off` |
+| `kind` | `recovered`, `key_allowed`, `exempted`, `required_off`, `switch_lost`, `not_allowed` or `not_saved`, or one of a later version, for which nothing is shown |
+| `device_name`, `short_id` | strings, both empty when it is about no one device, as for `required_off` and `switch_lost` |
 | `at` | Unix milliseconds, an integer |
 | `more` | null, or for `not_allowed` about more rows than are listed, how many |
 
-**When each is raised.** `recovered` by a recovery; `key_allowed` by Allow, a replacement too, and not by a recovery; `exempted` when a device that was not exempt becomes so; `required_off` when the switch goes from on to off; `not_allowed` and `not_saved` as Terminal's. Each also has its entry in the history. `recovered` is written in the recovery's own transaction. **The others wait for the store as Terminal's do: a note that cannot be written undoes nothing, is tried again while the host runs, and is lost if it stops before.** Ids are `key_allowed:<device id>`, `exempted:<device id>` and `required_off`. All are dismissed only at the Mac, outlive the device, and go only to a client whose `Hello` lists `control-check`. Nothing takes one back but a dismissal, or a later one with its id; a saved change takes back its `not_saved`.
+**When each is raised.** `recovered` by a recovery; `key_allowed` by Allow, a replacement too, and not by a recovery; `exempted` when a device that was not exempt becomes so; `required_off`, from H2 on, when the switch goes from on to off, saved or not; `switch_lost`, from H2 on, when the row is read, the host's key was read, and the switch is on because the row is missing, not sealed or unreadable, **once while the host runs**, and again at each later start that finds it so; `not_allowed` and `not_saved` as Terminal's. Each also has its entry in the history. `recovered` is written in the recovery's own transaction. **The others wait for the store as Terminal's do: a note that cannot be written undoes nothing, is tried again while the host runs, and is lost if it stops before.** Ids are `key_allowed:<device id>`, `exempted:<device id>`, `required_off` and `switch_lost`. All are dismissed only at the Mac, outlive the device, and go only to a client whose `Hello` lists `control-check`. Nothing takes one back but a dismissal, or a later one with its id; a saved change takes back its `not_saved`.
 
 All seven are always there. A client reads a note that has more fields, and one whose `kind` it does not know, without failing. `attention` counts each kind of this version once. Names in both have no control or bidirectional characters, with the device's first 8 id characters beside them, for information only.
 
@@ -301,19 +377,19 @@ Today one line decides whether a release has terminals: `pub const TERMINALS_IN_
 | Refused, changing nothing: `Face ID for Control is not available in this version of Wiffletree` | `control_enroll_open` `control_enroll` `control_allow` `control_make_code` `control_exempt` (`true`) `control_set_required` (`true`) |
 | Work exactly as with it open | `control_status` `control_nonce` `control_check` `control_resume` `control_recover` `control_forget` `control_access` `control_history` `control_enroll_close` `control_decline` `control_disable` `control_exempt` (`false`) `control_set_required` (`false`) `control_dismiss_note` `control_remove_not_allowed` |
 
-`control_exempt` and `control_set_required` are in both rows, by their field. A key, a code and an exemption already allowed count as with it open.
+The switch's row is read and written as section 10 says with the gate open or closed. `control_exempt` and `control_set_required` are in both rows, by their field. A key, a code and an exemption already allowed count as with it open.
 
-**Before H2, in every build, a local one too,** there is no switch and no capability, whatever the gate says. `control_set_required` with `true` is refused with the gate's words, `required` is false, `control-check` is in no `welcome`, `control_nonce`, `control_check`, `control_resume`, `control_recover` and `control_forget` answer those words too, status and enroll work, and a Keychain item in its required form is an error, so that such a host has no remote access instead of an open one. H2 brings the switch, the capability and the check in one merge.
+**Before H2, in every build, a local one too,** there is no switch and no capability, whatever the gate says. `control_set_required` is refused with the gate's words, with `true` and with `false`, `control-check` is in no `welcome`, `control_nonce`, `control_check`, `control_resume`, `control_recover` and `control_forget` answer those words too, and status and enroll work. `required` is false, whatever the row holds, and nothing is refused, lowered, closed or noted for it: on a store whose row says required, H1 is an older build (section 10, way 7). The Mac's own app may list `control-check` in its `Hello` already. H2 brings the switch, the capability and the check in one merge.
 
-**The test** `the_switch_goes_on_only_with_the_check`, in H1, in raw JSON, with the gate open, a key in force and a code made. It sends `control_set_required` with `true`. Refused: the item is as it was, `required` is false, and no `welcome` has `control-check`. Accepted: an unchecked `send` from that device is refused with the code `face_id_needed`, and after a restart too. There is no third way to pass, so the switch cannot come before the check, and the check cannot be taken out from under it.
+**The test** `the_switch_goes_on_only_with_the_check`, in H1, in raw JSON, with the gate open, a key in force and a code made. It sends `control_set_required` with `true`. Refused: the switch's row is as it was, byte for byte, `required` is false, and no `welcome` has `control-check`. Accepted: an unchecked `send` from that device is refused with the code `face_id_needed`, and after a restart too. There is no third way to pass, so the switch cannot come before the check, and the check cannot be taken out from under it.
 
 **Before that line may become `true`:** H1, H2 and H3 merged; H2's adversarial review passed at the merged commit; K1 and A2 in a build of the iPhone app; A3's checklist done on a real iPhone, including a change of faces, the recovery code and a setup over Screen Sharing; Terminal's own iPhone and desktop parts done; and Michael's yes to that change by itself. It is one commit that changes that line, the test that pins it, and nothing else.
 
-**The test** `a_release_with_terminals_checks_control`, in `crates/workspace-host/tests/`, in H1, is written in raw JSON so that it compiles without the check. It starts a host with terminals as `terminals_on(true)` says, which is what a release gets in whatever build the test runs [E14]. If that host offers `terminal`, it requires three things: that `welcome` has `control-check`; that the host, started again with its key item in the required form, accepts the device's connection; and that it refuses an unchecked `send` with the code `face_id_needed` or `face_id_not_set_up`. A host whose check was not compiled in, or is not called, fails one of them, in ordinary CI, at the commit that turns terminals on. `release.yml` also runs it built as a release and as the beta, with the defaults of that build, beside the existing two [E15], where a filter that matches nothing fails. A constant that merely says the check exists would not do: it could be true while nothing calls the check. H2 makes the test run with terminals forced on besides, so that it stops passing for want of anything to look at.
+**The test** `a_release_with_terminals_checks_control`, in `crates/workspace-host/tests/`, in H1, is written in raw JSON so that it compiles without the check. It starts a host with terminals as `terminals_on(true)` says, which is what a release gets in whatever build the test runs [E14]. If that host offers `terminal`, it requires three things: that `welcome` has `control-check`; that the host, started again with the vectors' host key and their sealed `required` row in its store, accepts the device's connection; and that it refuses an unchecked `send` with the code `face_id_needed` or `face_id_not_set_up`. Every host of these tests has a `key` option, and none reads the Keychain. A host whose check was not compiled in, or is not called, fails one of them, in ordinary CI, at the commit that turns terminals on. `release.yml` also runs it built as a release and as the beta, with the defaults of that build, beside the existing two [E15], where a filter that matches nothing fails. A constant that merely says the check exists would not do: it could be true while nothing calls the check. H2 makes the test run with terminals forced on besides, so that it stops passing for want of anything to look at.
 
 ## 12. Every command
 
-Counted by script at `d08ac1e8`: 228 commands, 205 before #320 and 23 of Terminal's. By the table in `access.rs`: 137 `Change`, 53 `Read`, 3 `HostPath`, 1 `Scan`, 19 `RemoteAccess`, 12 `Terminal`, 2 `HostProcess`, 1 `HostAttachments` [E16].
+Counted by script at `d08ac1e8`, whose `lib.rs` and `access.rs` `6dc0f91c` has unchanged: 228 commands, 205 before #320 and 23 of Terminal's. By the table in `access.rs`: 137 `Change`, 53 `Read`, 3 `HostPath`, 1 `Scan`, 19 `RemoteAccess`, 12 `Terminal`, 2 `HostProcess`, 1 `HostAttachments` [E16].
 
 | Class | Count | An unchecked Control device |
 | --- | --- | --- |
@@ -392,12 +468,43 @@ View only keeps exactly what it has today, which includes 7 of the 8 reads under
 - **Uploads.** If the 5 minutes end between two pieces, the app prompts once, for the tap that began the send, and goes on from what the host stored.
 - **Two keys during a replacement.** The old key is deleted only once `control_status.key_id` is the new key's.
 - **Forget on the phone** asks first, and says that the recovery code goes with the key and that Screen Sharing is then the only way back.
-- **Notes** of Control, each of its six kinds, are shown in the Inbox without a dismiss, and nothing is shown for a kind the app does not know.
+- **Notes** of Control, each of its seven kinds, are shown in the Inbox without a dismiss, and nothing is shown for a kind the app does not know.
 - **A used code.** Once `control_status` confirms a recovery the app tells the person to destroy that code, and that this iPhone has none until one is made at the Mac. While `code_made` is false and its key is in force it says so in that host's Settings.
+
+### The warning that the switch changed
+
+It is for a person to notice, and stops nothing.
+
+**Kept,** for each host by its pinned key's id, in the app's own storage, on this device only and out of its backups: `required`, `switch_number`, `switch_change`, whether warning 3 was said since the host last offered the check, and `asked_at`, when the answer came, Unix milliseconds by the phone's clock. `asked_at` is only for the words. Nothing else is decided by it. All but the mark of warning 3 is written from a `control_status` that this host itself answered on its pinned connection whose `welcome` has `control-check`, and by nothing else: not by an error, a cache, the demo or another host. Never cleared but by unpairing that host on the phone. Pairing it again keeps it, if the host's key is the same.
+
+**Asked** on every new connection, after `control_resume`, and when that host's Settings are opened. On a connection whose `welcome` has `control-check`, each answer is compared with what is kept for warnings 1 and 2, each by itself, and then takes its place. On one without it only warning 3 is asked about: no status is compared or kept. The host's level for this device is in its sign-in answer [E51].
+
+| What it sees, against what it kept | It says |
+| --- | --- |
+| `required` was true and is false | **1.** `Face ID for Control is off on <host>. It was on when this iPhone last asked, <date and time>. If you didn't expect this, look in Remote access on <host>.` |
+| a lower `switch_number`; or the same with another `switch_change`, null too | **2.** `<host>'s Face ID for Control setting is older than, or different from, the one this iPhone saw, <date and time>. Restoring a backup does this too. If you didn't expect it, look in Remote access on <host>.` |
+| `required` was true, the device is Control by its sign-in, and `welcome` has no `control-check` | **3.** `<host> doesn't offer Face ID for Control now. It was on when this iPhone last asked, <date and time>. An older version of Wiffletree does this too.` What is kept stays, and it is said once until the host has offered the check again |
+| neither 1 nor 2: `required` as before or now true, and the number higher, or the same with the same change id | nothing |
+| the first answer, as after installing the app again | nothing |
+| an error, or no answer | nothing, and what is kept stays |
+
+Each stays on that host's Settings and above its conversations until the person dismisses it **on the phone**; the host cannot. It is not sent to the Inbox or as a notification. Dismissing takes nothing back and changes nothing that is kept. A later one of the same number takes its place.
+
+**It must not say:** that someone turned it off, or who or when; that there was an attack, or that there was none; that nothing happened in between; that the switch was on all along or since a time; or, with nothing shown, that the switch is as the person left it. A restored backup of the Mac looks the same as a program that put an old row back, and the person's own change at the Mac looks the same as a program's.
+
+**What it does not see:**
+
+- **Off, something done, and the row put back before the phone asks.** The same number and change id: it says nothing, and there is no trace on the phone.
+- Anything before its next connection. The warning comes after.
+- Anything after a reinstall, or on a phone that never connected while the switch was on.
+- A change by someone who can give the Mac's commands, beyond what it says of any change.
+- A host that was itself changed, and answers what it likes.
+
+A false warning is likely when a backup is restored, when the row was damaged and then written anew (its number begins at 1 again), and when the person turns the switch off.
 
 ## 14. Test vectors
 
-[vectors.json](vectors.json), SHA-256 `55e08b4612518945c0c49c70b2c1942f570688bfbae2c246378f31ad303c0810`. H1 copies it byte for byte to `crates/workspace-core/tests/fixtures/control_vectors.json`, K1 to its own fixtures. Neither regenerates it.
+[vectors.json](vectors.json), SHA-256 `0339dd362d684c2948cd3fb7ddc97c4338423d0dc42da06e60e9520214a20efe`. H1 copies it byte for byte to `crates/workspace-core/tests/fixtures/control_vectors.json`, K1 to its own fixtures. Neither regenerates it.
 
 Inputs, exactly; `sha("x")` is the SHA-256 of those ASCII bytes:
 
@@ -410,12 +517,16 @@ Inputs, exactly; `sha("x")` is the SHA-256 of those ASCII bytes:
 | `another_host`, `another_device`: the other id | `sha("another host")`, `sha("another device")`, 32 bytes each, with no `wiffletree` before them |
 | `another_nonce`: the other nonce | `sha("wiffletree another nonce")` |
 | Both Terminal ones | the fields of the check, but for the label `wiffletree-terminal-v1`, and `open` for the action in the first |
+| `switch`: `number`, `earlier_number` | 7 and 6, as 8 bytes big-endian |
+| `switch`: `change`, `earlier_change` | the first 16 bytes of `sha("wiffletree switch change")` and of `sha("wiffletree earlier switch change")` |
+| `switch`: `required`, `not_required` | the row's message and tag: `required` with `number` and `change`, `not_required` with the earlier ones |
+| `switch`: `tags_that_must_not_count` | each for the row `required` with `number` and `change`: the same message under Terminal's derived key; under the key derived from the second Control key's secret, as if that were the host's (`of_another_host`); the other state; the earlier number; the earlier change; the first field `exempt`; the number or the change left out; the number as the text `7`; the fields one after another without their lengths |
 | Recovery code | the first 16 bytes of `sha("wiffletree control code")` |
 | `ones_…` | the bytes `08 42 10 84 21` over and over, cut to 16, shown with 25 ones; typed with `I`, with `L`, and in small letters with neither hyphen nor space, 13 `l` and then `i` |
 | `refused_…` | the shown code with its first character made `U`, `!` or `é`; without its last; with a `0` more; with its last made `U`, which an app that drops what it does not know would take for one too short |
 | `signature` | RFC 6979 with SHA-256, so that it is one value; a device's own differs and must verify |
 | `signature_with_the_other_s` | the same `r`, and the curve's order less `s`; it must verify too |
 
-`signatures_that_must_not_check` are real signatures over the message beside each. None may verify as a check under the Control key: another label, host, device or nonce, or another signer. `store` has both derived keys, each tag with its message, and a tag made under Terminal's label that must not count. `recovery_code` has what must be read the same (`typed_…`, `ones_typed_…`) and what must be refused (`refused_…`, `wrong_last_bits`). `host_key_item` has the two forms of the Keychain item (section 10).
+`signatures_that_must_not_check` are real signatures over the message beside each. None may verify as a check under the Control key: another label, host, device or nonce, or another signer. `store` has both derived keys, each tag with its message, and a tag made under Terminal's label that must not count. `recovery_code` has what must be read the same (`typed_…`, `ones_typed_…`) and what must be refused (`refused_…`, `wrong_last_bits`). `switch` has the row's two messages and tags (section 10) and ten tags that must not count for it. Every other value is as it was in revision 1, but the Keychain item's two forms, which are gone.
 
-Made by Python with no library beyond the standard one (its own P-256, RFC 6979 and HKDF), and made again and checked by Swift with CryptoKit, from this text. Neither uses the host's code; the Python one compares its arithmetic with the existing Terminal fixture first. 91 checks hold; each of the 69 values was changed in turn and the Swift checker failed every time.
+Made by Python with no library beyond the standard one (its own P-256, RFC 6979 and HKDF), and made again and checked by Swift with CryptoKit, from this text. Neither uses the host's code; the Python one compares its arithmetic with the existing Terminal fixture first. The Swift one writes the row's lengths out by hand. 120 checks hold; each of the 85 values was changed in turn and the Swift checker failed every time.

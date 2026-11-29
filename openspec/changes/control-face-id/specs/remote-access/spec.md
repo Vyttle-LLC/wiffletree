@@ -23,6 +23,10 @@ A paired device SHALL have the access level Control or View only. The host SHALL
 - **WHEN** a Control device asks the host to allow a device's terminal key
 - **THEN** the host refuses with "Only Studio Mac itself can change remote access" and changes nothing
 
+#### Scenario: A switch no one turned on
+- **WHEN** the switch's row is damaged and a Control device asks for the snapshot and a conversation page
+- **THEN** the host answers both
+
 #### Scenario: Control without a check
 - **WHEN** Require Face ID for Control is on and a Control device that is neither checked nor exempt saves a change to the host's Who runs what table
 - **THEN** the host refuses it and changes nothing
