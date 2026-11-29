@@ -260,7 +260,7 @@ fn pump(
         messages: queued,
         outbox: outbox.clone(),
     };
-    let device = shared.of_device(tracked.id, device, tracked.caller, outbox.clone());
+    let device = shared.of_device(tracked.id, device, tracked.caller, outbox.clone())?;
     let device = Arc::new(device);
     let _gone = Gone(&device, shared);
     let mut session = Session::new(

@@ -176,10 +176,14 @@ impl DeviceConnection {
     }
 }
 
-/// Where a connection counts as coming from. One from an address of this machine's own, as its
-/// LAN address, was made by a program on it, which is not on that network.
-fn caller(peer: Ipv4Addr, local: IpAddr) -> Ipv4Addr {
-    match IpAddr::V4(peer) == local {
+/// Where a connection counts as coming from. One from any of this machine's `own` addresses was
+/// made by a program on it, which is not on their networks, and so may any be while those cannot
+/// be read.
+fn caller(peer: Ipv4Addr, local: IpAddr, own: Option<Vec<Ipv4Addr>>) -> Ipv4Addr {
+    let here = peer.is_loopback()
+        || IpAddr::V4(peer) == local
+        || own.is_none_or(|own| own.contains(&peer));
+    match here {
         true => Ipv4Addr::LOCALHOST,
         false => peer,
     }
@@ -190,7 +194,7 @@ fn caller_of(stream: &TcpStream) -> Result<Ipv4Addr> {
     let IpAddr::V4(peer) = stream.peer_addr()?.ip() else {
         anyhow::bail!("The listener accepts only IPv4 connections");
     };
-    Ok(caller(peer, stream.local_addr()?.ip()))
+    Ok(caller(peer, stream.local_addr()?.ip(), own_addresses()))
 }
 
 /// What the listener's threads tell the actor, which owns the store.
@@ -296,13 +300,13 @@ impl Shared {
         device: String,
         address: Ipv4Addr,
         outbox: Arc<dyn Outbox>,
-    ) -> DeviceConnection {
+    ) -> Result<DeviceConnection> {
         let mut connections = self.connections();
-        let closed = connections.get_mut(id).map(|open| open.closed.clone());
-        DeviceConnection {
-            closed: closed.unwrap_or_default(),
+        let open = connections.get_mut(id).context("The connection closed")?;
+        Ok(DeviceConnection {
+            closed: open.closed.clone(),
             ..DeviceConnection::new(id, device, address, outbox)
-        }
+        })
     }
     /// Names the device a connection says it is; see `slots::Open` for what that may decide.
     fn claim(&self, connection: u64, device: &str) {
@@ -673,30 +677,35 @@ fn magic_dns_name(status: &[u8]) -> Option<String> {
 
 /// This Mac's IPv4 addresses, other than loopback and link-local ones.
 fn ipv4_addresses() -> Vec<Ipv4Addr> {
-    let mut addresses = vec![];
+    let mut addresses = own_addresses().unwrap_or_default();
+    addresses.retain(|ip| !ip.is_loopback() && !ip.is_link_local());
+    addresses
+}
+
+/// Every IPv4 address of this machine, or `None` when they cannot be read.
+fn own_addresses() -> Option<Vec<Ipv4Addr>> {
     let mut interfaces: *mut libc::ifaddrs = std::ptr::null_mut();
     // SAFETY: getifaddrs fills the pointer with a list freed below.
-    if unsafe { libc::getifaddrs(&mut interfaces) } == 0 {
-        let mut interface = interfaces;
-        while !interface.is_null() {
-            // SAFETY: a node of the list getifaddrs returned.
-            let node = unsafe { &*interface };
-            if !node.ifa_addr.is_null()
-                && i32::from(unsafe { (*node.ifa_addr).sa_family }) == libc::AF_INET
-            {
-                // SAFETY: an AF_INET address is a `sockaddr_in`.
-                let address = unsafe { &*(node.ifa_addr as *const libc::sockaddr_in) };
-                let ip = Ipv4Addr::from(u32::from_be(address.sin_addr.s_addr));
-                if !ip.is_loopback() && !ip.is_link_local() {
-                    addresses.push(ip);
-                }
-            }
-            interface = node.ifa_next;
-        }
-        // SAFETY: the list getifaddrs returned, freed once.
-        unsafe { libc::freeifaddrs(interfaces) };
+    if unsafe { libc::getifaddrs(&mut interfaces) } != 0 {
+        return None;
     }
-    addresses
+    let mut addresses = vec![];
+    let mut interface = interfaces;
+    while !interface.is_null() {
+        // SAFETY: a node of the list getifaddrs returned.
+        let node = unsafe { &*interface };
+        if !node.ifa_addr.is_null()
+            && i32::from(unsafe { (*node.ifa_addr).sa_family }) == libc::AF_INET
+        {
+            // SAFETY: an AF_INET address is a `sockaddr_in`.
+            let address = unsafe { &*(node.ifa_addr as *const libc::sockaddr_in) };
+            addresses.push(Ipv4Addr::from(u32::from_be(address.sin_addr.s_addr)));
+        }
+        interface = node.ifa_next;
+    }
+    // SAFETY: the list getifaddrs returned, freed once.
+    unsafe { libc::freeifaddrs(interfaces) };
+    Some(addresses)
 }
 
 #[cfg(test)]
@@ -776,14 +785,55 @@ mod tests {
         let holder = slots::Holder::Device(device.into());
         assert!(shared.connections().advance(id, holder));
         let outbox = DeviceConnection::for_tests(id, device).outbox.clone();
-        shared.of_device(id, device.into(), address, outbox)
+        (shared.of_device(id, device.into(), address, outbox)).unwrap()
     }
 
     #[test]
     fn a_caller_at_this_machines_own_address_counts_as_loopback() {
-        let [lan, other] = ["192.168.2.7", "192.168.2.8"].map(|ip| ip.parse().unwrap());
-        assert_eq!(caller(lan, IpAddr::V4(lan)), Ipv4Addr::LOCALHOST);
-        assert_eq!(caller(other, IpAddr::V4(lan)), other);
+        let [lan, other, vpn, loopback] =
+            ["192.168.2.7", "192.168.2.8", "100.101.7.9", "127.0.0.3"]
+                .map(|ip| ip.parse().unwrap());
+        let here = Ipv4Addr::LOCALHOST;
+        let from = |peer, own: &[Ipv4Addr]| caller(peer, IpAddr::V4(lan), Some(own.into()));
+        assert_eq!(from(other, &[lan, vpn]), other);
+        assert_eq!(from(lan, &[]), here, "the connection's own address");
+        assert_eq!(from(vpn, &[lan, vpn]), here, "another of its addresses");
+        assert_eq!(from(loopback, &[lan]), here);
+        assert_eq!(caller(other, IpAddr::V4(lan), None), here, "unreadable");
+    }
+
+    #[test]
+    fn a_program_that_binds_another_of_this_machines_addresses_counts_as_loopback() {
+        use std::os::fd::FromRawFd;
+        assert!(own_addresses().unwrap().contains(&Ipv4Addr::LOCALHOST));
+        // A machine with no network has no other address to bind.
+        for own in ipv4_addresses() {
+            let listener = std::net::TcpListener::bind((Ipv4Addr::UNSPECIFIED, 0)).unwrap();
+            let address = |ip: Ipv4Addr, port: u16| {
+                // SAFETY: all zeros is a `sockaddr_in`.
+                let mut address: libc::sockaddr_in = unsafe { std::mem::zeroed() };
+                address.sin_family = libc::AF_INET as libc::sa_family_t;
+                address.sin_port = port.to_be();
+                address.sin_addr.s_addr = u32::from(ip).to_be();
+                address
+            };
+            let size = size_of::<libc::sockaddr_in>() as libc::socklen_t;
+            // SAFETY: the socket is owned by the stream, and the addresses outlive the calls.
+            let connected = unsafe {
+                let socket = libc::socket(libc::AF_INET, libc::SOCK_STREAM, 0);
+                let stream = TcpStream::from_raw_fd(socket);
+                let from = address(own, 0);
+                let to = address(Ipv4Addr::LOCALHOST, listener.local_addr().unwrap().port());
+                let bound = libc::bind(socket, (&raw const from).cast(), size) == 0;
+                (bound && libc::connect(socket, (&raw const to).cast(), size) == 0)
+                    .then_some(stream)
+            };
+            // A tunnel's address may not reach loopback.
+            let Some(_stream) = connected else { continue };
+            let (accepted, peer) = listener.accept().unwrap();
+            assert_eq!(peer.ip(), IpAddr::V4(own));
+            assert_eq!(caller_of(&accepted).unwrap(), Ipv4Addr::LOCALHOST);
+        }
     }
 
     #[test]
