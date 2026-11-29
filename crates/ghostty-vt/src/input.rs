@@ -104,6 +104,16 @@ pub struct KeyInput<'a> {
     pub composing: bool,
 }
 
+impl KeyInput<'_> {
+    fn is_control_bracket(&self) -> bool {
+        let bracket = self.text == "[" || self.key.is_some() && self.key == Key::named("[");
+        self.modifiers.control && bracket
+    }
+}
+
+const CONTROL_X: u8 = 0x18;
+const ESCAPE: u8 = 0x1b;
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum MouseAction {
     Press,
@@ -207,6 +217,24 @@ impl Drop for Encoders {
 impl Terminal {
     /// The bytes for a key, empty when it sends nothing.
     pub fn key(&mut self, input: &KeyInput<'_>) -> Result<Vec<u8>, Error> {
+        // The engine sends no ESC for Ctrl-[. Ctrl-X stands in for it, so that its modes and the
+        // other modifiers still decide, and where that is a control character, ESC takes its place.
+        if input.is_control_bracket() {
+            let mut bytes = self.encode_key(&KeyInput {
+                key: Key::named("x"),
+                text: "x",
+                unshifted: Some('x'),
+                ..*input
+            })?;
+            if bytes.pop() == Some(CONTROL_X) {
+                bytes.push(ESCAPE);
+                return Ok(bytes);
+            }
+        }
+        self.encode_key(input)
+    }
+
+    fn encode_key(&mut self, input: &KeyInput<'_>) -> Result<Vec<u8>, Error> {
         let Encoders {
             key,
             key_event: event,

@@ -1,7 +1,7 @@
 //! Making strings a program chose safe to show or open.
 
 const LONGEST_TITLE: usize = 200;
-const LONGEST_LINK: usize = 2048;
+pub(crate) const LONGEST_LINK: usize = 2048;
 
 /// A title without characters that hide, reorder or break text.
 pub(crate) fn title(text: &str) -> String {

@@ -10,6 +10,7 @@
 mod bindings;
 mod input;
 mod limits;
+mod links;
 mod paste;
 mod render;
 mod selection;

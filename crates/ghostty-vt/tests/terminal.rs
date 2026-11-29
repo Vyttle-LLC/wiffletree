@@ -325,6 +325,106 @@ fn keys_encode_as_the_shell_expects() {
 }
 
 #[test]
+fn control_bracket_is_escape_whatever_its_text() {
+    let mut t = terminal("");
+    let held = |shift, option| Modifiers {
+        control: true,
+        shift,
+        option,
+        ..Modifiers::default()
+    };
+    for (modifiers, expected) in [
+        (held(false, false), "\x1b"),
+        (held(true, false), "\x1b"),
+        (held(false, true), "\x1b\x1b"),
+        (held(true, true), "\x1b\x1b"),
+    ] {
+        for text in ["", "[", "{", "\x1b", "x", "å"] {
+            for unshifted in [Some('['), None] {
+                let press = KeyInput {
+                    modifiers,
+                    text,
+                    unshifted,
+                    ..press("[")
+                };
+                let mut sent =
+                    |input: KeyInput<'_>| String::from_utf8(t.key(&input).unwrap()).unwrap();
+                assert_eq!(sent(press), expected, "{press:?}");
+                let action = KeyAction::Repeat;
+                assert_eq!(sent(KeyInput { action, ..press }), expected);
+                let action = KeyAction::Release;
+                assert_eq!(sent(KeyInput { action, ..press }), "");
+                let composing = true;
+                assert_eq!(sent(KeyInput { composing, ..press }), "");
+            }
+        }
+    }
+    let typed = KeyInput {
+        text: "[",
+        ..press("[")
+    };
+    assert_eq!(t.key(&typed).unwrap(), b"[");
+    let without_key = KeyInput {
+        key: None,
+        modifiers: held(false, false),
+        ..typed
+    };
+    assert_eq!(t.key(&without_key).unwrap(), b"\x1b");
+    let another = KeyInput {
+        text: "c",
+        ..without_key
+    };
+    assert_ne!(t.key(&another).unwrap(), b"\x1b");
+}
+
+#[test]
+fn control_bracket_is_told_apart_from_escape_for_a_program_that_asks() {
+    let input = KeyInput {
+        modifiers: Modifiers {
+            control: true,
+            ..Modifiers::default()
+        },
+        text: "[",
+        unshifted: Some('['),
+        ..press("[")
+    };
+    for (mode, expected) in [("\x1b[>1u", "\x1b[91;5u"), ("\x1b[>4;2m", "\x1b[27;5;91~")] {
+        let bytes = terminal(mode).key(&input).unwrap();
+        assert_eq!(String::from_utf8(bytes).unwrap(), expected);
+    }
+}
+
+#[test]
+fn a_change_of_the_screens_own_colors_changes_every_row() {
+    let theme = Theme {
+        foreground: Rgb(1, 1, 1),
+        background: Rgb(2, 2, 2),
+        cursor: Rgb(3, 3, 3),
+        ansi: [Rgb(9, 9, 9); 16],
+    };
+    for sequence in ["\x1b]10;#00ff00\x07", "\x1b]11;#ff0000\x07", "\x1b[?5h"] {
+        let mut t = terminal("");
+        t.set_theme(&theme).unwrap();
+        t.feed(b"text").unwrap();
+        let mut screen = Screen::new().unwrap();
+        screen.update(&mut t).unwrap();
+        // Set, and set back.
+        for step in [sequence, "\x1b]110\x07\x1b]111\x07\x1b[?5l"] {
+            t.feed(step.as_bytes()).unwrap();
+            assert_eq!(screen.update(&mut t), Ok(Damage::Everything), "{step:?}");
+            assert!(screen.rows.iter().all(|row| row.changed));
+            assert_eq!(screen.rows[0].text, "text");
+            assert_eq!(screen.update(&mut t), Ok(Damage::Nothing));
+        }
+        assert_eq!(screen.foreground, theme.foreground);
+        assert_eq!(screen.background, theme.background);
+        // Set to what it is already.
+        t.feed(b"\x1b]11;#020202\x07").unwrap();
+        assert_eq!(screen.update(&mut t), Ok(Damage::Nothing));
+    }
+}
+
+#[test]
 fn a_long_text_key_is_not_cut() {
     let text = "日".repeat(500);
     let input = KeyInput {
