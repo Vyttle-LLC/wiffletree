@@ -39,7 +39,7 @@ qrcode = { version = "0.15", default-features = false, features = ["std"] }
 # wrap: the content rule list, the data store, the UI delegate, snapshots and first responder.
 wry = { version = "=0.57.1", default-features = false }
 objc2 = "=0.6.5"
-objc2-foundation = { version = "=0.3.2", features = ["NSData", "NSError", "NSGeometry", "NSString", "NSURL", "NSURLRequest"] }
+objc2-foundation = { version = "=0.3.2", features = ["NSBundle", "NSData", "NSError", "NSGeometry", "NSString", "NSURL", "NSURLRequest"] }
 objc2-app-kit = { version = "=0.3.2", features = ["block2", "NSApplication", "NSEvent", "NSGraphicsContext", "NSImage", "NSResponder", "NSView", "NSWindow"] }
 objc2-web-kit = { version = "=0.3.2", features = ["block2", "objc2-app-kit", "WKContentRuleList", "WKContentRuleListStore", "WKFrameInfo", "WKNavigationAction", "WKSecurityOrigin", "WKSnapshotConfiguration", "WKUIDelegate", "WKUserContentController", "WKWebView", "WKWebViewConfiguration", "WKWebsiteDataStore", "WKWindowFeatures"] }
 block2 = "=0.6.2"

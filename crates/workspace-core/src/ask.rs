@@ -457,6 +457,36 @@ pub fn set_device_level(device_id: String, level: AccessLevel) -> Ask<RemoteAcce
 pub fn remove_device(device_id: String) -> Ask<RemoteAccess> {
     Ask::new(Command::RemoveDevice { device_id })
 }
+pub fn terminal_access() -> Ask<TerminalAccess> {
+    Ask::new(Command::TerminalAccess)
+}
+pub fn terminal_history() -> Ask<TerminalHistory> {
+    Ask::new(Command::TerminalHistory)
+}
+pub fn terminal_enroll_open(device_id: String) -> Ask<TerminalQr> {
+    Ask::new(Command::TerminalEnrollOpen { device_id })
+}
+pub fn terminal_enroll_close(device_id: String) -> Ask<TerminalAccess> {
+    Ask::new(Command::TerminalEnrollClose { device_id })
+}
+pub fn terminal_allow(device_id: String, key_id: String) -> Ask<TerminalAccess> {
+    Ask::new(Command::TerminalAllow { device_id, key_id })
+}
+pub fn terminal_decline(device_id: String, key_id: String) -> Ask<TerminalAccess> {
+    Ask::new(Command::TerminalDecline { device_id, key_id })
+}
+pub fn terminal_disable(device_id: String) -> Ask<TerminalAccess> {
+    Ask::new(Command::TerminalDisable { device_id })
+}
+pub fn terminal_stop(terminal_id: String) -> Ask<TerminalAccess> {
+    Ask::new(Command::TerminalStop { terminal_id })
+}
+pub fn terminal_set_network(network: String, allowed: bool) -> Ask<TerminalAccess> {
+    Ask::new(Command::TerminalSetNetwork { network, allowed })
+}
+pub fn terminal_remove_not_allowed(id: String) -> Ask<TerminalAccess> {
+    Ask::new(Command::TerminalRemoveNotAllowed { id })
+}
 pub fn upload_attachment(
     upload_id: String,
     name: String,

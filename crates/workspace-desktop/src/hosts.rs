@@ -587,12 +587,20 @@ fn addresses() -> std::collections::BTreeSet<String> {
 }
 
 /// A host's projects, as the sidebar counts them, and its things that need the human: every
-/// attention item and workspace note, as the Inbox rail counts them for each project.
+/// attention item and workspace note, as the Inbox rail counts them for each project, but not a
+/// note about terminals of a kind this version does not show.
 pub(crate) fn counts(snapshot: &workspace_core::Snapshot) -> (usize, usize) {
     let projects = (snapshot.sessions.iter())
         .filter(|s| s.parent_id.is_none() && !s.archived)
         .count();
-    let needs_you = snapshot.attention.len() + snapshot.workspace_notes.len();
+    let shown = |note: &&workspace_core::WorkspaceNote| match note {
+        workspace_core::WorkspaceNote::Terminal(note) => {
+            note.kind != workspace_core::TerminalChangeKind::Unknown
+        }
+        _ => true,
+    };
+    let notes = snapshot.workspace_notes.iter().filter(shown).count();
+    let needs_you = snapshot.attention.len() + notes;
     (projects, needs_you)
 }
 
@@ -841,6 +849,24 @@ mod tests {
         );
         assert!(host(Link::Reconnecting).is_some());
         assert!(host(Link::Offline).is_some());
+    }
+
+    #[test]
+    fn a_note_of_a_kind_not_shown_is_not_counted() {
+        let note = |kind: &str| {
+            let note = serde_json::json!({
+                "id": kind, "device_name": "iPhone", "short_id": "e4519b07", "at": 1,
+                "kind": kind, "network": null, "turned_off_by": null, "by_short_id": null,
+            });
+            workspace_core::WorkspaceNote::Terminal(serde_json::from_value(note).unwrap())
+        };
+        let snapshot = workspace_core::Snapshot {
+            workspace_notes: ["opened", "not_allowed", "of_a_later_version"]
+                .map(note)
+                .into(),
+            ..Default::default()
+        };
+        assert_eq!(counts(&snapshot).1, 2);
     }
 
     #[test]

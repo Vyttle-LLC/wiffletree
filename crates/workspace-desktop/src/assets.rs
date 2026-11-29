@@ -171,6 +171,10 @@ const DRAWINGS: &[(&str, &str)] = &[
         "archive",
         r#"<rect x="3" y="4" width="18" height="5" rx="1"/><path d="M5 9v10h14V9M10 13h4"/>"#,
     ),
+    (
+        "phone",
+        r#"<rect x="7" y="3" width="10" height="18" rx="2"/><path d="M11 18h2"/>"#,
+    ),
     ("terminal", r#"<path d="m4 17 6-6-6-6M12 19h8"/>"#),
     (
         "book",

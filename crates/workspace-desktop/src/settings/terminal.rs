@@ -1,0 +1,1674 @@
+//! Settings › Remote access, its Terminal parts: each device's switch, setting one up with a QR
+//! code and the request scanned from it, the networks terminals work from, and the history. What
+//! they show is `terminal_access`'s, which follows This Mac's host; the code is held here only,
+//! while it is shown.
+use super::remote_access::{PhoneQr, Run, qr_image, steps, time_left};
+use super::*;
+use crate::device_name::ShownName;
+use crate::terminal_words::{self, Asks, Column, HistoryRow};
+use gpui_component::{button::ButtonVariants, switch::Switch};
+use std::collections::{HashMap, HashSet};
+
+/// How far the host's two readings of one code's end may be apart, in milliseconds.
+const SAME_CODE_MS: i64 = 1000;
+/// The history's rows before Show all.
+const ROWS: usize = 20;
+
+pub(super) const EXPLANATION: &str = "Terminal lets a device type into a shell here directly, as you, after Face ID on the device. Switching it off forgets the device's key, so it must be set up again. Switching Terminal off, changing to View only or Remove ends its open terminals at once.";
+
+#[derive(Default)]
+pub(super) struct TerminalForm {
+    /// The code shown and the device it is for. Never logged, copied or kept.
+    qr: Option<(String, PhoneQr)>,
+    /// The device whose code is on its way.
+    opening: Option<String>,
+    /// The key of the request each device's card shows. Allow names this one, whatever has come
+    /// since.
+    shown: HashMap<String, String>,
+    /// The device whose request is being answered.
+    answering: Option<String>,
+    /// The devices whose code was closed since remote access went off.
+    closed_off: HashSet<String>,
+    error: Option<String>,
+    /// The network being typed.
+    adding: Option<Entity<InputState>>,
+    network_error: Option<String>,
+    whole_history: bool,
+}
+
+/// What a device's setup card shows.
+#[derive(Debug, PartialEq, Eq)]
+enum Card<'a> {
+    Code,
+    /// A code no one here can show, such as one from before the app started again.
+    CodeElsewhere,
+    Request(&'a TerminalRequest),
+    /// Another request took the place of the one the human was looking at.
+    Replaced(&'a TerminalRequest),
+}
+
+/// The card of `setup`, with the code and the request this page has shown for its device.
+fn card_of<'a>(
+    setup: &'a TerminalSetup,
+    code_expires_at: Option<i64>,
+    shown: Option<&String>,
+    now: i64,
+) -> Option<Card<'a>> {
+    if let Some(request) = &setup.request {
+        return Some(match shown {
+            Some(key) if *key != request.key_id => Card::Replaced(request),
+            _ => Card::Request(request),
+        });
+    }
+    if setup.expires_at <= now {
+        return None;
+    }
+    let same = |at: i64| (at - setup.expires_at).abs() <= SAME_CODE_MS;
+    Some(match code_expires_at.is_some_and(same) {
+        true => Card::Code,
+        false => Card::CodeElsewhere,
+    })
+}
+
+/// Remembers which request each device's card shows, and forgets those no longer waiting. One
+/// that takes another's place is not shown until the human asks for it.
+fn keep_shown(shown: &mut HashMap<String, String>, devices: &[TerminalAccessDevice]) {
+    let waiting = |id: &str| {
+        let device = devices.iter().find(|device| device.device_id == id)?;
+        device.setup.as_ref()?.request.as_ref()
+    };
+    shown.retain(|id, _| waiting(id).is_some());
+    for device in devices {
+        if let Some(request) = waiting(&device.device_id) {
+            shown
+                .entry(device.device_id.clone())
+                .or_insert_with(|| request.key_id.clone());
+        }
+    }
+}
+
+impl TerminalForm {
+    fn code_for(&self, device: &str) -> Option<&PhoneQr> {
+        (self.qr.as_ref())
+            .filter(|(id, _)| id == device)
+            .map(|(_, qr)| qr)
+    }
+}
+
+fn setup_steps<'a>(host: &'a str, left: &'a str) -> [Vec<Run<'a>>; 3] {
+    [
+        vec![
+            ("On the iPhone, open ", false),
+            (host, false),
+            ("'s settings and tap ", false),
+            ("Set up Terminal", true),
+            (", then ", false),
+            ("Scan", true),
+            (".", false),
+        ],
+        vec![
+            (
+                "Point it at this code, from this screen or through Screen Sharing on another device. It works once: ",
+                false,
+            ),
+            (left, false),
+            (".", false),
+        ],
+        vec![(
+            "Read what the iPhone says, then come back here. Nothing is allowed until you do.",
+            false,
+        )],
+    ]
+}
+
+/// The question a request asks, in hint text with its condition in bold.
+fn question(request: &TerminalRequest, host: &str, shown_at: i64, p: Palette) -> Div {
+    let says = format!("Allow only if it says “{host} has this iPhone's key”.");
+    let rest = format!(
+        " If it says the code was already used, or says nothing, choose Decline: someone else may have used it first. This request came from {}, {} after the code appeared. Allow gives this device a shell on this Mac, as you, from the networks listed below, after Face ID on the device.",
+        request.address,
+        terminal_words::spelled(request.asked_at - shown_at),
+    );
+    let start = "Look at the iPhone. ";
+    let bold = HighlightStyle {
+        font_weight: Some(FontWeight::SEMIBOLD),
+        color: Some(p.text),
+        ..Default::default()
+    };
+    let range = start.len()..start.len() + says.len();
+    let text = StyledText::new(format!("{start}{says}{rest}"));
+    div()
+        .text_size(px(font::SMALL))
+        .line_height(relative(1.5))
+        .text_color(p.subtle)
+        .child(text.with_highlights([(range, bold)]))
+}
+
+fn warning(text: impl Into<SharedString>, p: Palette) -> Div {
+    hint(text, p).text_color(p.yellow)
+}
+
+/// The keys this Mac did not allow whose device's id, as the store says it, `is_of` picks.
+fn not_allowed_keys(cx: &App, is_of: impl Fn(Option<&String>) -> bool) -> Vec<TerminalNotAllowed> {
+    let found = terminal_access::access(cx).map_or(&[][..], |access| &access.not_allowed);
+    (found.iter())
+        .filter(|found| found.network.is_none() && is_of(found.device_id.as_ref()))
+        .cloned()
+        .collect()
+}
+
+/// A button of one device's card. Two buttons with one id take each other's clicks.
+fn device_button(id: &str, device: &str) -> gpui_component::button::Button {
+    let id = format!("{id}-{device}");
+    button(SharedString::from(id.clone())).debug_selector(move || id)
+}
+
+/// A card's title with the start of its device's id, which a long name does not push out.
+fn device_title(icon_name: &'static str, text: String, device: &ShownName, p: Palette) -> Div {
+    title(icon_name, text, p).child(device.id_label(p))
+}
+
+fn setup_title(device: &ShownName) -> String {
+    format!("Set up Terminal for {}", device.name)
+}
+
+fn shown_name(device: &TerminalAccessDevice) -> ShownName {
+    ShownName::of(&device.name, &device.device_id)
+}
+
+fn title(icon_name: &'static str, text: String, p: Palette) -> Div {
+    div()
+        .flex()
+        .items_center()
+        .gap_2()
+        .child(
+            icon(icon_name)
+                .size(px(18.))
+                .flex_none()
+                .text_color(p.accent),
+        )
+        .child(
+            div()
+                .flex_1()
+                .min_w_0()
+                .truncate()
+                .font_weight(FontWeight::SEMIBOLD)
+                .child(text),
+        )
+}
+
+impl Settings {
+    /// What is held of the terminals changed.
+    pub(super) fn terminals_changed(&mut self, cx: &mut Context<Self>) {
+        let devices = terminal_access::access(cx).map(|access| access.devices.clone());
+        // Out of reach, no card is drawn, but the human may still be about to answer the one
+        // they saw.
+        if let Some(devices) = &devices {
+            keep_shown(&mut self.terminal.shown, devices);
+        }
+        let devices = devices.unwrap_or_default();
+        let of = |id: &str| {
+            let device = devices.iter().find(|device| device.device_id == id)?;
+            device.setup.as_ref()
+        };
+        let form = &mut self.terminal;
+        let keeps = form.qr.as_ref().is_some_and(|(id, qr)| {
+            of(id).is_some_and(|setup| {
+                card_of(setup, Some(qr.expires_at), None, ui::now()) == Some(Card::Code)
+            })
+        });
+        if !keeps {
+            form.qr = None;
+        }
+        self.close_codes_while_off(cx);
+        cx.notify();
+    }
+
+    /// Counts a shown code down, and drops it at its end. Called once a second.
+    pub(super) fn tick_terminal(&mut self, cx: &mut Context<Self>) {
+        let over = |(_, qr): &(String, PhoneQr)| qr.expires_at <= ui::now();
+        if self.terminal.qr.as_ref().is_some_and(over) {
+            self.terminal.qr = None;
+        }
+        let setting_up = terminal_access::access(cx)
+            .is_some_and(|access| access.devices.iter().any(|device| device.setup.is_some()));
+        if setting_up && self.driving.remote.is_none() {
+            cx.notify();
+            if self.host_refuses_yet(cx) {
+                terminal_access::refresh(cx);
+            }
+        }
+    }
+
+    /// Whether the host's last answer still refuses to allow a request that waits.
+    fn host_refuses_yet(&self, cx: &App) -> bool {
+        let devices = terminal_access::access(cx).map_or(&[][..], |access| &access.devices);
+        (devices.iter())
+            .filter_map(|device| device.setup.as_ref()?.request.as_ref())
+            .any(|request| matches!(terminal_access::asks(request, cx), Asks::Waiting(_)))
+    }
+
+    fn remote_is_off(&self) -> bool {
+        self.remote.as_ref().is_some_and(|remote| !remote.enabled)
+    }
+
+    /// With remote access off no device can scan a code or be allowed: every code and request is
+    /// closed at the host, once each, and one on its way as it comes. The page drops what the
+    /// host no longer has.
+    fn close_codes_while_off(&mut self, cx: &mut Context<Self>) {
+        if !self.remote_is_off() {
+            self.terminal.closed_off.clear();
+            return;
+        }
+        let devices = terminal_access::access(cx).map_or(&[][..], |access| &access.devices);
+        let set_up = (devices.iter())
+            .filter(|device| device.setup.is_some())
+            .map(|device| device.device_id.clone());
+        for device in set_up.collect::<Vec<_>>() {
+            if self.terminal.closed_off.insert(device.clone()) {
+                terminal_access::ask_access(ask::terminal_enroll_close(device), cx, |_, _| {});
+            }
+        }
+    }
+
+    /// A code nobody can see stops working, one still opening included: the host takes commands
+    /// in the order they were sent. A request scanned from one goes on waiting.
+    pub(super) fn close_unseen_code(&mut self, cx: &mut App) {
+        let form = &mut self.terminal;
+        let shown = form.qr.take().map(|(device, _)| device);
+        for device in shown.into_iter().chain(form.opening.take()) {
+            if !form.shown.contains_key(&device) {
+                terminal_access::ask_access(ask::terminal_enroll_close(device), cx, |_, _| {});
+            }
+        }
+    }
+
+    fn open_code(&mut self, device: String, cx: &mut Context<Self>) {
+        self.close_unseen_code(cx);
+        let opened = match terminal_access::send(ask::terminal_enroll_open(device.clone()), cx) {
+            Ok(opened) => opened,
+            Err(error) => {
+                self.terminal.error = Some(error);
+                cx.notify();
+                return;
+            }
+        };
+        let form = &mut self.terminal;
+        form.error = None;
+        form.shown.remove(&device);
+        form.opening = Some(device.clone());
+        cx.notify();
+        cx.spawn(async move |this, cx| {
+            let opened = opened.await;
+            let _ = this.update(cx, |view, cx| {
+                // Settings may have turned to another host or device meanwhile, and the code was
+                // closed.
+                if view.terminal.opening.as_ref() != Some(&device) {
+                    return;
+                }
+                let qr = opened.and_then(|qr| PhoneQr::new(&qr.payload, qr.expires_at));
+                match qr {
+                    Ok(qr) => view.show_code(device, qr, cx),
+                    Err(error) => {
+                        view.terminal.opening = None;
+                        view.terminal.error = Some(error);
+                        cx.notify();
+                    }
+                }
+            });
+        })
+        .detach();
+    }
+
+    /// Shows the code once the host's answer holds it too, so it is never drawn without its
+    /// state.
+    fn show_code(&mut self, device: String, qr: PhoneQr, cx: &mut Context<Self>) {
+        let this = cx.weak_entity();
+        terminal_access::ask_access(ask::terminal_access(), cx, move |result, cx| {
+            let _ = this.update(cx, |view, cx| {
+                if view.terminal.opening.as_ref() != Some(&device) {
+                    return;
+                }
+                view.terminal.opening = None;
+                match result {
+                    Ok(()) => view.terminal.qr = Some((device, qr)),
+                    Err(error) => view.terminal.error = Some(error),
+                }
+                view.terminals_changed(cx);
+            });
+        });
+    }
+
+    /// Sends a change and shows why it was refused, if it was.
+    fn change_terminal(&mut self, ask: Ask<TerminalAccess>, cx: &mut Context<Self>) {
+        self.terminal.error = None;
+        let this = cx.weak_entity();
+        cx.notify();
+        terminal_access::ask_access(ask, cx, move |result, cx| {
+            let _ = this.update(cx, |view, cx| {
+                view.terminal.error = result.err();
+                cx.notify();
+            });
+        });
+    }
+
+    /// Allows or declines the request the card shows, by its full key id. The host refuses one
+    /// that is no longer waiting, and the card says so.
+    fn answer_request(&mut self, device: &str, allow: bool, key: &str, cx: &mut Context<Self>) {
+        if self.terminal.answering.is_some() {
+            return;
+        }
+        let (device, key) = (device.to_owned(), key.to_owned());
+        let ask = match allow {
+            true => {
+                terminal_access::ask_to_notify();
+                ask::terminal_allow(device.clone(), key)
+            }
+            false => ask::terminal_decline(device.clone(), key),
+        };
+        self.terminal.error = None;
+        self.terminal.answering = Some(device);
+        cx.notify();
+        let this = cx.weak_entity();
+        terminal_access::ask_access(ask, cx, move |result, cx| {
+            let _ = this.update(cx, |view, cx| {
+                view.terminal.answering = None;
+                view.terminal.error = result.err().map(|error| match allow {
+                    true => format!("Nothing was allowed. {}.", error.trim_end_matches('.')),
+                    false => error,
+                });
+                cx.notify();
+            });
+        });
+    }
+
+    fn set_network(&mut self, network: String, allowed: bool, cx: &mut Context<Self>) {
+        self.terminal.network_error = None;
+        let this = cx.weak_entity();
+        cx.notify();
+        let ask = ask::terminal_set_network(network, allowed);
+        terminal_access::ask_access(ask, cx, move |result, cx| {
+            let _ = this.update(cx, |view, cx| {
+                match result {
+                    Ok(()) if allowed => view.terminal.adding = None,
+                    Ok(()) => {}
+                    Err(error) => view.terminal.network_error = Some(error),
+                }
+                cx.notify();
+            });
+        });
+    }
+
+    /// A device's cell in the paired devices' Terminal column.
+    pub(super) fn terminal_cell(
+        &self,
+        device: &PairedDevice,
+        p: Palette,
+        cx: &mut Context<Self>,
+    ) -> Div {
+        let column = Column::of(terminal_access::access(cx), &device.id, device.level);
+        let id = device.id.clone();
+        let switch = Switch::new(SharedString::from(format!("terminal-{id}")))
+            .small()
+            .checked(matches!(column, Column::On { .. }))
+            // Only Set up Terminal turns it on, so a click on it can only turn it off.
+            .disabled(!matches!(column, Column::On { .. }))
+            .on_click(cx.listener({
+                let id = id.clone();
+                move |view, _: &bool, _, cx| {
+                    view.change_terminal(ask::terminal_disable(id.clone()), cx)
+                }
+            }));
+        let set_up = match column {
+            Column::NotSetUp => Some("Set up Terminal"),
+            Column::On { .. } => Some("Set up again"),
+            Column::NeedsControl | Column::Unknown => None,
+        };
+        let set_up = set_up.map(|label| {
+            button(SharedString::from(format!("set-up-terminal-{id}")))
+                .ghost()
+                .xsmall()
+                .label(label)
+                .disabled(self.terminal.opening.is_some() || self.remote_is_off())
+                .debug_selector({
+                    let name = format!("set-up-terminal-{id}");
+                    move || name
+                })
+                .on_click(cx.listener(move |view, _, _, cx| view.open_code(id.clone(), cx)))
+        });
+        let name = format!("terminal-cell-{}", device.id);
+        let not_allowed = not_allowed_keys(cx, |id| id == Some(&device.id));
+        if !not_allowed.is_empty() && !matches!(column, Column::On { .. }) {
+            // There is no switch for a key this Mac did not allow.
+            return self
+                .not_allowed_keys(&not_allowed, p, cx)
+                .debug_selector(move || name);
+        }
+        div()
+            .debug_selector(move || name)
+            .flex()
+            .flex_col()
+            .items_start()
+            .gap(px(2.))
+            .child(
+                div()
+                    .flex()
+                    .items_center()
+                    .gap_2()
+                    .when(column != Column::Unknown, |cell| cell.child(switch))
+                    .child(hint(column.caption().to_owned(), p).text_size(px(font::CAPTION))),
+            )
+            .children(set_up.map(|button| div().ml(px(-6.)).child(button)))
+            .when(!not_allowed.is_empty(), |cell| {
+                cell.child(self.not_allowed_keys(&not_allowed, p, cx))
+            })
+    }
+
+    /// Keys the store holds that this Mac did not allow, in their device's cell.
+    fn not_allowed_keys(
+        &self,
+        keys: &[TerminalNotAllowed],
+        p: Palette,
+        cx: &mut Context<Self>,
+    ) -> Div {
+        let rows = keys.iter().map(|key| {
+            div()
+                .flex()
+                .flex_col()
+                .items_start()
+                .child(
+                    hint("Key not allowed on this Mac", p)
+                        .text_size(px(font::CAPTION))
+                        .text_color(p.red),
+                )
+                .child(self.remove_not_allowed(&key.id, cx))
+        });
+        div().flex().flex_col().gap_1().children(rows)
+    }
+
+    fn remove_not_allowed(
+        &self,
+        id: &str,
+        cx: &mut Context<Self>,
+    ) -> gpui_component::button::Button {
+        let (id, name) = (id.to_owned(), format!("remove-not-allowed-{id}"));
+        button(SharedString::from(name.clone()))
+            .danger()
+            .xsmall()
+            .label("Remove")
+            .debug_selector(move || name)
+            .on_click(cx.listener(move |view, _, _, cx| {
+                view.change_terminal(ask::terminal_remove_not_allowed(id.clone()), cx)
+            }))
+    }
+
+    /// Keys this Mac did not allow for devices that are not paired, which have no row.
+    pub(super) fn unpaired_keys(
+        &self,
+        paired: &[PairedDevice],
+        p: Palette,
+        cx: &mut Context<Self>,
+    ) -> Vec<Div> {
+        let keys = not_allowed_keys(cx, |id| !paired.iter().any(|device| Some(&device.id) == id));
+        let rows = keys.iter().map(|key| {
+            let name = key.device_name.as_deref().unwrap_or_default();
+            let device = ShownName::of(name, key.short_id.as_deref().unwrap_or_default());
+            div()
+                .flex()
+                .items_center()
+                .gap_3()
+                .child(device.label(p))
+                .child(
+                    hint(
+                        "Not paired. Key not allowed on this Mac: it does nothing",
+                        p,
+                    )
+                    .flex_1()
+                    .text_color(p.red),
+                )
+                .child(self.remove_not_allowed(&key.id, cx))
+        });
+        rows.collect()
+    }
+
+    /// The cards of the codes shown and the requests that wait.
+    pub(super) fn terminal_setup_cards(
+        &self,
+        host: &str,
+        p: Palette,
+        cx: &mut Context<Self>,
+    ) -> Vec<Div> {
+        let access = terminal_access::access(cx).filter(|_| !self.remote_is_off());
+        let Some(access) = access.cloned() else {
+            return vec![];
+        };
+        let cards = access.devices.iter().filter_map(|device| {
+            let setup = device.setup.as_ref()?;
+            let code = self.terminal.code_for(&device.device_id);
+            let shown = self.terminal.shown.get(&device.device_id);
+            let expires_at = code.map(|qr| qr.expires_at);
+            let card = match card_of(setup, expires_at, shown, ui::now())? {
+                Card::Code => self.code_card(device, code?, host, p, cx),
+                Card::CodeElsewhere if self.terminal.opening.is_some() => return None,
+                Card::CodeElsewhere => self.unshown_code_card(device, p, cx),
+                Card::Request(request) => {
+                    self.request_card(device, setup, request, &access.networks, host, p, cx)
+                }
+                Card::Replaced(request) => self.replaced_card(device, request, p, cx),
+            };
+            Some(card.border_color(p.accent.opacity(edge::BOX)))
+        });
+        cards.collect()
+    }
+
+    fn cancel_code(
+        &self,
+        device: &TerminalAccessDevice,
+        cx: &mut Context<Self>,
+    ) -> gpui_component::button::Button {
+        let id = device.device_id.clone();
+        button(SharedString::from(format!("cancel-terminal-{id}")))
+            .label("Cancel")
+            .on_click(cx.listener(move |view, _, _, cx| {
+                view.terminal.qr = None;
+                view.change_terminal(ask::terminal_enroll_close(id.clone()), cx);
+            }))
+    }
+
+    fn code_card(
+        &self,
+        device: &TerminalAccessDevice,
+        qr: &PhoneQr,
+        host: &str,
+        p: Palette,
+        cx: &mut Context<Self>,
+    ) -> Div {
+        let name = shown_name(device);
+        let left = time_left(qr.expires_at, ui::now());
+        // What drives the window can capture it, and the code is a secret while it lasts.
+        let code = match automation::listening() {
+            true => div()
+                .size(px(180.))
+                .flex_none()
+                .flex()
+                .items_center()
+                .p_3()
+                .rounded_md()
+                .bg(p.surface)
+                .child(
+                    hint(
+                        "The code is hidden while this app is driven for testing.",
+                        p,
+                    )
+                    .flex_1()
+                    .min_w_0(),
+                ),
+            false => qr_image(qr),
+        };
+        card(p)
+            .debug_selector(|| "terminal-code".into())
+            .child(
+                device_title("terminal", setup_title(&name), &name, p)
+                    .child(self.cancel_code(device, cx)),
+            )
+            .child(
+                div().flex().items_start().gap_4().child(code).child(
+                    div()
+                        .flex_1()
+                        .min_w_0()
+                        .flex()
+                        .flex_col()
+                        .gap_2()
+                        .child(steps(&setup_steps(host, &left), p))
+                        .child(hint(
+                            format!("A phone can't scan its own screen: if this phone shows {host}, show it on another device."),
+                            p,
+                        )),
+                ),
+            )
+    }
+
+    fn unshown_code_card(
+        &self,
+        device: &TerminalAccessDevice,
+        p: Palette,
+        cx: &mut Context<Self>,
+    ) -> Div {
+        let name = shown_name(device);
+        let id = device.device_id.clone();
+        card(p)
+            .child(
+                device_title("terminal", setup_title(&name), &name, p)
+                    .child(
+                        button(SharedString::from(format!("new-terminal-code-{id}")))
+                            .label("Show a new code")
+                            .on_click(
+                                cx.listener(move |view, _, _, cx| view.open_code(id.clone(), cx)),
+                            ),
+                    )
+                    .child(self.cancel_code(device, cx)),
+            )
+            .child(hint(
+                "A code was made for this device, and this window can no longer show it.",
+                p,
+            ))
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn request_card(
+        &self,
+        device: &TerminalAccessDevice,
+        setup: &TerminalSetup,
+        request: &TerminalRequest,
+        networks: &[String],
+        host: &str,
+        p: Palette,
+        cx: &mut Context<Self>,
+    ) -> Div {
+        let name = shown_name(device);
+        let asks = terminal_access::asks(request, cx);
+        let answering = self.terminal.answering.is_some();
+        let answer =
+            |id: &str, label: String, allow: bool| {
+                let (device, key) = (device.device_id.clone(), request.key_id.clone());
+                device_button(id, &device)
+                    .label(label)
+                    .disabled(answering)
+                    .on_click(cx.listener(move |view, _, _, cx| {
+                        view.answer_request(&device, allow, &key, cx)
+                    }))
+            };
+        let allow = asks.allow().map(|(label, enabled)| {
+            let allow = answer("allow-terminal", label, true);
+            match enabled {
+                true => allow.primary(),
+                false => allow.disabled(true),
+            }
+        });
+        let decline = answer("decline-terminal", "Decline".into(), false);
+        let decline = match allow {
+            Some(_) => decline,
+            None => decline.primary(),
+        };
+        let card = card(p).debug_selector(|| "terminal-request".into()).child(
+            device_title("phone", format!("{} scanned the code", name.name), &name, p)
+                .child(hint(terminal_words::short_key(&request.key_id), p)),
+        );
+        let offered = terminal_words::networks_to_offer(&request.address, networks);
+        let card = match (asks, asks.instead()) {
+            (Asks::Decline, Some(text)) => card.child(warning(text, p)),
+            (_, Some(text)) => card.child(hint(text, p)),
+            (_, None) => card
+                .child(
+                    question(request, host, setup.shown_at, p)
+                        .debug_selector(|| "terminal-question".into()),
+                )
+                .when(!offered.is_empty(), |card| {
+                    card.child(self.network_offer(device, &request.address, offered, p, cx))
+                }),
+        };
+        let answers = div().flex().justify_end().gap_2();
+        card.child(answers.child(decline).children(allow))
+    }
+
+    /// Offers the request's network. Allowing the device does not add it, and each button adds
+    /// exactly what it says.
+    fn network_offer(
+        &self,
+        device: &TerminalAccessDevice,
+        address: &str,
+        offered: Vec<String>,
+        p: Palette,
+        cx: &mut Context<Self>,
+    ) -> Div {
+        let own = (offered.iter()).find_map(|network| terminal_words::network_warning(network));
+        let buttons = offered.into_iter().map(|network| {
+            device_button(&format!("offer-{network}"), &device.device_id)
+                .outline()
+                .xsmall()
+                .label(format!("Add {network}"))
+                .on_click(
+                    cx.listener(move |view, _, _, cx| view.set_network(network.clone(), true, cx)),
+                )
+        });
+        div()
+            .flex()
+            .flex_col()
+            .gap_1()
+            .child(warning(
+                format!("Terminal does not work from {address} yet: no network listed below holds it. Adding one is separate from Allow."),
+                p,
+            ))
+            .children(own.map(|text| warning(text, p)))
+            .child(div().flex().gap_2().children(buttons))
+    }
+
+    fn replaced_card(
+        &self,
+        device: &TerminalAccessDevice,
+        request: &TerminalRequest,
+        p: Palette,
+        cx: &mut Context<Self>,
+    ) -> Div {
+        let name = shown_name(device);
+        let (id, key) = (device.device_id.clone(), request.key_id.clone());
+        let (decline_id, decline_key) = (id.clone(), key.clone());
+        card(p)
+            .debug_selector(|| "terminal-replaced".into())
+            .child(device_title(
+                "phone",
+                format!("{}'s request changed", name.name),
+                &name,
+                p,
+            ))
+            .child(warning(
+                "Another request took the place of the one you were looking at. Nothing was allowed.",
+                p,
+            ))
+            .child(
+                // At the left, so a click meant for Allow, at the right, lands on nothing.
+                div()
+                    .flex()
+                    .gap_2()
+                    .child(
+                        device_button("decline-replaced", &id)
+                            .label("Decline")
+                            .on_click(cx.listener(move |view, _, _, cx| {
+                                view.answer_request(&decline_id, false, &decline_key, cx)
+                            })),
+                    )
+                    .child(
+                        device_button("show-replaced", &id)
+                            .label("Show the new request")
+                            .on_click(cx.listener(move |view, _, _, cx| {
+                                view.terminal.shown.insert(id.clone(), key.clone());
+                                view.terminal.error = None;
+                                cx.notify();
+                            })),
+                    ),
+            )
+    }
+
+    /// Why the last change to a device's Terminal was refused.
+    pub(super) fn terminal_error(&self, p: Palette) -> Option<Div> {
+        let error = self.terminal.error.clone()?;
+        Some(hint(error, p).text_color(p.red))
+    }
+
+    pub(super) fn networks_card(&self, p: Palette, cx: &mut Context<Self>) -> Option<Div> {
+        let access = terminal_access::access(cx)?;
+        let networks = access.networks.clone();
+        let not_allowed: Vec<_> = (access.not_allowed.iter())
+            .filter_map(|found| Some((found.id.clone(), plain_name(found.network.as_deref()?))))
+            .collect();
+        let not_allowed = not_allowed.iter().map(|(id, network)| {
+            div()
+                .flex()
+                .items_center()
+                .gap_3()
+                .child(
+                    div()
+                        .min_w_0()
+                        .truncate()
+                        .font_family(mono_font())
+                        .child(network.clone()),
+                )
+                .child(
+                    hint("Not allowed on this Mac: it does nothing", p)
+                        .flex_1()
+                        .text_color(p.red),
+                )
+                .child(self.remove_not_allowed(id, cx))
+        });
+        let not_allowed: Vec<_> = not_allowed.collect();
+        let rows = networks.iter().map(|network| {
+            let shown = network.clone();
+            let removed = network.clone();
+            div()
+                .flex()
+                .flex_col()
+                .child(
+                    div()
+                        .flex()
+                        .items_center()
+                        .gap_3()
+                        .child(
+                            div()
+                                .flex_1()
+                                .min_w_0()
+                                .font_family(mono_font())
+                                .child(shown),
+                        )
+                        .child(
+                            button(SharedString::from(format!("remove-network-{network}")))
+                                .danger()
+                                .xsmall()
+                                .label("Remove")
+                                .on_click(cx.listener(move |view, _, _, cx| {
+                                    view.set_network(removed.clone(), false, cx)
+                                })),
+                        ),
+                )
+                .children(terminal_words::network_warning(network).map(|text| warning(text, p)))
+        });
+        let add = match &self.terminal.adding {
+            None => div().flex().child(
+                button("add-network")
+                    .label("Add a network…")
+                    .on_click(cx.listener(|view, _, window, cx| view.start_adding(window, cx))),
+            ),
+            Some(input) => div()
+                .flex()
+                .items_center()
+                .gap_2()
+                .child(div().w(px(220.)).child(Input::new(input).small()))
+                .child(
+                    button("save-network")
+                        .primary()
+                        .label("Add")
+                        .on_click(cx.listener(|view, _, _, cx| view.add_typed_network(cx))),
+                )
+                .child(
+                    button("cancel-network")
+                        .ghost()
+                        .label("Cancel")
+                        .on_click(cx.listener(|view, _, _, cx| {
+                            view.terminal.adding = None;
+                            view.terminal.network_error = None;
+                            cx.notify();
+                        })),
+                ),
+        };
+        let error = self.terminal.network_error.clone();
+        Some(
+            card(p)
+                .child(
+                    div()
+                        .font_weight(FontWeight::SEMIBOLD)
+                        .child("Where Terminal works"),
+                )
+                .when(networks.is_empty(), |card| {
+                    card.child(warning(
+                        "No network is listed, so no terminal opens from anywhere.",
+                        p,
+                    ))
+                })
+                .children(rows)
+                .children(not_allowed)
+                .child(add)
+                .children(error.map(|error| hint(error, p).text_color(p.red)))
+                .child(hint(
+                    "A device anywhere else is refused, even with Face ID. Any device on these networks passes this check, so keep them small. Removing one ends the terminals attached from it. A request from a network not listed offers to add it.",
+                    p,
+                )),
+        )
+    }
+
+    fn start_adding(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let input =
+            cx.new(|cx| InputState::new(window, cx).placeholder("192.168.2.0/24 or one address"));
+        cx.subscribe(&input, |view: &mut Self, _, event, cx| {
+            if matches!(event, InputEvent::PressEnter { .. }) {
+                view.add_typed_network(cx);
+            }
+        })
+        .detach();
+        input.update(cx, |input, cx| input.focus(window, cx));
+        self.terminal.adding = Some(input);
+        cx.notify();
+    }
+
+    fn add_typed_network(&mut self, cx: &mut Context<Self>) {
+        let Some(input) = &self.terminal.adding else {
+            return;
+        };
+        let network = input.read(cx).value().trim().to_owned();
+        self.set_network(network, true, cx);
+    }
+
+    pub(super) fn terminal_history_card(&self, p: Palette, cx: &mut Context<Self>) -> Option<Div> {
+        let rows = terminal_words::history_rows(terminal_access::history(cx)?);
+        let hidden = match self.terminal.whole_history {
+            true => 0,
+            false => rows.len().saturating_sub(ROWS),
+        };
+        let shown = rows.len() - hidden;
+        let header = HistoryRow {
+            at: 0,
+            device: ShownName {
+                name: "Device".into(),
+                id: String::new(),
+            },
+            opened: "When".into(),
+            closed: "Closed".into(),
+            ended: "How it ended".into(),
+            open_now: false,
+        };
+        let empty = rows.is_empty();
+        let show_all = (hidden > 0).then(|| {
+            div().flex().child(
+                button("whole-terminal-history")
+                    .ghost()
+                    .xsmall()
+                    .label(format!("Show all {}", rows.len()))
+                    .on_click(cx.listener(|view, _, _, cx| {
+                        view.terminal.whole_history = true;
+                        cx.notify();
+                    })),
+            )
+        });
+        Some(
+            card(p)
+                .child(
+                    title("history", "Terminal history".into(), p).child(hint("Last 30 days", p)),
+                )
+                .when(empty, |card| card.child(hint("No terminal has been opened.", p)))
+                .when(!empty, |card| {
+                    card.child(history_row(&header, p).text_color(p.subtle))
+                })
+                .children(rows[..shown].iter().map(|row| history_row(row, p)))
+                .children(show_all)
+                .child(hint(
+                    "When each terminal opened and closed, and each change to who may use one. Wiffletree does not record what was typed or shown.",
+                    p,
+                )),
+        )
+    }
+}
+
+fn history_row(row: &HistoryRow, p: Palette) -> Div {
+    let when = |text: &str| div().w(px(124.)).flex_none().child(text.to_owned());
+    div()
+        .flex()
+        .gap_3()
+        .text_size(px(font::SMALL))
+        .child(row.device.label(p).flex_1())
+        .child(when(&row.opened))
+        .child(when(&row.closed))
+        .child(
+            div()
+                .w(px(180.))
+                .flex_none()
+                .when(row.open_now, |cell| cell.text_color(p.yellow))
+                .child(row.ended.clone()),
+        )
+}
+
+#[cfg(test)]
+mod tests {
+    // Not `super::*`: GPUI's own `test` attribute would shadow the standard one.
+    use super::{Card, Column, EXPLANATION, Settings, card_of, keep_shown};
+    use crate::terminal_access::{
+        access,
+        tests::{Mac, Phone, click, draw, main_window, set_up, until},
+    };
+    use crate::terminal_words::tests::device;
+    use base64::{Engine as _, engine::general_purpose::STANDARD as BASE64};
+    use gpui::{AppContext as _, Entity, TestAppContext, VisualTestContext};
+    use std::collections::HashMap;
+    use workspace_core::{pairing::KeyPair, *};
+
+    fn request(key: &str) -> TerminalRequest {
+        TerminalRequest {
+            key_id: key.into(),
+            address: "192.168.2.7".into(),
+            asked_at: 10_000,
+            allow_at: 16_000,
+            another_key: false,
+        }
+    }
+    fn setup(request: Option<TerminalRequest>) -> TerminalSetup {
+        TerminalSetup {
+            shown_at: 0,
+            expires_at: 120_000,
+            request,
+        }
+    }
+    fn waiting(key: Option<&str>) -> Vec<TerminalAccessDevice> {
+        let mut phone = device("a", "iPhone");
+        phone.setup = Some(setup(key.map(request)));
+        vec![phone]
+    }
+
+    #[test]
+    fn a_code_shows_only_while_it_is_this_pages_own_and_in_time() {
+        let none = setup(None);
+        let card = |expires_at, now| card_of(&none, expires_at, None, now);
+        assert_eq!(card(Some(120_000), 0), Some(Card::Code));
+        assert_eq!(
+            card(Some(119_998), 0),
+            Some(Card::Code),
+            "the host's jitter"
+        );
+        assert_eq!(
+            card(Some(110_000), 0),
+            Some(Card::CodeElsewhere),
+            "an older one"
+        );
+        assert_eq!(card(None, 0), Some(Card::CodeElsewhere));
+        assert_eq!(card(Some(120_000), 120_000), None);
+    }
+
+    #[test]
+    fn a_request_that_took_anothers_place_is_not_the_one_the_card_shows() {
+        let mut shown = HashMap::new();
+        keep_shown(&mut shown, &waiting(Some("first")));
+        keep_shown(&mut shown, &waiting(Some("second")));
+        assert_eq!(shown["a"], "first");
+        let replaced = setup(Some(request("second")));
+        let second = request("second");
+        let card = |shown: &HashMap<_, _>| card_of(&replaced, None, shown.get("a"), 0);
+        assert_eq!(card(&shown), Some(Card::Replaced(&second)));
+        keep_shown(&mut shown, &waiting(None));
+        assert!(shown.is_empty(), "no longer waiting");
+        keep_shown(&mut shown, &waiting(Some("second")));
+        assert_eq!(card(&shown), Some(Card::Request(&second)));
+        keep_shown(&mut shown, &[]);
+        assert!(shown.is_empty());
+    }
+
+    #[test]
+    fn the_explanation_says_that_off_forgets_the_key() {
+        assert!(EXPLANATION.contains("forgets the device's key"));
+    }
+
+    /// Settings as the window shows it, tall enough to draw its whole page.
+    fn settings<'a>(
+        mac: &Mac,
+        home: &std::path::Path,
+        cx: &'a mut TestAppContext,
+    ) -> (Entity<Settings>, &'a mut VisualTestContext) {
+        set_up(mac, home, cx);
+        let mut shown = None;
+        let (_, cx) = cx.add_window_view(|window, cx| {
+            let view = cx.new(|cx| Settings::new(window, cx));
+            shown = Some(view.clone());
+            gpui_component::Root::new(view, window, cx)
+        });
+        cx.simulate_resize(gpui::size(gpui::px(900.), gpui::px(6000.)));
+        let view = shown.unwrap();
+        let page = view.clone();
+        until("the page", cx, move |cx| {
+            let devices = mac.ask(ask::terminal_access()).devices;
+            cx.update(|_, cx| {
+                page.read(cx).remote.is_some()
+                    && access(cx).is_some_and(|access| access.devices.len() == devices.len())
+            })
+        });
+        (view, cx)
+    }
+    /// Lets the host's wait pass, and the page ask it again as it does each second.
+    fn settle(mac: &Mac, view: &Entity<Settings>, cx: &mut VisualTestContext) {
+        let allow_at = |cx: &mut VisualTestContext| {
+            cx.update(|_, cx| {
+                let setup = access(cx)?.devices[0].setup.clone()?;
+                Some(setup.request?.allow_at)
+            })
+        };
+        let before = allow_at(cx).unwrap();
+        mac.settle();
+        cx.update(|_, cx| view.update(cx, |view, cx| view.tick_terminal(cx)));
+        until("the page to ask again", cx, |cx| {
+            allow_at(cx).is_some_and(|at| at < before)
+        });
+        await_card("terminal-question", cx);
+    }
+    fn refused(view: &Entity<Settings>, cx: &mut VisualTestContext) -> Option<String> {
+        cx.update(|_, cx| view.read(cx).terminal.error.clone())
+    }
+    fn answer(view: &Entity<Settings>, device: &str, key: &str, cx: &mut VisualTestContext) {
+        cx.update(|_, cx| view.update(cx, |view, cx| view.answer_request(device, true, key, cx)));
+        until("the refusal", cx, |cx| refused(view, cx).is_some());
+    }
+    /// The card an app draws that has not heard yet what the host will refuse.
+    #[gpui::test]
+    fn the_host_s_refusals_of_allow_are_shown_in_its_words(cx: &mut TestAppContext) {
+        let (mac, home) = (Mac::start(), tempfile::tempdir().unwrap());
+        let mut phone = mac.paired("iPhone");
+        let qr = mac.ask(ask::terminal_enroll_open(phone.device.id()));
+        let secret = BASE64.decode(qr.payload.terminal_secret).unwrap();
+        phone.offer_with(&mac, &secret);
+        let (view, cx) = settings(&mac, home.path(), cx);
+        let (device, key) = (phone.device.id(), phone.face.id());
+        answer(&view, &device, &key, cx);
+        let early = "Nothing was allowed. This request only just came. Check what the device says, then allow it.";
+        assert_eq!(refused(&view, cx).as_deref(), Some(early));
+        mac.settle();
+        phone.face = KeyPair::generate().unwrap();
+        phone.offer_with(&mac, &secret);
+        answer(&view, &device, &key, cx);
+        let spoiled = "Nothing was allowed. Another key was offered with this code. Decline, and show a new code.";
+        assert_eq!(refused(&view, cx).as_deref(), Some(spoiled));
+        assert_eq!(column(&mac, AccessLevel::Control), Column::NotSetUp);
+    }
+
+    /// Writes into the store as another program would.
+    fn plant(mac: &Mac, sql: &str, value: &str) {
+        let store = rusqlite::Connection::open(mac.path().join("workspace.sqlite3")).unwrap();
+        store.pragma_update(None, "foreign_keys", false).unwrap();
+        store.execute(sql, [value]).unwrap();
+    }
+
+    #[gpui::test]
+    fn a_planted_key_and_network_are_shown_without_a_switch_and_removed(cx: &mut TestAppContext) {
+        let (mac, home) = (Mac::start(), tempfile::tempdir().unwrap());
+        let phone = mac.paired("iPhone");
+        let key = "INSERT INTO terminal_keys (device_id, public_key) VALUES (?1, x'04')";
+        plant(&mac, key, &phone.device.id());
+        let network = "INSERT INTO terminal_networks (network) VALUES (?1)";
+        plant(&mac, network, "10.0.0.0/24\n\u{202e}");
+        let (view, cx) = settings(&mac, home.path(), cx);
+        let found = mac.ask(ask::terminal_access()).not_allowed;
+        assert_eq!(found.len(), 2);
+        let remove = |found: &TerminalNotAllowed| -> &'static str {
+            format!("remove-not-allowed-{}", found.id).leak()
+        };
+        for found in &found {
+            await_card(remove(found), cx);
+        }
+        assert!(!shows(named("set-up-terminal", &phone), cx));
+        click_switch(&phone, cx);
+        assert_eq!(column(&mac, AccessLevel::Control), Column::NotSetUp);
+        for (at, gone) in found.iter().enumerate() {
+            click(remove(gone), cx);
+            until("it to be removed", cx, |_| {
+                mac.ask(ask::terminal_access()).not_allowed.len() == 1 - at
+            });
+            until("its row to go", cx, |cx| !shows(remove(gone), cx));
+        }
+        assert_eq!(refused(&view, cx), None);
+        assert!(shows(named("set-up-terminal", &phone), cx));
+    }
+
+    /// The host says nothing of what another program writes until it is asked.
+    #[gpui::test]
+    fn a_network_planted_while_the_page_is_open_appears(cx: &mut TestAppContext) {
+        let (mac, home) = (Mac::start(), tempfile::tempdir().unwrap());
+        mac.paired("iPhone");
+        let (_, cx) = settings(&mac, home.path(), cx);
+        let network = "INSERT INTO terminal_networks (network) VALUES (?1)";
+        plant(&mac, network, "10.0.0.0/24");
+        cx.executor()
+            .advance_clock(std::time::Duration::from_secs(6));
+        until("the page to ask again", cx, |cx| {
+            cx.update(|_, cx| access(cx).is_some_and(|access| access.not_allowed.len() == 1))
+        });
+    }
+
+    #[gpui::test]
+    fn a_planted_key_of_a_device_that_is_not_paired_is_shown_too(cx: &mut TestAppContext) {
+        // No device is paired and remote access is off, so nothing else would show.
+        let (mac, home) = (Mac::start(), tempfile::tempdir().unwrap());
+        mac.ask(ask::set_remote_access(false));
+        let key = "INSERT INTO terminal_keys (device_id, public_key) VALUES (?1, x'04')";
+        plant(&mac, key, &"b07d22e4".repeat(8));
+        let (_, cx) = settings(&mac, home.path(), cx);
+        let found = mac.ask(ask::terminal_access()).not_allowed.remove(0);
+        let remove: &'static str = format!("remove-not-allowed-{}", found.id).leak();
+        await_card(remove, cx);
+        click(remove, cx);
+        until("it to go", cx, |cx| !shows(remove, cx));
+    }
+
+    #[gpui::test]
+    fn the_card_asks_nothing_and_allows_nothing_until_the_host_says_so(cx: &mut TestAppContext) {
+        let (mac, home) = (Mac::start(), tempfile::tempdir().unwrap());
+        let mut phone = mac.paired("iPhone");
+        phone.offer(&mac);
+        let (view, cx) = settings(&mac, home.path(), cx);
+        await_card("terminal-request", cx);
+        assert!(!shows("terminal-question", cx));
+        click(named("allow-terminal", &phone), cx);
+        cx.run_until_parked();
+        cx.update(|_, cx| assert_eq!(view.read(cx).terminal.answering, None));
+        assert_eq!(refused(&view, cx), None, "nothing was sent");
+        settle(&mac, &view, cx);
+        click(named("allow-terminal", &phone), cx);
+        until("the switch", cx, |_| {
+            column(&mac, AccessLevel::Control) != Column::NotSetUp
+        });
+    }
+
+    #[gpui::test]
+    fn once_another_key_was_offered_there_is_no_allow(cx: &mut TestAppContext) {
+        let (mac, home) = (Mac::start(), tempfile::tempdir().unwrap());
+        let mut phone = mac.paired("iPhone");
+        let qr = mac.ask(ask::terminal_enroll_open(phone.device.id()));
+        let secret = BASE64.decode(qr.payload.terminal_secret).unwrap();
+        phone.offer_with(&mac, &secret);
+        let (_, cx) = settings(&mac, home.path(), cx);
+        await_card(named("allow-terminal", &phone), cx);
+        phone.face = KeyPair::generate().unwrap();
+        phone.offer_with(&mac, &secret);
+        until("Allow to go", cx, |cx| {
+            !shows(named("allow-terminal", &phone), cx)
+        });
+        assert!(shows(named("decline-terminal", &phone), cx));
+        assert!(!shows("terminal-question", cx));
+    }
+
+    fn shows(selector: &'static str, cx: &mut VisualTestContext) -> bool {
+        draw(cx);
+        cx.debug_bounds(selector).is_some()
+    }
+    fn await_card(selector: &'static str, cx: &mut VisualTestContext) {
+        until(selector, cx, |cx| shows(selector, cx));
+    }
+    fn column(mac: &Mac, level: AccessLevel) -> Column {
+        let access = mac.ask(ask::terminal_access());
+        Column::of(Some(&access), &access.devices[0].device_id, level)
+    }
+    fn named(start: &str, phone: &Phone) -> &'static str {
+        format!("{start}-{}", phone.device.id()).leak()
+    }
+    /// Clicks the switch, which is at the top left of its cell.
+    fn click_switch(phone: &Phone, cx: &mut VisualTestContext) {
+        draw(cx);
+        let cell = cx.debug_bounds(named("terminal-cell", phone)).unwrap();
+        let switch = cell.origin + gpui::point(gpui::px(12.), gpui::px(9.));
+        cx.simulate_click(switch, gpui::Modifiers::default());
+        cx.run_until_parked();
+    }
+
+    #[gpui::test]
+    fn set_up_shows_a_code_and_allow_turns_on_the_key_that_was_scanned(cx: &mut TestAppContext) {
+        let (mac, home) = (Mac::start(), tempfile::tempdir().unwrap());
+        let mut phone = mac.paired("iPhone");
+        let (view, cx) = settings(&mac, home.path(), cx);
+        click_switch(&phone, cx);
+        assert_eq!(column(&mac, AccessLevel::Control), Column::NotSetUp);
+        click(named("set-up-terminal", &phone), cx);
+        await_card("terminal-code", cx);
+        assert!(
+            !shows(named("allow-terminal", &phone), cx),
+            "nothing was scanned"
+        );
+        // A code of its own, as the page's is never shown to a test.
+        phone.offer(&mac);
+        await_card("terminal-request", cx);
+        assert!(!shows("terminal-code", cx));
+        settle(&mac, &view, cx);
+        click(named("allow-terminal", &phone), cx);
+        let on = Column::On {
+            key: crate::terminal_words::short_key(&phone.face.id()),
+        };
+        until("the switch", cx, |_| {
+            column(&mac, AccessLevel::Control) == on
+        });
+        until("the card to go", cx, |cx| !shows("terminal-request", cx));
+        cx.update(|_, cx| assert_eq!(view.read(cx).terminal.error, None));
+    }
+
+    #[gpui::test]
+    fn decline_forgets_the_request(cx: &mut TestAppContext) {
+        let (mac, home) = (Mac::start(), tempfile::tempdir().unwrap());
+        let mut phone = mac.paired("iPhone");
+        phone.offer(&mac);
+        let (_, cx) = settings(&mac, home.path(), cx);
+        await_card("terminal-request", cx);
+        click(named("decline-terminal", &phone), cx);
+        until("the card to go", cx, |cx| !shows("terminal-request", cx));
+        assert_eq!(column(&mac, AccessLevel::Control), Column::NotSetUp);
+        assert!(mac.ask(ask::terminal_access()).devices[0].setup.is_none());
+    }
+
+    #[gpui::test]
+    fn a_request_replaced_while_its_card_is_open_is_not_allowed_by_mistake(
+        cx: &mut TestAppContext,
+    ) {
+        let (mac, home) = (Mac::start(), tempfile::tempdir().unwrap());
+        let mut phone = mac.paired("iPhone");
+        phone.offer(&mac);
+        let (view, cx) = settings(&mac, home.path(), cx);
+        await_card("terminal-request", cx);
+        let allow = cx.debug_bounds(named("allow-terminal", &phone)).unwrap();
+
+        // Replaced, and what the click does is done before the app has heard of it.
+        let (device, seen) = (phone.device.id(), phone.face.id());
+        phone.face = KeyPair::generate().unwrap();
+        phone.offer(&mac);
+        cx.update(|_, cx| {
+            view.update(cx, |view, cx| view.answer_request(&device, true, &seen, cx))
+        });
+        let refused =
+            |cx: &mut VisualTestContext| cx.update(|_, cx| view.read(cx).terminal.error.clone());
+        let said = Some("Nothing was allowed. That request is no longer waiting.".to_owned());
+        until("the refusal", cx, |cx| refused(cx).is_some());
+        assert_eq!(refused(cx), said);
+        assert_eq!(column(&mac, AccessLevel::Control), Column::NotSetUp);
+
+        // Now the app knows, and the new request is not shown until asked for.
+        await_card("terminal-replaced", cx);
+        assert!(!shows(named("allow-terminal", &phone), cx));
+        let show = cx.debug_bounds(named("show-replaced", &phone)).unwrap();
+        assert!(show.right() < allow.left(), "a click where Allow was");
+        click(named("show-replaced", &phone), cx);
+        settle(&mac, &view, cx);
+        click(named("allow-terminal", &phone), cx);
+        until("the new key", cx, |_| {
+            let devices = mac.ask(ask::terminal_access()).devices;
+            devices[0].key_id == Some(phone.face.id())
+        });
+    }
+
+    #[gpui::test]
+    fn off_forgets_the_key_and_ends_the_terminals_and_view_only_has_no_switch_to_turn(
+        cx: &mut TestAppContext,
+    ) {
+        let (mac, home) = (Mac::start(), tempfile::tempdir().unwrap());
+        let mut phone = mac.phone("iPhone");
+        phone.open(&mac);
+        let (_, cx) = settings(&mac, home.path(), cx);
+        until("its terminal", cx, |cx| {
+            cx.update(|_, cx| crate::terminal_access::open(cx).len() == 1)
+        });
+        click_switch(&phone, cx);
+        until("it to end", cx, |cx| {
+            cx.update(|_, cx| crate::terminal_access::open(cx).is_empty())
+        });
+        assert_eq!(column(&mac, AccessLevel::Control), Column::NotSetUp);
+        let history = mac.ask(ask::terminal_history());
+        assert_eq!(history.sessions[0].reason, Some(TerminalEndReason::Revoked));
+
+        mac.ask(ask::set_device_level(
+            phone.device.id(),
+            AccessLevel::ViewOnly,
+        ));
+        cx.update(|_, cx| crate::terminal_access::refresh(cx));
+        until("the level", cx, |cx| {
+            cx.update(|_, cx| {
+                Column::of(access(cx), &phone.device.id(), AccessLevel::Control)
+                    == Column::NeedsControl
+            })
+        });
+        assert!(!shows(named("set-up-terminal", &phone), cx));
+        click_switch(&phone, cx);
+        assert_eq!(column(&mac, AccessLevel::ViewOnly), Column::NeedsControl);
+    }
+
+    #[gpui::test]
+    fn a_code_nobody_can_see_stops_working(cx: &mut TestAppContext) {
+        let (mac, home) = (Mac::start(), tempfile::tempdir().unwrap());
+        let phone = mac.paired("iPhone");
+        let (view, cx) = settings(&mac, home.path(), cx);
+        click(named("set-up-terminal", &phone), cx);
+        await_card("terminal-code", cx);
+        cx.update(|_, cx| view.update(cx, |view, cx| view.close_unseen_code(cx)));
+        until("it to be forgotten", cx, |_| {
+            mac.ask(ask::terminal_access()).devices[0].setup.is_none()
+        });
+        until("the code to go", cx, |cx| !shows("terminal-code", cx));
+    }
+
+    /// Whether the phone has a code or a request at the host.
+    fn set_up_at(mac: &Mac, phone: &Phone) -> bool {
+        let devices = mac.ask(ask::terminal_access()).devices.into_iter();
+        (devices.filter(|d| d.device_id == phone.device.id())).any(|d| d.setup.is_some())
+    }
+    /// Opens Settings over the main window, with a code shown for `phone`.
+    fn show_code(phone: &Phone, cx: &mut VisualTestContext) {
+        cx.update(|_, cx| Settings::open_at_remote_access(cx));
+        until("Settings", cx, |cx| {
+            cx.update(|_, cx| Settings::shown(cx).is_some_and(|v| v.read(cx).remote.is_some()))
+        });
+        let view = cx.update(|_, cx| Settings::shown(cx)).unwrap();
+        let device = phone.device.id();
+        view.update(cx, |view, cx| view.open_code(device, cx));
+        until("the code", cx, |cx| {
+            view.read_with(cx, |view, _| view.terminal.qr.is_some())
+        });
+    }
+
+    #[gpui::test]
+    fn closing_settings_and_turning_to_another_host_close_the_code(cx: &mut TestAppContext) {
+        use gpui_component::WindowExt as _;
+        let (mac, home) = (Mac::start(), tempfile::tempdir().unwrap());
+        let phone = mac.paired("iPhone");
+        let (_, cx) = main_window(&mac, home.path(), cx);
+        for closes in ["Settings closing", "another host"] {
+            show_code(&phone, cx);
+            assert!(set_up_at(&mac, &phone));
+            cx.update(|window, cx| match closes {
+                "another host" => {
+                    crate::select_host(crate::HostChoice::Remote("away".into()), window, cx)
+                }
+                _ => window.close_all_dialogs(cx),
+            });
+            until(closes, cx, |_| !set_up_at(&mac, &phone));
+        }
+    }
+
+    #[gpui::test]
+    fn with_remote_access_off_no_code_or_request_stays(cx: &mut TestAppContext) {
+        let (mac, home) = (Mac::start(), tempfile::tempdir().unwrap());
+        let (mut asked, shown) = (mac.paired("iPhone"), mac.paired("iPad"));
+        asked.offer(&mac);
+        let (view, cx) = settings(&mac, home.path(), cx);
+        await_card("terminal-request", cx);
+        click(named("set-up-terminal", &shown), cx);
+        await_card("terminal-code", cx);
+        cx.update(|_, cx| {
+            view.update(cx, |view, cx| {
+                view.ask_remote(ask::set_remote_access(false), cx)
+            })
+        });
+        until("the cards to go", cx, |cx| {
+            !shows("terminal-request", cx) && !shows("terminal-code", cx)
+        });
+        until("the host to forget both", cx, |_| {
+            !set_up_at(&mac, &asked) && !set_up_at(&mac, &shown)
+        });
+        // Nothing can be set up while it is off.
+        click(named("set-up-terminal", &shown), cx);
+        cx.run_until_parked();
+        assert!(view.read_with(cx, |view, _| view.terminal.opening.is_none()));
+        assert!(!set_up_at(&mac, &shown));
+    }
+
+    /// The host opens the code after it went off: nothing but the page's close ends it.
+    #[gpui::test]
+    fn a_code_on_its_way_when_remote_access_goes_off_is_closed(cx: &mut TestAppContext) {
+        let (mac, home) = (Mac::start(), tempfile::tempdir().unwrap());
+        let phone = mac.paired("iPhone");
+        let (view, cx) = settings(&mac, home.path(), cx);
+        let device = phone.device.id();
+        view.update(cx, |view, cx| {
+            view.ask_remote(ask::set_remote_access(false), cx);
+            view.open_code(device, cx);
+        });
+        until("the page to hear of it", cx, |cx| {
+            view.read_with(cx, |view, _| view.remote_is_off())
+        });
+        until("the code to be closed", cx, |cx| {
+            view.read_with(cx, |view, _| view.terminal.opening.is_none())
+                && !set_up_at(&mac, &phone)
+        });
+        assert!(view.read_with(cx, |view, _| view.terminal.qr.is_none()));
+    }
+
+    #[gpui::test]
+    fn no_card_is_drawn_while_remote_access_is_off_even_if_the_host_has_one(
+        cx: &mut TestAppContext,
+    ) {
+        let (mac, home) = (Mac::start(), tempfile::tempdir().unwrap());
+        let mut phone = mac.paired("iPhone");
+        phone.offer(&mac);
+        let (view, cx) = settings(&mac, home.path(), cx);
+        await_card("terminal-request", cx);
+        view.update(cx, |view, cx| {
+            view.remote.as_mut().unwrap().enabled = false;
+            cx.notify();
+        });
+        assert!(!shows("terminal-request", cx));
+    }
+
+    #[gpui::test]
+    fn each_of_two_requests_is_answered_by_its_own_card(cx: &mut TestAppContext) {
+        let (mac, home) = (Mac::start(), tempfile::tempdir().unwrap());
+        let (mut one, mut two) = (mac.paired("iPhone"), mac.paired("iPad"));
+        let (view, cx) = settings(&mac, home.path(), cx);
+        let mut both_wait = |cx: &mut VisualTestContext| {
+            one.offer(&mac);
+            two.offer(&mac);
+            until("both cards", cx, |cx| {
+                shows(named("decline-terminal", &one), cx)
+                    && shows(named("decline-terminal", &two), cx)
+            });
+            let y = |phone: &Phone, cx: &mut VisualTestContext| {
+                let name = named("decline-terminal", phone);
+                cx.debug_bounds(name).unwrap().origin.y
+            };
+            let mut phones = [
+                (y(&one, cx), one.device.id()),
+                (y(&two, cx), two.device.id()),
+            ];
+            phones.sort_by(|a, b| a.0.partial_cmp(&b.0).unwrap());
+            phones.map(|(_, id)| id)
+        };
+        let waiting = |id: &str| {
+            let devices = mac.ask(ask::terminal_access()).devices.into_iter();
+            (devices.filter(|d| d.device_id == id)).any(|d| d.setup.is_some())
+        };
+        let of = |button: &str, id: &str| -> &'static str { format!("{button}-{id}").leak() };
+
+        let [first, second] = both_wait(cx);
+        click(of("decline-terminal", &second), cx);
+        until("the second to be declined", cx, |_| !waiting(&second));
+        assert!(waiting(&first), "and only it");
+        until("its card to go", cx, |cx| {
+            !shows(of("decline-terminal", &second), cx)
+        });
+        click(of("decline-terminal", &first), cx);
+        until("the first to be declined", cx, |_| !waiting(&first));
+        until("its card to go", cx, |cx| {
+            !shows(of("decline-terminal", &first), cx)
+        });
+
+        let [first, second] = both_wait(cx);
+        mac.settle();
+        view.update(cx, |view, cx| view.tick_terminal(cx));
+        await_card("terminal-question", cx);
+        // Drawn again between the press and the release, as the countdown does each second.
+        let allow = cx
+            .debug_bounds(of("allow-terminal", &second))
+            .unwrap()
+            .center();
+        let (left, none) = (gpui::MouseButton::Left, gpui::Modifiers::default());
+        cx.simulate_mouse_down(allow, left, none);
+        view.update(cx, |_, cx| cx.notify());
+        draw(cx);
+        cx.simulate_mouse_up(allow, left, none);
+        until("the second to be allowed", cx, |_| {
+            let devices = mac.ask(ask::terminal_access()).devices.into_iter();
+            (devices.filter(|d| d.enabled)).any(|d| d.device_id == second)
+        });
+        assert!(waiting(&first));
+        let devices = mac.ask(ask::terminal_access()).devices;
+        assert_eq!(devices.iter().filter(|d| d.enabled).count(), 1);
+    }
+
+    #[gpui::test]
+    fn each_of_two_replaced_requests_and_network_offers_has_its_own_buttons(
+        cx: &mut TestAppContext,
+    ) {
+        let (mac, home) = (Mac::start(), tempfile::tempdir().unwrap());
+        mac.ask(ask::terminal_set_network("127.0.0.1/32".into(), false));
+        let mut phones = [mac.paired("iPhone"), mac.paired("iPad")];
+        for phone in &mut phones {
+            phone.offer(&mac);
+        }
+        let (view, cx) = settings(&mac, home.path(), cx);
+        for phone in &phones {
+            await_card(named("decline-terminal", phone), cx);
+        }
+        for phone in &mut phones {
+            phone.face = KeyPair::generate().unwrap();
+            phone.offer(&mac);
+        }
+        for phone in &phones {
+            await_card(named("show-replaced", phone), cx);
+        }
+        let y = |phone: &Phone, cx: &mut VisualTestContext| {
+            let name = named("show-replaced", phone);
+            cx.debug_bounds(name).unwrap().origin.y
+        };
+        if y(&phones[0], cx) > y(&phones[1], cx) {
+            phones.reverse();
+        }
+        let [upper, lower] = &phones;
+        click(named("show-replaced", lower), cx);
+        await_card(named("decline-terminal", lower), cx);
+        assert!(shows(named("show-replaced", upper), cx));
+        phones[1].face = KeyPair::generate().unwrap();
+        phones[1].offer(&mac);
+        await_card(named("decline-replaced", &phones[1]), cx);
+        let [upper, lower] = &phones;
+        click(named("decline-replaced", lower), cx);
+        until("the lower to be declined", cx, |_| !set_up_at(&mac, lower));
+        assert!(set_up_at(&mac, upper), "and only it");
+        click(named("decline-replaced", upper), cx);
+        until("the upper to be declined", cx, |_| !set_up_at(&mac, upper));
+        until("no card", cx, |cx| !shows("terminal-replaced", cx));
+
+        for phone in &mut phones {
+            phone.offer(&mac);
+        }
+        let [upper, lower] = &phones;
+        await_card(named("decline-terminal", upper), cx);
+        await_card(named("decline-terminal", lower), cx);
+        mac.settle();
+        view.update(cx, |view, cx| view.tick_terminal(cx));
+        let offer = |phone| named("offer-127.0.0.1/32", phone);
+        await_card(offer(upper), cx);
+        await_card(offer(lower), cx);
+        click(offer(lower), cx);
+        until("the network", cx, |_| {
+            mac.ask(ask::terminal_access()).networks == ["127.0.0.1/32"]
+        });
+    }
+
+    #[gpui::test]
+    fn a_click_on_the_switch_of_a_device_not_set_up_does_nothing(cx: &mut TestAppContext) {
+        let (mac, home) = (Mac::start(), tempfile::tempdir().unwrap());
+        let mut phone = mac.paired("iPhone");
+        phone.offer(&mac);
+        let (_, cx) = settings(&mac, home.path(), cx);
+        await_card("terminal-request", cx);
+        click_switch(&phone, cx);
+        // Whatever the click sent is answered before this.
+        mac.ask(ask::terminal_access());
+        assert!(
+            set_up_at(&mac, &phone),
+            "turning it off would forget the request"
+        );
+    }
+
+    #[gpui::test]
+    fn a_network_is_refused_in_words_and_removed(cx: &mut TestAppContext) {
+        let (mac, home) = (Mac::start(), tempfile::tempdir().unwrap());
+        mac.paired("iPhone");
+        let (view, cx) = settings(&mac, home.path(), cx);
+        let set = |network: &str, allowed, cx: &mut VisualTestContext| {
+            let network = network.to_owned();
+            cx.update(|_, cx| view.update(cx, |view, cx| view.set_network(network, allowed, cx)));
+        };
+        let error = |cx: &mut VisualTestContext| {
+            cx.update(|_, cx| view.read(cx).terminal.network_error.clone())
+        };
+        for (network, words) in [
+            ("0.0.0.0/0", "0.0.0.0/0 holds public addresses"),
+            (
+                "192.168.2.7/24",
+                "A network starts at its first address: 192.168.2.0/24",
+            ),
+        ] {
+            set(network, true, cx);
+            until(network, cx, |cx| error(cx).as_deref() == Some(words));
+        }
+        set("127.0.0.1/32", false, cx);
+        until("the list to be empty", cx, |cx| {
+            cx.update(|_, cx| access(cx).is_some_and(|a| a.networks.is_empty()))
+        });
+        assert_eq!(error(cx), None);
+    }
+}

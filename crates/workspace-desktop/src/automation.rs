@@ -650,8 +650,16 @@ impl Step {
     }
 }
 
+static LISTENING: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+/// Whether the app was started to be driven, so that its window may be captured.
+pub(crate) fn listening() -> bool {
+    LISTENING.load(std::sync::atomic::Ordering::Relaxed)
+}
+
 /// Accepts connections on `path` and yields each step with a channel for its outcome.
 pub(crate) fn listen(path: &Path) -> anyhow::Result<Receiver<Request>> {
+    LISTENING.store(true, std::sync::atomic::Ordering::Relaxed);
     let _ = std::fs::remove_file(path);
     let listener = UnixListener::bind(path).context("Bind automation socket")?;
     std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o600))?;

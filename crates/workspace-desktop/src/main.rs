@@ -22,6 +22,7 @@ mod context_view;
 mod conversation;
 mod conversation_header;
 mod creation;
+mod device_name;
 mod disk_use;
 mod effective_view;
 mod evaluation_page;
@@ -71,10 +72,14 @@ mod staging;
 mod storage_move_view;
 mod team_view;
 mod terminal;
+mod terminal_access;
+mod terminal_mark;
+mod terminal_words;
 #[cfg(test)]
 mod test_support;
 mod themes;
 mod ticket_table;
+mod title_bar;
 mod transcript;
 mod tree;
 mod ui;
@@ -88,6 +93,7 @@ mod workspace_notes;
 use bridge::{Bridge, ChangedSteps};
 use click_slop::ClickSlop;
 use creation::{Creation, CreationForm, FromIssue};
+use device_name::{ShownName, plain_name};
 use gpui::{prelude::*, *};
 use gpui_component::{
     Root, Sizable, Theme, ThemeMode, TitleBar, WindowExt,
@@ -1534,6 +1540,8 @@ struct HostWindow {
     /// switching back finds it as it was and only one workspace waits on each host's wakes.
     kept: std::collections::HashMap<HostChoice, Entity<Workspace>>,
     click_slop: ClickSlop,
+    title_bar: title_bar::TitleBarDrag,
+    terminal_mark: Entity<terminal_mark::TerminalMark>,
 }
 #[derive(Default)]
 struct MainShell(Option<WeakEntity<HostWindow>>);
@@ -1542,8 +1550,11 @@ impl Render for HostWindow {
     fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
         div()
             .size_full()
+            .relative()
             .child(self.click_slop.element())
             .child(self.workspace.clone())
+            .child(self.title_bar.element())
+            .child(self.terminal_mark.clone())
     }
 }
 impl HostWindow {
@@ -1554,6 +1565,8 @@ impl HostWindow {
             kept: [(selected, workspace.clone())].into(),
             workspace,
             click_slop: ClickSlop::default(),
+            title_bar: Default::default(),
+            terminal_mark: cx.new(|cx| terminal_mark::TerminalMark::new(window, cx)),
         }
     }
     /// Shows the selected host's workspace, built anew when it was never shown or `fresh`, as
@@ -1698,8 +1711,9 @@ fn open_main_window(cx: &mut App) -> WindowHandle<Root> {
         WindowOptions {
             window_bounds: Some(WindowBounds::Windowed(bounds)),
             window_min_size: Some(size(px(960.), px(600.))),
-            titlebar: Some(TitleBar::title_bar_options()),
-            ..Default::default()
+            // With the title bar's own dragging: macOS would take the presses on it, and the
+            // terminal mark would never see a click.
+            ..TitleBar::window_options()
         },
         |window, cx| {
             window.set_window_title("Wiffletree");
@@ -1842,6 +1856,7 @@ fn main() -> anyhow::Result<()> {
         register_window_actions(cx);
         hosts::watch(cx);
         disk_use::watch(cx);
+        terminal_access::install(bridge.clone(), cx);
         background::install(
             bridge,
             |cx| {

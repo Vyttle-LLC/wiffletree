@@ -39,6 +39,7 @@ struct Wakes {
     progress: (Sender<()>, Receiver<()>),
     usage: (Sender<()>, Receiver<()>),
     attention: (Sender<()>, Receiver<()>),
+    terminal: (Sender<()>, Receiver<()>),
     /// The host's count of things that need the human, from its last `attention` event.
     needs_you: Arc<Mutex<Option<usize>>>,
     /// Set by `resync`: the host may have restarted, and its progress revisions with it.
@@ -56,6 +57,7 @@ impl Wakes {
             progress: wake(),
             usage: wake(),
             attention: wake(),
+            terminal: wake(),
             needs_you: Arc::default(),
             progress_resynced: Arc::default(),
             changed_steps: Arc::default(),
@@ -77,8 +79,7 @@ impl Wakes {
                 *self.needs_you.lock().unwrap_or_else(|e| e.into_inner()) = Some(*count);
                 vec![&self.attention]
             }
-            // Nothing here shows terminals yet but their notes, which `State` brings.
-            EventKind::Terminal { .. } => vec![],
+            EventKind::Terminal { .. } => vec![&self.terminal],
             EventKind::Resync => {
                 self.progress_resynced.store(true, Ordering::Relaxed);
                 self.changed_steps().all = true;
@@ -88,6 +89,7 @@ impl Wakes {
                     &self.steps,
                     &self.progress,
                     &self.usage,
+                    &self.terminal,
                 ]
             }
         };
@@ -405,6 +407,10 @@ impl Bridge {
     /// Wakes when usage was recorded; fetch usage and quotas.
     pub(crate) fn usage_changes(&self) -> Option<Receiver<()>> {
         self.wake(&self.wakes.usage)
+    }
+    /// Wakes when who may use a terminal, or which are open, may have changed.
+    pub(crate) fn terminal_changes(&self) -> Option<Receiver<()>> {
+        self.wake(&self.wakes.terminal)
     }
 }
 

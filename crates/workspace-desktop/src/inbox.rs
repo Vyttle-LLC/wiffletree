@@ -1170,19 +1170,23 @@ fn paired_text(device_name: &str) -> String {
 }
 
 fn terminal_text(note: &TerminalNote) -> String {
-    let device = &note.device_name;
-    let network = note.network.as_deref().unwrap_or_default();
+    let device = ShownName::of(&note.device_name, &note.short_id).text();
+    // As the store says it, which something else may have written.
+    let network = note.network.as_deref().map(plain_name);
     match note.kind {
         TerminalChangeKind::TurnedOff => {
             let by = note.turned_off_by.as_deref().unwrap_or_default();
+            let by_id = note.by_short_id.as_deref().unwrap_or_default();
+            let by = ShownName::of(by, by_id).text();
             format!("{by} turned off Terminal for {device}")
         }
         TerminalChangeKind::NetworkAdded => {
+            let network = network.unwrap_or_default();
             format!("Terminal was allowed from the network {network}")
         }
         TerminalChangeKind::KeyAllowed => format!("Terminal was allowed on {device}"),
         TerminalChangeKind::NotSaved => {
-            let what = match &note.network {
+            let what = match network {
                 Some(network) => format!("from the network {network}"),
                 None => format!("from {device}"),
             };
@@ -1191,7 +1195,7 @@ fn terminal_text(note: &TerminalNote) -> String {
             )
         }
         TerminalChangeKind::NotAllowed => {
-            let what = match (&note.network, note.more) {
+            let what = match (network, note.more) {
                 (_, Some(more)) => {
                     return format!(
                         "Something put {more} more Terminal keys and networks in Wiffletree's store. They are not allowed on this Mac"
@@ -1458,6 +1462,32 @@ mod tests {
             escalated.note.as_deref(),
             Some("Product call on user-facing copy")
         );
+    }
+
+    #[test]
+    fn a_terminal_note_names_its_device_and_shows_nothing_hidden() {
+        let says = |kind: &str, network: Option<&str>| {
+            let note = json!({
+                "id": "n", "device_name": "iPhone\n\u{202e}", "short_id": "e4519b07", "at": 1,
+                "kind": kind, "network": network, "turned_off_by": "Mac\u{2066}Book",
+                "by_short_id": "81c3f09a",
+            });
+            super::terminal_text(&serde_json::from_value(note).unwrap())
+        };
+        assert!(says("opened", None).starts_with("Terminal opened from iPhone (e4519b07) at "));
+        assert_eq!(
+            says("turned_off", None),
+            "MacBook (81c3f09a) turned off Terminal for iPhone (e4519b07)"
+        );
+        let allowed = "Terminal was allowed on iPhone (e4519b07)";
+        assert_eq!(says("key_allowed", None), allowed);
+        assert_eq!(
+            says("network_added", Some("10.0.0.0/24")),
+            "Terminal was allowed from the network 10.0.0.0/24"
+        );
+        let planted = says("not_allowed", Some("10.0.0.0/8\n\u{202e}fine"));
+        assert!(planted.starts_with("Something put the network 10.0.0.0/8 fine in"));
+        assert!(says("not_allowed", None).contains("key for iPhone (e4519b07)"));
     }
 
     /// A window showing one Inbox card as the Inbox panel draws it, 480px wide.

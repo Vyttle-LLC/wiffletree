@@ -1,0 +1,330 @@
+//! Who may use a terminal on This Mac and which are open, kept current while the app runs,
+//! whichever host a window shows. Settings › Remote access and the title bar's mark draw from it,
+//! and each terminal opened gives one notice with Stop. Only This Mac's own host is ever asked.
+use super::*;
+use crate::terminal_words::{self, Opened};
+use std::{
+    collections::HashSet,
+    time::{Duration, Instant},
+};
+
+/// How soon the host is asked again after it could not answer.
+const AGAIN: Duration = Duration::from_secs(15);
+/// How many times it is, after each sign from it.
+const TRIES: u32 = 8;
+/// A notice's button.
+const STOP: &str = "stop-terminal";
+/// A notice's tag is this and the terminal's id.
+const TAG: &str = "terminal:";
+
+pub(crate) struct Terminals {
+    bridge: Bridge,
+    access: Option<TerminalAccess>,
+    history: Option<TerminalHistory>,
+    access_asks: Asks,
+    history_asks: Asks,
+    /// Every terminal the history has held, so each is noticed once; `None` before its first
+    /// answer, whose terminals opened before the app could notice.
+    noticed: Option<HashSet<String>>,
+    /// When the app began to notice, in Unix milliseconds.
+    since: i64,
+    /// When `access` came, by this Mac's clock and by one that setting it does not move.
+    received: (i64, Instant),
+    asking_again: bool,
+    /// How many more times the host is asked again by itself.
+    tries: u32,
+}
+impl Global for Terminals {}
+
+/// Which of a request's answers is the newest.
+#[derive(Default)]
+struct Asks {
+    asked: u64,
+    taken: u64,
+}
+impl Asks {
+    fn next(&mut self) -> u64 {
+        self.asked += 1;
+        self.asked
+    }
+    /// Whether the answer to ask `number` is newer than what is held.
+    fn take(&mut self, number: u64) -> bool {
+        let newer = number > self.taken;
+        if newer {
+            self.taken = number;
+        }
+        newer
+    }
+    /// Refuses the answers on their way.
+    fn void(&mut self) {
+        self.taken = self.asked;
+    }
+}
+
+/// What each answer tells the app.
+impl Terminals {
+    fn new(bridge: Bridge) -> Self {
+        Self {
+            bridge,
+            access: None,
+            history: None,
+            access_asks: Asks::default(),
+            history_asks: Asks::default(),
+            noticed: None,
+            since: ui::now(),
+            received: (0, Instant::now()),
+            asking_again: false,
+            tries: TRIES,
+        }
+    }
+    /// The host is out of reach, or may be another one than before: nothing held still holds.
+    fn forget(&mut self) {
+        self.access_asks.void();
+        self.history_asks.void();
+        self.access = None;
+        self.history = None;
+    }
+    /// The terminals in `history` that opened since the last answer, the oldest first.
+    fn newly_opened(&mut self, history: &TerminalHistory) -> Vec<TerminalRecord> {
+        // The first answer can come late, after one the app should have noticed.
+        let since = self.since;
+        let before = history.sessions.iter().filter(|s| s.opened_at < since);
+        let noticed =
+            (self.noticed).get_or_insert_with(|| before.map(|s| s.terminal_id.clone()).collect());
+        (history.sessions.iter().rev())
+            .filter(|session| noticed.insert(session.terminal_id.clone()))
+            .cloned()
+            .collect()
+    }
+}
+
+/// Keeps `Terminals` current for `bridge`'s host while the app runs.
+pub(crate) fn install(bridge: Bridge, cx: &mut App) {
+    cx.set_global(Terminals::new(bridge.clone()));
+    cx.on_system_notification_response(|response, cx| {
+        let Some(terminal) = response.tag.strip_prefix(TAG) else {
+            return;
+        };
+        match response.action_id.as_deref() {
+            Some(STOP) => stop(terminal.to_owned(), cx),
+            Some(_) => {}
+            None => background::reopened(cx),
+        }
+    });
+    // With the focus nowhere, GPUI gives Tab to no one, and Stop would be out of reach.
+    cx.intercept_keystrokes(|event, window, cx| {
+        let key = &event.keystroke;
+        let tab = key.key == "tab" && !key.modifiers.modified();
+        if tab && window.focused(cx).is_none() {
+            cx.stop_propagation();
+            window.focus_next(cx);
+        }
+    })
+    .detach();
+    if let Some(changes) = bridge.terminal_changes() {
+        cx.spawn(async move |cx| {
+            while changes.recv().await.is_ok() {
+                cx.update(changed);
+            }
+        })
+        .detach();
+    }
+    if let Some(changes) = bridge.link_changes() {
+        cx.spawn(async move |cx| {
+            while changes.recv().await.is_ok() {
+                cx.update(link_changed);
+            }
+        })
+        .detach();
+    }
+    refresh(cx);
+}
+
+fn link_changed(cx: &mut App) {
+    cx.global_mut::<Terminals>().forget();
+    changed(cx);
+}
+
+/// The host said something changed, or is another one: it is asked, and again if it must be.
+fn changed(cx: &mut App) {
+    cx.global_mut::<Terminals>().tries = TRIES;
+    refresh(cx);
+}
+
+/// Asks the host again. An answer given before something changed may come after one given
+/// later, so only a newer one is taken. Out of reach, there is nothing to ask until the
+/// connection is back.
+pub(crate) fn refresh(cx: &mut App) {
+    let connected = cx
+        .try_global::<Terminals>()
+        .map(|held| held.bridge.connected());
+    if connected != Some(true) {
+        return;
+    }
+    ask_access(ask::terminal_access(), cx, |result, cx| {
+        if let Err(error) = result {
+            eprintln!("Terminal access: {error}");
+            cx.global_mut::<Terminals>().access = None;
+            ask_again(cx);
+        }
+    });
+    let terminals = cx.global_mut::<Terminals>();
+    let number = terminals.history_asks.next();
+    let Ok(answer) = terminals.bridge.ask(ask::terminal_history()) else {
+        return;
+    };
+    cx.spawn(async move |cx| {
+        let answer = answer.await;
+        cx.update(|cx| match answer {
+            Ok(history) => take_history(number, history, cx),
+            Err(error) => {
+                eprintln!("Terminal history: {error}");
+                ask_again(cx);
+            }
+        });
+    })
+    .detach();
+}
+
+/// Asks again later, up to `TRIES` times: a host from before terminals never answers.
+fn ask_again(cx: &mut App) {
+    let terminals = cx.global_mut::<Terminals>();
+    if terminals.asking_again || terminals.tries == 0 {
+        return;
+    }
+    terminals.asking_again = true;
+    terminals.tries -= 1;
+    cx.spawn(async move |cx| {
+        cx.background_executor().timer(AGAIN).await;
+        cx.update(|cx| {
+            cx.global_mut::<Terminals>().asking_again = false;
+            refresh(cx);
+        });
+    })
+    .detach();
+}
+
+/// Sends `ask` to This Mac's host, keeps the access it answers with and says how it went.
+pub(crate) fn ask_access(
+    ask: Ask<TerminalAccess>,
+    cx: &mut App,
+    then: impl FnOnce(Result<(), String>, &mut App) + 'static,
+) {
+    let terminals = cx.global_mut::<Terminals>();
+    let number = terminals.access_asks.next();
+    let answer = match terminals.bridge.ask(ask) {
+        Ok(answer) => answer,
+        // Deferred, as a click's view is mid-update.
+        Err(error) => return cx.defer(move |cx| then(Err(error), cx)),
+    };
+    cx.spawn(async move |cx| {
+        let answer = answer.await;
+        cx.update(|cx| {
+            let result = answer.map(|access| {
+                let terminals = cx.global_mut::<Terminals>();
+                if terminals.access_asks.take(number) {
+                    terminals.access = Some(access);
+                    terminals.received = (ui::now(), Instant::now());
+                }
+            });
+            then(result, cx);
+        });
+    })
+    .detach();
+}
+
+fn take_history(number: u64, history: TerminalHistory, cx: &mut App) {
+    let terminals = cx.global_mut::<Terminals>();
+    if !terminals.history_asks.take(number) {
+        return;
+    }
+    let opened = terminals.newly_opened(&history);
+    terminals.history = Some(history);
+    for session in opened {
+        cx.show_system_notification(notice(&session));
+    }
+}
+
+/// Asks macOS to allow notices, once, while the human is there to answer: the first notice itself
+/// would be lost while macOS asks. Only an app bundle has notices.
+pub(crate) fn ask_to_notify() {
+    use objc2::runtime::{AnyClass, AnyObject, Bool};
+    // `UNAuthorizationOptionSound` and `UNAuthorizationOptionAlert`.
+    const SOUND_AND_ALERT: usize = 1 << 1 | 1 << 2;
+    let bundle = objc2_foundation::NSBundle::mainBundle();
+    let center = AnyClass::get(c"UNUserNotificationCenter");
+    let (Some(_), Some(center)) = (bundle.bundleIdentifier(), center) else {
+        return;
+    };
+    let answered = block2::RcBlock::new(|_: Bool, _: *mut AnyObject| {});
+    // SAFETY: the class has these methods since macOS 10.14, with these argument types, and the
+    // block is copied by the call.
+    unsafe {
+        let center: *mut AnyObject = objc2::msg_send![center, currentNotificationCenter];
+        let _: () = objc2::msg_send![center,
+            requestAuthorizationWithOptions: SOUND_AND_ALERT,
+            completionHandler: &*answered];
+    }
+}
+
+fn notice(session: &TerminalRecord) -> SystemNotification {
+    let stop = SystemNotificationAction {
+        id: STOP.into(),
+        label: "Stop".into(),
+    };
+    SystemNotification {
+        tag: format!("{TAG}{}", session.terminal_id).into(),
+        title: terminal_words::opened_notice(session).into(),
+        body: "A shell in your home folder".into(),
+        // One that has ended already has nothing to stop.
+        actions: (session.closed_at.is_none().then_some(stop))
+            .into_iter()
+            .collect(),
+    }
+}
+
+/// Ends an open terminal on This Mac.
+pub(crate) fn stop(terminal_id: String, cx: &mut App) {
+    ask_access(ask::terminal_stop(terminal_id), cx, |result, cx| {
+        if let Err(error) = result {
+            // It may have ended meanwhile, so what is shown is read again.
+            refresh(cx);
+            report(error, cx);
+        }
+    });
+}
+
+fn report(error: String, cx: &mut App) {
+    let main = cx.default_global::<MainWindow>().0.clone();
+    let Some((window, _)) = main else {
+        return eprintln!("Stop a terminal: {error}");
+    };
+    let _ = window.update(cx, |_, window, cx| toast_error(error, window, cx));
+}
+
+/// Who may use a terminal on This Mac, while its host answers.
+pub(crate) fn access(cx: &App) -> Option<&TerminalAccess> {
+    cx.try_global::<Terminals>()?.access.as_ref()
+}
+/// What the card of `request`, which the host's last answer holds, asks of the human.
+pub(crate) fn asks(request: &TerminalRequest, cx: &App) -> terminal_words::Asks {
+    let (at, then) = cx.global::<Terminals>().received;
+    terminal_words::Asks::of(request, at, then.elapsed())
+}
+pub(crate) fn history(cx: &App) -> Option<&TerminalHistory> {
+    cx.try_global::<Terminals>()?.history.as_ref()
+}
+/// The terminals open on This Mac.
+pub(crate) fn open(cx: &App) -> Vec<Opened> {
+    access(cx).map_or(vec![], terminal_words::open_terminals)
+}
+/// A command to This Mac's host, beside those `ask_access` sends.
+pub(crate) fn send<R: serde::de::DeserializeOwned>(
+    ask: Ask<R>,
+    cx: &App,
+) -> Result<impl Future<Output = Result<R, String>> + use<R>, String> {
+    cx.global::<Terminals>().bridge.ask(ask)
+}
+
+#[cfg(test)]
+pub(crate) mod tests;

@@ -6,22 +6,22 @@ use super::*;
 use chrono::{Local, TimeZone};
 use gpui_component::{button::ButtonVariants, switch::Switch};
 use std::time::Duration;
-use workspace_core::PairingQr;
 
-/// The QR code of the pairing mode it was read for, as dark and light modules.
+/// The QR code of the pairing mode or terminal setup it was read for, as dark and light modules.
 pub(super) struct PhoneQr {
-    /// When that pairing mode closes; another one has another secret.
-    expires_at: i64,
+    /// When what it was read for closes; another one has another secret.
+    pub(super) expires_at: i64,
     width: usize,
     dark: Rc<Vec<bool>>,
 }
 impl PhoneQr {
-    fn new(qr: &PairingQr) -> Result<Self, String> {
-        let text = serde_json::to_string(&qr.payload).map_err(|e| e.to_string())?;
+    /// The code holding `payload` as JSON.
+    pub(super) fn new(payload: &impl serde::Serialize, expires_at: i64) -> Result<Self, String> {
+        let text = serde_json::to_string(payload).map_err(|e| e.to_string())?;
         let code = qrcode::QrCode::new(text).map_err(|e| e.to_string())?;
         let dark = code.to_colors().into_iter();
         Ok(Self {
-            expires_at: qr.expires_at,
+            expires_at,
             width: code.width(),
             dark: Rc::new(dark.map(|color| color == qrcode::Color::Dark).collect()),
         })
@@ -33,7 +33,7 @@ const QR_MODULE: f32 = 4.;
 const QR_QUIET: usize = 4;
 
 /// Dark modules on white whatever the theme, as cameras read best.
-fn qr_image(qr: &PhoneQr) -> Div {
+pub(super) fn qr_image(qr: &PhoneQr) -> Div {
     let side = (qr.width + 2 * QR_QUIET) as f32 * QR_MODULE;
     let (width, dark) = (qr.width, qr.dark.clone());
     let modules = canvas(
@@ -64,13 +64,13 @@ const WATCH_TICK: Duration = Duration::from_secs(5);
 const EXPLANATION: &str = "Control means the device can start and message agents here. Agents run with permission prompts off, so that is the same as running commands on this Mac. Remove takes effect at once, even if the device is offline.";
 
 /// "1:42 left" for the milliseconds until `expires_at`.
-fn time_left(expires_at: i64, now: i64) -> String {
+pub(super) fn time_left(expires_at: i64, now: i64) -> String {
     let seconds = ((expires_at - now).max(0) + 999) / 1000;
     format!("{}:{:02} left", seconds / 60, seconds % 60)
 }
 
 /// A run of a step's text, bold when `true`.
-type Run<'a> = (&'a str, bool);
+pub(super) type Run<'a> = (&'a str, bool);
 
 fn steps_before_code() -> [Vec<Run<'static>>; 3] {
     [
@@ -139,7 +139,7 @@ fn steps_with_qr() -> [Vec<Run<'static>>; 3] {
 }
 
 /// Numbered steps in hint text, their bold runs in the text color.
-fn steps(steps: &[Vec<Run>], p: Palette) -> Div {
+pub(super) fn steps(steps: &[Vec<Run>], p: Palette) -> Div {
     let bold = HighlightStyle {
         font_weight: Some(FontWeight::SEMIBOLD),
         color: Some(p.text),
@@ -207,6 +207,8 @@ impl Settings {
                     Ok(remote) => {
                         view.remote = Some(remote);
                         view.remote_error = None;
+                        // A level, a removal or the switch itself changes who may use a terminal.
+                        terminal_access::refresh(cx);
                     }
                     Err(error) => view.remote_error = Some(error),
                 }
@@ -239,7 +241,10 @@ impl Settings {
             };
             let _ = this.update(cx, |view, cx| {
                 view.opening_qr = false;
-                let shown = opened.and_then(|remote| Ok((remote, PhoneQr::new(&qr?)?)));
+                let shown = opened.and_then(|remote| {
+                    let qr = qr?;
+                    Ok((remote, PhoneQr::new(&qr.payload, qr.expires_at)?))
+                });
                 match shown {
                     Ok((remote, qr)) => {
                         view.remote = Some(remote);
@@ -279,6 +284,9 @@ impl Settings {
                 let answer = answer.await;
                 let updated = this.update(cx, |view, cx| {
                     if let Ok(remote) = answer {
+                        // Nothing is told of a device that just paired, or of what another
+                        // program writes into the store.
+                        terminal_access::refresh(cx);
                         view.remote = Some(remote);
                     }
                     cx.notify();
@@ -342,13 +350,22 @@ impl Settings {
         }
         let error = (remote.error.clone()).or_else(|| self.remote_error.clone());
         section_body = section_body.children(error.map(|error| hint(error, p).text_color(p.red)));
-        if !remote.devices.is_empty() {
+        section_body = section_body
+            .children(self.terminal_setup_cards(&remote.host_name, p, cx))
+            .children(self.terminal_error(p));
+        // What something else put in the store is shown whether or not anything can use it.
+        let planted = terminal_access::access(cx).is_some_and(|a| !a.not_allowed.is_empty());
+        if planted || !remote.devices.is_empty() {
             section_body = section_body.child(self.devices_card(&remote.devices, p, cx));
         }
-        if remote.enabled || !remote.devices.is_empty() {
-            section_body = section_body.child(hint(EXPLANATION, p));
+        if planted || remote.enabled || !remote.devices.is_empty() {
+            section_body = section_body
+                .child(hint(EXPLANATION, p))
+                .child(hint(terminal::EXPLANATION, p))
+                .children(self.networks_card(p, cx));
         }
-        section_body
+        // It stays when remote access is off and every device is removed.
+        section_body.children(self.terminal_history_card(p, cx))
     }
 
     fn pairing_card(&self, remote: &RemoteAccess, p: Palette, cx: &mut Context<Self>) -> Div {
@@ -460,10 +477,12 @@ impl Settings {
             .text_size(px(font::SMALL))
             .text_color(p.subtle)
             .child(div().flex_1().child("Device"))
-            .child(div().w(px(150.)).child("Can"))
-            .child(div().w(px(120.)).child("Last connected"))
+            .child(div().w(px(140.)).flex_none().child("Can"))
+            .child(div().w(px(130.)).flex_none().child("Terminal"))
+            .child(div().w(px(110.)).flex_none().child("Last connected"))
             .child(div().w(px(64.)));
         let rows = devices.iter().map(|device| {
+            let name = crate::device_name::ShownName::of(&device.name, &device.id);
             let levels = [AccessLevel::Control, AccessLevel::ViewOnly].map(|level| {
                 let id = device.id.clone();
                 segment(
@@ -480,11 +499,33 @@ impl Settings {
                 .flex()
                 .items_center()
                 .gap_3()
-                .child(div().flex_1().min_w_0().child(device.name.clone()))
-                .child(div().w(px(150.)).flex().gap_1().children(levels))
                 .child(
                     div()
-                        .w(px(120.))
+                        .flex_1()
+                        .min_w_0()
+                        .flex()
+                        .flex_col()
+                        .child(div().truncate().child(name.name.clone()))
+                        .child(name.id_label(p)),
+                )
+                .child(
+                    div()
+                        .w(px(140.))
+                        .flex_none()
+                        .flex()
+                        .gap_1()
+                        .children(levels),
+                )
+                .child(
+                    div()
+                        .w(px(130.))
+                        .flex_none()
+                        .child(self.terminal_cell(device, p, cx)),
+                )
+                .child(
+                    div()
+                        .w(px(110.))
+                        .flex_none()
                         .text_size(px(font::SMALL))
                         .child(last_connected(device)),
                 )
@@ -508,6 +549,7 @@ impl Settings {
             )
             .child(header)
             .children(rows)
+            .children(self.unpaired_keys(devices, p, cx))
     }
 }
 
@@ -533,7 +575,7 @@ mod tests {
             },
             expires_at: 120_000,
         };
-        let shown = PhoneQr::new(&qr).unwrap();
+        let shown = PhoneQr::new(&qr.payload, qr.expires_at).unwrap();
         assert_eq!(shown.dark.len(), shown.width * shown.width);
         // Version 13 or lower: 69 modules, drawn 4 points each.
         assert!(shown.width <= 69, "{}", shown.width);
