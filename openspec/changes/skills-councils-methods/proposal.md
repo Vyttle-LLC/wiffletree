@@ -8,7 +8,7 @@ Michael approved the study in `ui/mockups.html` and this split: a Wiffletree abi
 
 Three host abilities:
 
-- **Provider choice.** `assign_ticket` and `verify_ticket` take an optional `provider`, `claude` or `codex`, with a required `reason`. The row's choice on that provider supplies the model and effort, and the table is unchanged. The choice is strict: a spent provider means waiting for its reset, or skipping where a verifier's row says skip, never the other provider. A row with no choice on that provider refuses, naming the rows that have one. Without `provider`, nothing changes. Coordinators still never choose a model.
+- **Provider choice.** `assign_ticket` takes an optional `provider`, `claude` or `codex`, with a required `reason`; `verify_ticket` does not, and refuses one. The row's choice on that provider supplies the model and effort, and the table is unchanged. The choice is strict: a spent provider means waiting for its reset, never the other provider. A row with no choice on that provider refuses, naming the rows that have one. Without `provider`, nothing changes. Coordinators still never choose a model.
 - **Attempts.** A ticket may have up to three attempts, each with its own branch, worktree and implementer. The coordinator keeps one; the others close with their branches kept. The kept attempt continues as an ordinary ticket.
 - **Councils.** `convene_council` starts a council's members read-only on their providers, gives each the subject and a rubric, collects replies in a fixed format, combines them by majority per criterion with dissent kept, and stores the result on the ticket. Members resolve on a new **Council** row of Who runs what. A council result never accepts or gates a ticket.
 
@@ -30,8 +30,8 @@ Everything else is skills:
 - `model-routing`: a coordinator may name a provider; the Council row.
 - `skills`: council and method skills, installed skills and their check, and the Skills page split from Behaviors.
 - `ticket-workspaces`: a ticket may have up to three attempts.
-- `workspace-host`: `assign_ticket` and `verify_ticket` accept `provider` with `reason`, and `assign_ticket` takes `attempt`.
-- `ticket-verification`: `verify_ticket` takes `provider` and refuses while a ticket has several open attempts.
+- `workspace-host`: `assign_ticket` accepts `provider` with `reason` and takes `attempt`; `verify_ticket` refuses `provider`, pointing to `assign_ticket` or a council.
+- `ticket-verification`: `verify_ticket` refuses `provider`, and refuses while a ticket has several open attempts.
 - `agent-lifecycle`: a ticket's agents are looked up by attempt, role and focus, and `keep_attempt` archives the implementers of attempts not kept.
 
 ## Impact

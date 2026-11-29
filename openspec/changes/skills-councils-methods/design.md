@@ -23,14 +23,14 @@ A Wiffletree ability is anything a skill cannot do safely: starting a session on
 
 ### Provider choice
 
-`assign_ticket` and `verify_ticket` take an optional `provider` (`claude` or `codex`) and a `reason`, one short line, required when `provider` is given. Resolution then works on one choice only:
+`assign_ticket` takes an optional `provider` (`claude` or `codex`) and a `reason`, one short line, required when `provider` is given. `verify_ticket` does not: the human decided that a review keeps its rows' own choices, and a coordinator that wants a second view on one provider assigns a reviewer or convenes a council. `verify_ticket` keeps refusing `profile`, `reason` and the other old arguments, and refuses `provider` with a message pointing to `assign_ticket` or a council. Resolution with a provider works on one choice only:
 
 1. Pick the row and its line as today: the Space's row or this Mac's, the small-work line when asked for and present, else the main line.
 2. Take that line's choice on the named provider: its first choice when that is the provider's, else its then choice when that is a model on the provider. With neither, refuse, naming the rows whose line in use has one, as "That row has no Codex choice. Rows with one: Implementer, Tester, Tests, Style, Council."
 3. A provider that is not signed in on this Mac refuses, naming why. It never moves to the other provider.
-4. A provider at or past the switch threshold is spent exactly as today. A verifier whose line's then is skip is skipped by its cycle, decided when the cycle is created; any other agent, and a verifier with an open finding, is pinned to the requested choice and waits for that provider's reset, with its parent told once.
+4. A provider at or past the switch threshold is spent exactly as today. The agent is pinned to the requested choice and waits for that provider's reset, with its parent told once; a reviewer on a skip row waits, as any reviewer started with `assign_ticket` does.
 
-The provider is strict because a coordinator asks for one for a reason, such as a second opinion or a bake-off's other attempt. Moving to the other provider would defeat it silently. For `verify_ticket` the provider applies to every verifier of the level, and one verifier whose row has no choice on it refuses the whole call. With the default levels, where Correctness is Claude-only and Regressions Codex-only, `provider` on Full always refuses; it is meant for levels whose rows have both.
+The provider is strict because a coordinator asks for one for a reason, such as a second opinion or a bake-off's other attempt. Moving to the other provider would defeat it silently.
 
 The agent records the chooser Wiffletree and a reason that quotes the coordinator: "the coordinator asked for Codex: ‹reason›. Implementer row's Codex choice: GPT 6.1 Sol · high." A waiting agent's Blocked reason adds that it waits because the coordinator asked for that provider. Without `provider`, resolution is today's, and `reason` alone is still refused.
 
@@ -160,7 +160,8 @@ The sidebar gains a Skills row after Behaviors. It has two groups: Wiffletree (M
 
 These are recorded rather than redesigned:
 
-- **`reason` and `provider` are refused today.** workspace-host's "Assignment tools ask for a job, not a model" refuses both on `assign_ticket` and `verify_ticket`, and ticket-verification refuses `reason`. This change accepts them together, and still refuses `reason` alone.
+- **`reason` and `provider` are refused today.** workspace-host's "Assignment tools ask for a job, not a model" refuses both on `assign_ticket` and `verify_ticket`, and ticket-verification refuses `reason`. This change accepts them together on `assign_ticket` only, and still refuses `reason` alone. `verify_ticket` keeps refusing both.
+- **The mockup and the brief put `provider` on `verify_ticket` too.** The human later decided it goes on `assign_ticket` only, so the mockup's refusal of `provider: "codex"` on the Claude verifier row applies to `assign_ticket` for that reviewer. The mockup is copied unchanged.
 - **Another open change edits the same requirement.** `coordinator-repository-requests` also modifies ticket-workspaces' "A ticket is a workspace". This change's text includes that change's refusal message, so it should be archived after it.
 - **"Coordinators never choose models"** in model-routing's purpose and the PRD. This change narrows it to "never a model or effort".
 - **One worktree and one branch for a ticket's whole life** in ticket-workspaces. Attempts give a ticket up to three until one is kept, and keeping B or C changes the ticket's branch name.

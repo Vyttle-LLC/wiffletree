@@ -1,7 +1,7 @@
 ## ADDED Requirements
 
 ### Requirement: A coordinator may name a provider
-`assign_ticket` and `verify_ticket` SHALL take an optional `provider`, `claude` or `codex`, and a `reason` of one line, which SHALL be required when `provider` is given and refused without it. The coordinator SHALL choose a provider, never a model or effort. With a provider, resolution SHALL pick the row and its line as without one, then take only that line's choice on the provider: its first choice when that is on the provider, else its then choice when that is a model on the provider. The table SHALL be unchanged. When the line has no choice on the provider, the call SHALL be refused with nothing started, naming the rows whose line in use has one. When the provider is not signed in on this Mac, the call SHALL be refused, naming why. When the provider is spent, the agent SHALL NEVER start on the other provider: a verifier a review cycle starts whose line's then is skip SHALL be skipped as a skip row's verifier is, and any other agent, including a verifier with an open finding, SHALL be pinned to the requested choice and wait for that provider's reset as "Waiting for the earliest reset" says, its parent told once. For `verify_ticket`, the provider SHALL apply to every verifier of the level, and one verifier whose row has no choice on it SHALL refuse the whole call. The agent SHALL record the chooser Wiffletree and a reason naming the requested provider, the coordinator's reason and the row's choice, and its chat SHALL show it as "Chosen by Wiffletree: ‹reason›". Without `provider`, resolution SHALL be as before.
+`assign_ticket` SHALL take an optional `provider`, `claude` or `codex`, and a `reason` of one line, which SHALL be required when `provider` is given and refused without it. `verify_ticket` SHALL NOT take a provider (see workspace-host). The coordinator SHALL choose a provider, never a model or effort. With a provider, resolution SHALL pick the row and its line as without one, then take only that line's choice on the provider: its first choice when that is on the provider, else its then choice when that is a model on the provider. The table SHALL be unchanged. When the line has no choice on the provider, the call SHALL be refused with nothing started, naming the rows whose line in use has one. When the provider is not signed in on this Mac, the call SHALL be refused, naming why. When the provider is spent, the agent SHALL NEVER start on the other provider: it SHALL be pinned to the requested choice and wait for that provider's reset as "Waiting for the earliest reset" says, its parent told once, and a reviewer on a skip row SHALL wait as any reviewer started with `assign_ticket` does. The agent SHALL record the chooser Wiffletree and a reason naming the requested provider, the coordinator's reason and the row's choice, and its chat SHALL show it as "Chosen by Wiffletree: ‹reason›". Without `provider`, resolution SHALL be as before.
 
 #### Scenario: Asking for Codex
 - **WHEN** the coordinator calls `assign_ticket` with role implementer, `provider: "codex"` and `reason: "Second attempt for the bake-off"`, and the Implementer row is Opus · medium then GPT 6.1 Sol · high
@@ -9,17 +9,13 @@
 - **AND** its chat shows "Chosen by Wiffletree: the coordinator asked for Codex: “Second attempt for the bake-off”. Implementer row's Codex choice: GPT 6.1 Sol · high."
 
 #### Scenario: A row with no choice on the provider
-- **WHEN** the coordinator asks for `provider: "codex"` for the Claude verifier, whose row is Opus · high then wait, and the rows with a Codex choice are Implementer, Tester, Tests, Style and Council
+- **WHEN** the coordinator calls `assign_ticket` for the Claude reviewer with `provider: "codex"`, and its row is Opus · high then wait, and the rows with a Codex choice are Implementer, Tester, Tests, Style and Council
 - **THEN** the call is refused with "That row has no Codex choice. Rows with one: Implementer, Tester, Tests, Style, Council." and nothing starts
 
 #### Scenario: The requested provider is spent
 - **WHEN** Codex's weekly window is past 95%, the threshold is 95, it resets at 14:20, and the coordinator assigns an implementer with `provider: "codex"`
 - **THEN** the implementer is pinned to the Implementer row's Codex choice and waits for Codex's reset at 14:20 instead of starting on Claude
 - **AND** the coordinator is told once
-
-#### Scenario: A requested provider on a skip row
-- **WHEN** Codex is spent, the level "Style check" runs Tests, whose row is Sonnet · high then GPT 6.1 Sol · medium, and Style, whose row is GPT 6.1 Sol · high then skip, and `verify_ticket` names "Style check" with `provider: "codex"`
-- **THEN** Style is recorded as skipped with its reason, Tests is pinned to GPT 6.1 Sol · medium and waits for Codex's reset, and nothing starts on Claude
 
 #### Scenario: A provider without a reason
 - **WHEN** `assign_ticket` is sent `provider: "claude"` and no `reason`, or a `reason` and no `provider`
