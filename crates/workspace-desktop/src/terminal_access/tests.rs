@@ -39,7 +39,10 @@ pub(crate) struct Mac {
     data: tempfile::TempDir,
     key: KeyPair,
     credential: String,
-    uptime: Arc<AtomicU64>,
+    /// How far `pass` has moved the uptime, in milliseconds. It runs with the wall clock besides:
+    /// held still, each answer's deadlines would be later than the last one's.
+    passed: Arc<AtomicU64>,
+    started: Instant,
     port: u16,
     running: Option<(Service, socket::Listener)>,
     line: Line,
@@ -112,7 +115,8 @@ impl Mac {
             data,
             key: KeyPair::generate().unwrap(),
             credential: new_credential().unwrap(),
-            uptime: Arc::new(AtomicU64::new(1_000_000)),
+            passed: Arc::new(AtomicU64::new(1_000_000)),
+            started: Instant::now(),
             port: 0,
             running: None,
             line: Line::default(),
@@ -132,7 +136,7 @@ impl Mac {
         mac
     }
     pub(crate) fn serve(&mut self) {
-        let (key, uptime) = (self.key.clone(), self.uptime.clone());
+        let (key, passed, started) = (self.key.clone(), self.passed.clone(), self.started);
         let home = self.data.path().join("home");
         let binary = std::env::current_exe().unwrap();
         let options = remote::Options {
@@ -142,7 +146,9 @@ impl Mac {
             binary: binary.clone(),
             terminal: terminal::Options {
                 on: self.on,
-                uptime: Arc::new(move || Duration::from_millis(uptime.load(Ordering::SeqCst))),
+                uptime: Arc::new(move || {
+                    started.elapsed() + Duration::from_millis(passed.load(Ordering::SeqCst))
+                }),
                 shell: Arc::new(move || Ok(LoginShell::new("/bin/dash", &home, "tester"))),
             },
             ..Default::default()
@@ -196,7 +202,7 @@ impl Mac {
     }
     /// Moves the clock deadlines are on.
     fn pass(&self, time: Duration) {
-        (self.uptime).fetch_add(time.as_millis() as u64, Ordering::SeqCst);
+        (self.passed).fetch_add(time.as_millis() as u64, Ordering::SeqCst);
     }
     /// Lets a request stand until it may be allowed.
     pub(crate) fn settle(&self) {
