@@ -3,6 +3,7 @@
 use crate::fuzz_support::*;
 use crate::remote_support::{Connection, Studio};
 use crate::samples::{self, Ids};
+use ::base64::{Engine as _, engine::general_purpose::STANDARD as BASE64};
 use proptest::{prelude::*, sample::Index, test_runner::TestCaseError};
 use serde_json::{Value, json};
 use std::cell::RefCell;
@@ -238,6 +239,8 @@ fn tag_of(command: &Command) -> String {
 enum Edit {
     /// Puts another value at a place in the command.
     Replace(Index, Value),
+    /// Puts a path in place of one of the command's strings.
+    Path(Index, String),
     /// Puts a number at a limit of its type in place of one of the command's numbers.
     Number(Index, Value),
     Remove(Index),
@@ -249,6 +252,7 @@ fn edit() -> impl Strategy<Value = Edit> {
     prop_oneof![
         6 => (any::<Index>(), json_value()).prop_map(|(at, value)| Edit::Replace(at, value)),
         4 => (any::<Index>(), extreme()).prop_map(|(at, number)| Edit::Number(at, number)),
+        2 => (any::<Index>(), prop::sample::select(paths())).prop_map(|(at, path)| Edit::Path(at, path)),
         1 => any::<Index>().prop_map(Edit::Remove),
         1 => ("[a-z_]{1,12}", json_value()).prop_map(|(name, value)| Edit::Add(name, value)),
         1 => changes().prop_map(Edit::Text),
@@ -281,6 +285,12 @@ fn edited(sample: &Value, edits: &[Edit]) -> String {
         match edit {
             Edit::Replace(index, value) if !at.is_empty() => {
                 *command.pointer_mut(index.get(&at)).unwrap() = value.clone();
+            }
+            Edit::Path(index, path) => {
+                at.retain(|at| command.pointer(at).unwrap().is_string());
+                if !at.is_empty() {
+                    *command.pointer_mut(index.get(&at)).unwrap() = path.clone().into();
+                }
             }
             Edit::Number(index, number) => {
                 at.retain(|at| command.pointer(at).unwrap().is_number());
@@ -331,6 +341,20 @@ fn paired(studio: &Studio, device: &KeyPair, level: AccessLevel) -> Device {
     Device { connection, ids }
 }
 
+/// Whether a string of `value` holds the canary, as it is or in base64, as `read_file` sends a
+/// file's contents.
+fn carries_canary(value: &Value) -> bool {
+    match value {
+        Value::String(text) => {
+            let decoded = BASE64.decode(text).unwrap_or_default();
+            text.contains(CANARY) || String::from_utf8_lossy(&decoded).contains(CANARY)
+        }
+        Value::Array(items) => items.iter().any(carries_canary),
+        Value::Object(fields) => fields.values().any(carries_canary),
+        _ => false,
+    }
+}
+
 /// Sends the command and returns its reply; `None` when the host closed the connection.
 fn reply(connection: &mut Connection, text: String) -> Result<Option<Value>, TestCaseError> {
     let socket = &mut connection.socket.socket;
@@ -345,9 +369,12 @@ fn reply(connection: &mut Connection, text: String) -> Result<Option<Value>, Tes
     loop {
         match socket.read() {
             Ok(tungstenite::Message::Text(text)) => {
-                prop_assert!(!text.contains(CANARY), "a reply carried the canary: {text}");
                 prop_assert!(!text.contains("Workspace stopped"), "{}", text);
                 let message: Value = serde_json::from_str(&text).unwrap();
+                prop_assert!(
+                    !text.contains(CANARY) && !carries_canary(&message),
+                    "a reply carried the canary: {text}"
+                );
                 match message["id"].as_str() {
                     Some("mark") => marked = true,
                     Some(_) => answered = Some(message),
@@ -444,6 +471,24 @@ fn paired_view_only_commands() {
 #[test]
 fn paired_control_commands() {
     commands("paired_control_commands", AccessLevel::Control);
+}
+
+/// Every file that holds the canary, asked for outright, so the check on replies does not wait for
+/// chance either.
+#[test]
+fn no_file_outside_the_roots_is_read() {
+    let Sandbox { folder, home } = sandbox();
+    let studio = Studio::start(0);
+    studio.on();
+    for level in [AccessLevel::ViewOnly, AccessLevel::Control] {
+        let key = KeyPair::generate().unwrap();
+        let mut device = paired(&studio, &key, level);
+        for path in [home.join(".ssh/id_ed25519"), folder.join("outside.txt")] {
+            let read = json!({"type": "read_file", "path": path, "max_bytes": 1 << 20});
+            let answer = reply(&mut device.connection, edited(&read, &[])).unwrap();
+            assert!(answer.unwrap()["error"].is_string(), "{level:?} {path:?}");
+        }
+    }
 }
 
 /// Every command as its sample gives it, so the access table does not wait for chance. Nothing is
