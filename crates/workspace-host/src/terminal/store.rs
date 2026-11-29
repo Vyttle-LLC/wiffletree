@@ -9,8 +9,7 @@ pub(crate) fn migrate(db: &Connection) -> Result<()> {
     db.execute_batch(
         "CREATE TABLE IF NOT EXISTS terminal_keys (
              device_id TEXT PRIMARY KEY REFERENCES devices(id) ON DELETE CASCADE,
-             public_key BLOB NOT NULL,
-             allowed_at INTEGER NOT NULL
+             public_key BLOB NOT NULL
          );
          CREATE TABLE IF NOT EXISTS terminal_networks (network TEXT PRIMARY KEY);
          CREATE TABLE IF NOT EXISTS terminal_sessions (
@@ -73,11 +72,10 @@ impl Host {
             )
             .optional()?)
     }
-    pub(crate) fn set_terminal_key(&self, device: &str, key: &[u8], at: i64) -> Result<()> {
+    pub(crate) fn set_terminal_key(&self, device: &str, key: &[u8]) -> Result<()> {
         self.db.execute(
-            "INSERT OR REPLACE INTO terminal_keys (device_id, public_key, allowed_at)
-             VALUES (?1, ?2, ?3)",
-            params![device, key, at],
+            "INSERT OR REPLACE INTO terminal_keys (device_id, public_key) VALUES (?1, ?2)",
+            params![device, key],
         )?;
         Ok(())
     }
@@ -265,7 +263,7 @@ mod tests {
         let key = workspace_core::pairing::KeyPair::generate().unwrap();
         let device = host.add_device(&key.public_key(), "iPhone", 1).unwrap();
         let phone = PairedName::from(device);
-        host.set_terminal_key(&phone.id, b"key", 2).unwrap();
+        host.set_terminal_key(&phone.id, b"key").unwrap();
         host.terminal_opened("t1", &phone, 3).unwrap();
         host.terminal_opened("t2", &phone, 4).unwrap();
         let ended = Ended {

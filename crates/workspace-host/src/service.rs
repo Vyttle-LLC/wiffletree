@@ -9728,6 +9728,8 @@ echo '{"type":"result","subtype":"success","is_error":false,"result":"SECRET REP
 
     /// A slow device's connection: output waits at `gate`, and is then written unless dropped.
     struct SlowDevice {
+        /// Told of each output message before it waits.
+        arrived: Sender<()>,
         gate: Receiver<()>,
         written: Sender<String>,
     }
@@ -9736,6 +9738,7 @@ echo '{"type":"result","subtype":"success","is_error":false,"result":"SECRET REP
             Ok(self.written.send_blocking(String::from_utf8(message)?)?)
         }
         fn send_unless(&self, message: Vec<u8>, dropped: &Arc<AtomicBool>) -> Result<()> {
+            let _ = self.arrived.try_send(());
             let _ = self.gate.recv_blocking();
             match dropped.load(Ordering::SeqCst) {
                 true => Ok(()),
@@ -9773,11 +9776,17 @@ echo '{"type":"result","subtype":"success","is_error":false,"result":"SECRET REP
         }
         let (opening, gate) = async_channel::bounded(1);
         let (written, messages) = async_channel::unbounded();
+        let (arrived, first) = async_channel::bounded(1);
+        let slow = SlowDevice {
+            arrived,
+            gate,
+            written,
+        };
         let connection = Arc::new(remote::DeviceConnection::new(
             1,
             device.id.clone(),
             std::net::Ipv4Addr::LOCALHOST,
-            Arc::new(SlowDevice { gate, written }),
+            Arc::new(slow),
         ));
         session.attach(&connection, 0, None, |_, _| terminal::session::Answer {
             send: Box::new(|| {}),
@@ -9791,7 +9800,7 @@ echo '{"type":"result","subtype":"success","is_error":false,"result":"SECRET REP
         };
         actor.terminals.open.insert("t".into(), open);
         // Its first piece is on its way.
-        std::thread::sleep(Duration::from_millis(100));
+        first.recv_blocking().unwrap();
         ended(&mut actor, &device.into());
         drop(opening);
         let mut bytes = 0;
@@ -9874,7 +9883,27 @@ echo '{"type":"result","subtype":"success","is_error":false,"result":"SECRET REP
             host_command(actor, Command::TerminalAllow { device_id, key_id });
         });
         assert_eq!(replaced, (0, "revoked".into()));
-        // A revoke also reaches what one that had exited was still being sent.
+        // Taken over, the old connection is still being sent some of it; then nothing attaches
+        // and it is away too long.
+        let away = sent_after(|actor, _| {
+            let other = remote::DeviceConnection::for_tests(2, "other");
+            let open = actor.terminals.open.get_mut("t").unwrap();
+            let attach = open
+                .session
+                .attach(&other, 0, None, |_, _| terminal::session::Answer {
+                    send: Box::new(|| {}),
+                    sent: async_channel::bounded(1).1,
+                });
+            attach.unwrap();
+            actor.connection_closed(2);
+            let now = actor.terminals.now();
+            actor.terminals.open.get_mut("t").unwrap().away_until = Some(now);
+            actor.expire_terminals();
+            let ending = &actor.terminals.endings["t"];
+            assert_eq!(ending.reason, TerminalEndReason::AwayTooLong);
+        });
+        assert_eq!(away, (0, "taken_over".into()));
+        // A revoke also reaches what one that had exited or been closed was still being sent.
         for (after, revoke) in [
             (
                 "turned off",
@@ -9883,12 +9912,17 @@ echo '{"type":"result","subtype":"success","is_error":false,"result":"SECRET REP
             ("off its network", &network_gone),
             ("remote access off", &|actor, _| actor.end_all_terminals()),
         ] {
-            let sent = sent_after(|actor, device| {
-                exit(actor);
-                actor.expire_terminals();
-                revoke(actor, device);
-            });
-            assert_eq!(sent, (0, "exited".into()), "exited, then {after}");
+            for (first, name) in [
+                (TerminalEndReason::Exited, "exited"),
+                (TerminalEndReason::Closed, "closed"),
+            ] {
+                let sent = sent_after(|actor, device| {
+                    actor.end_terminal("t", first, None);
+                    actor.expire_terminals();
+                    revoke(actor, device);
+                });
+                assert_eq!(sent, (0, name.into()), "{name}, then {after}");
+            }
         }
     }
 
@@ -9935,7 +9969,7 @@ echo '{"type":"result","subtype":"success","is_error":false,"result":"SECRET REP
             .add_device(&device.public_key(), "iPhone", 1)
             .unwrap();
         (actor.host)
-            .set_terminal_key(&device.id(), &face.public_key(), 1)
+            .set_terminal_key(&device.id(), &face.public_key())
             .unwrap();
         actor.host.set_terminal_network("127.0.0.1", true).unwrap();
         let connection = remote::DeviceConnection::for_tests(1, &device.id());

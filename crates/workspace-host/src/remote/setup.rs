@@ -40,9 +40,7 @@ impl Setup {
 
 #[derive(Debug, PartialEq, Eq)]
 pub(crate) enum Offered {
-    /// The proof was right and made the request.
-    Asked,
-    /// The same key again.
+    /// The proof was right, and this is the key of the request.
     Waiting,
     AlreadyUsed,
     Wrong,
@@ -112,7 +110,7 @@ impl Setups {
                     asked_at: now,
                     another_key: false,
                 });
-                Offered::Asked
+                Offered::Waiting
             }
             Some(request) if request.public_key == public_key => Offered::Waiting,
             Some(request) => {
@@ -182,7 +180,7 @@ mod tests {
     fn the_first_right_proof_is_the_request_and_another_key_warns() {
         let mut fixture = Fixture::new();
         let (first, second, at) = (key(), key(), fixture.at);
-        assert_eq!(fixture.offer(&first, at), Offered::Asked);
+        assert_eq!(fixture.offer(&first, at), Offered::Waiting);
         // Spent, the secret still tells a right proof from a wrong one, past the code's own life.
         let later = at + CODE_LIFE * 2;
         assert_eq!(fixture.offer(&first, later), Offered::Waiting);
@@ -206,7 +204,7 @@ mod tests {
         let (key, at) = (key(), fixture.at);
         assert_eq!(fixture.offer(&key, at + CODE_LIFE), Offered::Wrong);
         let just_in_time = at + CODE_LIFE - Duration::from_millis(1);
-        assert_eq!(fixture.offer(&key, just_in_time), Offered::Asked);
+        assert_eq!(fixture.offer(&key, just_in_time), Offered::Waiting);
         let end = just_in_time + ANSWER_LIFE;
         assert!(
             fixture
@@ -251,7 +249,7 @@ mod tests {
         assert_eq!(fixture.offer(&key, at), Offered::Wrong);
         fixture.secret = new;
         assert_eq!(fixture.offer(b"not a key", at), Offered::Wrong);
-        assert_eq!(fixture.offer(&key, at), Offered::Asked);
+        assert_eq!(fixture.offer(&key, at), Offered::Waiting);
         assert!(fixture.setups.forget(&fixture.device));
         assert_eq!(fixture.offer(&key, at), Offered::Wrong);
     }

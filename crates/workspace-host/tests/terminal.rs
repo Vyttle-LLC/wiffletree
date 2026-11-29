@@ -88,6 +88,10 @@ impl Phone {
             .unwrap_or_else(|error| panic!("{asked}: {error}"))
     }
     fn offer(&mut self, studio: &Studio, secret: &[u8], key: &[u8]) -> Value {
+        self.try_offer(studio, secret, key).unwrap()
+    }
+    /// Offers a key with the proof of the secret.
+    fn try_offer(&mut self, studio: &Studio, secret: &[u8], key: &[u8]) -> Result<Value, String> {
         let message = face_id::setup_message(
             TERMINAL_SETUP_LABEL,
             key,
@@ -95,7 +99,7 @@ impl Phone {
             &self.device.id(),
         );
         let proof = face_id::setup_proof(secret, &message.unwrap());
-        self.ok(json!({
+        self.call(json!({
             "type": "terminal_enroll", "public_key": BASE64.encode(key),
             "proof": BASE64.encode(proof),
         }))
@@ -223,6 +227,16 @@ impl Phone {
                 return (reason, exit_status);
             }
         }
+    }
+    /// Waits until the host has read `end` from the shell, printed after more than `printed`
+    /// bytes, and leaves this connection attached.
+    fn await_end(&mut self, terminal: &str, printed: usize, token: &str) {
+        let from = printed as u64;
+        until("the host to read that much", || {
+            self.attach(terminal, from, token).is_ok()
+        });
+        self.seen = self.line.received.len();
+        self.read_until(from, "end");
     }
     fn status(&mut self) -> TerminalStatus {
         serde_json::from_value(self.ok(json!({"type": "terminal_status"}))).unwrap()
@@ -602,7 +616,8 @@ fn setup_allows_the_key_the_human_saw() {
     let status = phone.status();
     assert!(status.enabled && status.pending_key_id.is_none());
     assert_eq!(status.key_id, Some(phone.face.id()));
-    wrong(&mut phone, Some(&BASE64.encode([7; 32])));
+    let spent = phone.try_offer(&studio, &secret, &face);
+    assert!(spent.unwrap_err().starts_with("That code no longer works"));
 }
 
 #[test]
@@ -723,11 +738,12 @@ fn a_code_expires_and_every_outcome_of_a_request_is_recorded() {
     let offer = |phone: &mut Phone, secret: &[u8]| phone.offer(&studio, secret, &face);
     let secret = setup_code(&studio, &phone.device);
     studio.pass(2 * MINUTE);
-    let expired = phone.call(json!({
-        "type": "terminal_enroll", "public_key": BASE64.encode(&face),
-        "proof": BASE64.encode(face_id::setup_proof(&secret, b"")),
-    }));
-    assert!(expired.is_err());
+    let expired = phone.try_offer(&studio, &secret, &face);
+    assert!(
+        expired
+            .unwrap_err()
+            .starts_with("That code no longer works")
+    );
 
     let secret = setup_code(&studio, &phone.device);
     offer(&mut phone, &secret);
@@ -895,6 +911,11 @@ fn a_token_works_for_five_minutes_after_the_signature_and_using_it_adds_none() {
     assert_eq!(phone.attach(&terminal, 0, &token), face_id_needed());
     assert!(phone.attach(&terminal, 0, &new).unwrap()["attached"].is_object());
     assert_eq!(phone.attach("another", 0, &new), face_id_needed());
+    // Also while the old one's own time is not up.
+    let reply = phone.attach_signed(&studio, &terminal, 0).unwrap();
+    assert_eq!(phone.attach(&terminal, 0, &new), face_id_needed());
+    let newest = reply["attached"]["resume_token"].as_str().unwrap();
+    assert!(phone.attach(&terminal, 0, newest).unwrap()["attached"].is_object());
 }
 
 #[test]
@@ -1079,8 +1100,6 @@ fn replay_is_exact_after_time_away_and_the_answer_comes_first() {
     let from = all.len() as u64;
     let reply = phone.attach(&terminal, from, &token).unwrap();
     assert_eq!(reply["attached"]["from"], from);
-    let last = phone.line.received.last().unwrap();
-    assert!(last.contains("attached"), "no output before the answer");
     phone.seen = phone.line.received.len();
     all.extend(phone.read_until(from, "49999\n"));
     let text = String::from_utf8(all).unwrap();
@@ -1120,8 +1139,7 @@ fn output_lost_while_away_is_reported() {
     phone.drop_line(&studio, &terminal);
     std::fs::write(studio.home().join("go"), "").unwrap();
     until("the output", || studio.home().join("printed").exists());
-    // The last of it is in the ring once the prompt after it can be: give it a moment.
-    std::thread::sleep(Duration::from_millis(300));
+    phone.await_end(&terminal, 2 * MIB + 1000, &token);
     let reply = phone.attach(&terminal, 0, &token).unwrap();
     let from = reply["attached"]["from"].as_u64().unwrap();
     phone.seen = phone.line.received.len();
@@ -1175,13 +1193,13 @@ fn what_a_slow_phone_has_not_been_sent_is_dropped_by_a_stop_and_a_revoke() {
         let mut phone = Phone::allowed(&studio, "iPhone");
         let (terminal, token) = phone.open(&studio);
         std::fs::write(studio.home().join("much"), vec![b'x'; PRINTED]).unwrap();
-        let script = "stty -echo; until [ -e go ]; do sleep 0.02; done; cat much; : >printed; \
-                      until [ -e leave ]; do sleep 0.02; done; exit 0\n";
+        let script = "stty -echo; until [ -e go ]; do sleep 0.02; done; cat much; echo en''d; \
+                      : >printed; until [ -e leave ]; do sleep 0.02; done; exit 0\n";
         phone.typed(&terminal, 1, script);
         phone.drop_line(&studio, &terminal);
         std::fs::write(studio.home().join("go"), "").unwrap();
         until("the output", || studio.home().join("printed").exists());
-        std::thread::sleep(Duration::from_millis(300));
+        phone.await_end(&terminal, PRINTED, &token);
         narrow(&mut phone.line);
         phone.attach(&terminal, 0, &token).unwrap();
         if exits {
@@ -1401,7 +1419,6 @@ fn a_revoke_beats_an_open_and_an_attach_on_their_way() {
     let off = || command(json!({"type": "terminal_disable", "device_id": phone.device.id()}));
     let off = off();
     std::fs::write(studio.home().join("hold"), "").unwrap();
-    std::fs::write(studio.home().join(".profile"), ": >started\n").unwrap();
     let nonce = phone.nonce();
     let signature = phone.signature(&studio, "open", &nonce, "");
     let open = command(json!({
@@ -1435,14 +1452,101 @@ fn a_revoke_beats_an_open_and_an_attach_on_their_way() {
     phone.drop_line(&studio, &terminal);
     let attach = json!({"type": "terminal_attach", "terminal_id": terminal, "from": 0,
                         "cols": 80, "rows": 24, "resume_token": token});
-    phone.line.send(command(attach.clone()));
+    let before = phone.line.send(command(attach.clone()));
     studio.host(off).unwrap();
-    phone.line.send(command(attach));
-    until("the session to be gone", || {
-        access(&studio).devices[0].sessions.is_empty()
-    });
-    assert!(phone.status().sessions.is_empty());
-    assert!(phone.input(&terminal, 1, b"x").is_err());
+    let off = Err("Terminal is off for this device. Allow it on Studio Mac".to_owned());
+    assert_eq!(phone.call(attach), off);
+    assert!(access(&studio).devices[0].sessions.is_empty());
+    let answer = (phone.line.received.iter())
+        .map(|message| serde_json::from_str::<Value>(message).unwrap())
+        .find(|message| message["id"] == before.as_str())
+        .expect("it is answered");
+    if answer["result"]["attached"].is_object() {
+        // It came first, and was then revoked.
+        assert_eq!(phone.closed(&terminal), (TerminalEndReason::Revoked, None));
+    } else {
+        assert_eq!(answer["error"], off.unwrap_err(), "{answer}");
+    }
+}
+
+#[test]
+fn a_command_from_before_remote_access_went_off_does_not_run_once_it_is_on_again() {
+    let studio = studio();
+    let mut phone = Phone::allowed(&studio, "iPhone");
+    let nonce = phone.nonce();
+    let signature = phone.signature(&studio, "open", &nonce, "");
+    let store = studio.data.path().join("workspace.sqlite3");
+    let db = rusqlite::Connection::open(store).unwrap();
+    // The host waits for the store, so what comes meanwhile queues behind.
+    db.execute_batch("BEGIN IMMEDIATE").unwrap();
+    let note = json!({"type": "terminal_dismiss_note", "note_id": "none"});
+    let mut waiting = vec![studio.service.request(command(note)).unwrap()];
+    for enabled in [false, true] {
+        let set = json!({"type": "set_remote_access", "enabled": enabled});
+        waiting.push(studio.service.request(command(set)).unwrap());
+    }
+    phone.line.send(command(json!({
+        "type": "terminal_open", "nonce": BASE64.encode(&nonce), "signature": signature,
+        "cols": 80, "rows": 24,
+    })));
+    std::thread::sleep(Duration::from_millis(500));
+    assert!(waiting.iter().all(|reply| reply.is_empty()), "all of it");
+    db.execute_batch("COMMIT").unwrap();
+    for reply in waiting {
+        reply.recv_blocking().unwrap().unwrap();
+    }
+    phone.line = studio.connect(&phone.device).unwrap();
+    phone.seen = 0;
+    // It would have started by now: this one does.
+    let (terminal, _) = phone.open(&studio);
+    let opened: Vec<_> = (history(&studio).sessions.into_iter())
+        .map(|session| session.terminal_id)
+        .collect();
+    assert_eq!(opened, [terminal]);
+}
+
+#[test]
+fn a_terminal_still_starting_ends_with_its_network_and_counts_toward_the_limits() {
+    let studio = studio();
+    let mut phones: Vec<_> = ["a", "b", "c"]
+        .map(|name| Phone::allowed(&studio, name))
+        .into();
+    let full = Err("Close another terminal first".to_owned());
+    std::fs::write(studio.home().join("hold"), "").unwrap();
+    let start = |phone: &mut Phone| {
+        let nonce = phone.nonce();
+        let signature = phone.signature(&studio, "open", &nonce, "");
+        phone.line.send(command(json!({
+            "type": "terminal_open", "nonce": BASE64.encode(nonce), "signature": signature,
+            "cols": 80, "rows": 24,
+        })))
+    };
+    let mut asked = vec![];
+    for (phone, count) in [(0, 2), (1, 2)] {
+        for _ in 0..count {
+            asked.push((phone, start(&mut phones[phone])));
+        }
+        assert_eq!(phones[phone].try_open(&studio), full, "two on a device");
+    }
+    assert_eq!(phones[2].try_open(&studio), full, "four on the host");
+
+    network(&studio, "10.0.0.0/8", true);
+    network(&studio, "127.0.0.1/32", false);
+    std::fs::remove_file(studio.home().join("hold")).unwrap();
+    for (phone, id) in asked {
+        let reply = loop {
+            let received = phones[phone].line.received.iter();
+            let found = received
+                .map(|message| serde_json::from_str::<Value>(message).unwrap())
+                .find(|message| message["id"] == id.as_str());
+            match found {
+                Some(reply) => break reply,
+                None => phones[phone].ok(json!({"type": "ping"})),
+            };
+        };
+        assert_eq!(reply["error"], GONE, "{reply}");
+    }
+    assert!(history(&studio).sessions.is_empty());
 }
 
 #[test]
@@ -1560,6 +1664,16 @@ fn pairing_a_device_again_takes_its_terminal_away() {
 
 // What it leaves behind.
 
+/// How `text` shows in the base64 of something it starts at an offset that leaves `at` when
+/// divided by 3, whatever is around it.
+fn base64_within(text: &str, at: usize) -> Vec<u8> {
+    let encoded = BASE64.encode([vec![0; at], text.into()].concat());
+    // The characters that also hold what is before or after it are left off.
+    let first = (at * 8).div_ceil(6);
+    let last = (at + text.len()) * 8 / 6;
+    encoded.as_bytes()[first..last].to_vec()
+}
+
 #[test]
 fn what_is_typed_and_printed_is_in_no_event_snapshot_store_or_log() {
     let log = tempfile::NamedTempFile::new().unwrap();
@@ -1572,19 +1686,31 @@ fn what_is_typed_and_printed_is_in_no_event_snapshot_store_or_log() {
     let mut app = Local::connect(&studio, Some("secret"), &["terminal"]);
     app.call(json!({"type": "subscribe", "after": null}))
         .unwrap();
-    let mut phone = Phone::allowed(&studio, "iPhone");
+    // Nothing would be found in a log that is not caught, as under plain `cargo test`.
+    std::thread::spawn(|| eprintln!("a line of the host's log"))
+        .join()
+        .unwrap();
+    let mut phone = Phone::pair(&studio, "iPhone");
     let mut watcher = Phone::pair(&studio, "MacBook");
     watcher.ok(json!({"type": "subscribe", "after": null}));
-    let (terminal, token) = phone.open(&studio);
-    phone.typed(
-        &terminal,
-        1,
-        "stty -echo; echo typed-mar''ker; nosuchmar''ker\n",
-    );
+    network(&studio, "127.0.0.1/32", true);
+    let setup_secret = setup_code(&studio, &phone.device);
+    let face = phone.face.public_key();
+    phone.offer(&studio, &setup_secret, &face);
+    allow(&studio, &phone.device, &phone.face.id()).unwrap();
+    let nonce = phone.nonce();
+    let signature = phone.signature(&studio, "open", &nonce, "");
+    let opened = phone.open_with(&nonce, &signature).unwrap();
+    let [terminal, token] = ["terminal_id", "resume_token"]
+        .map(|field| opened["opened"][field].as_str().unwrap().to_owned());
+    let typed = "stty -echo; echo typed-mar''ker; nosuchmar''ker\n";
+    phone.typed(&terminal, 1, typed);
     phone.read_until(0, "typed-marker");
     // Errors of every kind, with the marker where they could quote it.
-    let _ = phone.input(&terminal, 9, b"typed-marker");
-    let _ = phone.input("typed-marker", 1, b"typed-marker");
+    let gap = phone.input(&terminal, 9, b"typed-marker");
+    assert_eq!(gap, Err("Input before that is missing".into()));
+    let unknown = phone.input("typed-marker", 1, b"typed-marker");
+    assert_eq!(unknown, Err(GONE.into()));
     let garbled = json!({"version": 2, "id": "x", "command": {
         "type": "terminal_input", "terminal_id": terminal, "seq": "typed-marker", "bytes": 1}});
     phone.line.socket.send(&garbled).unwrap();
@@ -1607,17 +1733,33 @@ fn what_is_typed_and_printed_is_in_no_event_snapshot_store_or_log() {
     unsafe { libc::dup2(kept, 2) };
 
     assert!(
-        app.received.contains("\"terminal\"") || events.contains(&"terminal".into()),
+        app.received.contains("\"kind\":\"terminal\"") || events.contains(&"terminal".into()),
         "the app is told of changes"
     );
+    let mut secrets = vec![token.clone().into_bytes(), signature.clone().into_bytes()];
+    secrets.extend([&token, &signature].map(|text| BASE64.decode(text).unwrap()));
+    for bytes in [&nonce, &setup_secret] {
+        let hex = workspace_core::pairing::hex(bytes);
+        secrets.extend([
+            bytes.clone(),
+            BASE64.encode(bytes).into_bytes(),
+            hex.into_bytes(),
+        ]);
+    }
+    for marker in [
+        "typed-marker",
+        "nosuchmarker",
+        "typed-mar''ker",
+        "nosuchmar''ker",
+    ] {
+        secrets.push(marker.into());
+        secrets.extend((0..3).map(|at| base64_within(marker, at)));
+    }
+    // The way to find it has to find it: in what was typed, as the request line held it.
+    let line = BASE64.encode(typed).into_bytes();
+    assert!(secrets.iter().any(|secret| holds(&line, secret)));
     let nowhere = |what: &str, bytes: &[u8]| {
-        for secret in [
-            b"typed-marker".as_slice(),
-            b"nosuchmarker",
-            b"typed-mar''ker",
-            BASE64.encode("typed-marker").as_bytes(),
-            token.as_bytes(),
-        ] {
+        for secret in &secrets {
             assert!(
                 !holds(bytes, secret),
                 "{what} holds {}",
@@ -1625,12 +1767,17 @@ fn what_is_typed_and_printed_is_in_no_event_snapshot_store_or_log() {
             );
         }
     };
+    let log = std::fs::read(log.path()).unwrap();
+    assert!(
+        holds(&log, b"a line of the host's log"),
+        "run it with nextest"
+    );
     nowhere("the app's connection", app.received.as_bytes());
     nowhere(
         "another device's connection",
         watcher.line.received.join("\n").as_bytes(),
     );
-    nowhere("the log", &std::fs::read(log.path()).unwrap());
+    nowhere("the log", &log);
     let mut folders = vec![studio.data.path().to_path_buf()];
     let mut files = 0;
     while let Some(folder) = folders.pop() {

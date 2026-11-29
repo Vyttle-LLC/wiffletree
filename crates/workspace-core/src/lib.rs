@@ -5273,7 +5273,8 @@ impl Command {
             Self::SettlePausedFile { path, .. } if names_issue_file(path)
         )
     }
-    /// Remote access, pairing and devices, which only the host itself may read or change.
+    /// Remote access, pairing, devices and who may use a terminal, which only the host itself may
+    /// read or change.
     pub fn is_remote_access(&self) -> bool {
         matches!(
             self,

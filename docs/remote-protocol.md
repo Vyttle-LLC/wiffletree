@@ -269,7 +269,7 @@ Terminals work only from the IPv4 networks listed at the host, in CIDR form; wit
 
 ### What the host keeps
 
-Each device's public key, the networks, and for each session its device, when it opened and closed, how it ended and how many bytes went each way. The history stays when a device is removed. Never what was typed or shown, and never a nonce, token, secret or signature: these are in no event, snapshot, log or error.
+Each device's public key, the networks, and for each session its device, when it opened and closed, how it ended and how many bytes went each way. Also each change to who may use a terminal and each stop, with the id and name of its device and of the device that did it, and the Inbox notes until they are dismissed, with those devices' names. The history and the notes stay when a device is removed. Never what was typed or shown, and never a nonce, token, secret or signature: these are in no event, snapshot, log or error.
 
 ### Terminal test vectors
 

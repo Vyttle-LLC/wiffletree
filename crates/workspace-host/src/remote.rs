@@ -141,7 +141,8 @@ pub(crate) struct DeviceConnection {
     pub(crate) address: Ipv4Addr,
     pub(crate) outbox: Arc<dyn Outbox>,
     pub(crate) nonce: nonce::NonceSlot,
-    closed: AtomicBool,
+    /// Also set by the host's closing it, before its thread knows.
+    closed: Arc<AtomicBool>,
 }
 impl DeviceConnection {
     pub(crate) fn new(id: u64, device: String, address: Ipv4Addr, outbox: Arc<dyn Outbox>) -> Self {
@@ -151,7 +152,7 @@ impl DeviceConnection {
             address,
             outbox,
             nonce: nonce::NonceSlot::default(),
-            closed: AtomicBool::new(false),
+            closed: Arc::default(),
         }
     }
     /// One whose messages go nowhere.
@@ -270,6 +271,12 @@ impl Shared {
         }
         *logged = Some(Instant::now());
         eprintln!("Remote connection: {}", loggable(error));
+    }
+    /// What closing the connection sets.
+    fn closed(&self, connection: u64) -> Arc<AtomicBool> {
+        let mut connections = self.connections();
+        let open = connections.get_mut(connection);
+        open.map(|open| open.closed.clone()).unwrap_or_default()
     }
     /// Names the device a connection says it is; see `slots::Open` for what that may decide.
     fn claim(&self, connection: u64, device: &str) {

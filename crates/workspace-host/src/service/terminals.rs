@@ -33,9 +33,10 @@ impl Actor {
     ) {
         // A timer that slept may not have: what is past its time ends before anything is done.
         self.expire_terminals();
-        // Turned off with this command on its way: the device's connection is closing.
-        if self.remote.port().is_none() {
-            let _ = reply.try_send(Err("Remote access is off".into()));
+        // It was on its way when remote access went off, which may be on again by now, or when
+        // its connection closed otherwise: nothing would ever detach what it attached.
+        if self.remote.port().is_none() || connection.is_closed() {
+            let _ = reply.try_send(Err("The connection closed".into()));
             return;
         }
         let outcome = match command {
@@ -125,7 +126,7 @@ impl Actor {
                 );
                 self.terminals.changed |= offered != Offered::Wrong;
                 let enrolled = match offered {
-                    Offered::Asked | Offered::Waiting => TerminalEnrolled::Waiting {},
+                    Offered::Waiting => TerminalEnrolled::Waiting {},
                     Offered::AlreadyUsed => TerminalEnrolled::AlreadyUsed {},
                     Offered::Wrong => bail!(
                         "That code no longer works. Show a new one on {}",
@@ -262,7 +263,7 @@ impl Actor {
     fn face_id_signed(
         &self,
         connection: &DeviceConnection,
-        key: Result<&Vec<u8>, &anyhow::Error>,
+        key: Option<&Vec<u8>>,
         action: &str,
         terminal: &str,
         (nonce, signature): (&str, &str),
@@ -280,7 +281,7 @@ impl Actor {
             terminal,
         );
         match (alive, key, message) {
-            (true, Ok(key), Ok(message)) => pairing::verify(key, &message, &decode(signature)),
+            (true, Some(key), Ok(message)) => pairing::verify(key, &message, &decode(signature)),
             _ => false,
         }
     }
@@ -297,7 +298,8 @@ impl Actor {
     ) -> Result<Option<Value>> {
         let now = self.terminals.now();
         let key = self.terminal_allowed(connection, device);
-        let signed = self.face_id_signed(connection, key.as_ref(), TERMINAL_OPEN, "", signed, now);
+        let enrolled = key.as_ref().ok();
+        let signed = self.face_id_signed(connection, enrolled, TERMINAL_OPEN, "", signed, now);
         key?;
         if !signed {
             let refused = TerminalOpened::FaceIdNeeded {};
@@ -402,7 +404,7 @@ impl Actor {
         let key = self.terminal_allowed(connection, device);
         let (holds, resumed) = match given {
             Given::Signature { nonce, signature } => {
-                let key = key.as_ref();
+                let key = key.as_ref().ok();
                 let given = (nonce, signature);
                 let signed =
                     self.face_id_signed(connection, key, TERMINAL_ATTACH, terminal, given, now);
@@ -434,8 +436,6 @@ impl Actor {
             .session
             .counts();
         ensure!(from <= end, "The terminal has not printed that much");
-        // Gone meanwhile: nothing would ever detach it.
-        ensure!(!connection.is_closed(), "The connection closed");
         let token = match resumed {
             Some(token) => token,
             None => self.terminals.new_token(terminal, &device.id, now)?,
@@ -700,11 +700,10 @@ impl Actor {
                 );
                 let now = self.terminals.now();
                 let key = self.terminals.setups.take(device_id, key_id, now)?;
-                let at = self.remote.now();
                 // What the old key opened goes with it: a new face may be a new person.
                 self.end_device_terminals(device_id);
                 self.terminals.forget_tokens(device_id);
-                self.host.set_terminal_key(device_id, &key, at)?;
+                self.host.set_terminal_key(device_id, &key)?;
                 self.record_terminal_change(TerminalChangeKind::Allowed, &device.into(), None)?;
                 self.terminals.changed = true;
             }

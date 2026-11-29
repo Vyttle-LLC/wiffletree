@@ -5,7 +5,7 @@ use crate::remote::DeviceConnection;
 use base64::{Engine as _, engine::general_purpose::STANDARD as BASE64};
 use std::{
     collections::VecDeque,
-    io::{Read, Write},
+    io::Read,
     sync::{
         Arc, Condvar, Mutex, MutexGuard,
         atomic::{AtomicBool, Ordering},
@@ -374,24 +374,30 @@ fn read(shared: &Shared) {
     shared.changed.notify_all();
 }
 
-/// Writes the queued input to the shell. What is being written stays in the queue, so it counts.
+/// Writes the queued input to the shell, as long as the session has not ended: it looks and
+/// writes under the state's lock, so nothing is written once `end` has run. It waits for room
+/// without the lock.
 fn write(shared: &Shared) {
-    while let Some(piece) = shared.wait(|state| match state.ended {
+    use std::io::ErrorKind::{Interrupted, WouldBlock};
+    while let Some(written) = shared.wait(|state| match state.ended {
         Some(_) => Some(None),
         None if state.input.is_empty() => None,
-        None => Some(Some(
-            state.input.iter().take(WRITE).copied().collect::<Vec<_>>(),
-        )),
-    }) {
-        match (&shared.shell).write(&piece) {
-            Ok(count) => {
-                let mut state = shared.state();
-                let count = count.min(state.input.len());
+        None => {
+            let piece: Vec<u8> = state.input.iter().take(WRITE).copied().collect();
+            let written = shared.shell.write_now(&piece);
+            if let Ok(count) = written {
                 state.input.drain(..count);
             }
-            Err(error) if error.kind() == std::io::ErrorKind::Interrupted => {}
-            // The shell has gone, which ends the session.
-            Err(_) => return,
+            Some(Some(written))
+        }
+    }) {
+        let waited = match written {
+            Err(error) if error.kind() == WouldBlock => shared.shell.await_room(),
+            written => written.map(drop),
+        };
+        match waited {
+            Err(error) if error.kind() != Interrupted => return,
+            _ => {}
         }
     }
 }
@@ -631,7 +637,42 @@ mod tests {
         session.end(TerminalEndReason::Closed, None).join().unwrap();
     }
 
-    fn until(done: impl Fn() -> bool) {
+    #[test]
+    fn nothing_typed_reaches_the_program_once_the_session_has_ended() {
+        let home = tempfile::tempdir().unwrap();
+        let script = "trap '' HUP; stty raw -echo; : >ready
+            until [ -e go ]; do sleep 0.02; done; cat >got";
+        std::fs::write(home.path().join(".profile"), script).unwrap();
+        let size = TerminalSize {
+            rows: 24,
+            columns: 80,
+        };
+        let shell = workspace_core::login_shell::LoginShell::new("/bin/dash", home.path(), "t")
+            .start(home.path(), size)
+            .unwrap();
+        let session = Session::run("t".into(), shell, |_| {});
+        until(|| home.path().join("ready").exists());
+        session.type_in(1, &[b'x'; TERMINAL_PIECE_BYTES]);
+        // The program reads nothing, so the writer waits for room with more to write.
+        let waiting = || session.shared.state().input.len();
+        let mut last = usize::MAX;
+        until(|| {
+            std::thread::sleep(Duration::from_millis(100));
+            let was = std::mem::replace(&mut last, waiting());
+            was == last && last > WRITE
+        });
+        let written = TERMINAL_PIECE_BYTES - last;
+        // As `end` does, with the terminal left open: the cut that follows is another thread's.
+        session.shared.state().ended = Some((TerminalEndReason::Revoked, None));
+        std::fs::write(home.path().join("go"), "").unwrap();
+        let got = || std::fs::read(home.path().join("got")).map_or(0, |got| got.len());
+        until(|| got() >= written);
+        std::thread::sleep(Duration::from_millis(200));
+        assert_eq!(got(), written);
+        let _ = session.end(TerminalEndReason::Revoked, None).join();
+    }
+
+    fn until(mut done: impl FnMut() -> bool) {
         let deadline = std::time::Instant::now() + Duration::from_secs(20);
         while !done() {
             assert!(std::time::Instant::now() < deadline);

@@ -264,8 +264,10 @@ fn pump(
         messages: queued,
         outbox: outbox.clone(),
     };
-    let device = DeviceConnection::new(tracked.id, device, address, outbox.clone());
-    let device = Arc::new(device);
+    let device = Arc::new(DeviceConnection {
+        closed: shared.closed(tracked.id),
+        ..DeviceConnection::new(tracked.id, device, address, outbox.clone())
+    });
     let _gone = Gone(&device, shared);
     let mut session = Session::new(
         shared.requests.clone(),

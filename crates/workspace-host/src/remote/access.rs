@@ -15,7 +15,7 @@ pub(crate) enum Row {
     HostAttachments,
     /// Every other workspace command, settings and uploads included: Control only.
     Change,
-    /// Remote access, pairing, devices and levels: the host itself only.
+    /// Remote access, pairing, devices, levels and who may use a terminal: the host itself only.
     RemoteAccess,
     /// Stopping or restarting the host process: the host itself only.
     HostProcess,
