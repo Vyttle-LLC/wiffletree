@@ -195,7 +195,7 @@ const VIEW_ONLY: [&str; 56] = [
     "list_folder",
 ];
 /// What no device may ask for.
-const ONLY_THE_HOST: [&str; 11] = [
+const ONLY_THE_HOST: [&str; 22] = [
     "remote_access",
     "set_remote_access",
     "open_pairing",
@@ -207,6 +207,17 @@ const ONLY_THE_HOST: [&str; 11] = [
     "stop_agents_and_quit",
     "restart_host",
     "inspect_attachments",
+    "terminal_access",
+    "terminal_history",
+    "terminal_enroll_open",
+    "terminal_enroll_close",
+    "terminal_allow",
+    "terminal_decline",
+    "terminal_disable",
+    "terminal_stop",
+    "terminal_set_network",
+    "terminal_dismiss_note",
+    "terminal_remove_not_allowed",
 ];
 /// The refusals `docs/remote-protocol.md` gives. A command that ran and then failed says
 /// something else.

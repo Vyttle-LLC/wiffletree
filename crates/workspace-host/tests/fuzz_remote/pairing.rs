@@ -169,33 +169,17 @@ impl Model<'_> {
         let genuine = given == right;
         Some((base64(&given), genuine))
     }
-    /// Sends `start` on a new connection until no exchange that just ended holds the host's
-    /// turn. Returns the socket and the answer.
+    /// Sends `start` on a new connection. Returns the socket and the answer.
     fn begin(&self, start: &str) -> Checked<(Socket, Value)> {
-        let give_up = std::time::Instant::now() + HANG;
-        loop {
-            let Some(mut socket) = web_socket(self.port, PAIR_PATH) else {
-                return fail("a genuine upgrade failed");
-            };
-            put(&mut socket, start);
-            let answer = match take(&mut socket) {
-                Got::Text(answer) => answer,
-                Got::Closed => Value::Null,
-                Got::Nothing => return fail("no answer to a first message"),
-            };
-            let busy = answer["refused"]["reason"]
-                .as_str()
-                .is_some_and(|reason| reason.starts_with("Another device is pairing"));
-            if !busy || self.waiting.is_some() || std::time::Instant::now() > give_up {
-                return Ok((socket, answer));
-            }
-            std::thread::sleep(std::time::Duration::from_millis(2));
+        let Some(mut socket) = web_socket(self.port, PAIR_PATH) else {
+            return fail("a genuine upgrade failed");
+        };
+        put(&mut socket, start);
+        match take(&mut socket) {
+            Got::Text(answer) => Ok((socket, answer)),
+            Got::Closed => Ok((socket, Value::Null)),
+            Got::Nothing => fail("no answer to a first message"),
         }
-    }
-    fn busy(&self) -> bool {
-        self.waiting
-            .as_ref()
-            .is_some_and(|waiting| waiting.mode == self.modes)
     }
     fn wrong_try(&mut self) {
         if let Some(mode) = &mut self.mode {
@@ -290,7 +274,7 @@ impl Model<'_> {
                 let device = KeyPair::generate().unwrap();
                 let code = self.code_for(guess);
                 let (mut socket, _, key) = self.start_code(&code, &device)?;
-                let expected = self.open().is_some() && !self.busy();
+                let expected = self.open().is_some();
                 prop_assert_eq!(key.is_some(), expected, "an exchange began, or did not");
                 let Some(key) = key else { return Ok(()) };
                 let right = self.mode.as_ref().is_some_and(|m| m.code == code);
@@ -318,7 +302,7 @@ impl Model<'_> {
                     "proof": proof,
                 });
                 let (_, answer) = self.begin(&start.to_string())?;
-                let tried = self.open().is_some() && !self.busy();
+                let tried = self.open().is_some();
                 let genuine = tried && genuine && right == Some(secret.clone());
                 // Text that is not base64 is refused before it can be a try.
                 let malformed = BASE64.decode(&proof).is_err();

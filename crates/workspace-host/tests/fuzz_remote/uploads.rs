@@ -3,7 +3,12 @@
 use crate::fuzz_support::*;
 use crate::remote_support::base64;
 use proptest::{prelude::*, sample::Index};
-use std::{cell::RefCell, collections::HashMap, fs, path::Path};
+use std::{
+    cell::RefCell,
+    collections::HashMap,
+    fs,
+    path::{Path, PathBuf},
+};
 use workspace_core::{UPLOAD_KEPT_MS, UPLOAD_PIECE_BYTES};
 use workspace_host::Host;
 
@@ -22,8 +27,9 @@ enum Step {
     Named(String, String),
     Wait(i64),
 }
-const IDS: [&str; 10] = [
-    "a", "b", "c-1", "..", ".", "", "a/b", "../x", "a\0b", "long-id",
+const IDS: [&str; 14] = [
+    "a", "A", "b", "B", "\u{e9}", "e\u{301}", "c-1", "..", ".", "", "a/b", "../x", "a\0b",
+    "long-id",
 ];
 const NAMES: [&str; 8] = [
     "a.txt", "b.txt", "..", "../a.txt", "", "é.png", ".hidden", "a/b",
@@ -45,6 +51,24 @@ fn step() -> impl Strategy<Value = Step> {
     ]
 }
 
+/// Which ids are one folder on this file system, as those that differ only in case are on macOS.
+struct Folding(PathBuf);
+impl Folding {
+    fn new(scratch: PathBuf) -> Self {
+        fs::create_dir(&scratch).unwrap();
+        Self(scratch)
+    }
+    fn same(&self, one: &str, other: &str) -> bool {
+        let folder = self.0.join(one);
+        if fs::create_dir(&folder).is_err() {
+            return false;
+        }
+        let same = self.0.join(other).exists();
+        fs::remove_dir(folder).unwrap();
+        same
+    }
+}
+
 /// By id: the name, the bytes, and when it was last touched.
 type Held = HashMap<String, (String, Vec<u8>, i64)>;
 
@@ -64,6 +88,7 @@ fn touched(held: &mut Held, id: &str, taken: bool, now: i64) -> Result<(), TestC
 fn paired_upload_sequences() {
     let steps = prop::collection::vec(step(), 1..40);
     let data = tempfile::tempdir_in(&sandbox().folder).unwrap();
+    let folding = Folding::new(sandbox().folder.join("folding"));
     let host = RefCell::new((Host::open(data.path()).unwrap(), 0));
     fuzz("paired_upload_sequences", steps, |steps| {
         let (host, now) = &mut *host.borrow_mut();
@@ -88,9 +113,11 @@ fn paired_upload_sequences() {
                     };
                     let stored = host.upload_piece(id, name, offset, &base64(&bytes), now);
                     let plain = |s: &str| !["", ".", ".."].contains(&s) && !s.contains(['/', '\0']);
+                    let begins =
+                        |id: &str| offset == 0 && !held.keys().any(|other| folding.same(other, id));
                     let allowed = plain(id)
                         && plain(name)
-                        && held.get(id).map_or(offset == 0, |(held, ..)| held == name);
+                        && (held.get(id)).map_or_else(|| begins(id), |(held, ..)| held == name);
                     prop_assert_eq!(stored.is_ok(), allowed, "{:?} {:?}: {:?}", id, name, stored);
                     if let Ok(stored) = stored {
                         let upload = held.entry(id.into()).or_insert((name.into(), vec![], now));
