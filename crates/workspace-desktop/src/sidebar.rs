@@ -1930,8 +1930,14 @@ impl Sidebar {
         let movable = tree::Movable(project_id.clone());
         let filing_target =
             reorder.is_some_and(|r| r.target == Some(tree::Drop::Under(project_id.clone())));
+        // Names a part of this row, for tests that read where it is drawn.
+        let part = |part: &str| {
+            let name = format!("{part}-{project_id}");
+            move || name
+        };
         let row = self
             .row(SharedString::from(format!("tree-{id}")), selected, p)
+            .debug_selector(part("row"))
             // The dragged project would be filed under this one.
             .when(filing_target, |d| d.bg(p.accent.opacity(0.18)))
             // Its children wrap, so the progress track and the agents line added last each take
@@ -1940,12 +1946,8 @@ impl Sidebar {
             .py(px(5.))
             .flex_wrap()
             .gap_y(px(3.))
-            // The icon lines up past a parent's chevron.
-            .pl(if children.is_some() {
-                inset(0) - px(4.)
-            } else {
-                inset(depth) + px(22.)
-            })
+            // Clear of the column of a Space row's chevron.
+            .pl(inset(depth) + px(22.))
             .text_size(px(font::TEXT))
             .when(root.archived, |d| d.opacity(0.55))
             .tooltip(move |w, c| Tooltip::new(detail.clone()).build(w, c))
@@ -1961,36 +1963,9 @@ impl Sidebar {
                     }
                 }
             }))
-            .when(children.is_some(), |row| {
-                row.child(
-                    div()
-                        .id(SharedString::from(format!("toggle-{project_id}")))
-                        .flex_none()
-                        .size(px(18.))
-                        .flex()
-                        .items_center()
-                        .justify_center()
-                        .text_color(p.subtle)
-                        .child(
-                            icon(if collapsed.is_some() {
-                                "chevron-right"
-                            } else {
-                                "chevron-down"
-                            })
-                            .size(px(12.)),
-                        )
-                        .on_mouse_down(
-                            MouseButton::Left,
-                            cx.listener(|v, _, _, _| v.press_on_chevron = true),
-                        )
-                        .on_click(cx.listener(move |v, _, _, c| {
-                            c.stop_propagation();
-                            v.toggle_parent(&toggled, c);
-                        })),
-                )
-            })
             .child(
                 div()
+                    .debug_selector(part("icon"))
                     .flex_none()
                     .text_color(if selected { p.text } else { p.subtle })
                     .child(icon(if child { "git" } else { "project" })),
@@ -2023,14 +1998,48 @@ impl Sidebar {
                     .flex()
                     .items_center()
                     .gap_2()
+                    // On a crowded row the standing pill is cut off, not drawn over the figure.
+                    .overflow_hidden()
                     .child(
                         div()
+                            .debug_selector(part("name"))
                             .min_w_0()
                             .text_ellipsis()
                             .font_weight(FontWeight::SEMIBOLD)
                             .text_color(if selected { p.text } else { p.subtle })
                             .child(label.clone()),
                     )
+                    .when(children.is_some(), |d| {
+                        d.child(
+                            div()
+                                .id(SharedString::from(format!("toggle-{project_id}")))
+                                .debug_selector(part("toggle"))
+                                .flex_none()
+                                .size(px(18.))
+                                // The icon's own margin in this box makes up the rest of the gap.
+                                .ml(px(-4.))
+                                .flex()
+                                .items_center()
+                                .justify_center()
+                                .text_color(p.subtle)
+                                .child(
+                                    icon(if collapsed.is_some() {
+                                        "chevron-right"
+                                    } else {
+                                        "chevron-down"
+                                    })
+                                    .size(px(12.)),
+                                )
+                                .on_mouse_down(
+                                    MouseButton::Left,
+                                    cx.listener(|v, _, _, _| v.press_on_chevron = true),
+                                )
+                                .on_click(cx.listener(move |v, _, _, c| {
+                                    c.stop_propagation();
+                                    v.toggle_parent(&toggled, c);
+                                })),
+                        )
+                    })
                     .when(standing, |d| d.child(pill("standing", p.subtle)))
                     .into_any_element()
             }))
@@ -2184,12 +2193,10 @@ impl Sidebar {
                     .child(line)
             }))
             .when(!root.archived, |row| {
-                row.child(track(
-                    project.map(|project| (project.position, project.state)),
-                    p,
-                ))
+                let progress = project.map(|project| (project.position, project.state));
+                row.child(track(progress, p).debug_selector(part("track")))
             })
-            .children(agents_line(&agents, p))
+            .children(agents_line(&agents, p).map(|line| line.debug_selector(part("agents"))))
             .children(
                 evaluations::sidebar_line(self.shared.evaluations(), &project_id).map(|line| {
                     div()
@@ -3181,5 +3188,212 @@ mod lens_tests {
         assert!(!started(cx), "nothing is selected yet");
         share(&sidebar, &index, Some(&root), cx);
         assert!(started(cx));
+    }
+}
+
+#[cfg(test)]
+mod row_tests {
+    // Not `super::*`: GPUI's own `test` attribute would shadow the standard one.
+    use super::{INDENT, Sidebar};
+    use crate::bridge::{Bridge, RemoteName};
+    use crate::hosts::Hosts;
+    use crate::preferences::{Lens, Preferences};
+    use crate::shared::{Intent, Shared};
+    use gpui::{
+        AppContext as _, Bounds, Entity, IntoElement, Modifiers, MouseButton, ParentElement as _,
+        Pixels, Styled as _, TestAppContext, VisualTestContext, Window, div, point, px,
+    };
+    use std::{cell::Cell, rc::Rc};
+    use workspace_core::{Role, Session, Status, WorkspaceIndex};
+
+    /// The sidebar at its default width.
+    struct Column(Entity<Sidebar>);
+    impl gpui::Render for Column {
+        fn render(&mut self, _: &mut Window, _: &mut gpui::Context<Self>) -> impl IntoElement {
+            div().w(px(264.)).h(px(900.)).child(self.0.clone())
+        }
+    }
+
+    fn unreachable() -> Bridge {
+        Bridge::unreachable(RemoteName {
+            id: "away".into(),
+            name: "Away".into(),
+        })
+    }
+
+    /// A drawn Outcome tree holding a parent, its child and a loose project beside the parent,
+    /// each with one agent working so it has an agents line.
+    struct Tree<'a> {
+        sidebar: Entity<Sidebar>,
+        cx: &'a mut VisualTestContext,
+        parent: String,
+        child: String,
+        loose: String,
+        /// Whether the sidebar has asked to select anything.
+        selects: Rc<Cell<bool>>,
+        _home: tempfile::TempDir,
+    }
+
+    impl<'a> Tree<'a> {
+        fn draw_named(parent_name: &str, cx: &'a mut TestAppContext) -> Self {
+            let home = tempfile::tempdir().unwrap();
+            let mut host = workspace_host::Host::open_set_up(home.path().join("home")).unwrap();
+            host.set_workspaces_dir(home.path().join("workspaces").to_str().unwrap())
+                .unwrap();
+            let [parent, child, loose] =
+                [parent_name, "Child", "Loose"].map(|name| host.create_project(name).unwrap().id);
+            host.set_project_parent(&child, Some(&parent)).unwrap();
+            let mut snapshot = host.snapshot().unwrap();
+            let agents: Vec<_> = (snapshot.sessions.iter())
+                .map(|coordinator| Session {
+                    id: format!("{}-agent", coordinator.id),
+                    parent_id: Some(coordinator.id.clone()),
+                    role: Role::Implementer,
+                    status: Status::Working,
+                    ..coordinator.clone()
+                })
+                .collect();
+            snapshot.sessions.extend(agents);
+            let index = Rc::new(WorkspaceIndex::new(snapshot, Rc::default()));
+
+            cx.update(|cx| {
+                gpui_component::init(cx);
+                cx.set_global(Preferences::load(home.path()));
+                cx.set_global(super::PendingUpdate(None));
+                cx.set_global(Hosts::new(unreachable(), &[], crate::browse::hosts()));
+            });
+            let (column, cx) = cx.add_window_view(|window, cx| {
+                Column(cx.new(|cx| Sidebar::new(unreachable(), window, cx)))
+            });
+            let sidebar = column.read_with(cx, |column, _| column.0.clone());
+            let selects = Rc::new(Cell::new(false));
+            let heard = selects.clone();
+            cx.update(|window, cx| {
+                cx.subscribe(&sidebar, move |_, intent: &Intent, _| {
+                    heard.set(heard.get() || matches!(intent, Intent::Select(_)))
+                })
+                .detach();
+                let shared = Shared {
+                    index: Some(index),
+                    ..Default::default()
+                };
+                sidebar.update(cx, |sidebar, cx| sidebar.share(shared, window, cx));
+            });
+            let mut tree = Self {
+                sidebar,
+                cx,
+                parent,
+                child,
+                loose,
+                selects,
+                _home: home,
+            };
+            tree.draw();
+            tree
+        }
+
+        fn draw(&mut self) {
+            self.cx.run_until_parked();
+            self.cx.update(|window, cx| window.draw(cx).clear(cx));
+        }
+
+        /// Where a part of `project`'s row was last drawn, if it was.
+        fn find(&mut self, part: &str, project: &str) -> Option<Bounds<Pixels>> {
+            self.cx.debug_bounds(format!("{part}-{project}").leak())
+        }
+
+        fn at(&mut self, part: &str, project: &str) -> Bounds<Pixels> {
+            self.find(part, project)
+                .unwrap_or_else(|| panic!("no {part} is drawn for {project}"))
+        }
+
+        fn assert_chevron_follows_name(&mut self) {
+            let parent = self.parent.clone();
+            let (name, chevron) = (self.at("name", &parent), self.at("toggle", &parent));
+            let gap = chevron.left() - name.right();
+            assert!(gap >= px(0.) && gap <= px(8.), "{gap:?} after the name");
+            assert!((chevron.center().y - name.center().y).abs() <= px(1.));
+        }
+
+        fn parent_is_collapsed(&mut self) -> bool {
+            let child = self.child.clone();
+            let hidden = self.find("row", &child).is_none();
+            let folded = self.sidebar.read_with(self.cx, |sidebar, _| {
+                sidebar.folds(Lens::Outcome).parents.contains(&self.parent)
+            });
+            assert_eq!(
+                hidden, folded,
+                "the child shows unless its parent is folded"
+            );
+            folded
+        }
+    }
+
+    #[gpui::test]
+    fn a_parents_row_lines_up_with_its_siblings_and_its_child_is_indented(cx: &mut TestAppContext) {
+        let mut tree = Tree::draw_named("Parent", cx);
+        let (parent, child, loose) = (tree.parent.clone(), tree.child.clone(), tree.loose.clone());
+
+        for part in ["icon", "name", "track", "agents"] {
+            let [parent, child, loose] =
+                [&parent, &child, &loose].map(|project| tree.at(part, project).left());
+            assert_eq!(
+                parent, loose,
+                "the parent's {part} starts where its sibling's does"
+            );
+            assert_eq!(
+                child,
+                loose + px(INDENT),
+                "the child's {part} is one step in"
+            );
+        }
+    }
+
+    #[gpui::test]
+    fn the_chevron_follows_the_name_and_a_long_name_leaves_room_for_it(cx: &mut TestAppContext) {
+        let long = "A parent whose name is far too long to fit in the sidebar at its usual width";
+        let mut tree = Tree::draw_named(long, cx);
+        let (parent, loose) = (tree.parent.clone(), tree.loose.clone());
+        let (row, chevron) = (tree.at("row", &parent), tree.at("toggle", &parent));
+
+        // The row wraps, so a name that did not truncate, or a figure or status slot pushed
+        // off its line, would make it taller than its sibling's.
+        assert_eq!(row.size.height, tree.at("row", &loose).size.height);
+        tree.assert_chevron_follows_name();
+        assert!(chevron.right() < row.right() && row.right() <= px(264.));
+    }
+
+    #[gpui::test]
+    fn the_chevron_collapses_and_expands_without_selecting(cx: &mut TestAppContext) {
+        let mut tree = Tree::draw_named("Parent", cx);
+        let parent = tree.parent.clone();
+        let chevron = tree.at("toggle", &parent).center();
+        tree.assert_chevron_follows_name();
+
+        tree.cx.simulate_click(chevron, Modifiers::default());
+        tree.draw();
+        assert!(tree.parent_is_collapsed());
+        let chevron = tree.at("toggle", &parent).center();
+        tree.cx.simulate_click(chevron, Modifiers::default());
+        tree.draw();
+        assert!(!tree.parent_is_collapsed());
+
+        // A click that wobbles far enough for GPUI to call it a drag still only toggles.
+        let wobbled = chevron + point(px(4.), px(0.));
+        tree.cx
+            .simulate_mouse_down(chevron, MouseButton::Left, Modifiers::default());
+        tree.cx
+            .simulate_mouse_move(wobbled, MouseButton::Left, Modifiers::default());
+        tree.draw();
+        assert!(tree.cx.update(|_, cx| cx.has_active_drag()));
+        tree.cx
+            .simulate_mouse_up(wobbled, MouseButton::Left, Modifiers::default());
+        tree.draw();
+        assert!(tree.parent_is_collapsed());
+        assert!(!tree.selects.get(), "the chevron selects nothing");
+
+        let name = tree.at("name", &parent).center();
+        tree.cx.simulate_click(name, Modifiers::default());
+        assert!(tree.selects.get(), "the rest of the row selects");
     }
 }
