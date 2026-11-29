@@ -173,6 +173,8 @@ The level is read from the store for every command, so a change at the host appl
 - "Only Studio Mac itself can change remote access"
 - "Only Studio Mac itself can stop or restart Wiffletree's host"
 
+A pull request's read time in the snapshot is by the host's clock, so a device compares it with the host's time or treats one in the future as unknown. A pass that renews it sends no event: a device takes a new snapshot while it shows one. `docs/host-protocol.md` has the fields, under "Pull request reads"; a view-only device reads them too, and an older host leaves them out.
+
 Control devices can still stop agents' turns, as the human at the host can.
 
 ## Uploads

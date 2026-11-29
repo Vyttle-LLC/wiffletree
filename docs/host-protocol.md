@@ -145,6 +145,47 @@ Events say only what to fetch again, never workspace state, so a missed event ca
 - A subscribed connection may send `subscribe` again, without `after`, to a host that lists `resubscribe`. Its `kinds` replace the subscription's from the next event on, and the reply is `null`: no new cursor, and no event after the reply is missed. Events the old `kinds` left out are not sent again, so a client that widens its `kinds` reads what it shows anew. With `after`, it is refused. A host without `resubscribe` refuses any second `subscribe`; reconnect to change the `kinds` there.
 - Each subscriber has a queue of 256 events. A subscriber whose queue is full has it cleared and gets one `resync`, so a slow client never holds the host.
 
+## Pull request reads
+
+`PullRequestCheck.checked_at` is one time for a repository, taken before any pull request is saved: it can say that rows are old, never that one is current. Four fields of the snapshot say it for each ticket. An older host leaves all four out, which says nothing; this one always sends them, empty or not. They are kept in memory, so after a start everything is unknown until the first pass.
+
+- `pull_requests_watched`: the ids of the tickets whose branches are watched now. A ticket is watched while its coordinator is not archived, its repository is on the Repositories page, and it is open, or is accepted or closed with its saved pull request open. A repository that is not on github.com is listed but never read; its `PullRequestCheck.watched` is false.
+- `pull_request_reads`: by ticket, `{found, read_at, merge_state_known}`. **A watched ticket with no entry is unknown.**
+  - `found` is the number of the ticket's recorded, open pull request, or null when the answer proves that the branch has no open one. A recorded closed or merged one gives null.
+  - `read_at` is when the query was sent, in milliseconds by the host's clock.
+  - `merge_state_known` is false when GitHub answered that the merge state is unknown; the ticket then keeps its last one for that head. It is false with a null `found`.
+- `pull_requests_another_open`: the watched tickets whose branch was last seen with an open pull request that is not the recorded one. Being left out proves nothing.
+- `pull_requests_unwatched`: by project, how many accepted and closed tickets of unarchived coordinators are not watched, merged ones included. Most of them have nothing open, and many never had a pull request. The count can't know which, if any, has one open: one that was reopened or opened later, was never saved, or is hidden behind a newer, merged one. No ticket is read for it.
+
+**When there is an entry.** The entries of a repository are removed when a pass starts saving, or finds that the repository is not on github.com. Each ticket's is set again only once its record in the store, and the base that follows it, is what was read. A queue that is full, a failed save, the tickets after it in that pass, or a recorded open pull request that the answer does not list, leaves no entry. A pass that fails, GitHub's rate limit included, saves nothing and leaves the entries to age. An entry is also left out when the host's clock was set back by more than 5 seconds since the read, as its age can't be told; `read_at` in the future by the client's clock is unknown too. Time the Mac slept may not count as passed, so a clock set back by less than that sleep is not seen.
+
+**Which read wins.** Passes have an order of their own, not the clock's, and only the last pass sent for a row of the Repositories page counts:
+
+| Overlap | What counts |
+| --- | --- |
+| A push, a new pull request or its edit, the PR keeper's push included | The repository's entries go when the step starts. No pass sent before it ended counts, whether it reports during or after it |
+| A merge, with the moves of what is stacked on it | The same. A decision that only waits or asks sends nothing and changes no entry |
+| A change of base with a pull request | The same. Without one nothing changes on GitHub |
+| A push by the sync engine, a brain or a Space's storage, or of a new branch | The same, while that push runs. A compile's claim, on a branch of its own, is left out |
+| Two passes of one repository | The last one sent. If the earlier one reports last, it saved over the later one's, so there is no entry until the next pass |
+| The host stops | Nothing is kept. A step cut short may still reach GitHub after the next start's first pass, as would anyone's change |
+
+A change counts for the repository on GitHub, so in every clone of it on the Repositories page, whichever one it ran through. Clones are matched by the name in `origin` and by GitHub's own name, ignoring case; after a rename on GitHub, two clones with different names in `origin` match once GitHub has answered for both. A clone the change didn't run through is read again at its own next pass.
+
+The whole repository's entries go, as one change reaches several pull requests: a merge moves the base under the others. A change made elsewhere, such as by a person or an agent's own push, is known only from the next pass, and GitHub may answer a moment late after any change.
+
+**What is read.** A pass asks for a branch's 2 newest pull requests, and for the numbers of its open ones, 100 at a time and newest first. While all of them are from forks, it asks for the next page, of every such branch in one query, up to 3 pages, after every branch's first answer and only with at least 200 API points left. Beyond them, or without one, it is unknown: a page that fails leaves only its branches unknown, and what was read is recorded as usual. Which pull request is recorded for a ticket is decided from the 2 newest alone. So these are known limits, in each of which the record is as if the open ones had not been asked for:
+
+| The branch has | Recorded | Read |
+| --- | --- | --- |
+| A. Two newer ended ones, and an older open one never recorded | The newest ended one | No entry, in `pull_requests_another_open` |
+| B. Two newer ones from forks, and an older open one | Nothing, or what was recorded before | No entry; in `pull_requests_another_open` unless it is the recorded one |
+| C. As A, for a finished ticket that had the older one recorded open | The newest ended one, so the ticket leaves the watch | Not watched; counted in `pull_requests_unwatched` |
+| D. As A, for an open ticket that had the older one recorded open | The newest ended one | No entry, in `pull_requests_another_open` |
+| Two open ones, the newer among the 2 newest | The newer, as before | Found, in `pull_requests_another_open` |
+
+A successful pass that changes nothing else sends no event, and neither does an entry that goes. A client that shows how fresh a row is must take a new snapshot itself, such as each minute. The reads add about 150 bytes for each watched ticket and 80 for each project with a count.
+
 ## Host files
 
 `resolve_paths` reads only metadata: for each reference, the file it names, as it is when absolute or under `~/`, or else under the first of `bases` that holds it, and whether opening it would run it (an executable, or a `.command`, `.tool` or `.terminal` script). It answers one `ResolvedPath` or `null` per reference, in order.
@@ -171,7 +212,7 @@ Every `Command`, by `type`. A read changes nothing in the store, so no event fol
 | `remove_repository_root` | `path: String` | change |  |
 | `set_added_repositories` | `project_id: String`, `repository_ids: Vec<String>` | change, human only | Replaces the repositories added to a project, answering with the `Project`. A new one its Space lists adds nothing; one added before the Space listed it stays. A project uses its Space's repositories on this Mac, these, and those of its open tickets, which the snapshot lists in `open_ticket_repositories`, archived projects' included. The app one release behind sends `set_project_repositories`, which this host refuses as unknown, and reads a project with no `repositories` as using every repository, for display only. |
 | `remove_repository` | `repository_id: String` | change |  |
-| `snapshot` | — | read | `project_tags` maps each project's id to its derived tags: `started`, false for a project with no ticket ("not started"), and `apps` and `layers`, the values its Space gives the repositories of all its tickets in any state, in the Space's order. A started project with no app is "no app", and with no layer "no layer". They are derived on every read, so a new ticket, a retagged repository and `move_project_to_space` show in the next snapshot. An older host leaves `project_tags` out. A coordinator's `workspace_context` gives the same as `project.tags`. `me_facts` maps each unarchived project's id to what the desktop's Me lens needs from all its tickets, which are mostly in the archive once settled: `ready_to_close`, true for a project that is not standing, has a ticket, has every ticket accepted or closed with its pull request merged or none, and has every child archived; and `merges`, each `{ticket_id, number, base}` for an open pull request whose latest review passed and whose base is a protected branch, which only the human merges into, in the tickets' order; and `last_turn_started`, when any of its sessions, archived workers included, last started a turn, in milliseconds. A project with none of these is left out. They are derived on every read; an older host leaves `me_facts` out. |
+| `snapshot` | — | read | `project_tags` maps each project's id to its derived tags: `started`, false for a project with no ticket ("not started"), and `apps` and `layers`, the values its Space gives the repositories of all its tickets in any state, in the Space's order. A started project with no app is "no app", and with no layer "no layer". They are derived on every read, so a new ticket, a retagged repository and `move_project_to_space` show in the next snapshot. An older host leaves `project_tags` out. A coordinator's `workspace_context` gives the same as `project.tags`. `me_facts` maps each unarchived project's id to what the desktop's Me lens needs from all its tickets, which are mostly in the archive once settled: `ready_to_close`, true for a project that is not standing, has a ticket, has every ticket accepted or closed with its pull request merged or none, and has every child archived; and `merges`, each `{ticket_id, number, base}` for an open pull request whose latest review passed and whose base is a protected branch, which only the human merges into, in the tickets' order; and `last_turn_started`, when any of its sessions, archived workers included, last started a turn, in milliseconds. A project with none of these is left out. They are derived on every read; an older host leaves `me_facts` out. `pull_requests_watched`, `pull_request_reads`, `pull_requests_another_open` and `pull_requests_unwatched` say when each ticket's pull request was read; see [Pull request reads](#pull-request-reads). |
 | `archive` | — | read | Read-only: the history a `Snapshot` leaves out; answered with `Archive`. |
 | `set_live` | `project_id: String`, `enabled: bool` | change |  |
 | `configure_session` | `session_id: String`, `profile: ModelProfile` | change |  |

@@ -2494,6 +2494,9 @@ pub(crate) mod tests {
         let pass = pr_watch::Pass {
             found: vec![found],
             finished: vec![],
+            open: Default::default(),
+            sent: pr_reads::Sent::now(0),
+            repository: None,
             rate_limit: pr_watch::RateLimit {
                 remaining: 4000,
                 reset_at: 0,
@@ -3114,6 +3117,9 @@ pub(crate) mod tests {
         let pass = pr_watch::Pass {
             found: vec![found],
             finished: vec![],
+            open: Default::default(),
+            sent: pr_reads::Sent::now(0),
+            repository: None,
             rate_limit: pr_watch::RateLimit {
                 remaining: 4000,
                 reset_at: 0,
@@ -4202,6 +4208,9 @@ pub(crate) mod tests {
                 worktree_head: Some(f.head()),
             }],
             finished: vec![],
+            open: Default::default(),
+            sent: pr_reads::Sent::now(0),
+            repository: None,
             rate_limit: pr_watch::RateLimit {
                 remaining: 4000,
                 reset_at: 0,
@@ -5800,6 +5809,9 @@ pub(crate) mod tests {
         let outcome = pr_watch::Outcome::Read(pr_watch::Pass {
             found: vec![found],
             finished: vec![],
+            open: Default::default(),
+            sent: pr_reads::Sent::now(0),
+            repository: None,
             rate_limit,
         });
         // In the actor's order: the base first, then the snapshot.

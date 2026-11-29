@@ -72,6 +72,20 @@ fn a_snapshot_stored_before_pull_request_checks_decodes() {
     }))
     .unwrap();
     assert!(snapshot.pull_request_checks.is_empty());
+    // An older host says nothing of reads, which is not that nothing is watched.
+    assert_eq!(snapshot.pull_requests_watched, None);
+    assert_eq!(snapshot.pull_request_reads, None);
+    assert_eq!(snapshot.pull_requests_another_open, None);
+    assert_eq!(snapshot.pull_requests_unwatched, None);
+    let read = PullRequestRead {
+        found: None,
+        read_at: 5,
+        merge_state_known: false,
+    };
+    assert_eq!(
+        serde_json::to_value(read).unwrap(),
+        json!({"found": null, "read_at": 5, "merge_state_known": false})
+    );
 }
 
 #[test]

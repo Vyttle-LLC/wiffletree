@@ -1253,6 +1253,9 @@ mod tests {
                         worktree_head: None,
                     }],
                     finished: vec![],
+                    open: Default::default(),
+                    sent: pr_reads::Sent::now(0),
+                    repository: None,
                     rate_limit: pr_watch::RateLimit {
                         remaining: 4000,
                         reset_at: 0,
