@@ -14,6 +14,9 @@ const MAX_BACKOFF_MS: i64 = 1_800_000;
 const RATE_LIMIT_FLOOR: u64 = 200;
 /// Branches per query; nested connections multiply GraphQL's cost.
 const BRANCHES_PER_QUERY: usize = 50;
+/// Pages of a branch's open PRs, each of 100, read past those from forks. Beyond them the
+/// answer is unknown.
+const OPEN_PAGES: usize = 3;
 /// Automatic wakes on failed checks and conflicts, per PR.
 const WAKE_BUDGET: usize = 3;
 
@@ -38,6 +41,8 @@ pub(crate) struct Query {
     /// A base on the remote whose GitHub repository holds the pull requests.
     pub base: String,
     pub tickets: Vec<TicketBranch>,
+    /// The pass's number, from `pr_reads`.
+    pub pass: u64,
 }
 pub(crate) struct TicketBranch {
     pub ticket_id: String,
@@ -64,6 +69,9 @@ pub(crate) struct Pass {
     /// The finished tickets' PRs, apart so that only recording ever sees them: they neither pace
     /// the watch nor reach the keeper, and an ended PR's base head is not the base's.
     pub finished: Vec<Found>,
+    /// By ticket, its branch's own open PRs, as far as the answer tells.
+    pub open: HashMap<String, Open>,
+    pub sent: pr_reads::Sent,
     pub rate_limit: RateLimit,
 }
 pub(crate) struct Found {
@@ -97,31 +105,38 @@ fn read(query: &Query, gh: impl Fn(&Path, &[&str]) -> Result<String>) -> Result<
     let Some((owner, name)) = github_remote(&query.repository, &query.base)? else {
         return Ok(None);
     };
-    let mut found = vec![];
-    let mut finished = vec![];
-    let mut rate_limit = None;
-    for tickets in query.tickets.chunks(BRANCHES_PER_QUERY) {
+    let ask = |question: String, variables: Vec<String>| -> Result<Value> {
+        // The host is named, so `GH_HOST` cannot point the question at another GitHub.
+        let mut args = vec!["api", "graphql", "--hostname", repositories::GITHUB_HOST];
         // Raw-string fields only: `-F` would let gh coerce values or read files.
         let mut fields = vec![
-            format!("query={}", graphql(tickets.len())),
+            format!("query={question}"),
             format!("owner={owner}"),
             format!("name={name}"),
         ];
-        fields.extend(
-            tickets
-                .iter()
-                .enumerate()
-                .map(|(i, t)| format!("h{i}={}", t.branch)),
-        );
-        // The host is named, so `GH_HOST` cannot point the question at another GitHub.
-        let mut args = vec!["api", "graphql", "--hostname", repositories::GITHUB_HOST];
+        fields.extend(variables);
         for field in &fields {
             args.extend(["-f", field]);
         }
-        let output = gh(&query.repository, &args)?;
-        let (pull_requests, limit) = parse(&serde_json::from_str(&output)?, tickets)?;
-        rate_limit = Some(limit);
-        for (ticket, pull_request, base_head) in pull_requests {
+        Ok(serde_json::from_str(&gh(&query.repository, &args)?)?)
+    };
+    let sent = pr_reads::Sent::now(query.pass);
+    let mut found = vec![];
+    let mut finished = vec![];
+    let mut open = HashMap::new();
+    let mut rate_limit = None;
+    for tickets in query.tickets.chunks(BRANCHES_PER_QUERY) {
+        let branches = (tickets.iter().enumerate())
+            .map(|(i, t)| format!("h{i}={}", t.branch))
+            .collect();
+        let (mut answers, limit) = parse(&ask(graphql(tickets.len()), branches)?, tickets)?;
+        rate_limit = Some(read_past_forks(&mut answers, limit, &ask)?);
+        for answer in answers {
+            let ticket = answer.ticket;
+            open.insert(ticket.ticket_id.clone(), answer.open);
+            let Some((pull_request, base_head)) = answer.pull_request else {
+                continue;
+            };
             let worktree_head = (pull_request.state == PrState::Merged && !ticket.finished)
                 .then(|| runtime::git_output(&ticket.worktree, &["rev-parse", "HEAD"]).ok())
                 .flatten()
@@ -141,8 +156,41 @@ fn read(query: &Query, gh: impl Fn(&Path, &[&str]) -> Result<String>) -> Result<
     Ok(Some(Pass {
         found,
         finished,
+        open,
+        sent,
         rate_limit: rate_limit.context("No ticket branches to read")?,
     }))
+}
+
+/// Reads the next pages of the branches whose open PRs so far are all from forks, all branches'
+/// next page in one query, and returns the rate limit after it.
+fn read_past_forks(
+    answers: &mut [Answer],
+    mut limit: RateLimit,
+    ask: &impl Fn(String, Vec<String>) -> Result<Value>,
+) -> Result<RateLimit> {
+    for _ in 1..OPEN_PAGES {
+        let mut variables = vec![];
+        let mut paged = vec![];
+        for answer in answers.iter_mut() {
+            if let Open::More(cursor) = &answer.open {
+                let i = paged.len();
+                variables.push(format!("h{i}={}", answer.ticket.branch));
+                variables.push(format!("c{i}={cursor}"));
+                paged.push(answer);
+            }
+        }
+        if paged.is_empty() {
+            break;
+        }
+        let json = ask(open_graphql(paged.len()), variables)?;
+        let repository = answered_repository(&json)?;
+        limit = parse_limit(&json)?;
+        for (i, answer) in paged.into_iter().enumerate() {
+            answer.open = own_open(&repository[format!("o{i}")])?;
+        }
+    }
+    Ok(limit)
 }
 
 /// The GitHub owner and name of the base's remote, when the base is a remote ref on github.com.
@@ -191,15 +239,21 @@ pub(crate) const PULL_REQUEST_FIELDS: &str = "fragment pr on PullRequest { numbe
     reviewThreads(last: 50) { nodes { isResolved comments(last: 1) { nodes { databaseId createdAt } } } } \
     comments(last: 1) { nodes { databaseId } } reviews(last: 1) { nodes { databaseId } } }";
 
+/// What tells a branch's open PRs: only enough to find the ticket's own, so a query costs
+/// GitHub one connection more for each branch.
+const OPEN_FIELDS: &str = "orderBy: {field: CREATED_AT, direction: DESC}) \
+    { nodes { number isCrossRepository } pageInfo { hasNextPage endCursor } }";
+
 /// A query for `branches` ticket branches, passed as the variables `$h0…`, with the 2 newest PRs
-/// of each.
+/// of each, and the first page of its open ones.
 fn graphql(branches: usize) -> String {
     let variables: String = (0..branches).map(|i| format!(", $h{i}: String!")).collect();
     let connections: String = (0..branches)
         .map(|i| {
             format!(
                 " t{i}: pullRequests(headRefName: $h{i}, first: 2, \
-                 orderBy: {{field: CREATED_AT, direction: DESC}}) {{ nodes {{ ...pr }} }}"
+                 orderBy: {{field: CREATED_AT, direction: DESC}}) {{ nodes {{ ...pr }} }} \
+                 o{i}: pullRequests(headRefName: $h{i}, states: OPEN, first: 100, {OPEN_FIELDS}"
             )
         })
         .collect();
@@ -210,17 +264,71 @@ fn graphql(branches: usize) -> String {
     )
 }
 
-/// A ticket's PR, with the head of its base branch.
-type TicketPullRequest<'a> = (&'a TicketBranch, PullRequest, String);
+/// A query for the next page of `branches` branches' open PRs, after the cursors `$c0…`.
+fn open_graphql(branches: usize) -> String {
+    let variables: String = (0..branches)
+        .map(|i| format!(", $h{i}: String!, $c{i}: String!"))
+        .collect();
+    let connections: String = (0..branches)
+        .map(|i| {
+            format!(
+                " o{i}: pullRequests(headRefName: $h{i}, states: OPEN, first: 100, \
+                 after: $c{i}, {OPEN_FIELDS}"
+            )
+        })
+        .collect();
+    format!(
+        "query($owner: String!, $name: String!{variables}) {{ \
+         repository(owner: $owner, name: $name) {{{connections} }} \
+         rateLimit {{ remaining resetAt }} }}"
+    )
+}
 
-/// Each ticket's PR and its base's head from a query's answer, with the remaining rate limit. A ticket's PR is its
-/// branch's open PR, or else its newest; PRs from other repositories, such as forks, are skipped.
-pub(crate) fn parse<'a>(
-    json: &Value,
-    tickets: &'a [TicketBranch],
-) -> Result<(Vec<TicketPullRequest<'a>>, RateLimit)> {
-    let data = &json["data"];
-    let repository = &data["repository"];
+/// What GitHub answered for one ticket's branch.
+pub(crate) struct Answer<'a> {
+    pub ticket: &'a TicketBranch,
+    /// The ticket's PR, with the head of its base branch.
+    pub pull_request: Option<(PullRequest, String)>,
+    open: Open,
+}
+/// A branch's own open PRs, as far as an answer tells.
+#[derive(Debug, PartialEq, Eq)]
+pub(crate) enum Open {
+    /// Those seen, newest first.
+    Own(Vec<u64>),
+    None,
+    /// Every one so far is from a fork, and more follow this cursor.
+    More(String),
+    Unknown,
+}
+/// A branch's own open PRs from one page of its open ones, newest first.
+fn own_open(page: &Value) -> Result<Open> {
+    let nodes = page["nodes"]
+        .as_array()
+        .context("GitHub's answer is missing a branch's open PRs")?;
+    let mut own = vec![];
+    for node in nodes {
+        match (node["isCrossRepository"].as_bool(), node["number"].as_u64()) {
+            (Some(false), Some(number)) => own.push(number),
+            (Some(true), _) => {}
+            _ => return Ok(Open::Unknown),
+        }
+    }
+    if !own.is_empty() {
+        return Ok(Open::Own(own));
+    }
+    let info = &page["pageInfo"];
+    Ok(
+        match (info["hasNextPage"].as_bool(), info["endCursor"].as_str()) {
+            (Some(false), _) => Open::None,
+            (Some(true), Some(cursor)) => Open::More(cursor.to_owned()),
+            _ => Open::Unknown,
+        },
+    )
+}
+
+fn answered_repository(json: &Value) -> Result<&Value> {
+    let repository = &json["data"]["repository"];
     if !repository.is_object() {
         bail!(
             "GitHub returned no repository: {}",
@@ -229,7 +337,32 @@ pub(crate) fn parse<'a>(
                 .unwrap_or("no reason given")
         );
     }
-    let mut found = vec![];
+    Ok(repository)
+}
+
+fn parse_limit(json: &Value) -> Result<RateLimit> {
+    let limit = &json["data"]["rateLimit"];
+    let reset_at = limit["resetAt"]
+        .as_str()
+        .and_then(|at| chrono::DateTime::parse_from_rfc3339(at).ok())
+        .context("GitHub's answer is missing its rate limit")?;
+    Ok(RateLimit {
+        remaining: limit["remaining"]
+            .as_u64()
+            .context("GitHub's answer is missing its rate limit")?,
+        reset_at: reset_at.timestamp_millis(),
+    })
+}
+
+/// Each ticket's PR and its base's head from a query's answer, with the remaining rate limit. A
+/// ticket's PR is its branch's newest open PR, or else its newest of the two read; PRs from other
+/// repositories, such as forks, are skipped.
+pub(crate) fn parse<'a>(
+    json: &Value,
+    tickets: &'a [TicketBranch],
+) -> Result<(Vec<Answer<'a>>, RateLimit)> {
+    let repository = answered_repository(json)?;
+    let mut answers = vec![];
     for (i, ticket) in tickets.iter().enumerate() {
         let nodes = repository[format!("t{i}")]["nodes"]
             .as_array()
@@ -242,27 +375,21 @@ pub(crate) fn parse<'a>(
             .iter()
             .find(|n| n["state"] == "OPEN")
             .or_else(|| own.first());
-        if let Some(node) = chosen {
-            let base_head = node["baseRefOid"]
-                .as_str()
-                .context("A PR is missing baseRefOid")?;
-            found.push((ticket, pull_request(node)?, base_head.to_owned()));
-        }
+        answers.push(Answer {
+            ticket,
+            pull_request: chosen.map(|node| with_base_head(node)).transpose()?,
+            open: own_open(&repository[format!("o{i}")])?,
+        });
     }
-    let limit = &data["rateLimit"];
-    let reset_at = limit["resetAt"]
+    Ok((answers, parse_limit(json)?))
+}
+
+/// A PR, with the head of its base branch.
+fn with_base_head(node: &Value) -> Result<(PullRequest, String)> {
+    let base_head = node["baseRefOid"]
         .as_str()
-        .and_then(|at| chrono::DateTime::parse_from_rfc3339(at).ok())
-        .context("GitHub's answer is missing its rate limit")?;
-    Ok((
-        found,
-        RateLimit {
-            remaining: limit["remaining"]
-                .as_u64()
-                .context("GitHub's answer is missing its rate limit")?,
-            reset_at: reset_at.timestamp_millis(),
-        },
-    ))
+        .context("A PR is missing baseRefOid")?;
+    Ok((pull_request(node)?, base_head.to_owned()))
 }
 
 fn pull_request(node: &Value) -> Result<PullRequest> {
@@ -428,6 +555,21 @@ impl Watch {
     }
 }
 
+/// A PR as read, with what GitHub did not say kept from the ticket's record of it.
+fn recordable(mut new: PullRequest, old: Option<&PullRequest>) -> PullRequest {
+    let Some(old) = old.filter(|old| old.number == new.number) else {
+        return new;
+    };
+    // GitHub computes the merge state lazily, and merged PRs report it unknown. A new head needs
+    // its own reading.
+    if new.merge_state == MergeState::Unknown && old.head == new.head {
+        new.merge_state = old.merge_state;
+    }
+    // GitHub does not say who merged; the host's own record of its merge stands.
+    new.merged_by_host = old.merged_by_host.clone();
+    new
+}
+
 impl Host {
     /// Each repository with a ticket to watch, keyed by ID: an open ticket, or a finished one
     /// whose recorded PR is open, whose coordinator is not archived.
@@ -473,6 +615,7 @@ impl Host {
                         repository: repository.path.into(),
                         base,
                         tickets: watched,
+                        pass: 0,
                     },
                 ));
             }
@@ -506,12 +649,66 @@ impl Host {
         let mut changed =
             previous.is_none_or(|p| p.error != check.error || p.watched != check.watched);
         self.pull_request_checks.insert(repository.into(), check);
+        // From here until a ticket's read is saved, when it was read is unknown. A failed pass
+        // read nothing and changes nothing, so its entries only age.
+        if !matches!(outcome, Outcome::Failed(_)) {
+            self.pr_reads.forget(repository);
+        }
         if let Outcome::Read(pass) = outcome {
+            let mut unfound: HashSet<&String> = pass.open.keys().collect();
             for found in pass.found.iter().chain(&pass.finished) {
                 changed |= self.record_pull_request(found)?;
+                unfound.remove(&found.ticket_id);
+                self.note_read(repository, pass, &found.ticket_id, Some(found));
+            }
+            for id in unfound {
+                self.note_read(repository, pass, id, None);
             }
         }
         Ok(changed)
+    }
+    /// Notes when the ticket's branch was read, once `found`, its PR in the pass, is recorded. A
+    /// ticket whose record is not what was read, or cannot be read back, has no entry.
+    fn note_read(&mut self, repository: &str, pass: &Pass, id: &str, found: Option<&Found>) {
+        let Ok(ticket) = self.ticket(id) else {
+            return;
+        };
+        if found.is_some_and(|found| !self.is_saved(found).unwrap_or(false)) {
+            return;
+        }
+        let recorded = ticket.open_pull_request().map(|pr| pr.number);
+        let read = match pass.open.get(id) {
+            // Without the PR's own facts in the pass, its number alone was read.
+            Some(Open::Own(own)) => found
+                .filter(|_| recorded.is_some() && recorded == own.first().copied())
+                .map(|found| {
+                    pass.sent.read(
+                        recorded,
+                        found.pull_request.merge_state != MergeState::Unknown,
+                    )
+                }),
+            Some(Open::None) if recorded.is_none() => Some(pass.sent.read(None, false)),
+            _ => None,
+        };
+        let another = matches!(pass.open.get(id), Some(Open::Own(own))
+            if own.iter().any(|number| Some(*number) != recorded));
+        self.pr_reads
+            .saved(repository, id, pass.sent, read, another);
+    }
+    /// Whether the ticket's record, and the base that follows it, is what the pass read.
+    fn is_saved(&self, found: &Found) -> Result<bool> {
+        let mut ticket = self.ticket(&found.ticket_id)?;
+        let read = recordable(found.pull_request.clone(), ticket.pull_request.as_ref());
+        if ticket.pull_request.as_ref() != Some(&read) {
+            return Ok(false);
+        }
+        let base = self.ticket_base(&ticket)?;
+        let repository = self.ticket_repository(&ticket)?;
+        Ok(!stacks::follow_pull_request(
+            &mut ticket,
+            &base,
+            &repository,
+        ))
     }
     fn record_pull_request(&mut self, found: &Found) -> Result<bool> {
         let mut ticket = self.ticket(&found.ticket_id)?;
@@ -519,20 +716,7 @@ impl Host {
             return Ok(false);
         }
         let old = ticket.pull_request.clone();
-        let mut new = found.pull_request.clone();
-        // GitHub computes the merge state lazily, and merged PRs report it unknown. A new head
-        // needs its own reading.
-        if new.merge_state == MergeState::Unknown
-            && let Some(old) = old
-                .as_ref()
-                .filter(|old| old.number == new.number && old.head == new.head)
-        {
-            new.merge_state = old.merge_state;
-        }
-        // GitHub does not say who merged; the host's own record of its merge stands.
-        if let Some(old) = old.as_ref().filter(|old| old.number == new.number) {
-            new.merged_by_host = old.merged_by_host.clone();
-        }
+        let new = recordable(found.pull_request.clone(), old.as_ref());
         if old.as_ref() == Some(&new) {
             return self.follow_pull_request_base(ticket);
         }
@@ -819,6 +1003,9 @@ pub(crate) mod tests {
     fn answer(branches: Vec<Vec<Value>>) -> Value {
         let mut repository = json!({});
         for (i, nodes) in branches.into_iter().enumerate() {
+            let open: Vec<&Value> = nodes.iter().filter(|n| n["state"] == "OPEN").collect();
+            repository[format!("o{i}")] = json!({ "nodes": open,
+                "pageInfo": {"hasNextPage": false, "endCursor": null} });
             repository[format!("t{i}")] = json!({ "nodes": nodes });
         }
         json!({"data": {"repository": repository,
@@ -837,18 +1024,18 @@ pub(crate) mod tests {
     /// The PR parsed for a single branch with these nodes.
     fn chosen(nodes: Vec<Value>) -> Option<PullRequest> {
         let tickets = branches(1);
-        let (found, _) = parse(&answer(vec![nodes]), &tickets).unwrap();
-        found.into_iter().next().map(|(_, pr, _)| pr)
+        let (answers, _) = parse(&answer(vec![nodes]), &tickets).unwrap();
+        answers[0].pull_request.clone().map(|(pr, _)| pr)
     }
 
     #[test]
     fn pr_31_parses_as_merged_with_its_merge_commit_and_rate_limit() {
         let tickets = branches(2);
-        let (found, limit) =
+        let (answers, limit) =
             parse(&answer(vec![vec![node(31, "MERGED")], vec![]]), &tickets).unwrap();
-        assert_eq!(found.len(), 1);
-        assert_eq!(found[0].0.ticket_id, "t0");
-        let pr = &found[0].1;
+        assert_eq!(answers[0].ticket.ticket_id, "t0");
+        assert!(answers[1].pull_request.is_none());
+        let (pr, _) = answers[0].pull_request.as_ref().unwrap();
         assert_eq!(
             (pr.number, pr.state, pr.merge_state, pr.checks),
             (
@@ -1019,6 +1206,7 @@ pub(crate) mod tests {
                 worktree: repository.into(),
                 finished: false,
             }],
+            pass: 1,
         }
     }
 
@@ -1115,6 +1303,8 @@ pub(crate) mod tests {
                 worktree_head: None,
             }],
             finished: vec![],
+            open: HashMap::new(),
+            sent: pr_reads::Sent::now(0),
             rate_limit: RateLimit {
                 remaining,
                 reset_at,
@@ -1292,6 +1482,8 @@ pub(crate) mod tests {
                 worktree_head: None,
             }],
             finished: vec![],
+            open: HashMap::new(),
+            sent: pr_reads::Sent::now(0),
             rate_limit: RateLimit {
                 remaining: 4000,
                 reset_at: 0,
@@ -2113,5 +2305,699 @@ pub(crate) mod tests {
             .collect();
         assert_eq!(kinds.len(), 5, "{kinds:?}");
         assert!(sent.iter().all(|body| !body.contains(hostile)));
+    }
+
+    /// `host_with_ticket`, with `count` tickets in a repository on github.com.
+    fn on_github(count: usize) -> (tempfile::TempDir, Host, Vec<Ticket>) {
+        let (home, mut host, ticket) = host_with_ticket();
+        let folder = home.path().join("web");
+        git(
+            &folder,
+            &["remote", "add", "origin", "https://github.com/o/r"],
+        );
+        let mut tickets = vec![ticket];
+        for i in 1..count {
+            let (coordinator, repository) = (&tickets[0].coordinator_id, &tickets[0].repository_id);
+            let more = host
+                .create_ticket(coordinator, repository, &format!("More {i}"), "Do")
+                .unwrap();
+            tickets.push(more);
+        }
+        (home, host, tickets)
+    }
+    /// The pass the service would send now, not yet read.
+    fn send(host: &mut Host) -> (String, Query) {
+        let (repository, mut query) = host.pull_request_queries().unwrap().remove(0);
+        query.base = "origin/main".into();
+        query.pass = host.pr_reads.send(&repository);
+        (repository, query)
+    }
+    /// Reads the sent pass, with these PRs on each branch, newest first, as GitHub answers it:
+    /// the newest two whole, and each open one's number.
+    fn read_as(query: &Query, branches: Vec<Vec<Value>>) -> Outcome {
+        let mut json = answer(branches);
+        for (_, connection) in json["data"]["repository"].as_object_mut().unwrap() {
+            if connection.get("pageInfo").is_none() {
+                connection["nodes"].as_array_mut().unwrap().truncate(2);
+            }
+        }
+        fetch_with(query, |_, _| Ok(json.to_string()))
+    }
+    fn record_pass(host: &mut Host, repository: &str, outcome: &Outcome) -> Result<bool> {
+        host.record_pull_requests(repository, outcome, 1, 1)
+    }
+    /// A whole pass over one branch or more.
+    fn look(host: &mut Host, branches: Vec<Vec<Value>>) -> Result<bool> {
+        let (repository, query) = send(host);
+        let outcome = read_as(&query, branches);
+        record_pass(host, &repository, &outcome)
+    }
+    fn entry(host: &Host, ticket: &Ticket) -> Option<PullRequestRead> {
+        let reads = host.snapshot().unwrap().pull_request_reads.unwrap();
+        reads.get(&ticket.id).cloned()
+    }
+    /// What the ticket's read found, or `None` when it has no entry.
+    fn found_number(host: &Host, ticket: &Ticket) -> Option<Option<u64>> {
+        entry(host, ticket).map(|read| read.found)
+    }
+    fn another_open(host: &Host, ticket: &Ticket) -> bool {
+        let tickets = host.snapshot().unwrap().pull_requests_another_open.unwrap();
+        tickets.contains(&ticket.id)
+    }
+    fn recorded(host: &Host, ticket: &Ticket) -> Option<(u64, PrState)> {
+        let pr = host.ticket(&ticket.id).unwrap().pull_request?;
+        Some((pr.number, pr.state))
+    }
+    fn clean(number: u64) -> Value {
+        let mut pr = node(number, "OPEN");
+        pr["mergeStateStatus"] = json!("CLEAN");
+        pr
+    }
+    fn fork(number: u64) -> Value {
+        let mut pr = clean(number);
+        pr["isCrossRepository"] = json!(true);
+        pr
+    }
+    fn fill_queue(host: &mut Host, ticket: &Ticket) {
+        for i in 0..1024 {
+            host.send(&format!("m{i}"), None, &ticket.coordinator_id, "Queued")
+                .unwrap();
+        }
+    }
+
+    #[test]
+    fn a_saved_read_has_the_time_its_query_was_sent_and_an_unchanged_one_a_new_time() {
+        let (_home, mut host, tickets) = on_github(2);
+        let mut reads = vec![];
+        for _ in 0..2 {
+            let (repository, query) = send(&mut host);
+            let before = now();
+            let asked = std::cell::Cell::new(0);
+            let outcome = fetch_with(&query, |_, _| {
+                asked.set(now());
+                std::thread::sleep(std::time::Duration::from_millis(20));
+                Ok(answer(vec![vec![clean(12)], vec![]]).to_string())
+            });
+            record_pass(&mut host, &repository, &outcome).unwrap();
+            let read = entry(&host, &tickets[0]).unwrap();
+            assert!((before..=asked.get()).contains(&read.read_at));
+            assert_eq!((read.found, read.merge_state_known), (Some(12), true));
+            assert_eq!(found_number(&host, &tickets[1]), Some(None));
+            reads.push(read.read_at);
+        }
+        assert!(reads[1] > reads[0]);
+        assert_eq!(
+            pull_request_events(&host),
+            1,
+            "the second read saved nothing"
+        );
+    }
+
+    #[test]
+    fn a_host_start_knows_no_read_until_its_first_pass() {
+        let (home, mut host, tickets) = on_github(1);
+        look(&mut host, vec![vec![clean(12)]]).unwrap();
+        assert_eq!(found_number(&host, &tickets[0]), Some(Some(12)));
+        // A pass that was under way when the host stopped reports to nobody.
+        let _ = send(&mut host);
+        drop(host);
+        let mut host = Host::open_set_up(home.path().join("home")).unwrap();
+        assert_eq!(recorded(&host, &tickets[0]), Some((12, PrState::Open)));
+        assert_eq!(entry(&host, &tickets[0]), None);
+        let watched = host.snapshot().unwrap().pull_requests_watched.unwrap();
+        assert_eq!(watched, [tickets[0].id.clone()]);
+        look(&mut host, vec![vec![clean(12)]]).unwrap();
+        assert_eq!(found_number(&host, &tickets[0]), Some(Some(12)));
+    }
+
+    #[test]
+    fn a_full_queue_removes_the_read() {
+        let (_home, mut host, tickets) = on_github(1);
+        look(&mut host, vec![vec![clean(12)]]).unwrap();
+        fill_queue(&mut host, &tickets[0]);
+        let merged = || vec![vec![node(12, "MERGED")]];
+        look(&mut host, merged()).unwrap();
+        assert_eq!(recorded(&host, &tickets[0]), Some((12, PrState::Open)));
+        assert_eq!(entry(&host, &tickets[0]), None);
+        host.db
+            .execute("UPDATE messages SET receipt='completed' WHERE id='m0'", [])
+            .unwrap();
+        look(&mut host, merged()).unwrap();
+        assert_eq!(found_number(&host, &tickets[0]), Some(None));
+    }
+
+    #[test]
+    fn an_unsaved_change_of_the_same_open_pr_has_no_read() {
+        let (_home, mut host, tickets) = on_github(1);
+        look(&mut host, vec![vec![clean(12)]]).unwrap();
+        fill_queue(&mut host, &tickets[0]);
+        let mut failed = clean(12);
+        failed["headRefOid"] = json!("9e03c1b0");
+        failed["commits"]["nodes"][0]["commit"]["statusCheckRollup"]["state"] = json!("FAILURE");
+        look(&mut host, vec![vec![failed]]).unwrap();
+        let saved = host.ticket(&tickets[0].id).unwrap().pull_request.unwrap();
+        assert_eq!((saved.number, saved.head.as_str()), (12, HEAD));
+        assert_eq!(entry(&host, &tickets[0]), None);
+    }
+
+    #[test]
+    fn a_base_that_could_not_be_followed_has_no_read() {
+        let mut f = crate::publish::tests::fixture();
+        let ticket = f.ticket();
+        let into = |base: &str| {
+            let mut pr = clean(45);
+            pr["baseRefName"] = json!(base);
+            vec![vec![pr]]
+        };
+        look(&mut f.host, into("main")).unwrap();
+        assert_eq!(found_number(&f.host, &ticket), Some(Some(45)));
+        fill_queue(&mut f.host, &ticket);
+        look(&mut f.host, into("release")).unwrap();
+        assert_eq!(
+            f.ticket().pull_request.unwrap().base,
+            "release",
+            "the pull request itself is saved"
+        );
+        assert_eq!(entry(&f.host, &ticket), None);
+    }
+
+    #[test]
+    fn a_failed_save_leaves_no_read_for_its_ticket_and_those_after_it() {
+        let (_home, mut host, tickets) = on_github(3);
+        let pass = |numbers: [u64; 3]| numbers.map(|n| vec![clean(n)]).to_vec();
+        look(&mut host, pass([11, 12, 13])).unwrap();
+        let refuse = format!(
+            "CREATE TRIGGER refuse BEFORE UPDATE ON tickets WHEN OLD.id='{}' BEGIN SELECT RAISE(ABORT, 'injected'); END",
+            tickets[1].id
+        );
+        host.db.execute_batch(&refuse).unwrap();
+        assert!(look(&mut host, pass([11, 22, 13])).is_err());
+        let read = |host: &Host| {
+            let of = |i: usize| found_number(host, &tickets[i]);
+            [of(0), of(1), of(2)]
+        };
+        assert_eq!(read(&host), [Some(Some(11)), None, None]);
+        host.db.execute_batch("DROP TRIGGER refuse").unwrap();
+        look(&mut host, pass([11, 22, 13])).unwrap();
+        assert_eq!(
+            read(&host),
+            [Some(Some(11)), Some(Some(22)), Some(Some(13))]
+        );
+        // The last ticket has no PR and nothing to save, but the pass ended before it.
+        host.db.execute_batch(&refuse).unwrap();
+        assert!(look(&mut host, vec![vec![clean(11)], vec![clean(32)], vec![]]).is_err());
+        assert_eq!(read(&host), [Some(Some(11)), None, None]);
+    }
+
+    #[test]
+    fn a_failed_pass_leaves_the_read_to_age() {
+        let (_home, mut host, tickets) = on_github(1);
+        look(&mut host, vec![vec![clean(12)]]).unwrap();
+        let before = entry(&host, &tickets[0]);
+        let (repository, query) = send(&mut host);
+        let limited = fetch_with(&query, |_, _| bail!("gh failed: API rate limit exceeded"));
+        record_pass(&mut host, &repository, &limited).unwrap();
+        assert!(before.is_some());
+        assert_eq!(entry(&host, &tickets[0]), before);
+    }
+
+    #[test]
+    fn a_repository_that_left_github_has_no_reads() {
+        let (_home, mut host, tickets) = on_github(1);
+        look(&mut host, vec![vec![clean(12)]]).unwrap();
+        let (repository, _) = send(&mut host);
+        record_pass(&mut host, &repository, &Outcome::NotOnGitHub).unwrap();
+        assert_eq!(entry(&host, &tickets[0]), None);
+    }
+
+    #[test]
+    fn an_unknown_merge_state_is_read_but_not_known() {
+        let (_home, mut host, tickets) = on_github(1);
+        for (state, known) in [("CLEAN", true), ("UNKNOWN", false), ("BEHIND", true)] {
+            let mut pr = node(12, "OPEN");
+            pr["mergeStateStatus"] = json!(state);
+            look(&mut host, vec![vec![pr]]).unwrap();
+            let read = entry(&host, &tickets[0]).unwrap();
+            assert_eq!((read.found, read.merge_state_known), (Some(12), known));
+            let saved = host.ticket(&tickets[0].id).unwrap().pull_request.unwrap();
+            let kept = if state == "BEHIND" {
+                MergeState::Behind
+            } else {
+                MergeState::Clean
+            };
+            assert_eq!(saved.merge_state, kept);
+        }
+    }
+
+    #[test]
+    fn forks_alone_prove_there_is_none_and_an_ended_pr_is_not_an_open_one() {
+        for branch in [
+            vec![],
+            vec![fork(9), fork(8), fork(7)],
+            vec![node(16, "MERGED"), node(15, "CLOSED")],
+        ] {
+            let (_home, mut host, tickets) = on_github(1);
+            look(&mut host, vec![branch]).unwrap();
+            let read = entry(&host, &tickets[0]).unwrap();
+            assert_eq!((read.found, read.merge_state_known), (None, false));
+            assert!(!another_open(&host, &tickets[0]));
+        }
+    }
+
+    /// Reads one branch whose newest two PRs are `newest`, and whose open ones come in `pages`.
+    /// Returns the pass and the queries it took.
+    fn read_pages(query: &Query, newest: Vec<Value>, pages: &[Value]) -> (Outcome, Vec<String>) {
+        let calls = std::cell::RefCell::new(vec![]);
+        let outcome = fetch_with(query, |_, args| {
+            let page = calls.borrow().len();
+            calls.borrow_mut().push(args.join(" "));
+            let mut json = answer(vec![newest.clone()]);
+            json["data"]["repository"]["o0"] = pages[page].clone();
+            json["data"]["rateLimit"]["remaining"] = json!(4000 - page);
+            Ok(json.to_string())
+        });
+        (outcome, calls.into_inner())
+    }
+    fn page(nodes: Vec<Value>, next: Option<&str>) -> Value {
+        json!({"nodes": nodes, "pageInfo": {"hasNextPage": next.is_some(), "endCursor": next}})
+    }
+
+    #[test]
+    fn forks_are_read_past_up_to_three_pages() {
+        let forks = || vec![fork(9), fork(8)];
+        let more = |cursor| page(forks(), Some(cursor));
+        for (pages, expected, another) in [
+            (vec![more("A"), page(forks(), None)], Some(None), false),
+            (
+                vec![more("A"), more("B"), page(forks(), None)],
+                Some(None),
+                false,
+            ),
+            (vec![more("A"), page(vec![clean(5)], None)], None, true),
+            (vec![more("A"), more("B"), more("C")], None, false),
+        ] {
+            let (_home, mut host, tickets) = on_github(1);
+            let (repository, query) = send(&mut host);
+            let (outcome, calls) = read_pages(&query, forks(), &pages);
+            assert_eq!(calls.len(), pages.len());
+            assert!(calls[0].contains("states: OPEN, first: 100"));
+            for (call, cursor) in calls[1..].iter().zip(["A", "B"]) {
+                assert!(call.ends_with(&format!("-f c0={cursor}")), "{call}");
+                assert!(call.contains("after: $c0"));
+                assert!(
+                    !call.contains("fragment pr"),
+                    "a page costs no PR's details"
+                );
+            }
+            let Outcome::Read(pass) = &outcome else {
+                panic!("not read");
+            };
+            assert_eq!(pass.rate_limit.remaining, 4001 - calls.len() as u64);
+            record_pass(&mut host, &repository, &outcome).unwrap();
+            assert_eq!(found_number(&host, &tickets[0]), expected);
+            assert_eq!(another_open(&host, &tickets[0]), another);
+            assert_eq!(recorded(&host, &tickets[0]), None);
+        }
+    }
+
+    #[test]
+    fn branches_still_hidden_by_forks_share_the_next_query() {
+        let (_home, mut host, tickets) = on_github(3);
+        let (repository, query) = send(&mut host);
+        let calls = std::cell::RefCell::new(vec![]);
+        let outcome = fetch_with(&query, |_, args| {
+            calls.borrow_mut().push(args.join(" "));
+            let more = page(vec![fork(9)], Some("A"));
+            let mut json = answer(vec![vec![], vec![clean(12)], vec![]]);
+            if calls.borrow().len() == 1 {
+                json["data"]["repository"]["o0"] = more.clone();
+                json["data"]["repository"]["o2"] = more;
+            } else {
+                json = answer(vec![vec![fork(8)], vec![clean(6)]]);
+            }
+            Ok(json.to_string())
+        });
+        assert_eq!(calls.borrow().len(), 2);
+        let page = &calls.borrow()[1];
+        assert!(page.contains(&format!("h0={} -f c0=A", tickets[0].branch)));
+        assert!(page.contains(&format!("h1={} -f c1=A", tickets[2].branch)));
+        record_pass(&mut host, &repository, &outcome).unwrap();
+        assert_eq!(found_number(&host, &tickets[0]), Some(None));
+        assert_eq!(found_number(&host, &tickets[1]), Some(Some(12)));
+        assert_eq!(found_number(&host, &tickets[2]), None);
+        assert!(another_open(&host, &tickets[2]));
+    }
+
+    #[test]
+    fn a_failed_page_fails_the_pass_and_records_nothing() {
+        let (_home, mut host, tickets) = on_github(2);
+        let (repository, query) = send(&mut host);
+        let calls = std::cell::Cell::new(0);
+        let outcome = fetch_with(&query, |_, _| {
+            calls.set(calls.get() + 1);
+            if calls.get() > 1 {
+                bail!("gh failed: API rate limit exceeded");
+            }
+            let mut json = answer(vec![vec![clean(12)], vec![]]);
+            json["data"]["repository"]["o1"] = page(vec![fork(9)], Some("A"));
+            Ok(json.to_string())
+        });
+        assert!(matches!(outcome, Outcome::Failed(_)));
+        record_pass(&mut host, &repository, &outcome).unwrap();
+        assert_eq!(recorded(&host, &tickets[0]), None);
+        assert_eq!(entry(&host, &tickets[0]), None);
+    }
+
+    #[test]
+    fn an_answer_that_does_not_tell_proves_nothing() {
+        let mut unsure = fork(9);
+        unsure["isCrossRepository"] = Value::Null;
+        let unsure = page(vec![unsure], None);
+        let end = json!({"nodes": [], "pageInfo": {"hasNextPage": null, "endCursor": null}});
+        let no_cursor = json!({"nodes": [], "pageInfo": {"hasNextPage": true, "endCursor": null}});
+        let mut own = clean(9);
+        own["number"] = Value::Null;
+        let own_without_number = page(vec![own], None);
+        let null_node = page(vec![Value::Null], None);
+        for open in [unsure, own_without_number, end, no_cursor, null_node] {
+            let (_home, mut host, tickets) = on_github(1);
+            let (repository, query) = send(&mut host);
+            let (outcome, _) = read_pages(&query, vec![], std::slice::from_ref(&open));
+            record_pass(&mut host, &repository, &outcome).unwrap();
+            assert_eq!(entry(&host, &tickets[0]), None, "{open}");
+        }
+    }
+
+    #[test]
+    fn two_lists_that_disagree_give_no_read() {
+        for (newest, open) in [
+            (vec![clean(12)], page(vec![], None)),
+            (vec![clean(12)], page(vec![clean(13), clean(12)], None)),
+        ] {
+            let (_home, mut host, tickets) = on_github(1);
+            let (repository, query) = send(&mut host);
+            let (outcome, _) = read_pages(&query, newest, &[open]);
+            record_pass(&mut host, &repository, &outcome).unwrap();
+            assert_eq!(recorded(&host, &tickets[0]), Some((12, PrState::Open)));
+            assert_eq!(entry(&host, &tickets[0]), None);
+        }
+    }
+
+    /// Records what `nodes` gave before this change: only the newest two were asked for.
+    fn recorded_before(nodes: &[Value]) -> Option<(u64, PrState)> {
+        let own: Vec<_> = (nodes.iter().take(2))
+            .filter(|n| n["isCrossRepository"] == false)
+            .map(|n| pull_request(n).unwrap())
+            .collect();
+        let open = own.iter().find(|pr| pr.state == PrState::Open);
+        open.or(own.first()).map(|pr| (pr.number, pr.state))
+    }
+
+    #[test]
+    fn a_hidden_older_open_pr_leaves_the_record_and_the_read_unknown() {
+        let ended = || vec![node(16, "MERGED"), node(15, "CLOSED"), clean(12)];
+        // A: never recorded. D: recorded open before two newer ones came.
+        for first in [vec![], vec![clean(12)]] {
+            let (_home, mut host, tickets) = on_github(1);
+            look(&mut host, vec![first]).unwrap();
+            look(&mut host, vec![ended()]).unwrap();
+            assert_eq!(recorded(&host, &tickets[0]), Some((16, PrState::Merged)));
+            assert_eq!(recorded(&host, &tickets[0]), recorded_before(&ended()));
+            assert_eq!(entry(&host, &tickets[0]), None);
+            assert!(another_open(&host, &tickets[0]));
+        }
+        // B: behind two forks nothing is recorded.
+        let (_home, mut host, tickets) = on_github(1);
+        let behind = || vec![fork(16), fork(15), clean(12)];
+        look(&mut host, vec![behind()]).unwrap();
+        assert_eq!(recorded(&host, &tickets[0]), None);
+        assert_eq!(recorded_before(&behind()), None);
+        assert_eq!(entry(&host, &tickets[0]), None);
+        assert!(another_open(&host, &tickets[0]));
+        // Once it is recorded, only its number is read, which is no read of it.
+        look(&mut host, vec![vec![clean(12)]]).unwrap();
+        assert_eq!(found_number(&host, &tickets[0]), Some(Some(12)));
+        look(&mut host, vec![behind()]).unwrap();
+        assert_eq!(recorded(&host, &tickets[0]), Some((12, PrState::Open)));
+        assert_eq!(entry(&host, &tickets[0]), None);
+        assert!(!another_open(&host, &tickets[0]), "it is the recorded one");
+        // C: a finished ticket still leaves the watch on the newest, ended one.
+        let (_home, mut host, tickets) = on_github(1);
+        look(&mut host, vec![vec![clean(12)]]).unwrap();
+        let mut ticket = host.ticket(&tickets[0].id).unwrap();
+        ticket.state = TicketState::Accepted;
+        host.save_ticket(&ticket).unwrap();
+        look(&mut host, vec![ended()]).unwrap();
+        assert_eq!(recorded(&host, &ticket), Some((16, PrState::Merged)));
+        assert!(host.pull_request_queries().unwrap().is_empty());
+        assert_eq!(entry(&host, &ticket), None);
+        let snapshot = host.snapshot().unwrap();
+        assert_eq!(snapshot.pull_requests_watched, Some(vec![]));
+        assert_eq!(snapshot.pull_requests_another_open, Some(vec![]));
+        assert_eq!(
+            snapshot
+                .pull_requests_unwatched
+                .unwrap()
+                .into_values()
+                .sum::<u64>(),
+            1
+        );
+    }
+
+    #[test]
+    fn of_two_open_prs_the_newest_is_read_and_the_other_is_said_to_be_there() {
+        for nodes in [
+            vec![clean(16), clean(12)],
+            vec![clean(16), node(15, "CLOSED"), clean(12)],
+            vec![node(17, "CLOSED"), clean(16), clean(12)],
+        ] {
+            let (_home, mut host, tickets) = on_github(1);
+            look(&mut host, vec![nodes.clone()]).unwrap();
+            assert_eq!(recorded(&host, &tickets[0]), recorded_before(&nodes));
+            assert_eq!(found_number(&host, &tickets[0]), Some(Some(16)));
+            assert!(another_open(&host, &tickets[0]));
+            look(&mut host, vec![vec![clean(16), node(12, "CLOSED")]]).unwrap();
+            assert!(!another_open(&host, &tickets[0]));
+        }
+    }
+
+    #[test]
+    fn a_recorded_open_pr_that_is_no_longer_on_the_branch_is_unknown() {
+        let (_home, mut host, tickets) = on_github(1);
+        look(&mut host, vec![vec![clean(12)]]).unwrap();
+        look(&mut host, vec![vec![]]).unwrap();
+        assert_eq!(recorded(&host, &tickets[0]), Some((12, PrState::Open)));
+        assert_eq!(entry(&host, &tickets[0]), None);
+    }
+
+    #[test]
+    fn a_late_read_of_a_finished_tickets_ended_pr_is_no_read() {
+        let (_home, mut host, tickets) = on_github(1);
+        look(&mut host, vec![vec![clean(12)]]).unwrap();
+        let (repository, query) = send(&mut host);
+        let late = read_as(&query, vec![vec![clean(12)]]);
+        let mut ticket = host.ticket(&tickets[0].id).unwrap();
+        ticket.state = TicketState::Accepted;
+        ticket.pull_request.as_mut().unwrap().state = PrState::Merged;
+        host.save_ticket(&ticket).unwrap();
+        record_pass(&mut host, &repository, &late).unwrap();
+        // It is not watched either, so ask the store itself.
+        assert_eq!(recorded(&host, &ticket), Some((12, PrState::Merged)));
+        ticket.state = TicketState::Assigned;
+        host.save_ticket(&ticket).unwrap();
+        assert_eq!(entry(&host, &ticket), None);
+    }
+
+    #[test]
+    fn a_pass_sent_before_or_during_the_hosts_own_change_does_not_count_after_it() {
+        // A push, a merge and a retarget are each one change of the repository.
+        let (_home, mut host, tickets) = on_github(2);
+        let both = || vec![vec![clean(12)], vec![clean(13)]];
+        let reads = |host: &Host| host.snapshot().unwrap().pull_request_reads.unwrap().len();
+        look(&mut host, both()).unwrap();
+        let (repository, before) = send(&mut host);
+        host.pr_reads.change_started("change", &repository);
+        assert_eq!(reads(&host), 0, "nothing read before a change stays fresh");
+        // Sent before it, and reported while it runs.
+        let early = read_as(&before, both());
+        record_pass(&mut host, &repository, &early).unwrap();
+        assert_eq!(reads(&host), 0);
+        // Sent, and reported, while it runs.
+        look(&mut host, both()).unwrap();
+        assert_eq!(reads(&host), 0);
+        // Sent while it runs, and reported after it.
+        let (_, during) = send(&mut host);
+        let during = read_as(&during, both());
+        host.pr_reads.change_ended("change");
+        record_pass(&mut host, &repository, &during).unwrap();
+        assert_eq!(reads(&host), 0);
+        // Sent before it, and reported after it.
+        record_pass(&mut host, &repository, &early).unwrap();
+        assert_eq!(reads(&host), 0);
+        // Sent after it.
+        look(&mut host, both()).unwrap();
+        assert_eq!(reads(&host), tickets.len());
+        // One change that ends does not end another, and another repository's changes nothing.
+        host.pr_reads.change_started("elsewhere", "other");
+        assert_eq!(reads(&host), tickets.len());
+        host.pr_reads.change_started("push", &repository);
+        host.pr_reads.change_started("merge", &repository);
+        host.pr_reads.change_ended("push");
+        look(&mut host, both()).unwrap();
+        assert_eq!(reads(&host), 0);
+        host.pr_reads.change_ended("merge");
+        look(&mut host, both()).unwrap();
+        assert_eq!(reads(&host), tickets.len());
+    }
+
+    #[test]
+    fn of_two_passes_of_a_repository_only_the_last_one_sent_counts() {
+        for older_last in [false, true] {
+            let (_home, mut host, tickets) = on_github(1);
+            let (repository, older) = send(&mut host);
+            let (_, newer) = send(&mut host);
+            let older = read_as(&older, vec![vec![clean(12)]]);
+            let newer = read_as(&newer, vec![vec![clean(12)]]);
+            let order = match older_last {
+                true => [&newer, &older],
+                false => [&older, &newer],
+            };
+            for outcome in order {
+                record_pass(&mut host, &repository, outcome).unwrap();
+            }
+            // The older one saves what it read, so nothing after it is known to be newer.
+            assert_eq!(entry(&host, &tickets[0]).is_some(), !older_last);
+        }
+    }
+
+    #[test]
+    fn a_closed_project_and_a_removed_ticket_or_repository_have_no_entries() {
+        let (_home, mut host, tickets) = on_github(2);
+        let both = || vec![vec![clean(12)], vec![clean(13)]];
+        look(&mut host, both()).unwrap();
+        host.close_ticket(&tickets[1].id).unwrap();
+        // Its recorded PR is open, so it stays watched, as the pass that ends it must read it.
+        assert!(entry(&host, &tickets[1]).is_some());
+        host.set_archived(&tickets[0].coordinator_id, true).unwrap();
+        let snapshot = host.snapshot().unwrap();
+        assert_eq!(snapshot.pull_requests_watched, Some(vec![]));
+        assert_eq!(snapshot.pull_request_reads, Some(Default::default()));
+        // The listing of what is watched drops them from memory too.
+        let (repository, other) = (tickets[0].repository_id.as_str(), tickets[0].id.as_str());
+        host.pr_reads.keep(&[repository].into(), &[other].into());
+        assert_eq!(host.pr_reads.held(), (1, 1));
+        host.pr_reads.keep(&[].into(), &[].into());
+        assert_eq!(host.pr_reads.held(), (0, 0));
+    }
+
+    /// The watched tickets and the count, with the same from `pull_request_queries`.
+    fn assert_watch_agrees(host: &Host) -> Snapshot {
+        let mut queried: Vec<String> = (host.pull_request_queries().unwrap().into_iter())
+            .flat_map(|(_, query)| query.tickets)
+            .map(|ticket| ticket.ticket_id)
+            .collect();
+        let snapshot = host.snapshot().unwrap();
+        let mut watched = snapshot.pull_requests_watched.clone().unwrap();
+        queried.sort();
+        watched.sort();
+        assert_eq!(watched, queried);
+        snapshot
+    }
+
+    #[test]
+    fn every_finished_ticket_that_is_not_watched_is_counted() {
+        let (_home, host, tickets) = on_github(1);
+        let project = host.session(&tickets[0].coordinator_id).unwrap().project_id;
+        let unwatched = |host: &Host| {
+            let counts = assert_watch_agrees(host).pull_requests_unwatched.unwrap();
+            assert!(counts.keys().all(|id| *id == project));
+            counts.get(&project).copied()
+        };
+        let mut expected = 0;
+        for state in TicketState::ALL {
+            for pr in [
+                None,
+                Some(PrState::Open),
+                Some(PrState::Closed),
+                Some(PrState::Merged),
+            ] {
+                let mut ticket = host.ticket(&tickets[0].id).unwrap();
+                ticket.id = new_id();
+                ticket.state = state;
+                ticket.pull_request = pr.map(|state| PullRequest {
+                    state,
+                    ..open_pr(MergeState::Clean)
+                });
+                host.db
+                    .execute(
+                        "INSERT INTO tickets(id,coordinator_id,data) VALUES(?1,?2,?3)",
+                        params![
+                            ticket.id,
+                            ticket.coordinator_id,
+                            serde_json::to_string(&ticket).unwrap()
+                        ],
+                    )
+                    .unwrap();
+                expected += u64::from(!state.is_open() && pr != Some(PrState::Open));
+            }
+        }
+        assert_eq!(expected, 6);
+        assert_eq!(unwatched(&host), Some(expected));
+        // In a repository that is gone, a finished ticket's open PR is not watched either.
+        host.db.execute_batch("PRAGMA foreign_keys=OFF").unwrap();
+        host.db.execute("DELETE FROM repositories", []).unwrap();
+        let counted: u64 = (host.pull_request_reads().unwrap().unwatched)
+            .into_values()
+            .sum();
+        assert_eq!(counted, expected + 2);
+        assert!(host.pull_request_reads().unwrap().watched.is_empty());
+        host.db
+            .execute(
+                "UPDATE sessions SET data=json_set(data,'$.archived',json('true'))",
+                [],
+            )
+            .unwrap();
+        assert!(host.pull_request_reads().unwrap().unwatched.is_empty());
+    }
+
+    #[test]
+    fn the_snapshot_grows_with_watched_tickets_and_not_with_finished_ones() {
+        let (_home, mut host, _) = on_github(13);
+        let size = |host: &Host| {
+            let snapshot = serde_json::to_value(host.snapshot().unwrap()).unwrap();
+            [
+                "pull_requests_watched",
+                "pull_request_reads",
+                "pull_requests_another_open",
+                "pull_requests_unwatched",
+            ]
+            .map(|field| format!("\"{field}\":{},", snapshot[field]).len())
+            .iter()
+            .sum::<usize>()
+        };
+        look(&mut host, (1..=13).map(|n| vec![clean(n + 300)]).collect()).unwrap();
+        let open = size(&host);
+        let mut ticket = host.tickets().unwrap().remove(0);
+        ticket.state = TicketState::Accepted;
+        ticket.pull_request = None;
+        for _ in 0..300 {
+            ticket.id = new_id();
+            let data = serde_json::to_string(&ticket).unwrap();
+            host.db
+                .execute(
+                    "INSERT INTO tickets(id,coordinator_id,data) VALUES(?1,?2,?3)",
+                    params![ticket.id, ticket.coordinator_id, data],
+                )
+                .unwrap();
+        }
+        let started = std::time::Instant::now();
+        host.pull_request_reads().unwrap();
+        println!(
+            "13 open: {open} bytes; 300 finished: +{} bytes, {:?}",
+            size(&host) - open,
+            started.elapsed()
+        );
+        assert!(open < 2_100, "{open}");
+        assert!(size(&host) - open < 60);
     }
 }

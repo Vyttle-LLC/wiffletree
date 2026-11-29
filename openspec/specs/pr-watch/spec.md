@@ -74,6 +74,21 @@ A ticket's PR SHALL be a PR in the ticket's repository whose head branch is the 
 - **WHEN** a ticket's branch has a closed PR #12 and a newer open PR #15
 - **THEN** the ticket shows PR #15
 
+### Requirement: Each ticket's read time
+The host SHALL keep in memory, for each watched ticket whose branch the latest pass read, when that pass's query was sent, the ticket's open PR or that it has none, and whether GitHub knew its merge state. An entry SHALL exist only while the ticket's record is what that pass read, and a missing one SHALL mean unknown. Entries SHALL be removed when a pass starts saving its repository's tickets, and when a host step that may change a PR there starts. Only the last pass sent for a repository, with no such step under way since, SHALL set one. That a branch has no open PR SHALL be said only when the answer proves it, past PRs from forks; reading past them MAY take up to 2 further requests per 50 branches. A host start SHALL know no read. This SHALL NOT change which PR is recorded, and a pass that only renews reads SHALL send no event.
+
+#### Scenario: A read that was not saved
+- **WHEN** a pass reads a ticket's PR as merged and the coordinator's queue is full
+- **THEN** the ticket has no read time, though its repository was checked
+
+#### Scenario: A push during a pass
+- **WHEN** the host pushes a ticket's branch while a pass of its repository is under way
+- **THEN** that pass gives no read time, and the next one does
+
+#### Scenario: A hidden older open PR
+- **WHEN** a branch has two newer closed PRs and an older open one
+- **THEN** the newest closed one is recorded, the ticket has no read time, and it is listed as having another open PR
+
 ### Requirement: PR snapshot on the ticket
 Each ticket SHALL record its PR's number, URL, state (`open`, `closed` or `merged`), draft flag, base branch, head SHA, merge state, check rollup (`none`, `pending`, `success` or `failure`), number of unresolved review threads, newest comment id of each kind (issue comments, reviews and replies inside review threads) and merge commit. The id of a kind SHALL change whenever a comment of that kind is added, whatever its numeric value relative to the other kinds. The coordinator SHALL see this record in `workspace_context`. The host SHALL store the record and log a `pull_request` activity event only when it changes. A pass in which GitHub reports the merge state as unknown SHALL keep the previously recorded merge state. A failed pass SHALL keep every recorded snapshot. Tickets stored before this change SHALL load with no PR. When a ticket's recorded PR number or state changes and the ticket is linked to an issue, itself or through its project, the host SHALL append a `pr` event with the PR's URL and state to that issue and derive the issue's state again, as shared-issues says. The watcher itself SHALL still write nothing to GitHub.
 

@@ -2459,9 +2459,16 @@ impl Actor {
                     self.pr_tickets_due_at = at.saturating_add(pr_watch::ACTIVE_MS);
                     self.pr_watch
                         .keep(queries.iter().map(|(id, _)| id.as_str()));
+                    self.host.pr_reads.keep(
+                        &queries.iter().map(|(id, _)| id.as_str()).collect(),
+                        &(queries.iter().flat_map(|(_, query)| &query.tickets))
+                            .map(|ticket| ticket.ticket_id.as_str())
+                            .collect(),
+                    );
                     let due = self.pr_watch.start_due(at);
-                    for (repository, query) in queries {
+                    for (repository, mut query) in queries {
                         if due.contains(&repository) {
+                            query.pass = self.host.pr_reads.send(&repository);
                             spawn_pull_request_check(self.sender.clone(), repository, move || {
                                 pr_watch::fetch(&query)
                             });
@@ -3656,6 +3663,7 @@ impl Actor {
                 })
             }
             Event::Published(mut outcome) => {
+                self.host.pr_reads.change_ended(&outcome.request_id);
                 // What the step sent shows on the ticket's row once the watcher reads it.
                 let sent = matches!(
                     outcome.result,
@@ -3687,6 +3695,7 @@ impl Actor {
                 true
             }
             Event::Retargeted(outcome) => {
+                self.host.pr_reads.change_ended(&outcome.request_id);
                 match self.host.record_retarget(outcome) {
                     Ok(Some(repository)) => self.pr_watch.check_now(&repository),
                     Ok(None) => {}
@@ -3695,6 +3704,11 @@ impl Actor {
                 true
             }
             Event::Merged(outcome, reply) => {
+                // A decision made at another stage sent nothing, and may share the request with
+                // a merge that is running.
+                if outcome.stage == MergeStage::Merging {
+                    self.host.pr_reads.change_ended(&outcome.request_id);
+                }
                 // Only a merge changes what the watcher shows; a decision to wait must not
                 // start a pass, whose end decides waiting merges again.
                 if matches!(outcome.result, merge::Decided::Merged { .. })
@@ -4462,11 +4476,21 @@ impl Actor {
             }
             return;
         }
+        if job.request.stage == MergeStage::Merging {
+            self.host
+                .pr_reads
+                .change_started(&job.request.id, &job.repository.id);
+        }
         spawn_merge_job(self.sender.clone(), job, self.publish_tools.clone(), reply);
     }
     fn run_retarget_job(&mut self, job: Option<retarget::Job>) {
         // A request whose job never started ends at the next start.
         if let Some(job) = job.filter(|_| !self.stopping) {
+            if job.request.number.is_some() {
+                self.host
+                    .pr_reads
+                    .change_started(&job.request.id, &job.repository_id);
+            }
             spawn_retarget_job(self.sender.clone(), job, self.publish_tools.clone());
         }
     }
@@ -4475,6 +4499,9 @@ impl Actor {
             return;
         }
         if let Some(job) = step {
+            self.host
+                .pr_reads
+                .change_started(&job.request.id, &job.repository.id);
             spawn_publish_step(self.sender.clone(), job, self.publish_tools.clone());
         }
     }
@@ -6906,6 +6933,157 @@ echo '{"type":"result","subtype":"success","is_error":false,"result":"SECRET REP
                 outcome: pr_watch::Outcome::NotOnGitHub,
             });
             assert_eq!(changes.try_recv().is_ok(), signalled);
+        }
+    }
+
+    #[test]
+    fn the_hosts_own_steps_discount_the_passes_they_overlap() {
+        let mut f = publish::tests::fixture();
+        f.allow("allowed-org");
+        publish::tests::watch_open_pr(&mut f, 45);
+        let (ticket, caller) = (f.ticket(), f.coordinator.id.clone());
+        let (_, push) =
+            (f.host
+                .publish_ticket(&caller, &ticket.id, Some("Fix it"), Some("Why"), None))
+            .unwrap();
+        let mut idle = f.ticket();
+        idle.publishing = None;
+        f.host.save_ticket(&idle).unwrap();
+        let (_, moved) = (f.host.set_ticket_base(&caller, &ticket.id, "release")).unwrap();
+        let moved = moved.unwrap();
+        let without_pr = retarget::Job {
+            ticket_id: moved.ticket_id.clone(),
+            repository_id: moved.repository_id.clone(),
+            request: RetargetRequest {
+                id: new_id(),
+                number: None,
+                ..moved.request.clone()
+            },
+            checkout: moved.checkout.clone(),
+        };
+        let merge = |stage: MergeStage| merge::Job {
+            ticket_id: ticket.id.clone(),
+            request: MergeRequest {
+                id: "merge".into(),
+                caller: caller.clone(),
+                repository: "allowed-org/app".into(),
+                number: 45,
+                branch: ticket.branch.clone(),
+                base: "release".into(),
+                head: "h".into(),
+                cycle: 1,
+                waived: None,
+                needs_approval: false,
+                approved: false,
+                method: None,
+                unreviewed: vec![],
+                read: None,
+                stage,
+            },
+            store: f.home.path().into(),
+            repository: f.host.repository(&ticket.repository_id).unwrap(),
+            children: vec![],
+            recover: false,
+        };
+        let (deciding, waiting) = (
+            merge(MergeStage::Checking),
+            merge(MergeStage::WaitingForHuman { item: "i".into() }),
+        );
+        let merging = merge(MergeStage::Merging);
+        let repository = ticket.repository_id.clone();
+        let publish::tests::Fixture {
+            host, home: _home, ..
+        } = f;
+        let (mut actor, _, _) = idle_actor(host);
+        let (sender, events) = async_channel::bounded(4);
+        actor.sender = sender;
+        actor.publish_tools = retarget::tests::offline().0;
+        // Whether a pass sent now counts, when it reports at once.
+        let counts = |actor: &mut Actor| {
+            let pass = actor.host.pr_reads.send(&repository);
+            let sent = pr_reads::Sent::now(pass);
+            let read = Some(sent.read(Some(45), true));
+            actor.host.pr_reads.forget(&repository);
+            (actor.host.pr_reads).saved(&repository, &ticket.id, sent, read, false);
+            actor.host.pr_reads.held().1 == 1
+        };
+        type Run = Box<dyn FnOnce(&mut Actor)>;
+        let steps: Vec<(&str, bool, Run)> = vec![
+            ("push", true, Box::new(move |a| a.run_publish_step(push))),
+            (
+                "move",
+                true,
+                Box::new(move |a| a.run_retarget_job(Some(moved))),
+            ),
+            (
+                "move no PR",
+                false,
+                Box::new(move |a| a.run_retarget_job(Some(without_pr))),
+            ),
+            (
+                "decide",
+                false,
+                Box::new(move |a| a.run_merge_job(deciding, None)),
+            ),
+            (
+                "merge",
+                true,
+                Box::new(move |a| a.run_merge_job(merging, None)),
+            ),
+        ];
+        for (step, changes, run) in steps {
+            assert!(counts(&mut actor), "{step}: before");
+            run(&mut actor);
+            assert_eq!(actor.host.pr_reads.held().1 == 0, changes, "{step}: starts");
+            assert_eq!(!counts(&mut actor), changes, "{step}: runs");
+            if step == "merge" {
+                // A re-read the human's card started, of the same request, ends meanwhile.
+                actor.handle(Event::Merged(Box::new(merge::stopped(&waiting)), None));
+                assert!(!counts(&mut actor), "{step}: still runs");
+            }
+            let event = events.recv_blocking().unwrap();
+            actor.handle(event);
+            assert!(counts(&mut actor), "{step}: after");
+        }
+    }
+
+    #[test]
+    fn a_pass_is_numbered_when_it_is_sent_and_what_is_not_watched_is_dropped() {
+        let (_home, host, ticket, _) = ticket_fixture();
+        let (mut actor, changes, _) = idle_actor(host);
+        let (sender, events) = async_channel::bounded(4);
+        actor.sender = sender;
+        let earlier = pr_reads::Sent::now(actor.host.pr_reads.send(&ticket.repository_id));
+        let gone = pr_reads::Sent::now(actor.host.pr_reads.send("gone"));
+        (actor.host.pr_reads).saved("gone", "gone", gone, None, true);
+        actor.refresh_pull_requests(1_000, true);
+        assert_eq!(actor.host.pr_reads.held(), (1, 0));
+        (actor.host.pr_reads).saved(&ticket.repository_id, &ticket.id, earlier, None, true);
+        assert_eq!(actor.host.pr_reads.held(), (1, 0));
+        let event = events.recv_blocking().unwrap();
+        actor.process(event);
+        let _ = changes.try_recv();
+        // A pass that only renews reads is no news.
+        for pass in 2..4 {
+            actor.pr_watch.start_due(i64::MAX);
+            assert_eq!(actor.host.pr_reads.send(&ticket.repository_id), pass + 2);
+            let read = pr_watch::Pass {
+                found: vec![],
+                finished: vec![],
+                open: [(ticket.id.clone(), pr_watch::Open::None)].into(),
+                sent: pr_reads::Sent::now(pass + 2),
+                rate_limit: pr_watch::RateLimit {
+                    remaining: 4000,
+                    reset_at: 0,
+                },
+            };
+            actor.process(Event::PullRequests {
+                repository: ticket.repository_id.clone(),
+                outcome: pr_watch::Outcome::Read(read),
+            });
+            assert_eq!(actor.host.pr_reads.held(), (1, 1));
+            // The first one says the repository is on GitHub after all.
+            assert_eq!(changes.try_recv().is_ok(), pass == 2);
         }
     }
 
@@ -15312,6 +15490,8 @@ echo '{"type":"result","subtype":"success","is_error":false,"result":"SECRET REP
             let pass = pr_watch::Pass {
                 found: vec![found],
                 finished: vec![],
+                open: Default::default(),
+                sent: pr_reads::Sent::now(0),
                 rate_limit: pr_watch::RateLimit {
                     remaining: 4000,
                     reset_at: 0,

@@ -1069,6 +1069,22 @@ pub struct Snapshot {
     /// When each watched repository's PRs were last checked, and why a check failed.
     #[serde(default)]
     pub pull_request_checks: Vec<PullRequestCheck>,
+    /// The tickets whose branches are watched now. One with no entry in `pull_request_reads` is
+    /// unknown. Older hosts leave this and the next three fields out.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub pull_requests_watched: Option<Vec<String>>,
+    /// By ticket, when its pull request was read from GitHub and saved.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub pull_request_reads: Option<BTreeMap<String, PullRequestRead>>,
+    /// The watched tickets whose branch was last seen with an open pull request that is not the
+    /// recorded one. One without a read may have it hidden; being left out proves nothing.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub pull_requests_another_open: Option<Vec<String>>,
+    /// By project id, how many accepted and closed tickets of an unarchived project are not
+    /// watched, so whether one has an open pull request is unknown. Projects with none are left
+    /// out.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub pull_requests_unwatched: Option<BTreeMap<String, u64>>,
     /// Sessions with a `blocked` report their parent has not answered.
     #[serde(default)]
     pub questions_waiting: Vec<QuestionsWaiting>,
@@ -3053,6 +3069,17 @@ pub struct PullRequestCheck {
     /// False when the base's remote is not on github.com, so nothing is checked.
     pub watched: bool,
     pub next_at: i64,
+}
+/// What the host's last pass read for a ticket's branch, and saved. Kept in memory only.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PullRequestRead {
+    /// The ticket's open pull request, or `None` when the branch has no open one.
+    pub found: Option<u64>,
+    /// When the query was sent, by the host's clock.
+    pub read_at: i64,
+    /// False when GitHub answered that the pull request's merge state is unknown, so the
+    /// recorded one may be an earlier read's, and when there is no open pull request.
+    pub merge_state_known: bool,
 }
 /// Messages the host sends as Wiffletree rather than as the human, and their sender label.
 pub fn host_notice(id: &str) -> Option<&'static str> {

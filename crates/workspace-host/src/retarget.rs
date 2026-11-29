@@ -12,6 +12,7 @@ use publish::Tools;
 #[derive(Debug)]
 pub(crate) struct Job {
     pub ticket_id: String,
+    pub repository_id: String,
     pub request: RetargetRequest,
     /// The repository's checkout, which fetches the base and runs `gh`.
     pub checkout: PathBuf,
@@ -219,6 +220,7 @@ impl Host {
     fn retarget_job(&self, ticket: &Ticket, request: &RetargetRequest) -> Result<Job> {
         Ok(Job {
             ticket_id: ticket.id.clone(),
+            repository_id: ticket.repository_id.clone(),
             request: request.clone(),
             checkout: self.ticket_repository(ticket)?.path.into(),
         })
