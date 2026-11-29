@@ -1,12 +1,13 @@
 ## Why
 
-A paired device with Control can do all that the person at the Mac can, and proves only that it has its pairing key. Whoever holds an unlocked iPhone, or a copy of that key, can message agents, which run commands as the user. Michael approved a check by Face ID that the Mac itself makes, after Terminal's host part, which merged as `27b92117` (#320). It was checked against `d08ac1e8`.
+A paired device with Control can do all that the person at the Mac can, and proves only that it has its pairing key. Whoever holds an unlocked iPhone, or a copy of that key, can message agents, which run commands as the user. Michael approved a check by Face ID that the Mac itself makes, after Terminal's host part, which merged as `27b92117` (#320). It was checked against `6dc0f91c`.
 
 This change is the contract that the host's and the iPhone's tickets are built from. It has no code.
 
 ## What Changes
 
 - **A check for changes.** With **Require Face ID for Control** on, a command that changes something needs a signature by that device's Control key on that connection, within 5 minutes. Reading does not. It is off until the human turns it on at the Mac.
+- **The switch is a sealed row in the store**, which counts as on when it is damaged or lost. A program that edits the store can still turn it off, and the phone says when it was on and no longer is, or is an older one. The host key's Keychain item is not touched.
 - **A key for each device and Mac**, enrolled by a one-time QR code and allowed at the Mac, with Terminal's method and none of its values.
 - **A resume token** in memory only, so that reconnecting does not ask again.
 - **A recovery code**, for one device on one Mac, shown once and spent once, without which the switch does not go on; and notes that only the Mac dismisses.
@@ -28,8 +29,8 @@ This change is the contract that the host's and the iPhone's tickets are built f
 ## Impact
 
 - `workspace-core`: `control.rs`, `face_id.rs` (the gate), `pairing.rs`, 19 commands, `Response.code`, the `control-check` capability, a workspace note, vectors.
-- `workspace-host`: `control.rs` and its store, `service/control.rs`, a second table beside `remote/access.rs`, `service/remote_access.rs`, `service.rs` (commands held back), `keychain.rs`, `socket.rs`. What was taken away and not saved, and the clock, move out of Terminal to be shared.
+- `workspace-host`: `control.rs` and its store, `service/control.rs`, a second table beside `remote/access.rs`, `service/remote_access.rs`, `service.rs` (commands held back), `socket.rs`. What was taken away and not saved, and the clock, move out of Terminal to be shared.
 - `workspace-desktop`: Remote access and the Inbox note; what it sends by itself fails quietly.
 - `wiffletree-ios`: K1, A2, A3.
 - `docs/remote-protocol.md`, `docs/host-protocol.md`.
-- The store's tables are additive. An older host has no remote access while the switch is on, and an older app can read.
+- The store's tables are additive. A host from before the row checks nothing while the switch is on, and an older app can read.

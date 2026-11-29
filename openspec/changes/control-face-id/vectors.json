@@ -5,10 +5,6 @@
     "signature": "ad1eccfc3db0727b3c6014d45f6903f9e69bb0e84b83aac24d1263f4d6f5a3a5e637aaa8bf0337c3f7c280d45f7aa7a90a1b67ab289607de486ca36572deff3f",
     "signature_with_the_other_s": "ad1eccfc3db0727b3c6014d45f6903f9e69bb0e84b83aac24d1263f4d6f5a3a519c8555640fcc83d083d7f2ba0855856b2cb93027e8196a6ab4d275d89842612"
   },
-  "host_key_item": {
-    "not_required": "b83adb7582d2fafb9c087c63026ef5d87d731310bec91989052575afd8c84ac7",
-    "required": "b83adb7582d2fafb9c087c63026ef5d87d731310bec91989052575afd8c84ac7:face-id-required"
-  },
   "keys": {
     "control_id": "59a8b14f00233fa20c18bd7aa8a67a178d26d6ac2254aee1b1cfeb13ff0aba45",
     "control_public": "047fbc35eac9bd7c38a149cc4da12920b133bcc6bcf5187fd3835157e1f053475f3a3578d7f90df645bfbc0a041e8aabc1843035ea98b5a9dd98f2abde4c016c24",
@@ -101,5 +97,31 @@
     },
     "terminal_derived_key": "d0dfa7e2a0311847031cfea4c6489ad1643e0c4b1cef78035d0e0825a3a5fb71",
     "wrong_key_tag_under_the_terminal_label": "46d292bc4b166abf0b2be7983c276ad9f127e7eb50fd2741e3050117505fecde"
+  },
+  "switch": {
+    "change": "1450baaef2e27292cb2b8227a35df58c",
+    "earlier_change": "a58054429e8e5fd92d4975a28bf938b6",
+    "earlier_number": "0000000000000006",
+    "not_required": {
+      "message": "000000067377697463680000000c6e6f745f726571756972656400000008000000000000000600000010a58054429e8e5fd92d4975a28bf938b6",
+      "tag": "c8728eb8aade81213202616995cbf7d87d433e689b6849f441c6680eb92ae4f1"
+    },
+    "number": "0000000000000007",
+    "required": {
+      "message": "00000006737769746368000000087265717569726564000000080000000000000007000000101450baaef2e27292cb2b8227a35df58c",
+      "tag": "025dbe392d455d57a85550915342dfab79fca3099cc9707edc054fdd999893a7"
+    },
+    "tags_that_must_not_count": {
+      "of_an_exemption": "e690aea0074528426ed61bcc712246abfd8ee95ef984f9dcee7cc99aa043ded5",
+      "of_another_change": "6a769b859758d8c788435d8240a577dc1c238bb8c966f9f633839cd7952272b7",
+      "of_another_host": "09cc6d6bc2a1b7d052c14ad9db5743ee166db14ead0d2c1a7d7ec84b63cfca38",
+      "of_another_number": "49438424b99e55eb6ae681dc7f06ce71bc0afacec6c158b7496f932147ef4182",
+      "of_the_other_state": "a02352a7524968e0983f07161aa8c7a8facb85a881bc678f18c25ec63fc93082",
+      "under_the_terminal_label": "23026b9c7bbe13e76e4e74e8b14501d3fc32381ec392c9234f6b9305da10a011",
+      "with_lengths_left_out": "e9965628114f4ef2395469d178975fb0f79457a95c0d2d3d27d412a48d6ec52f",
+      "with_the_number_as_text": "2049bc2f9fe7301b597f6d3f3f8181216e3a0f493e2576ea519aa9e9c20bfdd9",
+      "without_the_change": "e0e7a772a42fb66821bc5a0eb95100cdae236459094fcbe16ed5e032d62bf63a",
+      "without_the_number": "20354635ceb711123a3ab411922569fd39fd1d97369a9086516a44d4c8c0c551"
+    }
   }
 }

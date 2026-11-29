@@ -1,7 +1,7 @@
 ## MODIFIED Requirements
 
 ### Requirement: Access levels are enforced per command
-A paired device SHALL have the access level Control or View only. The host SHALL check the level of the connection's device for every command. A lowering that was not saved SHALL count as View only while the host runs. View only SHALL allow only reads, the handshake and the event subscription, and SHALL refuse every other command, running nothing, and every terminal command, reads included. Control SHALL allow every workspace command, including saving the host's settings and uploading attachments, except as the path rules below say, and the terminal commands as the `remote-terminal` capability says, and Face ID's as the `control-face-id` capability says; while Require Face ID for Control is on, it SHALL allow a command that needs a check only as that capability says. Commands that change remote access, pairing, devices, access levels or who may use a terminal, setup, exemptions, recovery codes and the switch of Face ID for Control, and commands that stop or restart the host process, SHALL be refused from every remote device. A connection on the host's own socket SHALL be the host itself and SHALL be allowed everything, with no check, but the terminal and Face ID commands a device gives.
+A paired device SHALL have the access level Control or View only. The host SHALL check the level of the connection's device for every command. A lowering that was not saved SHALL count as View only while the host runs. In a build that reads the switch of Face ID for Control and does not make the check, every device SHALL count as View only while the switch is on. View only SHALL allow only reads, the handshake and the event subscription, and SHALL refuse every other command, running nothing, and every terminal command, reads included. Control SHALL allow every workspace command, including saving the host's settings and uploading attachments, except as the path rules below say, and the terminal commands as the `remote-terminal` capability says, and Face ID's as the `control-face-id` capability says; while Require Face ID for Control is on, it SHALL allow a command that needs a check only as that capability says. Commands that change remote access, pairing, devices, access levels or who may use a terminal, setup, exemptions, recovery codes and the switch of Face ID for Control, and commands that stop or restart the host process, SHALL be refused from every remote device. A connection on the host's own socket SHALL be the host itself and SHALL be allowed everything, with no check, but the terminal and Face ID commands a device gives.
 
 #### Scenario: View only sends a message
 - **WHEN** a View only device sends a message to a coordinator
@@ -22,6 +22,10 @@ A paired device SHALL have the access level Control or View only. The host SHALL
 #### Scenario: A remote device tries to allow a terminal
 - **WHEN** a Control device asks the host to allow a device's terminal key
 - **THEN** the host refuses with "Only Studio Mac itself can change remote access" and changes nothing
+
+#### Scenario: A switch no one turned on
+- **WHEN** the switch's row is damaged and a Control device asks for the snapshot and a conversation page
+- **THEN** the host answers both
 
 #### Scenario: Control without a check
 - **WHEN** Require Face ID for Control is on and a Control device that is neither checked nor exempt saves a change to the host's Who runs what table
