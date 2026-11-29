@@ -95,6 +95,7 @@ mod updates;
 pub mod usage;
 mod verification;
 mod verify_refs;
+mod waiting;
 mod work;
 mod worktree_deletions;
 mod worktrees;
