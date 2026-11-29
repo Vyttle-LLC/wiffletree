@@ -9,6 +9,7 @@ rust-version.workspace = true
 
 [dependencies]
 workspace-core.workspace = true
+ghostty-vt.workspace = true
 anyhow.workspace = true
 base64 = "0.22"
 serde.workspace = true

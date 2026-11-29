@@ -354,6 +354,18 @@ Full-desktop UI evaluators drive the screen through **Wiffletree Evaluator**, a 
 
 `crates/ghostty-vt` wraps libghostty-vt, Ghostty's terminal engine, for macOS. Its build downloads Ghostty's signed release (16 MB) once for each Cargo profile and worktree, checks it against one pinned SHA-256 and fails on anything else; Zig is not needed. To build without the network, set `GHOSTTY_VT_DIR` to a folder that holds the archive. The Linux jobs build only the core and host, which do not depend on it. [Its README](../crates/ghostty-vt/README.md) says how to move to another release and regenerate the bindings, and [its notices](../crates/ghostty-vt/THIRD-PARTY-NOTICES.md) list what it links.
 
+## The terminal pane
+
+The desktop app starts the human's shells itself, with `workspace_core::login_shell`; nothing about them reaches the host, and nothing typed or shown is stored or logged. `crates/workspace-desktop/src/terminal.rs` holds every limit (`limits`), the keys and what quitting does.
+
+- **Threads** (`terminal/session.rs`). Each tab has a reader, a writer and an engine thread that owns its `ghostty_vt::Terminal`. A call into the engine cannot be interrupted, so **the window's thread never calls it and never waits for it**: it adds to bounded queues and draws the latest published `Frame`. Output is parsed in 64-byte pieces; between them the engine thread aims to spend no more than 8 ms before it looks at input again.
+- **A tab that does not respond.** When one call takes over 2 seconds the tab says so and offers Restart, which hangs the shell up, leaves the stuck thread behind and starts another. A thread left behind counts against the limit of shells until its call returns. Every hang-up is on a thread of its own.
+- **Engines** (`terminal/engine.rs`) are behind a trait, so that tests can stand in one that blocks or fails.
+- **Drawing** (`terminal/screen.rs`). Rows the engine did not change are shared between frames, and their shaped text is kept. A draw shapes rows for 4 ms at most and leaves the rest to the next, and the window's thread rests between draws in proportion to what they cost.
+- **Keys.** A key bound to `NoAction` in `terminal::bindings` is the shell's while the terminal has the focus. Keys that only type go through the system's text input, so input methods and dead keys work.
+- **Quitting.** Nothing survives a quit, and no shell runs where it cannot be seen: closing the window and going to the menu bar end the shells too. All three ask first while a program runs. A logout or an installer's quit cannot ask; it hangs up and waits half a second.
+- **This Mac only.** While the window shows another Mac's host the pane and its button are off.
+
 ## Releases and updates
 
 `.github/workflows/ci.yml` runs on pull requests, on pushes to `main` and in releases. A pull request outside a stack and the top level of a stack run the validation suite: all Rust tests and the deterministic communication tests. A stack's lower levels run only formatting and warnings-as-errors Clippy on macOS, because the top level's tests include their changes. A newer push to a pull request cancels its run, and nothing else cancels a run.

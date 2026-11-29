@@ -120,6 +120,10 @@ impl ConversationHeader {
     ) -> Self {
         // The context chip draws the selected session's measurement.
         cx.observe(&contexts, |_, _, cx| cx.notify()).detach();
+        if let Some(pane) = terminal::pane(cx) {
+            cx.subscribe(&pane, |_, _, _: &terminal::Toggled, cx| cx.notify())
+                .detach();
+        }
         Self {
             bridge,
             shared: Shared::default(),
@@ -235,6 +239,28 @@ impl ConversationHeader {
                 ),
         )
     }
+    /// Shows and hides the terminal pane. Another Mac's folders are not here to open one in.
+    fn terminal_toggle(&self, cx: &App) -> Option<Button> {
+        let pane = terminal::pane(cx)?;
+        let elsewhere = self.shared.host.remote.is_some();
+        Some(
+            button("terminal")
+                .outline()
+                .small()
+                .icon(icon("terminal"))
+                .label("Terminal")
+                .selected(!elsewhere && pane.read(cx).is_open())
+                .disabled(elsewhere)
+                .tooltip(if elsewhere {
+                    terminal::ELSEWHERE
+                } else {
+                    "Terminal · ⌃`"
+                })
+                .on_click(|_, window, cx| {
+                    window.dispatch_action(Box::new(terminal::ToggleTerminal), cx)
+                }),
+        )
+    }
     fn header(&self, session: &Session, p: Palette, cx: &mut Context<Self>) -> Div {
         let live = self.shared.live_enabled();
         let paused = session.status == Status::Paused;
@@ -278,6 +304,7 @@ impl ConversationHeader {
         .px_6()
         .gap_3()
         .children(self.assistant_work_controls(cx))
+        .children(self.terminal_toggle(cx))
         .children(self.settings_toggle(cx))
         .children((self.contexts.read(cx).chip(session, p)).map(|chip| {
             chip.on_click(cx.listener(|_, _, _, c| c.emit(Intent::ShowPanel(Panel::Overview))))

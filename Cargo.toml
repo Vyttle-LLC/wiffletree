@@ -16,6 +16,7 @@ anyhow = "1.0"
 serde = { version = "1.0", features = ["derive"] }
 serde_json = "1.0"
 uuid = { version = "1.18", features = ["v4", "serde"] }
+ghostty-vt = { path = "crates/ghostty-vt" }
 workspace-core = { path = "crates/workspace-core" }
 workspace-host = { path = "crates/workspace-host" }
 

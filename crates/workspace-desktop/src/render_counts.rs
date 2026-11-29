@@ -67,6 +67,13 @@ pub(super) fn timed<R>(stage: &'static str, work: impl FnOnce() -> R) -> R {
     result
 }
 
+/// Counts a stage that was timed in parts.
+pub(super) fn took(stage: &'static str, took: Duration) {
+    if *ENABLED {
+        record(stage, took);
+    }
+}
+
 fn record(stage: &'static str, took: Duration) {
     if !matches!(stage, "stall" | "missed frame") {
         note_since_tick(stage, took);

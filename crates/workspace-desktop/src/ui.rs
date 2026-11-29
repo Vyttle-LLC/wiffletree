@@ -1083,7 +1083,7 @@ impl Workspace {
 }
 
 impl Render for Workspace {
-    fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+    fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         crate::render_counts::count("Workspace");
         let p = self.colors(cx);
         if let Some(refusal) = self.bridge.refusal() {
@@ -1126,7 +1126,24 @@ impl Render for Workspace {
             Page::Conversation if self.shared.selected_session().is_some() => {
                 // Not cached: GPUI draws every view inside a cached view that renders again,
                 // so the transcript is cached only below an uncached conversation.
-                self.conversation.clone().into_any_element()
+                let pane = (terminal::pane(cx))
+                    .filter(|pane| self.shared.host.remote.is_none() && pane.read(cx).is_open());
+                // Beside the conversation, which takes what is typed and dropped inside it.
+                div()
+                    .size_full()
+                    .flex()
+                    .flex_col()
+                    .child(div().flex_1().min_h_0().child(self.conversation.clone()))
+                    .children(pane.map(|pane| {
+                        let height = pane.read(cx).height(window);
+                        div()
+                            .flex_none()
+                            .h(height)
+                            .border_t_1()
+                            .border_color(p.edge)
+                            .child(pane)
+                    }))
+                    .into_any_element()
             }
             Page::Conversation => self.start_screen(p, cx).into_any_element(),
         };
