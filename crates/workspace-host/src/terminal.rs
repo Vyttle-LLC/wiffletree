@@ -15,7 +15,7 @@ use anyhow::{Context, Result};
 use networks::Network;
 use session::Session;
 use std::{
-    collections::{HashMap, HashSet},
+    collections::{HashMap, HashSet, VecDeque},
     ffi::OsStr,
     path::PathBuf,
     sync::{
@@ -25,7 +25,7 @@ use std::{
     thread::JoinHandle,
     time::{Duration, Instant},
 };
-use store::Ended;
+use store::Record;
 use workspace_core::{
     TERMINAL_SETUP_LABEL, TerminalChangeKind, TerminalEndReason,
     face_id::same_bytes,
@@ -44,6 +44,11 @@ pub(crate) const MAX_PER_HOST: usize = 4;
 const TICK: Duration = Duration::from_millis(if cfg!(test) { 50 } else { 1000 });
 /// How long a stopping host waits for a device to be told its terminal ended.
 const LAST_WORDS: Duration = Duration::from_secs(1);
+
+/// How long until what the store did not take is tried again.
+pub(crate) const RETRY: Duration = Duration::from_secs(5);
+/// The most records kept for a store that takes none.
+pub(crate) const MAX_RECORDS: usize = 1000;
 
 /// What starts as a terminal's shell.
 pub type Shell = Arc<dyn Fn() -> Result<LoginShell> + Send + Sync>;
@@ -146,24 +151,45 @@ pub(crate) struct Terminals {
     pub(crate) not_allowed: HashSet<Vec<u8>>,
     /// How many more than are listed it last found.
     pub(crate) not_allowed_more: usize,
-    /// Each with whether the Inbox says so.
-    pub(crate) unsaved: HashMap<Unsaved, bool>,
-    /// When to try again to save them, and how often that was tried since there were none.
-    pub(crate) retry_unsaved: Instant,
-    pub(crate) unsaved_tries: u32,
-    /// One is new, to say in the Inbox without waiting for that.
-    pub(crate) new_unsaved: bool,
-    /// Terminals that ended, and when, still to be recorded: the store may make that wait, and
-    /// nothing else that ends may wait for it.
-    pub(crate) closed: Vec<(String, Ended, i64)>,
+    pub(crate) unsaved: HashSet<Unsaved>,
+    /// What is still to be written, oldest first, and when it was. The store may take it late,
+    /// and nothing else waits for that.
+    pub(crate) records: VecDeque<(i64, Record)>,
+    /// How many found no room there.
+    pub(crate) lost_records: usize,
+    /// One is new, to write without waiting for the next try.
+    pub(crate) new_records: bool,
+    /// When to try again to write and save, and how often that was tried since nothing waited.
+    pub(crate) retry: Instant,
+    pub(crate) tries: u32,
 }
 impl Terminals {
     /// Whether something taken from the device was not saved.
     pub(crate) fn denies(&self, device: &str) -> bool {
-        (self.unsaved.keys()).any(|unsaved| unsaved.device() == Some(device))
+        (self.unsaved.iter()).any(|unsaved| unsaved.device() == Some(device))
     }
     pub(crate) fn denies_network(&self, network: Network) -> bool {
-        self.unsaved.contains_key(&Unsaved::Network(network))
+        self.unsaved.contains(&Unsaved::Network(network))
+    }
+    /// Whether the store has still to take something.
+    pub(crate) fn waits_for_store(&self) -> bool {
+        !self.records.is_empty() || !self.unsaved.is_empty()
+    }
+    /// Counts the next try from now, unless one is due already for what waited before.
+    pub(crate) fn expect_retry(&mut self) {
+        if !self.waits_for_store() {
+            self.retry = Instant::now() + RETRY;
+            self.tries = 0;
+        }
+    }
+    pub(crate) fn keep(&mut self, at: i64, record: Record) {
+        self.expect_retry();
+        match self.records.len() < MAX_RECORDS {
+            true => self.records.push_back((at, record)),
+            false => self.lost_records += 1,
+        }
+        self.new_records = true;
+        self.changed = true;
     }
     /// What changed since the last time, if anything did: the notes raised, by kind.
     pub(crate) fn take_changed(&mut self) -> Option<Vec<TerminalChangeKind>> {
@@ -187,11 +213,12 @@ impl Terminals {
             noted: vec![],
             not_allowed: HashSet::new(),
             not_allowed_more: 0,
-            unsaved: HashMap::new(),
-            retry_unsaved: Instant::now(),
-            unsaved_tries: 0,
-            new_unsaved: false,
-            closed: vec![],
+            unsaved: HashSet::new(),
+            records: VecDeque::new(),
+            lost_records: 0,
+            new_records: false,
+            retry: Instant::now(),
+            tries: 0,
         }
     }
     pub(crate) fn now(&self) -> Duration {
@@ -231,7 +258,7 @@ impl Terminals {
             && self.endings.is_empty()
             && self.going_out.is_empty()
             && self.tokens.is_empty()
-            && self.unsaved.is_empty();
+            && !self.waits_for_store();
         if idle && let Some(stop) = self.ticking.take() {
             stop.store(true, Ordering::SeqCst);
         }

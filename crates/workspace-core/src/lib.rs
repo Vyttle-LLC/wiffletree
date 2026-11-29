@@ -1528,8 +1528,7 @@ pub enum WorkspaceNote {
     /// A device paired by QR code, until the human dismisses the note or removes the device:
     /// a photographed QR code pairs a stranger's phone too.
     DevicePaired(PairedNotice),
-    /// A terminal was opened from a device, or one was turned off from another, until the human
-    /// dismisses the note.
+    /// Something about terminals the human should know; `kind` says what.
     Terminal(TerminalNote),
 }
 /// A device that paired by QR code.

@@ -986,7 +986,7 @@ fn what_is_more_than_is_listed_is_recorded_as_one_count() {
     assert_eq!(counts(), [Some(30)], "once");
     let notes: Vec<_> = notes(&studio).into_iter().filter_map(|n| n.more).collect();
     assert_eq!(notes, [30]);
-    // A key behind as many as are listed is not hidden by them.
+    // One more raises the count, which is recorded again.
     many(81, 81);
     access(&studio);
     assert_eq!(counts(), [Some(31), Some(30)]);
@@ -1016,6 +1016,8 @@ fn more_than_is_looked_at_allows_no_network_and_hides_no_devices_key() {
     add(999);
     let refused = phone.attach(&terminal, 0, &token).unwrap_err();
     assert!(refused.contains("too many networks"), "{refused}");
+    let status = phone.call(json!({"type": "terminal_status"}));
+    assert!(status.unwrap_err().contains("too many networks"));
     assert!(access(&studio).networks.is_empty());
 }
 
@@ -1909,6 +1911,9 @@ fn a_takeover_tells_the_old_connection_and_nothing_more_reaches_it() {
     );
     assert_eq!(phone.input(&terminal, 1, b"x"), Err(GONE.into()));
     assert_eq!(phone.ack(&terminal, 0), Err(GONE.into()));
+    let resize = json!({"type": "terminal_resize", "terminal_id": terminal, "cols": 90,
+                        "rows": 30});
+    assert_eq!(phone.call(resize), Err(GONE.into()));
     second.typed(&terminal, 1, "echo sec''ond\n");
     second.read_until(0, "second");
     assert!(phone.next_within(Duration::from_millis(200)).is_none());
@@ -2196,7 +2201,8 @@ fn a_damaged_store_does_not_keep_access_from_being_taken_away() {
             let deletes_key = ["disable", "another device", "forget"].contains(&name);
             let error = answer.err();
             match (name, damage) {
-                _ if keys_gone && (deletes_key || name == "Remove" || name == "View only") => {
+                // With its row goes any key it had, so Remove has nothing to report.
+                _ if keys_gone && (deletes_key || name == "View only") => {
                     let error = error.unwrap_or_else(|| panic!("{what}: says nothing"));
                     assert!(error.contains("terminal_keys"), "{what}: {error}");
                 }
@@ -2262,6 +2268,47 @@ fn a_network_that_cannot_be_read_ends_a_terminal_still_starting() {
     network(&studio, "10.0.0.0/8", false);
     std::fs::remove_file(hold).unwrap();
     assert_eq!(phone.answer(&id)["error"], GONE);
+}
+
+#[test]
+fn view_only_under_a_lock_ends_the_shell_and_holds_no_one_else() {
+    let studio = studio();
+    let mut phone = Phone::allowed(&studio, "iPhone");
+    let mut mac = Phone::pair(&studio, "MacBook");
+    let (terminal, _) = phone.open(&studio);
+    phone.typed(&terminal, 1, "echo $$ >pid; mv pid shell\n");
+    let file = studio.home().join("shell");
+    until("the shell", || file.exists());
+    let locked = store(&studio);
+    locked.execute_batch("BEGIN IMMEDIATE").unwrap();
+    let (device_id, level) = (phone.device.id(), AccessLevel::ViewOnly);
+    let sent = Instant::now();
+    let answer = (studio.service)
+        .request(Command::SetDeviceLevel { device_id, level })
+        .unwrap();
+    mac.ok(json!({"type": "terminal_status"}));
+    let answered = sent.elapsed();
+    assert!(answered < Duration::from_millis(1500), "{answered:?}");
+    assert_ended(&file);
+    let ended = sent.elapsed();
+    assert!(ended < Duration::from_millis(1800), "{ended:?}");
+    assert!(answer.recv_blocking().unwrap().is_err());
+
+    // It connects again under the level it still has, until the host's own next try lowers it.
+    phone.line = studio
+        .connect(&phone.device)
+        .unwrap_or_else(|e| panic!("{e}"));
+    locked.execute_batch("ROLLBACK").unwrap();
+    let lowered = || {
+        let devices = studio.devices();
+        let device = devices.iter().find(|d| d.id == phone.device.id());
+        device.unwrap().level == AccessLevel::ViewOnly
+    };
+    until("the next try", lowered);
+    assert!(sent.elapsed() > Duration::from_secs(4), "every 5 seconds");
+    assert!(phone.line.closed());
+    let record = &history(&studio).sessions[0];
+    assert_eq!(record.reason, Some(TerminalEndReason::Revoked));
 }
 
 #[test]
@@ -2361,8 +2408,8 @@ fn a_command_from_before_remote_access_went_off_does_not_run_once_it_is_on_again
     let db = rusqlite::Connection::open(store).unwrap();
     // The host waits for the store, so what comes meanwhile queues behind.
     db.execute_batch("BEGIN IMMEDIATE").unwrap();
-    let note = json!({"type": "terminal_dismiss_note", "note_id": "none"});
-    let mut waiting = vec![studio.service.request(command(note)).unwrap()];
+    let message = send("m", &studio.coordinator);
+    let mut waiting = vec![studio.service.request(message).unwrap()];
     for enabled in [false, true] {
         let set = json!({"type": "set_remote_access", "enabled": enabled});
         waiting.push(studio.service.request(command(set)).unwrap());
@@ -2395,8 +2442,9 @@ fn a_turn_off_already_read_runs_though_its_connection_has_closed_since() {
     let store = studio.data.path().join("workspace.sqlite3");
     let db = rusqlite::Connection::open(store).unwrap();
     db.execute_batch("BEGIN IMMEDIATE").unwrap();
-    let note = json!({"type": "terminal_dismiss_note", "note_id": "none"});
-    let waiting = studio.service.request(command(note)).unwrap();
+    let waiting = (studio.service)
+        .request(send("m", &studio.coordinator))
+        .unwrap();
     mac.line.send(command(json!({
         "type": "terminal_turn_off", "device_id": phone.device.id(), "terminal_id": null,
     })));

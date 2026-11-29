@@ -680,6 +680,41 @@ mod tests {
     }
 
     #[test]
+    fn an_older_ack_is_ignored_and_an_attach_sets_where_it_starts() {
+        let home = tempfile::tempdir().unwrap();
+        let script = "printf %1000s x; read line";
+        std::fs::write(home.path().join(".profile"), script).unwrap();
+        let size = TerminalSize {
+            rows: 24,
+            columns: 80,
+        };
+        let shell = workspace_core::login_shell::LoginShell::new("/bin/dash", home.path(), "t")
+            .start(home.path(), size)
+            .unwrap();
+        let mut session = Session::run("t".into(), shell, |_| {});
+        until(|| session.counts().1 == 1000);
+        let connection = DeviceConnection::for_tests(1, "phone");
+        let attach = |session: &mut Session, from| {
+            let sent = async_channel::bounded(1).1;
+            let answer = |_, _, _| Answer {
+                send: Box::new(|| {}),
+                sent,
+            };
+            session.attach(&connection, from, None, answer).unwrap();
+        };
+        let acked = |session: &Session| session.shared.state().acked;
+        attach(&mut session, 100);
+        assert_eq!(acked(&session), 100);
+        until(|| session.shared.state().sent == 1000);
+        assert!(session.ack(900));
+        assert!(session.ack(400));
+        assert_eq!(acked(&session), 900, "an older one");
+        attach(&mut session, 300);
+        assert_eq!(acked(&session), 300, "set back too");
+        session.end(TerminalEndReason::Closed, None).join().unwrap();
+    }
+
+    #[test]
     fn nothing_typed_reaches_the_program_once_the_session_has_ended() {
         let home = tempfile::tempdir().unwrap();
         let script = "stty raw -echo; : >ready

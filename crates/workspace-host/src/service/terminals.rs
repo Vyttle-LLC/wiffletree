@@ -3,15 +3,17 @@
 use super::{Actor, Reply};
 use crate::remote::{DeviceConnection, devices::Device, setup::Offered};
 use crate::terminal::{
-    AWAY_LIFE, ENDING_LIFE, Ending, GONE, LastWords, MAX_PER_DEVICE, MAX_PER_HOST, Open, Starting,
-    Unsaved,
+    AWAY_LIFE, ENDING_LIFE, Ending, GONE, LastWords, MAX_PER_DEVICE, MAX_PER_HOST, MAX_RECORDS,
+    Open, RETRY, Starting, Unsaved,
     networks::Network,
     session::{self, Answer, Typed},
-    store::{About, Ended, MAX_ROWS, PairedName, Row, Table},
+    store::{About, Ended, MAX_ROWS, PairedName, Place, Record, Row, Table},
 };
 use crate::*;
 use base64::{Engine as _, engine::general_purpose::STANDARD as BASE64};
 use std::{
+    cell::Cell,
+    collections::{HashSet, VecDeque},
     net::Ipv4Addr,
     sync::Arc,
     time::{Duration, Instant},
@@ -26,9 +28,11 @@ const STORE_LABEL: &str = "wiffletree-terminal-store-v1";
 /// The most of what this host did not allow that is listed.
 const MAX_NOT_ALLOWED: usize = 50;
 
-/// How long until what was not saved is tried again, and how many tries are logged.
-pub(super) const RETRY: Duration = Duration::from_secs(5);
+/// How many tries to write what the store did not take are logged.
 const LOGGED_TRIES: u32 = 3;
+/// How long one write that gives or takes access waits for another connection to the store.
+/// Everything else the host does waits with it.
+const BRIEF_WAIT: Duration = Duration::from_millis(200);
 /// What the answer to a change that was not saved starts with.
 pub(super) const NOT_SAVED: &str = "The change could not be saved, so access is refused only until Wiffletree restarts. It keeps trying to save it";
 
@@ -262,14 +266,15 @@ impl Actor {
                 let (changed, taken) = match terminal_id {
                     Some(id) => {
                         self.terminals.of_device(&id, &device_id)?;
-                        (true, self.stop_terminal(&id, &device_id, Some(&by)))
+                        self.stop_terminal(&id, &device_id, Some(&by));
+                        (true, Ok(()))
                     }
                     None => self.turn_terminal_off(&device_id, Some(&by)),
                 };
                 if changed {
-                    let device = self.named(&device_id);
-                    let (kind, about) = (TerminalChangeKind::TurnedOff, About::Device(&device));
-                    log(self.note_terminal_change(kind, &about, Some(&by)));
+                    let about = About::Device(self.named(&device_id));
+                    let (kind, place) = (TerminalChangeKind::TurnedOff, Place::Inbox);
+                    self.record(kind, about, Some(&by), place);
                 } else {
                     self.paired(&device_id)?;
                 }
@@ -308,7 +313,8 @@ impl Actor {
         Ok(in_force.map(|row| row.key))
     }
 
-    /// The networks in force. Refuses a store with more than are looked at.
+    /// The networks in force. Refuses a store with as many as are looked at, as there may be
+    /// more.
     fn terminal_networks(&self) -> Result<Vec<Network>> {
         let (rows, _) = self.host.terminal_rows(Table::Networks)?;
         ensure!(
@@ -391,23 +397,15 @@ impl Actor {
         let NotAllowed { listed, more } = self.rows_not_allowed()?;
         for (row, device) in listed {
             if self.terminals.not_allowed.insert(row.content()) {
-                let about = match &device {
-                    Some(device) => About::Device(device),
-                    None => About::Network(row.shown()),
-                };
-                self.record_not_allowed(&about)?;
+                let about = about_row(&row, device);
+                self.record(TerminalChangeKind::NotAllowed, about, None, Place::Both);
             }
         }
         if more > std::mem::replace(&mut self.terminals.not_allowed_more, more) {
-            self.record_not_allowed(&About::More(more))?;
+            let about = About::More(more);
+            self.record(TerminalChangeKind::NotAllowed, about, None, Place::Both);
         }
         Ok(())
-    }
-
-    fn record_not_allowed(&mut self, about: &About) -> Result<()> {
-        let (kind, at) = (TerminalChangeKind::NotAllowed, self.remote.now());
-        self.host.record_terminal_change(kind, about, None, at)?;
-        self.note_terminal_change(kind, about, None)
     }
 
     fn attached_terminal(
@@ -507,17 +505,19 @@ impl Actor {
         let shell = shell.context("The terminal did not start")?;
         let connection = starting.connection;
         let opened_at = self.remote.now();
-        let recorded = self.paired(&connection.device).and_then(|device| {
-            self.host.terminal_opened(id, &device, opened_at)?;
-            let about = About::Device(&device);
-            self.note_terminal_change(TerminalChangeKind::Opened, &about, None)
+        let allowed = self.paired(&connection.device).and_then(|device| {
+            let token = self
+                .terminals
+                .new_token(id, &device.id, starting.signed_at)?;
+            Ok((device, token))
         });
-        let token = recorded.and_then(|()| {
-            self.terminals
-                .new_token(id, &connection.device, starting.signed_at)
-        });
-        let token = match token {
-            Ok(token) => token,
+        let token = match allowed {
+            Ok((device, token)) => {
+                let terminal = id.into();
+                let record = Record::Opened { terminal, device };
+                self.terminals.keep(opened_at, record);
+                token
+            }
             Err(error) => {
                 self.terminals.discard(shell);
                 return Err(error);
@@ -649,8 +649,7 @@ impl Actor {
         self.end_terminals(TerminalEndReason::AwayTooLong, away);
         for device in self.terminals.setups.expire(now) {
             self.terminals.changed = true;
-            let device = self.named(&device);
-            log(self.record_terminal_change(TerminalChangeKind::Expired, &device, None));
+            self.record_of_device(TerminalChangeKind::Expired, &device, None);
         }
         self.terminals.expire(now);
         for connection in self.terminals.still_holding() {
@@ -689,9 +688,9 @@ impl Actor {
             bytes_in,
             bytes_out,
         };
-        let closed = (id.into(), ended, self.remote.now());
-        self.terminals.closed.push(closed);
-        self.terminals.changed = true;
+        let terminal = id.into();
+        let closed = Record::Closed { terminal, ended };
+        self.terminals.keep(self.remote.now(), closed);
         let senders = session.senders();
         self.terminals.let_go_out(device.clone(), session);
         let Some(connection) = connection else {
@@ -726,18 +725,15 @@ impl Actor {
     }
 
     /// Ends every terminal and voids those starting and every setup code, as remote access turned
-    /// off does. Returns the devices whose request it withdrew, to record.
-    pub(super) fn end_all_terminals(&mut self) -> Vec<String> {
+    /// off does.
+    pub(super) fn end_all_terminals(&mut self) {
         self.end_terminals(TerminalEndReason::Revoked, |_| true);
         self.terminals.drop_output(|_| true);
         self.terminals.starting.clear();
         self.terminals.changed = true;
-        self.terminals.setups.forget_all(self.terminals.now())
-    }
-
-    pub(super) fn record_withdrawn(&self, device: &str) -> Result<()> {
-        let device = self.named(device);
-        self.record_terminal_change(TerminalChangeKind::Withdrawn, &device, None)
+        for device in self.terminals.setups.forget_all(self.terminals.now()) {
+            self.record_of_device(TerminalChangeKind::Withdrawn, &device, None);
+        }
     }
 
     /// Ends every terminal as the host stops, and waits for their shells.
@@ -749,39 +745,91 @@ impl Actor {
         let ended = ended.collect();
         self.terminals.starting.clear();
         self.terminals.finish(ended);
-        self.terminals.retry_unsaved = Instant::now();
+        self.terminals.retry = Instant::now();
         self.save_terminals();
     }
 
-    /// Records what ended, tries again every few seconds to save what was taken away, and says
-    /// in the Inbox what was not, once the store takes it. Run after each event, when all that
+    fn set_wait(&self, wait: Duration) {
+        log(self.host.db.busy_timeout(wait).map_err(Into::into));
+    }
+
+    /// Has each write from here wait only briefly for another connection to the store.
+    pub(super) fn wait_briefly(&self) {
+        log(self.host.db.busy_handler(Some(briefly)).map_err(Into::into));
+    }
+
+    pub(super) fn wait_as_usual(&self) {
+        self.set_wait(BUSY_TIMEOUT);
+    }
+
+    /// Writes what is still to be recorded, then tries again to save what was taken away, every
+    /// few seconds for as long as the store takes neither. Run after each event, when all that
     /// ends has ended.
     pub(super) fn save_terminals(&mut self) {
-        for (id, ended, at) in std::mem::take(&mut self.terminals.closed) {
-            log(self.host.terminal_closed(&id, &ended, at));
-        }
-        let new = std::mem::take(&mut self.terminals.new_unsaved);
-        let due = Instant::now() >= self.terminals.retry_unsaved;
-        if self.terminals.unsaved.is_empty() || !(due || new) {
+        let new = std::mem::take(&mut self.terminals.new_records);
+        let due = Instant::now() >= self.terminals.retry;
+        if !self.terminals.waits_for_store() || !(due || new) {
             return;
         }
         // Nothing waits for a store that may stay locked.
-        log(self
-            .host
-            .db
-            .busy_timeout(Duration::ZERO)
-            .map_err(Into::into));
+        self.set_wait(Duration::ZERO);
+        if due {
+            self.terminals.retry = Instant::now() + RETRY;
+            self.terminals.tries = self.terminals.tries.saturating_add(1);
+        }
+        // Before a retry, which makes what it saves no longer unsaved.
+        self.write_records();
         if due {
             self.retry_unsaved();
+            self.write_records();
         }
-        self.tell_unsaved();
-        log(self.host.db.busy_timeout(BUSY_TIMEOUT).map_err(Into::into));
+        self.wait_as_usual();
+        self.terminals.new_records = false;
+        if self.terminals.waits_for_store() {
+            self.terminals.tick();
+        }
+    }
+
+    /// Writes the records the store takes. The others stay, and with each those after it about
+    /// the same thing.
+    fn write_records(&mut self) {
+        let mut waiting = std::mem::take(&mut self.terminals.records);
+        let mut left = VecDeque::new();
+        let mut held_back = HashSet::new();
+        while let Some((at, record)) = waiting.pop_front() {
+            if held_back.contains(record.subject()) {
+                left.push_back((at, record));
+                continue;
+            }
+            match self.host.write_terminal_record(&record, at) {
+                Ok(()) => {
+                    self.terminals.noted.extend(record.noted());
+                    self.terminals.changed = true;
+                    self.state_changed();
+                }
+                Err(error) => {
+                    // A locked store takes none of the others either.
+                    let locked = is_locked(&error);
+                    self.log_try(error);
+                    held_back.insert(record.subject().to_owned());
+                    left.push_back((at, record));
+                    if locked {
+                        left.append(&mut waiting);
+                    }
+                }
+            }
+        }
+        self.terminals.records = left;
+        if self.terminals.lost_records > 0 && self.terminals.records.len() < MAX_RECORDS {
+            let lost = std::mem::take(&mut self.terminals.lost_records);
+            let (kind, about) = (TerminalChangeKind::NotRecorded, About::More(lost));
+            self.record(kind, about, None, Place::History);
+            self.write_records();
+        }
     }
 
     fn retry_unsaved(&mut self) {
-        self.terminals.retry_unsaved = Instant::now() + RETRY;
-        self.terminals.unsaved_tries = self.terminals.unsaved_tries.saturating_add(1);
-        let unsaved: Vec<_> = self.terminals.unsaved.keys().cloned().collect();
+        let unsaved: Vec<_> = self.terminals.unsaved.iter().cloned().collect();
         for change in unsaved {
             let written = match &change {
                 Unsaved::Key(device) => self.host.forget_terminal_key(device).map(drop),
@@ -796,7 +844,7 @@ impl Actor {
                 Unsaved::Network(network) => self.host.remove_terminal_network(*network),
             };
             match (written, &change) {
-                (Err(error), _) => self.log_unsaved(error),
+                (Err(error), _) => self.log_try(error),
                 (Ok(()), Unsaved::Key(_) | Unsaved::Network(_)) => self.saved(change, true),
                 (Ok(()), Unsaved::Level(device) | Unsaved::Row(device)) => {
                     // It may have connected since, under the level it had.
@@ -817,65 +865,47 @@ impl Actor {
     }
 
     /// Reports a try that failed, the first few times: it goes on for as long as the host runs.
-    fn log_unsaved(&self, error: anyhow::Error) {
-        if self.logs_unsaved() {
-            log(Err(error.context("Saving what was taken away")));
+    fn log_try(&self, error: anyhow::Error) {
+        if self.logs_tries() {
+            log(Err(
+                error.context("Writing what the store has still to take")
+            ));
         }
     }
 
-    pub(super) fn logs_unsaved(&self) -> bool {
-        self.terminals.unsaved_tries <= LOGGED_TRIES
-    }
-
-    fn tell_unsaved(&mut self) {
-        let untold = self.terminals.unsaved.iter().filter(|(_, told)| !**told);
-        let untold: Vec<_> = untold.map(|(unsaved, _)| unsaved.clone()).collect();
-        for unsaved in untold {
-            if self.is_told(&unsaved.subject()) {
-                self.terminals.unsaved.insert(unsaved, true);
-                continue;
-            }
-            let device = unsaved.device().map(|device| self.named(device));
-            let about = match &device {
-                Some(device) => About::Device(device),
-                None => About::Network(unsaved.subject()),
-            };
-            if let Err(error) = self.host.note_not_saved(&about, self.remote.now()) {
-                return self.log_unsaved(error);
-            }
-            self.terminals.unsaved.insert(unsaved, true);
-            self.terminals.noted.push(TerminalChangeKind::NotSaved);
-            self.state_changed();
-        }
-    }
-
-    fn is_told(&self, subject: &str) -> bool {
-        (self.terminals.unsaved.iter()).any(|(other, told)| *told && other.subject() == subject)
+    pub(super) fn logs_tries(&self) -> bool {
+        self.terminals.tries <= LOGGED_TRIES
     }
 
     /// Takes note of whether the store took in what was taken away. What it did not stays away
     /// all the same.
     pub(super) fn saved(&mut self, change: Unsaved, saved: bool) {
-        if !saved {
-            if self.terminals.unsaved.is_empty() {
-                self.terminals.unsaved_tries = 0;
-            }
-            self.terminals.unsaved.entry(change).or_insert(false);
-            self.terminals.new_unsaved = true;
-            self.terminals.retry_unsaved = Instant::now() + RETRY;
-            self.terminals.changed = true;
-            self.terminals.tick();
-            return;
+        let subject = change.subject();
+        if saved {
+            self.terminals.unsaved.remove(&change);
         }
-        if self.terminals.unsaved.remove(&change).is_none() {
-            return;
+        let others = (self.terminals.unsaved.iter()).any(|other| other.subject() == subject);
+        match saved {
+            true if !others => {
+                // The note may also be from before the host restarted.
+                let saved = Record::Saved { subject };
+                self.terminals.keep(self.remote.now(), saved);
+            }
+            true => {}
+            false => {
+                self.terminals.expect_retry();
+                let about = match change.device() {
+                    Some(device) => About::Device(self.named(device)),
+                    None => About::Network(subject),
+                };
+                self.terminals.unsaved.insert(change);
+                self.terminals.tick();
+                if !others {
+                    self.record(TerminalChangeKind::NotSaved, about, None, Place::Both);
+                }
+            }
         }
         self.terminals.changed = true;
-        let subject = change.subject();
-        if !(self.terminals.unsaved.keys()).any(|other| other.subject() == subject) {
-            log(self.host.forget_not_saved(&subject));
-            self.state_changed();
-        }
     }
 
     /// Whether the store took in a change to a device's row. One that is not there needs none.
@@ -914,28 +944,27 @@ impl Actor {
         by: Option<&PairedName>,
         ended: bool,
     ) -> (bool, Result<()>) {
-        let forgotten = self.host.forget_terminal_key(device).context(NOT_SAVED);
-        self.saved(Unsaved::Key(device.into()), forgotten.is_ok());
-        // One that could not be forgotten is off all the same, if the store has the device.
-        let changed = ended
-            || match &forgotten {
-                Ok(was_on) => *was_on,
-                Err(_) => !matches!(self.host.device(device), Ok(None)),
-            };
-        let recorded = match changed {
-            true => {
-                let name = self.named(device);
-                self.record_terminal_change(TerminalChangeKind::TurnedOff, &name, by)
-            }
-            false => Ok(()),
+        let forgotten = self.host.forget_terminal_key(device);
+        // Text that names no device the store has would only be one more thing to refuse. One
+        // whose key could not be forgotten is off all the same.
+        let unsaved = forgotten.is_err() && !matches!(self.host.device(device), Ok(None));
+        if forgotten.is_ok() || unsaved {
+            self.saved(Unsaved::Key(device.into()), forgotten.is_ok());
+        }
+        let changed = ended || unsaved || matches!(forgotten, Ok(true));
+        if changed {
+            self.record_of_device(TerminalChangeKind::TurnedOff, device, by);
+        }
+        let forgotten = match unsaved {
+            true => forgotten.context(NOT_SAVED),
+            false => forgotten,
         };
-        (changed, forgotten.map(drop).and(recorded))
+        (changed, forgotten.map(drop))
     }
 
-    fn stop_terminal(&mut self, id: &str, device: &str, by: Option<&PairedName>) -> Result<()> {
+    fn stop_terminal(&mut self, id: &str, device: &str, by: Option<&PairedName>) {
         self.end_terminal(id, TerminalEndReason::Stopped, None);
-        let name = self.named(device);
-        self.record_terminal_change(TerminalChangeKind::Stopped, &name, by)
+        self.record_of_device(TerminalChangeKind::Stopped, device, by);
     }
 
     /// Ends what a device whose row cannot be read asked to end, when it is its own.
@@ -951,27 +980,33 @@ impl Actor {
         }
     }
 
-    fn record_terminal_change(
-        &self,
-        kind: TerminalChangeKind,
-        device: &PairedName,
-        by: Option<&PairedName>,
-    ) -> Result<()> {
-        let (about, at) = (About::Device(device), self.remote.now());
-        self.host.record_terminal_change(kind, &about, by, at)
-    }
-
-    fn note_terminal_change(
+    /// Keeps a change to be written once the event is over.
+    fn record(
         &mut self,
         kind: TerminalChangeKind,
-        about: &About,
+        about: About,
         by: Option<&PairedName>,
-    ) -> Result<()> {
-        let at = self.remote.now();
-        self.host.note_terminal_change(kind, about, by, at)?;
-        self.terminals.noted.push(kind);
-        self.state_changed();
-        Ok(())
+        place: Place,
+    ) {
+        let by = by.cloned();
+        let change = Record::Change {
+            kind,
+            about,
+            by,
+            place,
+        };
+        self.terminals.keep(self.remote.now(), change);
+    }
+
+    /// Keeps a change of a device's for the history.
+    fn record_of_device(
+        &mut self,
+        kind: TerminalChangeKind,
+        device: &str,
+        by: Option<&PairedName>,
+    ) {
+        let about = About::Device(self.named(device));
+        self.record(kind, about, by, Place::History);
     }
 
     fn paired(&self, device: &str) -> Result<PairedName> {
@@ -1061,6 +1096,8 @@ impl Actor {
         match command {
             Command::TerminalAccess => {}
             Command::TerminalHistory => {
+                self.terminals.new_records = true;
+                self.save_terminals();
                 return Ok(serde_json::to_value(
                     self.host.terminal_history(self.remote.now())?,
                 )?);
@@ -1075,7 +1112,7 @@ impl Actor {
                 );
                 ensure!(self.remote.port().is_some(), "Turn on remote access first");
                 let host_id = self.remote.host_id();
-                self.withdraw_request(device_id)?;
+                self.withdraw_request(device_id);
                 let now = self.terminals.now();
                 let secret = self.terminals.setups.open(device_id, now)?;
                 self.terminals.tick();
@@ -1091,7 +1128,7 @@ impl Actor {
                 })?);
             }
             Command::TerminalEnrollClose { device_id } => {
-                self.withdraw_request(device_id)?;
+                self.withdraw_request(device_id);
             }
             Command::TerminalAllow { device_id, key_id } => {
                 let device = self.host.device(device_id)?;
@@ -1117,17 +1154,13 @@ impl Actor {
                     .key_tag(&device, &key)
                     .context("No key to allow with")?;
                 self.host.set_terminal_key(device_id, &key, &tag)?;
-                let (kind, device) = (TerminalChangeKind::KeyAllowed, device.into());
-                self.record_terminal_change(kind, &device, None)?;
-                self.note_terminal_change(kind, &About::Device(&device), None)?;
-                self.terminals.changed = true;
+                let about = About::Device(device.into());
+                self.record(TerminalChangeKind::KeyAllowed, about, None, Place::Both);
             }
             Command::TerminalDecline { device_id, key_id } => {
                 let now = self.terminals.now();
                 self.terminals.setups.take(device_id, key_id, now)?;
-                let device = self.named(device_id);
-                self.record_terminal_change(TerminalChangeKind::Declined, &device, None)?;
-                self.terminals.changed = true;
+                self.record_of_device(TerminalChangeKind::Declined, device_id, None);
             }
             Command::TerminalDisable { device_id } => {
                 let (changed, taken) = self.turn_terminal_off(device_id, None);
@@ -1139,7 +1172,7 @@ impl Actor {
             Command::TerminalStop { terminal_id } => {
                 let open = self.terminals.open.get(terminal_id).context(GONE)?;
                 let device = open.device.clone();
-                self.stop_terminal(terminal_id, &device, None)?;
+                self.stop_terminal(terminal_id, &device, None);
             }
             Command::TerminalSetNetwork {
                 network,
@@ -1151,12 +1184,9 @@ impl Actor {
                 let tag = self.network_tag(network).context("No key to allow with")?;
                 self.host.add_terminal_network(network, &tag)?;
                 self.saved(Unsaved::Network(network), true);
-                self.terminals.changed = true;
                 if !was_allowed {
-                    let (about, at) = (About::Network(network.to_string()), self.remote.now());
-                    let kind = TerminalChangeKind::NetworkAdded;
-                    (self.host).record_terminal_change(kind, &about, None, at)?;
-                    self.note_terminal_change(kind, &about, None)?;
+                    let about = About::Network(network.to_string());
+                    self.record(TerminalChangeKind::NetworkAdded, about, None, Place::Both);
                 }
             }
             Command::TerminalSetNetwork {
@@ -1174,16 +1204,12 @@ impl Actor {
                 self.terminals.changed = true;
                 let removed = self.host.remove_terminal_network(network);
                 self.saved(Unsaved::Network(network), removed.is_ok());
-                let recorded = match was_allowed {
-                    true => {
-                        let about = About::Network(network.to_string());
-                        let (kind, at) = (TerminalChangeKind::NetworkRemoved, self.remote.now());
-                        self.host.record_terminal_change(kind, &about, None, at)
-                    }
-                    false => Ok(()),
-                };
+                if was_allowed {
+                    let about = About::Network(network.to_string());
+                    let kind = TerminalChangeKind::NetworkRemoved;
+                    self.record(kind, about, None, Place::History);
+                }
                 removed.context(NOT_SAVED)?;
-                recorded?;
             }
             Command::TerminalDismissNote { note_id } => {
                 self.host.dismiss_terminal_note(note_id)?;
@@ -1195,13 +1221,11 @@ impl Actor {
                     .find(|(row, _)| row.id() == *id)
                     .context("That is no longer there")?;
                 self.host.delete_terminal_row(&row)?;
-                let about = match &device {
-                    Some(device) => About::Device(device),
-                    None => About::Network(row.shown()),
-                };
-                let (kind, at) = (TerminalChangeKind::NotAllowedRemoved, self.remote.now());
-                self.host.record_terminal_change(kind, &about, None, at)?;
-                self.terminals.changed = true;
+                let (kind, about) = (
+                    TerminalChangeKind::NotAllowedRemoved,
+                    about_row(&row, device),
+                );
+                self.record(kind, about, None, Place::History);
             }
             _ => bail!("Not a command about terminals"),
         }
@@ -1209,14 +1233,13 @@ impl Actor {
     }
 
     /// Forgets the device's setup code, and records it when a request goes with it.
-    fn withdraw_request(&mut self, device: &str) -> Result<()> {
+    fn withdraw_request(&mut self, device: &str) {
         self.terminals.changed = true;
         let now = self.terminals.now();
         let code = self.terminals.setups.forget(device, now);
         if code.is_some_and(|code| code.request.is_some()) {
-            self.record_withdrawn(device)?;
+            self.record_of_device(TerminalChangeKind::Withdrawn, device, None);
         }
-        Ok(())
     }
 
     /// Ends the terminals attached, or being opened, from outside the networks.
@@ -1302,6 +1325,37 @@ struct NotAllowed {
     /// With the device a key is for.
     listed: Vec<(Row, Option<PairedName>)>,
     more: usize,
+}
+
+/// What a row of the store is about: the device its key is for, or the network.
+fn about_row(row: &Row, device: Option<PairedName>) -> About {
+    match device {
+        Some(device) => About::Device(device),
+        None => About::Network(row.shown()),
+    }
+}
+
+/// Whether a write tries a locked store again. By the clock: SQLite's own timeout adds up the
+/// sleeps it asked for, and a busy or idle machine makes them several times as long.
+fn briefly(tries: i32) -> bool {
+    thread_local! {
+        static SINCE: Cell<Instant> = Cell::new(Instant::now());
+    }
+    if tries == 0 {
+        SINCE.set(Instant::now());
+    }
+    let waits = SINCE.get().elapsed() < BRIEF_WAIT;
+    if waits {
+        std::thread::sleep(Duration::from_millis(5));
+    }
+    waits
+}
+
+fn is_locked(error: &anyhow::Error) -> bool {
+    use rusqlite::ErrorCode::{DatabaseBusy, DatabaseLocked};
+    (error.downcast_ref::<rusqlite::Error>())
+        .and_then(|error| error.sqlite_error_code())
+        .is_some_and(|code| matches!(code, DatabaseBusy | DatabaseLocked))
 }
 
 /// What was read, or nothing when the store could not be.

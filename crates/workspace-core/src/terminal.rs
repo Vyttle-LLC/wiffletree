@@ -262,7 +262,8 @@ pub struct TerminalChange {
     pub short_id: Option<String>,
     pub device_name: Option<String>,
     pub network: Option<String>,
-    /// For `NotAllowed` about more keys and networks than are listed, how many.
+    /// For `NotAllowed` about more keys and networks than are listed, and for `NotRecorded`, how
+    /// many.
     pub more: Option<u64>,
     /// The device that did it; `None` when it was done at the host.
     pub by: Option<String>,
@@ -291,6 +292,8 @@ pub enum TerminalChangeKind {
     NotAllowedRemoved,
     /// What was taken away could not be saved, so it is refused only until the host restarts.
     NotSaved,
+    /// The store took nothing for so long that some records were lost; `more` says how many.
+    NotRecorded,
     /// One of a later version, of which nothing is shown.
     #[serde(other)]
     Unknown,

@@ -98,13 +98,14 @@ impl Host {
                  FROM terminal_networks ORDER BY rowid LIMIT ?1"
             }
         })?;
-        let mut all = 0;
+        let mut all: usize = 0;
         let rows = statement.query_map([MAX_ROWS], |row| {
             all = row.get(4)?;
             Row::read(table, row)
         })?;
         let rows = rows.collect::<rusqlite::Result<Vec<_>>>()?;
-        let more = all - rows.len();
+        // A damaged store may count fewer than it gives.
+        let more = all.saturating_sub(rows.len());
         Ok((rows, more))
     }
     /// The device's own row among the keys, its tag unchecked.
@@ -152,6 +153,33 @@ impl Host {
             [network.to_string()],
         )?;
         Ok(())
+    }
+    /// Writes all of a record, or none of it.
+    pub(crate) fn write_terminal_record(&self, record: &Record, at: i64) -> Result<()> {
+        let transaction = self.db.unchecked_transaction()?;
+        match record {
+            Record::Opened { terminal, device } => {
+                self.terminal_opened(terminal, device, at)?;
+                let about = About::Device(device.clone());
+                self.note_terminal_change(TerminalChangeKind::Opened, &about, None, at)?;
+            }
+            Record::Closed { terminal, ended } => self.terminal_closed(terminal, ended, at)?,
+            Record::Change {
+                kind,
+                about,
+                by,
+                place,
+            } => {
+                if matches!(place, Place::History | Place::Both) {
+                    self.record_terminal_change(*kind, about, by.as_ref(), at)?;
+                }
+                if matches!(place, Place::Inbox | Place::Both) {
+                    self.note_terminal_change(*kind, about, by.as_ref(), at)?;
+                }
+            }
+            Record::Saved { subject } => self.forget_not_saved(subject)?,
+        }
+        Ok(transaction.commit()?)
     }
     /// Records that a terminal opened.
     pub(crate) fn terminal_opened(&self, id: &str, device: &PairedName, at: i64) -> Result<()> {
@@ -203,7 +231,7 @@ impl Host {
         prune(&self.db, at)
     }
     /// Notes a change in the Inbox, in place of the last such one.
-    pub(crate) fn note_terminal_change(
+    fn note_terminal_change(
         &self,
         kind: TerminalChangeKind,
         about: &About,
@@ -235,16 +263,8 @@ impl Host {
         )?;
         Ok(())
     }
-    /// Records that what was taken away was not saved, and notes it, both or neither.
-    pub(crate) fn note_not_saved(&self, about: &About, at: i64) -> Result<()> {
-        let transaction = self.db.unchecked_transaction()?;
-        let kind = TerminalChangeKind::NotSaved;
-        self.record_terminal_change(kind, about, None, at)?;
-        self.note_terminal_change(kind, about, None, at)?;
-        Ok(transaction.commit()?)
-    }
-    /// Takes the note back, once it was saved.
-    pub(crate) fn forget_not_saved(&self, subject: &str) -> Result<()> {
+    /// Takes back the note that a change was not saved, once it was.
+    fn forget_not_saved(&self, subject: &str) -> Result<()> {
         let kind = tag(&TerminalChangeKind::NotSaved)?;
         self.dismiss_terminal_note(&format!("{kind}:{subject}"))
     }
@@ -408,14 +428,68 @@ fn bytes(value: ValueRef) -> Vec<u8> {
     }
 }
 
+/// Something to keep about terminals, which the store may be slow to take.
+pub(crate) enum Record {
+    Opened {
+        terminal: String,
+        device: PairedName,
+    },
+    Closed {
+        terminal: String,
+        ended: Ended,
+    },
+    Change {
+        kind: TerminalChangeKind,
+        about: About,
+        by: Option<PairedName>,
+        place: Place,
+    },
+    /// What was taken from the subject is saved, so the note that it was not goes.
+    Saved {
+        subject: String,
+    },
+}
+/// Where a change is kept.
+pub(crate) enum Place {
+    History,
+    Inbox,
+    Both,
+}
+impl Record {
+    /// What it is about. Those about one thing are written in order.
+    pub(crate) fn subject(&self) -> &str {
+        match self {
+            Self::Opened { terminal, .. } | Self::Closed { terminal, .. } => terminal,
+            Self::Change { about, .. } => match about {
+                About::Device(device) => &device.id,
+                About::Network(network) => network,
+                About::More(_) => "",
+            },
+            Self::Saved { subject } => subject,
+        }
+    }
+    /// The kind of the note it raises.
+    pub(crate) fn noted(&self) -> Option<TerminalChangeKind> {
+        match self {
+            Self::Opened { .. } => Some(TerminalChangeKind::Opened),
+            Self::Change {
+                kind,
+                place: Place::Inbox | Place::Both,
+                ..
+            } => Some(*kind),
+            _ => None,
+        }
+    }
+}
+
 /// What a change is about.
-pub(crate) enum About<'a> {
-    Device(&'a PairedName),
+pub(crate) enum About {
+    Device(PairedName),
     Network(String),
-    /// More keys and networks than are listed.
+    /// How many: more keys and networks than are listed, or records that were lost.
     More(usize),
 }
-impl About<'_> {
+impl About {
     fn parts(&self) -> (Option<&PairedName>, Option<&String>, Option<usize>) {
         match self {
             Self::Device(device) => (Some(device), None, None),
@@ -426,6 +500,7 @@ impl About<'_> {
 }
 
 /// A device's id and its name as it is shown, which records of it keep once it is removed.
+#[derive(Clone)]
 pub(crate) struct PairedName {
     pub(crate) id: String,
     pub(crate) name: String,
@@ -461,7 +536,7 @@ mod tests {
             bytes_out: 6,
         };
         host.terminal_closed("t1", &ended, at - 2).unwrap();
-        let (kind, about) = (TerminalChangeKind::TurnedOff, About::Device(&phone));
+        let (kind, about) = (TerminalChangeKind::TurnedOff, About::Device(phone.clone()));
         host.record_terminal_change(kind, &about, Some(&phone), at - 1)
             .unwrap();
 
@@ -516,6 +591,22 @@ mod tests {
         assert!(host.terminal_notes().unwrap().is_empty());
         assert!(host.terminal_history(now()).unwrap().sessions.is_empty());
         assert_eq!(version(), before, "an older build still opens it");
+    }
+
+    #[test]
+    fn a_store_whose_count_is_less_than_its_rows_gives_the_rows() {
+        let home = tempfile::tempdir().unwrap();
+        let host = Host::open(home.path()).unwrap();
+        // Gives one row or two each time it is read, so the count and the rows disagree.
+        let view = "DROP TABLE terminal_networks;
+            CREATE VIEW terminal_networks AS
+            SELECT 1 AS rowid, 'one' AS network, NULL AS tag
+            UNION ALL SELECT 2, 'two', NULL WHERE random() > 0";
+        host.db.execute_batch(view).unwrap();
+        let reads = (0..200).map(|_| host.terminal_rows(Table::Networks).unwrap());
+        let seen: std::collections::HashSet<_> =
+            reads.map(|(rows, more)| (rows.len(), more)).collect();
+        assert!(seen.contains(&(2, 0)) && seen.contains(&(1, 1)), "{seen:?}");
     }
 
     #[test]
@@ -579,7 +670,7 @@ mod tests {
         let key = workspace_core::pairing::KeyPair::generate().unwrap();
         let device = host.add_device(&key.public_key(), "iPhone", 1).unwrap();
         let phone = PairedName::from(device);
-        let about = About::Device(&phone);
+        let about = About::Device(phone.clone());
         let at = now();
         let record =
             |at| host.record_terminal_change(TerminalChangeKind::KeyAllowed, &about, None, at);

@@ -15,20 +15,23 @@ const MAX_DEVICE_PATHS: usize = 250_000;
 impl Actor {
     /// Runs a remote-access command from the host itself.
     pub(super) fn remote_access(&mut self, command: &Command) -> Result<Value> {
+        self.wait_briefly();
+        let answer = self.run_remote_access(command);
+        self.wait_as_usual();
+        answer
+    }
+
+    fn run_remote_access(&mut self, command: &Command) -> Result<Value> {
         match command {
             Command::RemoteAccess => {}
             Command::SetRemoteAccess { enabled } => {
-                let mut withdrawn = vec![];
                 if !enabled {
-                    withdrawn = self.end_all_terminals();
+                    self.end_all_terminals();
                     self.remote.apply(false);
                 }
                 let mut settings = self.host.settings();
                 settings.remote_access = *enabled;
                 self.host.save_settings(&settings)?;
-                for device in withdrawn {
-                    self.record_withdrawn(&device)?;
-                }
                 self.remote.apply(*enabled);
             }
             Command::OpenPairing => self.remote.open_pairing()?,
@@ -48,9 +51,13 @@ impl Actor {
                 }
                 let set = self.host.set_device_level(device_id, *level);
                 let saved = self.row_saved(device_id, &set);
-                // Raising it takes nothing away, and only drops what lowering it left.
+                // Raising it takes nothing away. It drops what lowering it left, and a removal,
+                // which would undo it.
                 if lowered || saved {
                     self.saved(Unsaved::Level(device_id.clone()), saved);
+                }
+                if !lowered && saved {
+                    self.saved(Unsaved::Row(device_id.clone()), true);
                 }
                 // Naming what failed only where that leaves something refused in memory.
                 match lowered && !saved {
@@ -70,7 +77,10 @@ impl Actor {
                     true => removed?,
                     false => removed.context(NOT_SAVED)?,
                 }
-                forgotten?;
+                // Its key and its level went with it, whatever became of them before.
+                self.saved(Unsaved::Key(device_id.clone()), true);
+                self.saved(Unsaved::Level(device_id.clone()), true);
+                drop(forgotten);
             }
             command => return self.terminal_access_command(command),
         }
@@ -107,6 +117,13 @@ impl Actor {
     /// Handles what a device's connection sent. Returns the command to run as the host's own
     /// once the device's level allows it; everything else is answered here.
     pub(super) fn remote_message(&mut self, message: ToActor) -> Option<Event> {
+        self.wait_briefly();
+        let command = self.run_remote_message(message);
+        self.wait_as_usual();
+        command
+    }
+
+    fn run_remote_message(&mut self, message: ToActor) -> Option<Event> {
         match message {
             ToActor::Command {
                 connection,

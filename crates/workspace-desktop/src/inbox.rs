@@ -973,7 +973,7 @@ impl Inbox {
         let (id, text) = (&notice.device_id, paired_text(&notice.device_name));
         self.remote_card(id, "New device", text, dismiss, p, cx)
     }
-    /// A terminal opened from a device, or turned off from another.
+    /// Something about terminals the human should know; `kind` says what.
     pub(super) fn terminal_card(
         &self,
         note: &TerminalNote,
