@@ -148,6 +148,26 @@ fn warning(text: impl Into<SharedString>, p: Palette) -> Div {
     hint(text, p).text_color(p.yellow)
 }
 
+/// What the main window's snapshot notes as not saved. Settings shows This Mac's Terminal only
+/// while the main window shows This Mac.
+fn main_window_notes(cx: &App) -> Vec<String> {
+    let workspace = (cx.try_global::<MainWindow>())
+        .and_then(|main| main.0.clone())
+        .and_then(|(_, workspace)| workspace.upgrade());
+    let Some(workspace) = workspace else {
+        return vec![];
+    };
+    let notes = workspace.read(cx).shared.workspace_notes();
+    (notes.iter())
+        .filter_map(|note| match note {
+            WorkspaceNote::Terminal(note) => Some(note),
+            _ => None,
+        })
+        .filter(|note| note.kind == TerminalChangeKind::NotSaved)
+        .map(terminal_words::not_saved)
+        .collect()
+}
+
 /// The keys this Mac did not allow whose device's id, as the store says it, `is_of` picks.
 fn not_allowed_keys(cx: &App, is_of: impl Fn(Option<&String>) -> bool) -> Vec<TerminalNotAllowed> {
     let found = terminal_access::access(cx).map_or(&[][..], |access| &access.not_allowed);
@@ -339,12 +359,16 @@ impl Settings {
         });
     }
 
-    /// Sends a change and shows why it was refused, if it was.
+    /// Sends a change and shows what the host says of it, if it failed. One that was not saved
+    /// holds all the same, so what is shown is read again.
     fn change_terminal(&mut self, ask: Ask<TerminalAccess>, cx: &mut Context<Self>) {
         self.terminal.error = None;
         let this = cx.weak_entity();
         cx.notify();
         terminal_access::ask_access(ask, cx, move |result, cx| {
+            if result.is_err() {
+                terminal_access::refresh(cx);
+            }
             let _ = this.update(cx, |view, cx| {
                 view.terminal.error = result.err();
                 cx.notify();
@@ -795,9 +819,29 @@ impl Settings {
         Some(hint(error, p).text_color(p.red))
     }
 
+    /// What was taken away and is not in the store yet, while the host notes it.
+    pub(super) fn terminals_not_saved(&self, p: Palette, cx: &App) -> Vec<Div> {
+        let shown = main_window_notes(cx).into_iter().enumerate();
+        let rows = shown.map(|(at, text)| {
+            hint(text, p)
+                .text_color(p.red)
+                .debug_selector(move || format!("terminal-not-saved-{at}"))
+        });
+        rows.collect()
+    }
+
     pub(super) fn networks_card(&self, p: Palette, cx: &mut Context<Self>) -> Option<Div> {
         let access = terminal_access::access(cx)?;
         let networks = access.networks.clone();
+        let more = (access.not_allowed_more > 0).then(|| {
+            let more = terminal_words::more_found(access.not_allowed_more);
+            hint(
+                format!("And {more} not allowed on this Mac. Remove those listed to see them."),
+                p,
+            )
+            .text_color(p.red)
+            .debug_selector(|| "terminal-not-allowed-more".into())
+        });
         let not_allowed: Vec<_> = (access.not_allowed.iter())
             .filter_map(|found| Some((found.id.clone(), plain_name(found.network.as_deref()?))))
             .collect();
@@ -895,6 +939,7 @@ impl Settings {
                 })
                 .children(rows)
                 .children(not_allowed)
+                .children(more)
                 .child(add)
                 .children(error.map(|error| hint(error, p).text_color(p.red)))
                 .child(hint(
@@ -1416,6 +1461,120 @@ mod tests {
         view.update(cx, |view, cx| view.open_code(device, cx));
         until("the code", cx, |cx| {
             view.read_with(cx, |view, _| view.terminal.qr.is_some())
+        });
+    }
+
+    /// What the host says of a change it could not save.
+    const UNSAVED: &str = "The change could not be saved, so access is refused only until Wiffletree restarts. It keeps trying to save it";
+
+    fn says_unsaved(said: Option<String>) -> bool {
+        said.is_some_and(|said| said.starts_with(UNSAVED))
+    }
+
+    #[gpui::test]
+    fn what_was_not_saved_is_said_in_the_host_s_words_and_in_red_until_it_is(
+        cx: &mut TestAppContext,
+    ) {
+        let (mac, home) = (Mac::start(), tempfile::tempdir().unwrap());
+        let phone = mac.phone("iPhone");
+        let (_, cx) = main_window(&mac, home.path(), cx);
+        cx.simulate_resize(gpui::size(gpui::px(1200.), gpui::px(6000.)));
+        cx.update(|_, cx| Settings::open_at_remote_access(cx));
+        until("Settings", cx, |cx| {
+            cx.update(|_, cx| Settings::shown(cx).is_some_and(|v| v.read(cx).remote.is_some()))
+        });
+        let view = cx.update(|_, cx| Settings::shown(cx)).unwrap();
+        for table in ["terminal_keys", "terminal_networks"] {
+            mac.sql(&format!(
+                "CREATE TRIGGER keep_{table} BEFORE DELETE ON {table} BEGIN SELECT RAISE(ABORT, 'full'); END"
+            ));
+        }
+        assert!(!shows("terminal-not-saved-0", cx));
+        click_switch(&phone, cx);
+        until("the host's words", cx, |cx| {
+            says_unsaved(view.read_with(cx, |view, _| view.terminal.error.clone()))
+        });
+        // It is denied all the same, and shown so.
+        until("the switch", cx, |cx| {
+            cx.update(|_, cx| {
+                let level = AccessLevel::Control;
+                !matches!(
+                    Column::of(access(cx), &phone.device.id(), level),
+                    Column::On { .. }
+                )
+            })
+        });
+        await_card("terminal-not-saved-0", cx);
+        view.update(cx, |view, cx| {
+            view.set_network("127.0.0.1/32".into(), false, cx)
+        });
+        until("the host's words of the network", cx, |cx| {
+            says_unsaved(view.read_with(cx, |view, _| view.terminal.network_error.clone()))
+        });
+        await_card("terminal-not-saved-1", cx);
+
+        for table in ["terminal_keys", "terminal_networks"] {
+            mac.sql(&format!("DROP TRIGGER keep_{table}"));
+        }
+        until("both to be saved", cx, |cx| {
+            mac.settle();
+            cx.update(|_, cx| crate::terminal_access::refresh(cx));
+            !shows("terminal-not-saved-0", cx) && !shows("terminal-not-saved-1", cx)
+        });
+    }
+
+    #[gpui::test]
+    fn a_level_that_was_not_saved_is_said_in_the_host_s_words(cx: &mut TestAppContext) {
+        let (mac, home) = (Mac::start(), tempfile::tempdir().unwrap());
+        let phone = mac.phone("iPhone");
+        let (view, cx) = settings(&mac, home.path(), cx);
+        mac.sql(
+            "CREATE TRIGGER keep BEFORE UPDATE ON devices BEGIN SELECT RAISE(ABORT, 'full'); END",
+        );
+        let lower = ask::set_device_level(phone.device.id(), AccessLevel::ViewOnly);
+        view.update(cx, |view, cx| view.ask_remote(lower, cx));
+        until("the host's words", cx, |cx| {
+            says_unsaved(view.read_with(cx, |view, _| view.remote_error.clone()))
+        });
+    }
+
+    #[gpui::test]
+    fn how_many_more_were_planted_than_are_listed_is_said(cx: &mut TestAppContext) {
+        let (mac, home) = (Mac::start(), tempfile::tempdir().unwrap());
+        let (_, cx) = settings(&mac, home.path(), cx);
+        assert!(!shows("terminal-not-allowed-more", cx));
+        for at in 0..52 {
+            mac.sql(&format!(
+                "INSERT INTO terminal_networks (network) VALUES ('10.0.{at}.0/24')"
+            ));
+        }
+        cx.update(|_, cx| crate::terminal_access::refresh(cx));
+        await_card("terminal-not-allowed-more", cx);
+        cx.update(|_, cx| assert_eq!(access(cx).unwrap().not_allowed_more, 2));
+    }
+
+    #[gpui::test]
+    fn the_host_s_refusal_with_remote_access_off_is_shown(cx: &mut TestAppContext) {
+        let (mac, home) = (Mac::start(), tempfile::tempdir().unwrap());
+        let mut phone = mac.paired("iPhone");
+        phone.offer(&mac);
+        let (view, cx) = settings(&mac, home.path(), cx);
+        await_card("terminal-request", cx);
+        mac.ask(ask::set_remote_access(false));
+        // Before the page has heard of it.
+        let (device, key) = (phone.device.id(), phone.face.id());
+        view.update(cx, |view, cx| view.open_code(device.clone(), cx));
+        until("the refusal to set up", cx, |cx| {
+            refused(&view, cx).is_some()
+        });
+        assert_eq!(
+            refused(&view, cx).as_deref(),
+            Some("Turn on remote access first")
+        );
+        answer(&view, &device, &key, cx);
+        let said = "Nothing was allowed. Turn on remote access first.";
+        until("the refusal to allow", cx, |cx| {
+            refused(&view, cx).as_deref() == Some(said)
         });
     }
 

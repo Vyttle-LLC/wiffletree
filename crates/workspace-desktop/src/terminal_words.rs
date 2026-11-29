@@ -298,10 +298,43 @@ fn what_changed(change: &TerminalChange) -> Option<String> {
         Stopped => format!("A terminal stopped {by}"),
         NetworkAdded => format!("Network {} added {by}", network.unwrap_or_default()),
         NetworkRemoved => format!("Network {} removed {by}", network.unwrap_or_default()),
-        NotAllowed => format!("Found a {what} that was not allowed on this Mac"),
+        NotAllowed => match change.more {
+            Some(more) => format!("Found {} not allowed on this Mac", more_found(more)),
+            None => format!("Found a {what} that was not allowed on this Mac"),
+        },
         NotAllowedRemoved => format!("Removed a {what} that was not allowed on this Mac"),
-        Opened | Unknown | NotSaved | NotRecorded => return None,
+        NotSaved => match network {
+            Some(network) => format!("Removing network {network} was not saved at once"),
+            None => "Taking Terminal away was not saved at once".into(),
+        },
+        NotRecorded => {
+            let lost = change.more.unwrap_or_default();
+            let lost = wording::counted(lost as usize, "record");
+            format!("{lost} could not be written and will not be shown here")
+        }
+        Opened | Unknown => return None,
     })
+}
+
+/// "1 more key or network", "12 more keys and networks".
+pub(crate) fn more_found(more: u64) -> String {
+    wording::counted_as(
+        more as usize,
+        "more key or network",
+        "more keys and networks",
+    )
+}
+
+/// What a `NotSaved` note says, of a device's Terminal or of a network.
+pub(crate) fn not_saved(note: &TerminalNote) -> String {
+    let what = match note.network.as_deref().map(plain_name) {
+        Some(network) => format!("Removing the network {network}"),
+        None => {
+            let device = ShownName::of(&note.device_name, &note.short_id);
+            format!("Taking Terminal away from {}", device.text())
+        }
+    };
+    format!("{what} was not saved yet; Wiffletree keeps trying")
 }
 
 /// "on this Mac", "on the device itself" or "from MacBook Air (81c3f09a)".
@@ -314,12 +347,6 @@ fn done_by(change: &TerminalChange) -> String {
             format!("from {}", ShownName::of(name, by).text())
         }
     }
-}
-
-/// A notice's title, for the terminal of `session`.
-pub(crate) fn opened_notice(session: &TerminalRecord) -> String {
-    let device = ShownName::of(&session.device_name, &session.device_id);
-    format!("Terminal opened from {}", device.text())
 }
 
 /// What a request's card asks of the human.
@@ -673,6 +700,27 @@ pub(crate) mod tests {
         assert_eq!(ended(vec![], changes.clone()), said);
         assert_eq!(device_of(&changes[0]).name, "—");
         assert_eq!(device_of(&changes[3]).text(), "iPhone (a)");
+        let counted = |kind, more| {
+            let mut change = of(kind, Some("x"));
+            (change.network, change.more) = (None, Some(more));
+            change
+        };
+        let more = vec![
+            counted(NotAllowed, 12),
+            counted(NotAllowed, 1),
+            counted(NotRecorded, 3),
+            of(NotSaved, None),
+            of(NotSaved, Some(hostile)),
+        ];
+        let said = [
+            "Found 12 more keys and networks not allowed on this Mac",
+            "Found 1 more key or network not allowed on this Mac",
+            "3 records could not be written and will not be shown here",
+            "Taking Terminal away was not saved at once",
+            "Removing network 10.0.0.0/8 allowed was not saved at once",
+        ];
+        assert_eq!(ended(vec![], more.clone()), said);
+        assert_eq!(device_of(&more[0]).text(), "—");
     }
 
     #[test]

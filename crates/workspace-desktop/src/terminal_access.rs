@@ -23,9 +23,11 @@ pub(crate) struct Terminals {
     history: Option<TerminalHistory>,
     access_asks: Asks,
     history_asks: Asks,
-    /// Every terminal the history has held, so each is noticed once; `None` before its first
-    /// answer, whose terminals opened before the app could notice.
-    noticed: Option<HashSet<String>>,
+    /// Every terminal an answer has held, so each is noticed once.
+    noticed: HashSet<String>,
+    /// Whether access and history have answered. A first answer's terminals may have opened
+    /// before the app could notice.
+    answered: [bool; 2],
     /// When the app began to notice, in Unix milliseconds.
     since: i64,
     /// When `access` came, by this Mac's clock and by one that setting it does not move.
@@ -70,7 +72,8 @@ impl Terminals {
             history: None,
             access_asks: Asks::default(),
             history_asks: Asks::default(),
-            noticed: None,
+            noticed: HashSet::new(),
+            answered: [false; 2],
             since: ui::now(),
             received: (0, Instant::now()),
             asking_again: false,
@@ -84,17 +87,53 @@ impl Terminals {
         self.access = None;
         self.history = None;
     }
-    /// The terminals in `history` that opened since the last answer, the oldest first.
-    fn newly_opened(&mut self, history: &TerminalHistory) -> Vec<TerminalRecord> {
-        // The first answer can come late, after one the app should have noticed.
+    /// The terminals of an answer of `source` that no answer held before.
+    fn newly_opened(&mut self, source: Source, held: Vec<Opening>) -> Vec<Opening> {
+        let first = !std::mem::replace(&mut self.answered[source as usize], true);
         let since = self.since;
-        let before = history.sessions.iter().filter(|s| s.opened_at < since);
-        let noticed =
-            (self.noticed).get_or_insert_with(|| before.map(|s| s.terminal_id.clone()).collect());
-        (history.sessions.iter().rev())
-            .filter(|session| noticed.insert(session.terminal_id.clone()))
-            .cloned()
+        let new = |opening: &Opening| self.noticed.insert(opening.id.clone());
+        (held.into_iter().filter(new))
+            .filter(|opening| !first || opening.opened_at >= since)
             .collect()
+    }
+}
+
+/// Where a terminal was heard of. One that is open may wait to be written, and one that was
+/// brief is only in the history.
+#[derive(Clone, Copy)]
+enum Source {
+    Access,
+    History,
+}
+
+/// A terminal that opened, as its notice tells of it.
+struct Opening {
+    id: String,
+    opened_at: i64,
+    device: ShownName,
+    open: bool,
+}
+impl Opening {
+    /// The terminals open, and those of the history, the oldest first.
+    fn of_access(access: &TerminalAccess) -> Vec<Self> {
+        let open = terminal_words::open_terminals(access).into_iter();
+        let opening = |opened: Opened| Self {
+            id: opened.id().to_owned(),
+            opened_at: opened.terminal.summary.opened_at,
+            device: opened.device,
+            open: true,
+        };
+        open.map(opening).collect()
+    }
+    fn of_history(history: &TerminalHistory) -> Vec<Self> {
+        let sessions = history.sessions.iter().rev();
+        let opening = |session: &TerminalRecord| Self {
+            id: session.terminal_id.clone(),
+            opened_at: session.opened_at,
+            device: ShownName::of(&session.device_name, &session.device_id),
+            open: session.closed_at.is_none(),
+        };
+        sessions.map(opening).collect()
     }
 }
 
@@ -223,8 +262,11 @@ pub(crate) fn ask_access(
             let result = answer.map(|access| {
                 let terminals = cx.global_mut::<Terminals>();
                 if terminals.access_asks.take(number) {
+                    let held = Opening::of_access(&access);
+                    let opened = terminals.newly_opened(Source::Access, held);
                     terminals.access = Some(access);
                     terminals.received = (ui::now(), Instant::now());
+                    show_notices(&opened, cx);
                 }
             });
             then(result, cx);
@@ -238,10 +280,14 @@ fn take_history(number: u64, history: TerminalHistory, cx: &mut App) {
     if !terminals.history_asks.take(number) {
         return;
     }
-    let opened = terminals.newly_opened(&history);
+    let opened = terminals.newly_opened(Source::History, Opening::of_history(&history));
     terminals.history = Some(history);
-    for session in opened {
-        cx.show_system_notification(notice(&session));
+    show_notices(&opened, cx);
+}
+
+fn show_notices(opened: &[Opening], cx: &App) {
+    for opening in opened {
+        cx.show_system_notification(notice(opening));
     }
 }
 
@@ -267,19 +313,17 @@ pub(crate) fn ask_to_notify() {
     }
 }
 
-fn notice(session: &TerminalRecord) -> SystemNotification {
+fn notice(opening: &Opening) -> SystemNotification {
     let stop = SystemNotificationAction {
         id: STOP.into(),
         label: "Stop".into(),
     };
     SystemNotification {
-        tag: format!("{TAG}{}", session.terminal_id).into(),
-        title: terminal_words::opened_notice(session).into(),
+        tag: format!("{TAG}{}", opening.id).into(),
+        title: format!("Terminal opened from {}", opening.device.text()).into(),
         body: "A shell in your home folder".into(),
         // One that has ended already has nothing to stop.
-        actions: (session.closed_at.is_none().then_some(stop))
-            .into_iter()
-            .collect(),
+        actions: opening.open.then_some(stop).into_iter().collect(),
     }
 }
 

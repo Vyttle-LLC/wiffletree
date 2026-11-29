@@ -1185,26 +1185,20 @@ fn terminal_text(note: &TerminalNote) -> String {
             format!("Terminal was allowed from the network {network}")
         }
         TerminalChangeKind::KeyAllowed => format!("Terminal was allowed on {device}"),
-        TerminalChangeKind::NotSaved => {
-            let what = match network {
-                Some(network) => format!("from the network {network}"),
-                None => format!("from {device}"),
-            };
-            format!(
-                "Taking Terminal away {what} could not be saved. It is refused only until Wiffletree restarts"
-            )
-        }
+        TerminalChangeKind::NotSaved => terminal_words::not_saved(note),
         TerminalChangeKind::NotAllowed => {
             let what = match (network, note.more) {
-                (_, Some(more)) => {
-                    return format!(
-                        "Something put {more} more Terminal keys and networks in Wiffletree's store. They are not allowed on this Mac"
-                    );
-                }
+                (_, Some(more)) => terminal_words::more_found(more),
                 (Some(network), _) => format!("the network {network}"),
                 (None, _) => format!("a Terminal key for {device}"),
             };
-            format!("Something put {what} in Wiffletree's store. It is not allowed on this Mac")
+            format!(
+                "Something put {what} in Wiffletree's store. That is not allowed on this Mac and does nothing"
+            )
+        }
+        TerminalChangeKind::NotRecorded => {
+            let lost = wording::counted(note.more.unwrap_or_default() as usize, "record");
+            format!("{lost} about Terminal could not be written")
         }
         _ => {
             let at = chrono::DateTime::from_timestamp_millis(note.at).unwrap_or_default();
@@ -1488,6 +1482,25 @@ mod tests {
         let planted = says("not_allowed", Some("10.0.0.0/8\n\u{202e}fine"));
         assert!(planted.starts_with("Something put the network 10.0.0.0/8 fine in"));
         assert!(says("not_allowed", None).contains("key for iPhone (e4519b07)"));
+        assert_eq!(
+            says("not_saved", None),
+            "Taking Terminal away from iPhone (e4519b07) was not saved yet; Wiffletree keeps trying"
+        );
+        assert_eq!(
+            says("not_saved", Some("10.0.0.0/8\n\u{202e}fine")),
+            "Removing the network 10.0.0.0/8 fine was not saved yet; Wiffletree keeps trying"
+        );
+        let more = |kind: &str, more: u64| {
+            let note = json!({
+                "id": "n", "device_name": "", "short_id": "", "at": 1, "kind": kind,
+                "network": null, "more": more, "turned_off_by": null, "by_short_id": null,
+            });
+            super::terminal_text(&serde_json::from_value(note).unwrap())
+        };
+        assert!(more("not_allowed", 12).starts_with("Something put 12 more keys and networks in"));
+        assert!(more("not_allowed", 1).starts_with("Something put 1 more key or network in"));
+        let lost = "1 record about Terminal could not be written";
+        assert_eq!(more("not_recorded", 1), lost);
     }
 
     /// A window showing one Inbox card as the Inbox panel draws it, 480px wide.

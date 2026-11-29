@@ -352,7 +352,8 @@ impl Settings {
         section_body = section_body.children(error.map(|error| hint(error, p).text_color(p.red)));
         section_body = section_body
             .children(self.terminal_setup_cards(&remote.host_name, p, cx))
-            .children(self.terminal_error(p));
+            .children(self.terminal_error(p))
+            .children(self.terminals_not_saved(p, cx));
         // What something else put in the store is shown whether or not anything can use it.
         let planted = terminal_access::access(cx).is_some_and(|a| !a.not_allowed.is_empty());
         if planted || !remote.devices.is_empty() {

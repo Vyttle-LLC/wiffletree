@@ -135,8 +135,13 @@ impl Mac {
     }
     /// Has every read of the history fail.
     fn spoil_history(&self) {
+        self.sql("ALTER TABLE terminal_changes RENAME TO gone");
+    }
+    /// Changes the store as another program would.
+    pub(crate) fn sql(&self, statement: &str) {
         let store = rusqlite::Connection::open(self.path().join("workspace.sqlite3")).unwrap();
-        (store.execute_batch("ALTER TABLE terminal_changes RENAME TO gone;")).unwrap();
+        store.pragma_update(None, "foreign_keys", false).unwrap();
+        store.execute_batch(statement).unwrap();
     }
     pub(crate) fn path(&self) -> &std::path::Path {
         self.data.path()
@@ -861,12 +866,46 @@ fn one_opened_before_a_late_first_answer_is_noticed_and_one_from_before_the_app_
         sessions: vec![session("new", since + 1), session("old", since - 1)],
         changes: vec![],
     };
-    let mut noticed = || {
-        let opened = terminals.newly_opened(&history).into_iter();
-        opened.map(|s| s.terminal_id).collect::<Vec<_>>()
+    // Access answering first does not make the history's own first answer a later one.
+    terminals.newly_opened(super::Source::Access, vec![]);
+    let mut noticed = |history: &TerminalHistory| {
+        let held = super::Opening::of_history(history);
+        let opened = terminals.newly_opened(super::Source::History, held);
+        opened.into_iter().map(|o| o.id).collect::<Vec<_>>()
     };
-    assert_eq!(noticed(), ["new"]);
-    assert!(noticed().is_empty(), "once");
+    assert_eq!(noticed(&history), ["new"]);
+    assert!(noticed(&history).is_empty(), "once");
+    // A clock set back since: only a first answer is judged by it.
+    let later = TerminalHistory {
+        sessions: vec![session("later", since - 5)],
+        changes: vec![],
+    };
+    assert_eq!(noticed(&later), ["later"]);
+}
+
+#[gpui::test]
+fn a_terminal_whose_row_waits_to_be_written_is_marked_and_noticed_once(cx: &mut TestAppContext) {
+    let (mac, home) = (Mac::start(), tempfile::tempdir().unwrap());
+    let mut phone = mac.phone("iPhone");
+    let (_, cx) = main_window(&mac, home.path(), cx);
+    mac.sql("CREATE TRIGGER full BEFORE INSERT ON terminal_sessions BEGIN SELECT RAISE(ABORT, 'full'); END");
+    let id = phone.open(&mac);
+    await_mark(Some("Terminal open on iPhone"), cx);
+    until("its notice", cx, |cx| notices(cx).len() == 1);
+    assert_eq!(notices(cx)[0].tag.as_ref(), format!("{TAG}{id}"));
+    assert!(mac.ask(ask::terminal_history()).sessions.is_empty());
+    mac.sql("DROP TRIGGER full");
+    until("its row", cx, |_| {
+        mac.pass(Duration::from_secs(6));
+        mac.ask(ask::terminal_history()).sessions.len() == 1
+    });
+    until("the app to have read it", cx, |cx| {
+        cx.update(|_, cx| {
+            super::refresh(cx);
+            super::history(cx).is_some_and(|history| history.sessions.len() == 1)
+        })
+    });
+    assert_eq!(notices(cx).len(), 1);
 }
 
 #[test]
