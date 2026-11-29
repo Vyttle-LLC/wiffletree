@@ -272,11 +272,20 @@ impl Shared {
         *logged = Some(Instant::now());
         eprintln!("Remote connection: {}", loggable(error));
     }
-    /// What closing the connection sets.
-    fn closed(&self, connection: u64) -> Arc<AtomicBool> {
+    /// The tracked connection as a device's, which the host's closing it also closes.
+    fn of_device(
+        &self,
+        id: u64,
+        device: String,
+        address: Ipv4Addr,
+        outbox: Arc<dyn Outbox>,
+    ) -> DeviceConnection {
         let mut connections = self.connections();
-        let open = connections.get_mut(connection);
-        open.map(|open| open.closed.clone()).unwrap_or_default()
+        let closed = connections.get_mut(id).map(|open| open.closed.clone());
+        DeviceConnection {
+            closed: closed.unwrap_or_default(),
+            ..DeviceConnection::new(id, device, address, outbox)
+        }
     }
     /// Names the device a connection says it is; see `slots::Open` for what that may decide.
     fn claim(&self, connection: u64, device: &str) {
@@ -719,6 +728,52 @@ mod tests {
         let logged = loggable(&sent);
         assert!(logged.starts_with("bad: \\n\\u{1b}[2J"), "{logged}");
         assert!(logged.len() < 2 * LOG_CHARACTERS, "{}", logged.len());
+    }
+
+    /// A connection that passed the challenge as `device`, from the one listened for.
+    fn connected(
+        remote: &Remote,
+        listener: &std::net::TcpListener,
+        device: &str,
+    ) -> DeviceConnection {
+        let stream = std::net::TcpStream::connect(listener.local_addr().unwrap()).unwrap();
+        let shared = &remote.shared;
+        let id = shared.next.fetch_add(1, Ordering::Relaxed);
+        let address = Ipv4Addr::LOCALHOST;
+        let added = (shared.connections()).add(id, address.into(), Arc::new(stream));
+        assert!(added);
+        shared.claim(id, device);
+        let holder = slots::Holder::Device(device.into());
+        assert!(shared.connections().advance(id, holder));
+        let outbox = DeviceConnection::for_tests(id, device).outbox.clone();
+        shared.of_device(id, device.into(), address, outbox)
+    }
+
+    #[test]
+    fn a_connection_that_makes_room_is_marked_closed_before_its_thread_knows() {
+        let remote = Remote::new(Options::default(), Requests::stopped());
+        let listener = std::net::TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).unwrap();
+        let first = connected(&remote, &listener, "phone");
+        let _others: Vec<_> = (0..8)
+            .map(|_| connected(&remote, &listener, "phone"))
+            .collect();
+        assert!(first.is_closed());
+    }
+
+    #[test]
+    fn closing_a_connection_marks_it_before_its_thread_knows() {
+        let mut remote = Remote::new(Options::default(), Requests::stopped());
+        let listener = std::net::TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).unwrap();
+        let [removed, turned_off] = [(); 2].map(|()| connected(&remote, &listener, "phone"));
+        assert!(!removed.is_closed());
+        remote.shared.claim(removed.id, "another");
+        remote.close_device("another");
+        assert!(
+            removed.is_closed() && !turned_off.is_closed(),
+            "only that one"
+        );
+        remote.apply(false);
+        assert!(turned_off.is_closed());
     }
 
     #[test]
