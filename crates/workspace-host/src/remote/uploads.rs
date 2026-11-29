@@ -178,11 +178,11 @@ impl Host {
             .collect()
     }
     /// Deletes the files of uploads a message stored, keeping their names for an hour so the
-    /// message can be sent again.
+    /// message can be sent again, and their folders, so no other upload has an id that names one.
     pub(crate) fn uploads_used(&mut self, ids: &[String], at: i64) {
         for id in ids {
             if let Some(upload) = self.uploads.0.get_mut(id) {
-                let _ = fs::remove_dir_all(self.home.join(FOLDER).join(id));
+                let _ = fs::remove_file(self.home.join(FOLDER).join(id).join(&upload.name));
                 upload.used = true;
                 upload.touched_at = at;
             }
@@ -253,17 +253,30 @@ mod tests {
         let mut host = Host::open(home.path()).unwrap();
         host.upload_piece("u", "a.txt", 0, &piece(b"first"), 0)
             .unwrap();
-        let other = host.upload_piece("U", "a.txt", 0, &piece(b"second"), 0);
-        // They are one folder only where the file system ignores case.
-        if let Err(error) = other {
-            assert!(error.to_string().contains("Another upload"), "{error}");
-        }
+        // They are one folder only where the file system ignores case, and stay so while the
+        // first is remembered.
+        let ignores_case = home.path().join("uploads/U").exists();
         let path = host.upload_files(&["u".into()]).unwrap().remove(0);
-        assert_eq!(fs::read(path).unwrap(), b"first");
-        // An id is free again once its folder is gone.
-        host.uploads_used(&["u".into()], 1);
-        let made = host.upload_piece("U", "a.txt", 0, &piece(b"second"), 2);
-        assert!(made.is_ok(), "{made:?}");
+        for used in [false, true] {
+            if used {
+                host.uploads_used(&["u".into()], 1);
+            }
+            assert_eq!(path.exists(), !used);
+            assert!(path.parent().unwrap().exists());
+            if ignores_case {
+                let other = host.upload_piece("U", "a.txt", 0, &piece(b"second"), 2);
+                let refused = other.unwrap_err().to_string();
+                assert!(refused.contains("Another upload"), "{refused}");
+            }
+        }
+        // It is free again once the hour is over, and what is stored there then stays.
+        let later = 1 + UPLOAD_KEPT_MS;
+        host.upload_piece("U", "a.txt", 0, &piece(b"second"), later)
+            .unwrap();
+        host.expire_uploads(later + UPLOAD_KEPT_MS - 1);
+        let path = host.upload_files(&["U".into()]).unwrap().remove(0);
+        assert_eq!(fs::read(path).unwrap(), b"second");
+        assert!(host.upload_files(&["u".into()]).is_err());
     }
 
     #[test]

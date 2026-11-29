@@ -962,7 +962,7 @@ fn an_upload_resumes_after_a_drop_and_is_stored_once_with_its_message() {
     );
     assert_eq!(std::fs::read(&attachment.path).unwrap(), file);
     assert!(
-        !studio.data.path().join("uploads/u1").exists(),
+        !studio.data.path().join("uploads/u1/shot.png").exists(),
         "the upload is used up"
     );
     // Its reply lost, the message is sent again with its id and stored once.
