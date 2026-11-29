@@ -3,7 +3,7 @@
 ### Requirement: A ticket may have up to three attempts
 A ticket SHALL have one attempt, A, which is its own branch and worktree. The project coordinator MAY add attempt B, then C, with `create_attempt(ticket_id)`, each a new branch named after the ticket's branch with `-b` or `-c` and its own worktree, both from the commit the ticket started from. A ticket SHALL have at most three attempts. `create_attempt` SHALL be refused, creating nothing, at three attempts, once the ticket has a verification cycle or a pull request, for a ticket that is accepted or closed, and from any caller but the ticket's coordinator. `assign_ticket` with `attempt` SHALL start the agent in that attempt's worktree; without it, in the ticket's. Each attempt SHALL have at most one implementer. While a ticket has more than one open attempt, `verify_ticket`, `accept_ticket`, `publish_ticket` and `merge_ticket` SHALL refuse, naming `keep_attempt`.
 
-`keep_attempt(ticket_id, attempt)` SHALL make that attempt's branch and worktree the ticket's and close every other open attempt as `close_ticket` closes a ticket: archive its agents with their conversations kept, remove its worktree and keep its branch. It SHALL refuse, changing nothing, while another open attempt's agent is Working or its worktree holds uncommitted or untracked files, naming them. The kept attempt SHALL then be an ordinary ticket: review, acceptance and publishing SHALL work as for a ticket that never had attempts. Each attempt SHALL record its letter, branch, worktree, start commit, implementer, provider and state, `open`, `kept` or `closed`; the record SHALL survive a restart. A ticket stored before attempts existed SHALL read as one open attempt, A.
+`keep_attempt(ticket_id, attempt)` SHALL make that attempt's branch and worktree the ticket's and close every other open attempt as `close_ticket` closes a ticket: archive its agents with their conversations kept, remove its worktree and keep its branch. It SHALL refuse, changing nothing, while another open attempt's agent is Working or its worktree holds uncommitted or untracked files, naming them. It SHALL set the ticket's state to the kept attempt's last reported state. The kept attempt SHALL then be an ordinary ticket: review, acceptance and publishing SHALL work as for a ticket that never had attempts. Each attempt SHALL record its letter, branch, worktree, start commit, implementer, provider, the state of its implementer's last report, and its state, `open`, `kept` or `closed`; the record SHALL survive a restart. A ticket stored before attempts existed SHALL read as one open attempt, A.
 
 #### Scenario: A second attempt on Codex
 - **WHEN** a ticket's implementer on Claude works in attempt A and the coordinator calls `create_attempt`, then `assign_ticket` with `attempt: "B"`, `provider: "codex"` and a reason
@@ -24,6 +24,10 @@ A ticket SHALL have one attempt, A, which is its own branch and worktree. The pr
 #### Scenario: Keeping attempt B
 - **WHEN** the coordinator keeps attempt B
 - **THEN** the ticket's branch and worktree become B's, and a later `publish_ticket` publishes B's branch
+
+#### Scenario: The closed attempt reported last
+- **WHEN** A's implementer reports `ready_for_testing`, then B's reports `blocked`, and the coordinator keeps A and calls `verify_ticket`
+- **THEN** the ticket's state is `ready_for_testing` from A's report, and the cycle starts on A's HEAD
 
 #### Scenario: Accepting before keeping
 - **WHEN** a ticket has open attempts A and B and the coordinator calls `accept_ticket`

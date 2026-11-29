@@ -102,7 +102,7 @@ The mockup shows `start_method`, which the brief's list of three abilities does 
 
 Attempt A is the ticket's own branch and worktree. `create_attempt(ticket_id)` adds attempt B, then C, each a new branch named after the ticket's with `-b` or `-c` and a worktree, both from the commit the ticket started from. The coordinator then assigns an implementer to it with `assign_ticket(..., attempt: "B", provider: …, reason: …)`. Attempts may be added only while the ticket has no verification cycle and no pull request.
 
-`keep_attempt(ticket_id, attempt)` makes that attempt the ticket's branch and worktree, and closes the others as `close_ticket` closes a ticket: their agents are archived with conversations kept, their worktrees removed and their branches kept. It refuses while another attempt's agent is Working or its worktree holds uncommitted files. While a ticket has more than one open attempt, `verify_ticket`, `accept_ticket`, `publish_ticket` and `merge_ticket` refuse, naming `keep_attempt`. After it, the ticket is ordinary.
+`keep_attempt(ticket_id, attempt)` makes that attempt the ticket's branch and worktree, sets the ticket's state to the kept attempt's last reported state, so a closed attempt's later report cannot decide whether review may start, and closes the others as `close_ticket` closes a ticket: their agents are archived with conversations kept, their worktrees removed and their branches kept. It refuses while another attempt's agent is Working or its worktree holds uncommitted files. While a ticket has more than one open attempt, `verify_ticket`, `accept_ticket`, `publish_ticket` and `merge_ticket` refuse, naming `keep_attempt`. After it, the ticket is ordinary.
 
 ### Data shapes
 
@@ -136,7 +136,7 @@ CouncilResult {
 Attempt record:
 
 ```
-Attempt { ticket_id, letter: A | B | C, branch, worktree, start_commit,
+Attempt { ticket_id, letter: A | B | C, branch, worktree, start_commit, last_report_state,
           implementer: Option<agent id>, provider: Option<Provider>,
           state: open | kept | closed, closed_at }
 ```
