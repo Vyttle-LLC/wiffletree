@@ -72,6 +72,8 @@ pub(crate) struct Pass {
     /// By ticket, its branch's own open PRs, as far as the answer tells.
     pub open: HashMap<String, Open>,
     pub sent: pr_reads::Sent,
+    /// The repository read, by its `repos::key`.
+    pub repository: Option<String>,
     pub rate_limit: RateLimit,
 }
 pub(crate) struct Found {
@@ -158,6 +160,7 @@ fn read(query: &Query, gh: impl Fn(&Path, &[&str]) -> Result<String>) -> Result<
         finished,
         open,
         sent,
+        repository: Some(repos::key(&format!("{owner}/{name}"))),
         rate_limit: rate_limit.context("No ticket branches to read")?,
     }))
 }
@@ -655,21 +658,38 @@ impl Host {
             self.pr_reads.forget(repository);
         }
         if let Outcome::Read(pass) = outcome {
+            let names = self.read_names(repository, pass);
             let mut unfound: HashSet<&String> = pass.open.keys().collect();
             for found in pass.found.iter().chain(&pass.finished) {
                 changed |= self.record_pull_request(found)?;
                 unfound.remove(&found.ticket_id);
-                self.note_read(repository, pass, &found.ticket_id, Some(found));
+                self.note_read(repository, &names, pass, &found.ticket_id, Some(found));
             }
             for id in unfound {
-                self.note_read(repository, pass, id, None);
+                self.note_read(repository, &names, pass, id, None);
             }
         }
         Ok(changed)
     }
+    /// What the repository the pass read is known by, also as the pass asked GitHub for it.
+    fn read_names(&self, repository: &str, pass: &Pass) -> Vec<String> {
+        let mut names = match self.repository(repository) {
+            Ok(repository) => pr_reads::names(&repository),
+            Err(_) => vec![repository.to_owned()],
+        };
+        names.extend(pass.repository.clone());
+        names
+    }
     /// Notes when the ticket's branch was read, once `found`, its PR in the pass, is recorded. A
     /// ticket whose record is not what was read, or cannot be read back, has no entry.
-    fn note_read(&mut self, repository: &str, pass: &Pass, id: &str, found: Option<&Found>) {
+    fn note_read(
+        &self,
+        repository: &str,
+        names: &[String],
+        pass: &Pass,
+        id: &str,
+        found: Option<&Found>,
+    ) {
         let Ok(ticket) = self.ticket(id) else {
             return;
         };
@@ -693,7 +713,7 @@ impl Host {
         let another = matches!(pass.open.get(id), Some(Open::Own(own))
             if own.iter().any(|number| Some(*number) != recorded));
         self.pr_reads
-            .saved(repository, id, pass.sent, read, another);
+            .saved(repository, names, id, pass.sent, read, another);
     }
     /// Whether the ticket's record, and the base that follows it, is what the pass read.
     fn is_saved(&self, found: &Found) -> Result<bool> {
@@ -1305,6 +1325,7 @@ pub(crate) mod tests {
             finished: vec![],
             open: HashMap::new(),
             sent: pr_reads::Sent::now(0),
+            repository: None,
             rate_limit: RateLimit {
                 remaining,
                 reset_at,
@@ -1484,6 +1505,7 @@ pub(crate) mod tests {
             finished: vec![],
             open: HashMap::new(),
             sent: pr_reads::Sent::now(0),
+            repository: None,
             rate_limit: RateLimit {
                 remaining: 4000,
                 reset_at: 0,
@@ -2816,7 +2838,8 @@ pub(crate) mod tests {
         let reads = |host: &Host| host.snapshot().unwrap().pull_request_reads.unwrap().len();
         look(&mut host, both()).unwrap();
         let (repository, before) = send(&mut host);
-        host.pr_reads.change_started("change", &repository);
+        host.pr_reads
+            .change_started("change", vec![repository.clone()]);
         assert_eq!(reads(&host), 0, "nothing read before a change stays fresh");
         // Sent before it, and reported while it runs.
         let early = read_as(&before, both());
@@ -2838,16 +2861,72 @@ pub(crate) mod tests {
         look(&mut host, both()).unwrap();
         assert_eq!(reads(&host), tickets.len());
         // One change that ends does not end another, and another repository's changes nothing.
-        host.pr_reads.change_started("elsewhere", "other");
+        host.pr_reads
+            .change_started("elsewhere", vec!["other".into()]);
         assert_eq!(reads(&host), tickets.len());
-        host.pr_reads.change_started("push", &repository);
-        host.pr_reads.change_started("merge", &repository);
+        host.pr_reads
+            .change_started("push", vec![repository.clone()]);
+        host.pr_reads
+            .change_started("merge", vec![repository.clone()]);
         host.pr_reads.change_ended("push");
         look(&mut host, both()).unwrap();
         assert_eq!(reads(&host), 0);
         host.pr_reads.change_ended("merge");
         look(&mut host, both()).unwrap();
         assert_eq!(reads(&host), tickets.len());
+    }
+
+    #[test]
+    fn a_change_through_another_clone_of_the_repository_discounts_its_reads_too() {
+        let (home, mut host, tickets) = on_github(1);
+        let path = home.path().join("another clone");
+        fs::create_dir_all(&path).unwrap();
+        git(&path, &["init", "-q", "-b", "main"]);
+        git(&path, &["commit", "-q", "--allow-empty", "-m", "start"]);
+        let mut other = host.add_repository(path.to_str().unwrap(), "HEAD").unwrap();
+        // GitHub has answered for the other clone only, whose `origin` has another case.
+        let named = |owner: &str, facts: Option<&str>| {
+            let facts = facts.map(|name| {
+                json!({"name_with_owner": name, "organization": false, "fork": false,
+                    "public": true, "checked_at": 0})
+            });
+            serde_json::from_value(json!({"owner": owner, "name": "R", "facts": facts})).unwrap()
+        };
+        other.github = Some(named("O", None));
+        let changes = |host: &mut Host, other: &Repository, early: bool| {
+            look(host, vec![vec![clean(12)]]).unwrap();
+            assert!(entry(host, &tickets[0]).is_some());
+            let (repository, sent) = send(host);
+            let sent = read_as(&sent, vec![vec![clean(12)]]);
+            host.pr_reads
+                .change_started("change", pr_reads::names(other));
+            assert_eq!(entry(host, &tickets[0]), None);
+            if !early {
+                host.pr_reads.change_ended("change");
+            }
+            record_pass(host, &repository, &sent).unwrap();
+            assert_eq!(entry(host, &tickets[0]), None);
+            host.pr_reads.change_ended("change");
+        };
+        changes(&mut host, &other, true);
+        changes(&mut host, &other, false);
+        // GitHub answered for the other clone only, with the name it has since a rename.
+        other.github = Some(named("O", Some("new/name")));
+        changes(&mut host, &other, true);
+        changes(&mut host, &other, false);
+        // Renamed on GitHub: the clones name it apart in `origin`, and GitHub's own name joins
+        // them once it has answered for both.
+        let mut own = host.repository(&tickets[0].repository_id).unwrap();
+        own.github = Some(named("o", Some("new/name")));
+        host.db
+            .execute(
+                "UPDATE repositories SET data=?2 WHERE id=?1",
+                params![own.id, serde_json::to_string(&own).unwrap()],
+            )
+            .unwrap();
+        other.github = Some(named("elsewhere", Some("New/Name")));
+        changes(&mut host, &other, true);
+        changes(&mut host, &other, false);
     }
 
     #[test]
@@ -2885,9 +2964,9 @@ pub(crate) mod tests {
         // The listing of what is watched drops them from memory too.
         let (repository, other) = (tickets[0].repository_id.as_str(), tickets[0].id.as_str());
         host.pr_reads.keep(&[repository].into(), &[other].into());
-        assert_eq!(host.pr_reads.held(), (1, 1));
+        assert_eq!(host.pr_reads.held(), (1, 1, 0));
         host.pr_reads.keep(&[].into(), &[].into());
-        assert_eq!(host.pr_reads.held(), (0, 0));
+        assert_eq!(host.pr_reads.held(), (0, 0, 0));
     }
 
     /// The watched tickets and the count, with the same from `pull_request_queries`.

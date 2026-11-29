@@ -1260,6 +1260,8 @@ impl Service {
                         });
                     }
                 });
+                // Each push the host makes, whoever asks for it, discounts the reads it overlaps.
+                let publish_tools = host.pr_reads.watching(publish::Tools::default());
                 let mut actor = Actor {
                     host,
                     #[cfg(test)]
@@ -1296,7 +1298,7 @@ impl Service {
                     pr_tickets_due_at: 0,
                     github_reading: false,
                     gh_account_seen: spaces::gh_account_stamp(),
-                    publish_tools: publish::Tools::default(),
+                    publish_tools,
                     sync_pace: repos::Pace::every(&[sync::CADENCE_MS]),
                     storage_paces: Default::default(),
                     pull_scans: Default::default(),
@@ -4479,7 +4481,7 @@ impl Actor {
         if job.request.stage == MergeStage::Merging {
             self.host
                 .pr_reads
-                .change_started(&job.request.id, &job.repository.id);
+                .change_started(&job.request.id, pr_reads::names(&job.repository));
         }
         spawn_merge_job(self.sender.clone(), job, self.publish_tools.clone(), reply);
     }
@@ -4489,7 +4491,7 @@ impl Actor {
             if job.request.number.is_some() {
                 self.host
                     .pr_reads
-                    .change_started(&job.request.id, &job.repository_id);
+                    .change_started(&job.request.id, pr_reads::names(&job.repository));
             }
             spawn_retarget_job(self.sender.clone(), job, self.publish_tools.clone());
         }
@@ -4501,7 +4503,7 @@ impl Actor {
         if let Some(job) = step {
             self.host
                 .pr_reads
-                .change_started(&job.request.id, &job.repository.id);
+                .change_started(&job.request.id, pr_reads::names(&job.repository));
             spawn_publish_step(self.sender.clone(), job, self.publish_tools.clone());
         }
     }
@@ -6953,7 +6955,7 @@ echo '{"type":"result","subtype":"success","is_error":false,"result":"SECRET REP
         let moved = moved.unwrap();
         let without_pr = retarget::Job {
             ticket_id: moved.ticket_id.clone(),
-            repository_id: moved.repository_id.clone(),
+            repository: moved.repository.clone(),
             request: RetargetRequest {
                 id: new_id(),
                 number: None,
@@ -6998,13 +7000,15 @@ echo '{"type":"result","subtype":"success","is_error":false,"result":"SECRET REP
         let (sender, events) = async_channel::bounded(4);
         actor.sender = sender;
         actor.publish_tools = retarget::tests::offline().0;
-        // Whether a pass sent now counts, when it reports at once.
+        // Whether a pass of another clone of the repository, sent now, counts when it reports at
+        // once.
+        let clone = ["another row".to_owned(), "allowed-org/app".to_owned()];
         let counts = |actor: &mut Actor| {
             let pass = actor.host.pr_reads.send(&repository);
             let sent = pr_reads::Sent::now(pass);
             let read = Some(sent.read(Some(45), true));
             actor.host.pr_reads.forget(&repository);
-            (actor.host.pr_reads).saved(&repository, &ticket.id, sent, read, false);
+            (actor.host.pr_reads).saved(&repository, &clone, &ticket.id, sent, read, false);
             actor.host.pr_reads.held().1 == 1
         };
         type Run = Box<dyn FnOnce(&mut Actor)>;
@@ -7055,11 +7059,11 @@ echo '{"type":"result","subtype":"success","is_error":false,"result":"SECRET REP
         actor.sender = sender;
         let earlier = pr_reads::Sent::now(actor.host.pr_reads.send(&ticket.repository_id));
         let gone = pr_reads::Sent::now(actor.host.pr_reads.send("gone"));
-        (actor.host.pr_reads).saved("gone", "gone", gone, None, true);
+        (actor.host.pr_reads).saved("gone", &[], "gone", gone, None, true);
         actor.refresh_pull_requests(1_000, true);
-        assert_eq!(actor.host.pr_reads.held(), (1, 0));
-        (actor.host.pr_reads).saved(&ticket.repository_id, &ticket.id, earlier, None, true);
-        assert_eq!(actor.host.pr_reads.held(), (1, 0));
+        assert_eq!(actor.host.pr_reads.held(), (1, 0, 0));
+        (actor.host.pr_reads).saved(&ticket.repository_id, &[], &ticket.id, earlier, None, true);
+        assert_eq!(actor.host.pr_reads.held(), (1, 0, 0));
         let event = events.recv_blocking().unwrap();
         actor.process(event);
         let _ = changes.try_recv();
@@ -7072,6 +7076,7 @@ echo '{"type":"result","subtype":"success","is_error":false,"result":"SECRET REP
                 finished: vec![],
                 open: [(ticket.id.clone(), pr_watch::Open::None)].into(),
                 sent: pr_reads::Sent::now(pass + 2),
+                repository: None,
                 rate_limit: pr_watch::RateLimit {
                     remaining: 4000,
                     reset_at: 0,
@@ -7081,7 +7086,7 @@ echo '{"type":"result","subtype":"success","is_error":false,"result":"SECRET REP
                 repository: ticket.repository_id.clone(),
                 outcome: pr_watch::Outcome::Read(read),
             });
-            assert_eq!(actor.host.pr_reads.held(), (1, 1));
+            assert_eq!(actor.host.pr_reads.held(), (1, 1, 0));
             // The first one says the repository is on GitHub after all.
             assert_eq!(changes.try_recv().is_ok(), pass == 2);
         }
@@ -15492,6 +15497,7 @@ echo '{"type":"result","subtype":"success","is_error":false,"result":"SECRET REP
                 finished: vec![],
                 open: Default::default(),
                 sent: pr_reads::Sent::now(0),
+                repository: None,
                 rate_limit: pr_watch::RateLimit {
                     remaining: 4000,
                     reset_at: 0,

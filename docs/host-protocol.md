@@ -159,15 +159,18 @@ Events say only what to fetch again, never workspace state, so a missed event ca
 
 **When there is an entry.** The entries of a repository are removed when a pass starts saving, or finds that the repository is not on github.com. Each ticket's is set again only once its record in the store, and the base that follows it, is what was read. A queue that is full, a failed save, the tickets after it in that pass, or a recorded open pull request that the answer does not list, leaves no entry. A pass that fails, GitHub's rate limit included, saves nothing and leaves the entries to age. An entry is also left out when the host's clock was set back by more than 5 seconds since the read, as its age can't be told; `read_at` in the future by the client's clock is unknown too. Time the Mac slept may not count as passed, so a clock set back by less than that sleep is not seen.
 
-**Which read wins.** Passes have an order of their own, not the clock's, and only the last pass sent for a repository counts:
+**Which read wins.** Passes have an order of their own, not the clock's, and only the last pass sent for a row of the Repositories page counts:
 
 | Overlap | What counts |
 | --- | --- |
 | A push, a new pull request or its edit, the PR keeper's push included | The repository's entries go when the step starts. No pass sent before it ended counts, whether it reports during or after it |
 | A merge, with the moves of what is stacked on it | The same. A decision that only waits or asks sends nothing and changes no entry |
 | A change of base with a pull request | The same. Without one nothing changes on GitHub |
+| A push by the sync engine, a brain or a Space's storage, or of a new branch | The same, while that push runs. A compile's claim, on a branch of its own, is left out |
 | Two passes of one repository | The last one sent. If the earlier one reports last, it saved over the later one's, so there is no entry until the next pass |
 | The host stops | Nothing is kept. A step cut short may still reach GitHub after the next start's first pass, as would anyone's change |
+
+A change counts for the repository on GitHub, so in every clone of it on the Repositories page, whichever one it ran through. Clones are matched by the name in `origin` and by GitHub's own name, ignoring case; after a rename on GitHub, two clones with different names in `origin` match once GitHub has answered for both. A clone the change didn't run through is read again at its own next pass.
 
 The whole repository's entries go, as one change reaches several pull requests: a merge moves the base under the others. A change made elsewhere, such as by a person or an agent's own push, is known only from the next pass, and GitHub may answer a moment late after any change.
 
