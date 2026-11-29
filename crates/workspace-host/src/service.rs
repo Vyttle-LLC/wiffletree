@@ -939,6 +939,7 @@ impl Requests {
             }
         });
         Self {
+            commands: sender.clone(),
             sender,
             ..Self::stopped()
         }
@@ -10533,6 +10534,23 @@ echo '{"type":"result","subtype":"success","is_error":false,"result":"SECRET REP
                 assert!(rows.is_empty(), "{what}: what is stored");
             }
         }
+    }
+
+    #[test]
+    fn a_device_command_waits_only_briefly_for_the_store_and_the_next_write_as_usual() {
+        let home = tempfile::tempdir().unwrap();
+        let (mut actor, phone, _) = allowed_phone(home.path());
+        actor.host.db.busy_timeout(BUSY_TIMEOUT).unwrap();
+        let store = Connection::open(home.path().join(STORE_FILE)).unwrap();
+        store.execute_batch("BEGIN IMMEDIATE").unwrap();
+        let started = Instant::now();
+        let forgotten = terminal_command(&mut actor, &phone, Command::TerminalForget).unwrap();
+        assert!(forgotten.is_err());
+        assert!(started.elapsed() < BUSY_TIMEOUT / 2);
+        let waits: u64 = (actor.host.db)
+            .query_row("PRAGMA busy_timeout", [], |row| row.get(0))
+            .unwrap();
+        assert_eq!(u128::from(waits), BUSY_TIMEOUT.as_millis(), "as before");
     }
 
     #[test]

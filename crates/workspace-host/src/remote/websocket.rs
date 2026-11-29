@@ -237,6 +237,49 @@ impl Drop for Queued {
     }
 }
 
+/// The message being written, held until the network has all of it.
+#[derive(Default)]
+struct Writing {
+    bytes: usize,
+    /// Keeps it counted as held by the connection, for the limits and for closing one that
+    /// holds too long.
+    _dropped: Option<Arc<AtomicBool>>,
+    /// The WebSocket pings read since everything was last written.
+    pings: usize,
+}
+impl Writing {
+    /// Writes what waits until there is no more or the network is full, and says which. One
+    /// message at a time, so what is held is known, and the rest stays queued, where it can
+    /// still be dropped.
+    fn write<S: Read + Write>(
+        &mut self,
+        socket: &mut tungstenite::WebSocket<S>,
+        outbox: &Frames,
+        queued: &async_channel::Receiver<Frame>,
+    ) -> tungstenite::Result<bool> {
+        loop {
+            match socket.flush() {
+                Ok(()) => {}
+                Err(tungstenite::Error::Io(error)) if error.kind() == ErrorKind::WouldBlock => {
+                    return Ok(true);
+                }
+                Err(error) => return Err(error),
+            }
+            outbox.held.release(self.bytes);
+            *self = Self::default();
+            let Some(Frame { message, dropped }) = outbox.next(queued) else {
+                return Ok(false);
+            };
+            (self.bytes, self._dropped) = (message.len(), dropped);
+            match socket.write(text(message)) {
+                Ok(()) => {}
+                Err(tungstenite::Error::Io(error)) if error.kind() == ErrorKind::WouldBlock => {}
+                Err(error) => return Err(error),
+            }
+        }
+    }
+}
+
 /// Reads requests and writes replies and events on one thread, with the socket non-blocking,
 /// until the device or the host closes the connection.
 fn pump(
@@ -278,11 +321,7 @@ fn pump(
     let limits = shared.limits;
     let served = (|| -> Result<()> {
         let hello_ends = Instant::now() + limits.hello;
-        // The size of the message being written, held until the network has all of it.
-        let mut writing = 0;
-        let mut _writing = None;
-        // The WebSocket pings read since everything was last written.
-        let mut pings = 0;
+        let mut writing = Writing::default();
         let (mut collecting_since, mut collected) = (Instant::now(), 0);
         loop {
             let mut more = true;
@@ -290,7 +329,7 @@ fn pump(
                 match socket.read() {
                     Ok(Message::Text(text)) => session.receive(text.as_bytes(), Instant::now())?,
                     Ok(Message::Close(_)) => return Ok(()),
-                    Ok(Message::Ping(_)) => pings += 1,
+                    Ok(Message::Ping(_)) => writing.pings += 1,
                     Ok(_) => {}
                     Err(tungstenite::Error::Io(error)) if error.kind() == ErrorKind::WouldBlock => {
                         more = false;
@@ -299,39 +338,16 @@ fn pump(
                     Err(error) => return closed_or_failed(error),
                 }
             }
-            // One message at a time, so what is held is known, and the rest stays queued, where
-            // it can still be dropped.
-            let blocked = loop {
-                match socket.flush() {
-                    Ok(()) => {}
-                    Err(tungstenite::Error::Io(error)) if error.kind() == ErrorKind::WouldBlock => {
-                        break true;
-                    }
-                    Err(error) => return closed_or_failed(error),
-                }
-                outbox.held.release(std::mem::take(&mut writing));
-                _writing = None;
-                pings = 0;
-                let Some(Frame { message, dropped }) = outbox.next(&queued.messages) else {
-                    break false;
-                };
-                writing = message.len();
-                // Keeps the message being written counted as held by the connection, for the
-                // limits and for closing one that holds too long.
-                _writing = dropped;
-                match socket.write(text(message)) {
-                    Ok(()) => {}
-                    Err(tungstenite::Error::Io(error)) if error.kind() == ErrorKind::WouldBlock => {
-                    }
-                    Err(error) => return closed_or_failed(error),
-                }
+            let blocked = match writing.write(&mut socket, &outbox, &queued.messages) {
+                Ok(blocked) => blocked,
+                Err(error) => return closed_or_failed(error),
             };
             let now = Instant::now();
             if session.awaits_hello() && now >= hello_ends {
                 return Ok(());
             }
             anyhow::ensure!(
-                pings <= OWN_REPLIES,
+                writing.pings <= OWN_REPLIES,
                 "The device does not collect its replies"
             );
             let written = socket.get_ref().sock.written;
@@ -522,11 +538,14 @@ mod tests {
     }
     impl Connected {
         fn new(turn: Duration, answer: impl FnMut(Command, TestReply) + Send + 'static) -> Self {
+            Self::to(Requests::scripted(answer), turn)
+        }
+        fn to(requests: Requests, turn: Duration) -> Self {
             let (mut frames, queued) = queued_frames();
             Arc::get_mut(&mut frames).unwrap().held = Devices::new(turn).open("a", 1);
             let mut connected = Self {
                 session: Session::new(
-                    Requests::scripted(answer),
+                    requests,
                     Peer::Device {
                         connection: DeviceConnection::for_tests(1, "a"),
                         level: AccessLevel::Control,
@@ -723,6 +742,41 @@ mod tests {
     }
 
     #[test]
+    fn the_actor_learns_a_reply_was_sent_only_once_it_is_queued() {
+        let (told, heard) = async_channel::unbounded();
+        let mut device = Connected::to(Requests::telling(told), Duration::from_secs(3600));
+        device.ask("1", Command::TerminalStatus);
+        let Ok(ToActor::Command { reply, sent, .. }) = heard.recv_blocking() else {
+            panic!("the actor is asked")
+        };
+        // With the queue full the reply waits for room in it.
+        while device.queued.len() < 64 {
+            device.frames.send(b"{}".to_vec()).unwrap();
+        }
+        reply.try_send(Ok("answered".into())).unwrap();
+        std::thread::sleep(Duration::from_millis(100));
+        assert!(!sent.is_closed(), "it waits still");
+        device.next();
+        assert!(sent.recv_blocking().is_err(), "closed, with nothing sent");
+        assert_eq!(device.queued.len(), 64, "and the reply is queued");
+    }
+
+    #[test]
+    fn a_terminals_last_words_wait_while_anything_is_queued() {
+        let (frames, queued) = queued_frames();
+        let here = std::net::Ipv4Addr::LOCALHOST;
+        let words = crate::terminal::LastWords {
+            connection: Arc::new(DeviceConnection::new(1, "a".into(), here, frames.clone())),
+            senders: vec![],
+        };
+        assert!(!words.waiting());
+        frames.send(b"closed".to_vec()).unwrap();
+        assert!(words.waiting());
+        frames.next(&queued).unwrap();
+        assert!(!words.waiting());
+    }
+
+    #[test]
     fn a_connections_end_marks_it_closed_and_tells_the_actor_a_panic_included() {
         for panics in [false, true] {
             let (told, heard) = async_channel::unbounded();
@@ -776,6 +830,63 @@ mod tests {
         assert!(frames.send_unless("6".into(), &kept).is_err());
         assert_eq!(written, [b"2", b"4"]);
         assert_eq!(frames.held.bytes(), 0);
+    }
+
+    /// A network that takes as many bytes as there is room for.
+    struct Network {
+        room: usize,
+    }
+    impl Read for Network {
+        fn read(&mut self, _: &mut [u8]) -> std::io::Result<usize> {
+            Err(ErrorKind::WouldBlock.into())
+        }
+    }
+    impl Write for Network {
+        fn write(&mut self, bytes: &[u8]) -> std::io::Result<usize> {
+            let taken = bytes.len().min(self.room);
+            self.room -= taken;
+            match taken {
+                0 => Err(ErrorKind::WouldBlock.into()),
+                _ => Ok(taken),
+            }
+        }
+        fn flush(&mut self) -> std::io::Result<()> {
+            Ok(())
+        }
+    }
+
+    #[test]
+    fn a_message_is_held_until_the_network_has_all_of_it_and_the_next_waits_till_then() {
+        use tungstenite::protocol::{Role, WebSocket};
+        let (frames, queued) = queued_frames();
+        let network = Network { room: 500 };
+        let mut socket = WebSocket::from_raw_socket(network, Role::Server, None);
+        let [first, second] = [(); 2].map(|()| Arc::new(AtomicBool::new(false)));
+        for dropped in [&first, &second] {
+            frames.send_unless(vec![b'a'; 1000], dropped).unwrap();
+        }
+        let mut writing = Writing {
+            pings: 3,
+            ..Default::default()
+        };
+        assert!(writing.write(&mut socket, &frames, &queued).unwrap());
+        assert_eq!(writing.pings, 0, "everything had been written");
+        writing.pings = 3;
+        assert!(writing.write(&mut socket, &frames, &queued).unwrap());
+        assert_eq!(writing.pings, 3);
+        assert_eq!(frames.held.bytes(), 2000);
+        assert_eq!(Arc::strong_count(&first), 2, "counted while it is written");
+        assert_eq!(queued.len(), 1, "the next can still be dropped");
+        second.store(true, Ordering::SeqCst);
+        socket.get_mut().room = 10_000;
+        assert!(!writing.write(&mut socket, &frames, &queued).unwrap());
+        assert_eq!(frames.held.bytes(), 0);
+        assert_eq!(
+            (Arc::strong_count(&first), Arc::strong_count(&second)),
+            (1, 1)
+        );
+        let taken = 10_000 - socket.get_ref().room;
+        assert!(taken < 600, "the rest of the first and no more: {taken}");
     }
 
     #[test]

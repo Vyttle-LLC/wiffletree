@@ -110,6 +110,23 @@ fn a_connection_that_collects_nothing_closes_and_others_go_on() {
 }
 
 #[test]
+fn a_device_that_collected_its_replies_may_go_quiet() {
+    let limits = Limits {
+        collect: Duration::from_secs(1),
+        ..LIMITS
+    };
+    let studio = Studio::start_within(0, limits);
+    studio.on();
+    let mut client = studio.connect(&paired(&studio)).unwrap();
+    // More altogether than a connection that collects nothing may hold for long.
+    for _ in 0..3 {
+        client.call(file(&studio, 3 << 20)).unwrap();
+    }
+    std::thread::sleep(Duration::from_secs(4));
+    client.call(Command::Settings).unwrap();
+}
+
+#[test]
 fn a_device_shares_what_it_may_hold_among_its_connections_and_another_has_its_own() {
     let studio = Studio::start(0);
     studio.on();

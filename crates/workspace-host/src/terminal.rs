@@ -403,7 +403,7 @@ pub(crate) struct LastWords {
     pub(crate) senders: Vec<async_channel::Receiver<()>>,
 }
 impl LastWords {
-    fn waiting(&self) -> bool {
+    pub(crate) fn waiting(&self) -> bool {
         !self.connection.is_closed()
             && (self.senders.iter().any(|done| !done.is_closed())
                 || self.connection.outbox.is_waiting())
