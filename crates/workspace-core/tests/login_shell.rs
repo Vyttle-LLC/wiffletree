@@ -16,8 +16,9 @@ const SIZE: TerminalSize = TerminalSize {
 };
 const READY: &str = "ready\n";
 
-/// Starts an executable script as the shell. It runs in dash, because macOS's sh makes a terminal
-/// its controlling terminal by itself.
+/// Starts an executable script as the shell. Every script ends by itself within a minute or so,
+/// for a test that is killed before it can end the session. It runs in dash, because macOS's sh
+/// makes a terminal its controlling terminal by itself.
 fn start_script(home: &TempDir, body: &str) -> ShellSession {
     start_file(home, &format!("#!/bin/dash\n{body}\n"))
 }
@@ -100,22 +101,23 @@ fn assert_reaped(pid: i32) {
 #[test]
 fn only_the_listed_variables_reach_the_shell() {
     const SECRET: &str = "WIFFLETREE_TEST_SECRET";
+    const CHECKED: &str = "checked with the secret set";
     // The test runs again in a process that has a secret in its environment from its start.
     if std::env::var_os(SECRET).is_none() {
         let again = Command::new(std::env::current_exe().unwrap())
             .args(["--exact", "only_the_listed_variables_reach_the_shell"])
+            .arg("--nocapture")
             .env(SECRET, "hunter2")
             .output()
             .unwrap();
-        assert!(
-            again.status.success(),
-            "{}",
-            String::from_utf8_lossy(&again.stdout)
-        );
+        let output = String::from_utf8_lossy(&again.stdout);
+        // A run that matched no test succeeds too.
+        let checked = output.contains(CHECKED);
+        assert!(again.status.success() && checked, "{output}");
         return;
     }
     let home = home();
-    let session = start_script(&home, "/usr/bin/env; echo ready; exec sleep 600");
+    let session = start_script(&home, "/usr/bin/env; echo ready; exec sleep 60");
     let output = read_until(&session, READY);
     let output = output.strip_suffix(READY).unwrap();
     let mut variables: BTreeMap<_, _> = output
@@ -142,6 +144,7 @@ fn only_the_listed_variables_reach_the_shell() {
             ("TERM_PROGRAM", "Wiffletree"),
         ])
     );
+    println!("{CHECKED}");
 }
 
 #[test]
@@ -157,7 +160,7 @@ fn an_inheritable_descriptor_of_the_parent_is_not_open_in_the_shell() {
         .unwrap();
     assert_eq!(other.stdout, b"open\n");
 
-    let session = start_script(&home, &format!("{open}; echo ready; exec sleep 600"));
+    let session = start_script(&home, &format!("{open}; echo ready; exec sleep 60"));
     let output = read_until(&session, READY);
     unsafe { libc::close(inheritable) };
     assert_eq!(output, "closed\nready\n");
@@ -212,7 +215,7 @@ sigprocmask(SIG_BLOCK, POSIX::SigSet->new, $mask);
 print "blocked: ", join(" ", grep { $mask->ismember($_) } 1 .. 31), "\n";
 $| = 1;
 print "ready\n";
-sleep 600;
+sleep 60;
 "#;
     let session = std::thread::scope(|scope| {
         let start = scope.spawn(|| {
@@ -233,7 +236,8 @@ sleep 600;
 #[test]
 fn a_resize_reaches_the_shell() {
     let home = home();
-    let script = "trap 'stty size; exit' WINCH; stty size; echo ready; while :; do sleep 0.1; done";
+    let script = "trap 'stty size; exit' WINCH; stty size; echo ready
+left=60; while [ $left -gt 0 ]; do left=$((left - 1)); sleep 1; done";
     let session = start_script(&home, script);
     assert_eq!(read_until(&session, READY), "24 80\nready\n");
     session
@@ -279,16 +283,18 @@ fn a_shell_that_obeys_sighup_ends_at_once_and_lets_go_of_who_waits_and_reads() {
 #[test]
 fn hang_up_ends_a_child_that_ignores_sighup_and_a_background_job() {
     let home = home();
+    // The stopped job cannot end itself, so a child of its own does if this test is killed.
     // `set -m` gives each job a process group of its own. The last `sleep` replaces the
     // shell, which with job control would exit itself on losing the terminal.
     let script = r#"set -m
 trap '' HUP
-sh -c 'echo stubborn=$$; echo one; exec sleep 600' &
-sh -c 'trap - HUP; echo job=$$; echo two; exec sleep 600' &
-sh -c 'trap "" HUP; echo stopped=$$; echo three; kill -STOP $$; exec sleep 600' &
+sh -c 'echo stubborn=$$; echo one; exec sleep 60' &
+sh -c 'trap - HUP; echo job=$$; echo two; exec sleep 60' &
+sh -c 'trap "" HUP; echo stopped=$$; echo three; (sleep 60; kill -KILL $$) &
+    kill -STOP $$; exec sleep 60' &
 echo pid=$$
 echo ready
-exec sleep 600"#;
+exec sleep 60"#;
     let session = start_script(&home, script);
     let output = read_until_all(&session, &["one\n", "two\n", "three\n", READY]);
     let [leader, stubborn, job, stopped] =
@@ -307,7 +313,7 @@ exec sleep 600"#;
 #[test]
 fn hang_up_ends_what_an_exited_shell_left_behind() {
     let home = home();
-    let script = "set -m; nohup sleep 600 >/dev/null 2>&1 & echo job=$!; echo ready";
+    let script = "set -m; nohup sleep 60 >/dev/null 2>&1 & echo job=$!; echo ready";
     let session = start_script(&home, script);
     let job = number(&read_until(&session, READY), "job");
     assert!(session.wait().unwrap().success());
@@ -324,7 +330,7 @@ fn hang_up_ends_a_flood_nobody_reads_and_a_write_nobody_takes() {
     flood.hang_up().unwrap();
     assert_reaped(pid);
 
-    let deaf = start_script(&home, "stty raw -echo; echo ready; exec sleep 600");
+    let deaf = start_script(&home, "stty raw -echo; echo ready; exec sleep 60");
     read_until(&deaf, READY);
     std::thread::scope(|scope| {
         let writer = scope.spawn(|| (&mut &deaf).write_all(&vec![b'x'; 4 << 20]));
@@ -343,7 +349,7 @@ print "survivor=$$\nready\n";
 select(undef, undef, undef, 0.02) until -e "go";
 my $got; 1 while $got = sysread(STDIN, my $bytes, 4096);
 open(my $end, ">", "end.part"); print $end defined $got ? "eof" : "error"; close $end;
-rename("end.part", "end"); sleep 600;"#;
+rename("end.part", "end"); sleep 60;"#;
 
 /// Kills the process when dropped, so a failed test leaves none.
 struct Survivor(i32);
@@ -360,7 +366,7 @@ fn hang_up_cuts_the_terminal_at_once_whatever_survives() {
     std::fs::write(home.path().join("survivor.pl"), SURVIVOR).unwrap();
     // The shell ignores SIGHUP too, so the cut must come before the grace period has passed.
     let script = "trap '' HUP; stty raw -echo; exec 3<&0
-perl survivor.pl <&3 & exec sleep 600";
+perl survivor.pl <&3 & exec sleep 60";
     let session = start_script(&home, script);
     let output = read_until(&session, READY);
     let survivor = Survivor(number(&output, "survivor"));
@@ -411,7 +417,7 @@ perl survivor.pl <&3 & exec sleep 600";
 #[test]
 fn a_write_racing_hang_up_does_not_arrive_after_it() {
     let home = home();
-    let script = "trap '' HUP; stty -echo; echo ready; while read line; do :; done; sleep 600";
+    let script = "trap '' HUP; stty -echo; echo ready; while read line; do :; done; sleep 60";
     let session = start_script(&home, script);
     read_until(&session, READY);
     std::thread::scope(|scope| {
@@ -451,7 +457,7 @@ fn hang_up_continues_a_stopped_shell_so_that_it_ends() {
 #[test]
 fn a_dropped_session_is_killed_at_once() {
     let home = home();
-    let session = start_script(&home, "trap '' HUP; echo pid=$$; echo ready; sleep 600");
+    let session = start_script(&home, "trap '' HUP; echo pid=$$; echo ready; sleep 60");
     let pid = number(&read_until(&session, READY), "pid");
     let started = Instant::now();
     drop(session);

@@ -86,11 +86,21 @@ impl LoginShell {
         // SAFETY: a found entry's fields are C strings in `buffer`, which outlives the copies.
         let text =
             |field: *const c_char| unsafe { OsStr::from_bytes(CStr::from_ptr(field).to_bytes()) };
-        Ok(Self::new(
+        Ok(Self::of_account(
             text(user.pw_shell),
             text(user.pw_dir),
             text(user.pw_name),
         ))
+    }
+
+    fn of_account(shell: &OsStr, home: &OsStr, user: &OsStr) -> Self {
+        // passwd(5): an empty field means this shell.
+        let shell = if shell.is_empty() {
+            OsStr::new("/bin/sh")
+        } else {
+            shell
+        };
+        Self::new(shell, home, user)
     }
 
     /// A shell with the environment a login gives it. The shell's own startup files add the rest.
@@ -526,12 +536,22 @@ mod tests {
     }
 
     #[test]
+    fn an_account_with_no_shell_uses_sh() {
+        for (account, expected) in [("", "/bin/sh"), ("/bin/zsh", "/bin/zsh")] {
+            let shell = LoginShell::of_account(account.as_ref(), "/".as_ref(), "tester".as_ref());
+            assert_eq!(shell.program, Path::new(expected));
+            let variable = ("SHELL".into(), expected.into());
+            assert!(shell.environment.contains(&variable));
+        }
+    }
+
+    #[test]
     fn a_session_whose_shell_outlasts_the_kill_is_cut_all_the_same() {
         let home = tempfile::tempdir().unwrap();
         // Its terminal closing is all that ends the shell's read. With job control it would exit
         // itself on losing the terminal.
         let script = "set +m; trap '' HUP; : >ready; while read line; do :; done; : >ended
-            while :; do sleep 0.1; done";
+            left=60; while [ $left -gt 0 ]; do left=$((left - 1)); sleep 1; done";
         let session = start(home.path(), script);
         await_file(&home.path().join("ready"));
         std::thread::scope(|scope| {
