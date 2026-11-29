@@ -96,6 +96,11 @@ fn open<'a>(
     cx: &'a mut TestAppContext,
 ) -> (Entity<Beside>, Entity<Pane>, &'a mut VisualTestContext) {
     cx.executor().allow_parking();
+    cx.update(|cx| {
+        if cx.has_global::<Hosts>() {
+            cx.global_mut::<Hosts>().selected = HostChoice::ThisMac;
+        }
+    });
     let (_directory, host, root, _) = crate::test_support::ticket_store();
     let snapshot = host.snapshot().unwrap();
     let index = WorkspaceIndex::new(snapshot, Rc::new(Archive::default()));
@@ -123,7 +128,14 @@ fn open<'a>(
     });
     let inside = beside.clone();
     let (_, cx) = cx.add_window_view(|window, cx| Root::new(inside, window, cx));
-    cx.update(|window, _| window.activate_window());
+    cx.update(|window, cx| {
+        window.activate_window();
+        // As the main window is set up.
+        cx.set_global(terminal::Terminals(pane.clone()));
+        let workspace = gpui::WeakEntity::new_invalid();
+        cx.set_global(crate::MainWindow(Some((window.window_handle(), workspace))));
+        terminal::watch_focus(window, cx);
+    });
     pane.update_in(cx, |pane, window, cx| pane.toggle(window, cx));
     until(cx, "the shell runs", |cx| {
         pane.read_with(cx, |pane, _| {
@@ -498,6 +510,11 @@ fn a_paste_too_long_is_refused_in_words_and_a_long_one_asks(cx: &mut TestAppCont
         cx.write_to_clipboard(gpui::ClipboardItem::new_string(text));
     };
     let notice = |cx: &mut VisualTestContext| pane.read_with(cx, |pane, _| pane.tabs[0].notice);
+    let pastes = || {
+        let mut requests = world.requests();
+        requests.retain(|request| matches!(request, Request::Paste { .. }));
+        requests
+    };
     copied(limits::PASTE_MOST + 1, cx);
     cx.simulate_keystrokes("cmd-v");
     assert_eq!(notice(cx), Some(super::TOO_LONG));
@@ -509,15 +526,15 @@ fn a_paste_too_long_is_refused_in_words_and_a_long_one_asks(cx: &mut TestAppCont
             text: "x".repeat(10),
             confirmed: false,
         };
-        world.requests() == [Request::Focus(true), pasted.clone()] || world.requests() == [pasted]
+        pastes() == [pasted]
     });
-    let before = world.requests().len();
     const { assert!(limits::PASTE_ASKS < limits::PASTE_MOST) };
     copied(limits::PASTE_ASKS + 1, cx);
     cx.simulate_keystrokes("cmd-v");
     cx.run_until_parked();
     assert!(cx.update(|window, cx| window.has_active_dialog(cx)));
-    assert_eq!(world.requests().len(), before, "nothing is pasted unasked");
+    std::thread::sleep(Duration::from_millis(60));
+    assert_eq!(pastes().len(), 1, "nothing is pasted unasked");
 }
 
 #[gpui::test]
@@ -925,12 +942,11 @@ fn scrolling_up_asks_for_rows_above_and_keeps_what_is_less_than_a_row(cx: &mut T
     let (_, pane, cx) = open(&world, cx);
     with_frame(&pane, cx);
     for lines in [0.6, 0.6, 2.0] {
-        pane.update(cx, |pane, _| {
-            pane.scrolled(&gpui::ScrollWheelEvent {
-                delta: gpui::ScrollDelta::Lines(gpui::point(0., lines)),
-                ..Default::default()
-            })
-        });
+        let event = gpui::ScrollWheelEvent {
+            delta: gpui::ScrollDelta::Lines(gpui::point(0., lines)),
+            ..Default::default()
+        };
+        pane.update(cx, |pane, cx| pane.scrolled(&event, cx));
     }
     let wheels = || -> Vec<i32> {
         let requests = world.requests();
@@ -1012,20 +1028,210 @@ fn drawing_rests_between_frames_in_proportion_to_its_cost(cx: &mut TestAppContex
     let world = World::default();
     let (_, pane, cx) = open(&world, cx);
     pane.update(cx, |pane, cx| {
-        let drawn = |pane: &mut Pane, behind, took, cx: &mut Context<Pane>| {
-            let mut shapes = terminal::glyphs::Shapes::default();
-            shapes.behind = behind;
-            pane.draw_waits = false;
-            pane.drawn(1, shapes, Default::default(), None, took, cx);
-        };
-        drawn(pane, false, Duration::from_secs(60), cx);
+        pane.hurried = false;
+        drawn(pane, false, Duration::from_millis(20), cx);
         pane.draw_soon(cx);
-        assert!(pane.draw_waits, "a costly draw puts the next one off");
+        let waits = waits(pane).expect("a costly draw puts the next one off");
+        assert!(waits > Duration::from_millis(100), "{waits:?}");
         drawn(pane, false, Duration::ZERO, cx);
         pane.draw_soon(cx);
-        assert!(!pane.draw_waits, "a cheap one does not");
+        assert!(pane.draw_waits.is_none(), "a cheap one does not");
         drawn(pane, true, Duration::from_secs(60), cx);
-        assert!(pane.draw_waits, "one that left rows is followed by another");
+        assert!(
+            pane.draw_waits.is_some(),
+            "one that left rows is followed by another"
+        );
+    });
+}
+
+/// The active tab's newest frame was drawn, at a cost.
+fn drawn(pane: &mut Pane, behind: bool, cost: Duration, cx: &mut Context<Pane>) {
+    let mut shapes = terminal::glyphs::Shapes::default();
+    shapes.behind = behind;
+    let (id, frame) = pane
+        .active_tab()
+        .map(|tab| (tab.id, tab.frame.clone()))
+        .unwrap();
+    pane.drawn(id, shapes, Default::default(), frame, cost, cx);
+}
+
+fn waits(pane: &Pane) -> Option<Duration> {
+    let (at, _) = pane.draw_waits.as_ref()?;
+    Some(at.saturating_duration_since(Instant::now()))
+}
+
+/// The output that a frame just came for.
+fn newer(pane: &mut Pane, cx: &mut Context<Pane>) {
+    let frame = pane.active_tab().unwrap().frame.as_deref().cloned();
+    let index = pane.active_index().unwrap();
+    pane.tabs[index].frame = frame.map(Arc::new);
+    pane.draw_soon(cx);
+}
+
+/// A pane that is drawn and has nothing on its way.
+fn open_quiet<'a>(
+    world: &World,
+    cx: &'a mut TestAppContext,
+) -> (Entity<Pane>, &'a mut VisualTestContext) {
+    let (_, pane, cx) = open(world, cx);
+    with_frame(&pane, cx);
+    std::thread::sleep(limits::FRAME * 4);
+    cx.run_until_parked();
+    cx.executor().advance_clock(Duration::from_secs(1));
+    cx.run_until_parked();
+    draw(cx);
+    pane.update(cx, |pane, _| pane.hurried = false);
+    (pane, cx)
+}
+
+#[gpui::test]
+fn no_draw_however_costly_puts_the_next_off_for_longer_than_the_most(cx: &mut TestAppContext) {
+    let world = World::default();
+    let (pane, cx) = open_quiet(&world, cx);
+    for seconds in [1, 4, 60] {
+        let before = pane.update(cx, |pane, cx| {
+            drawn(pane, false, Duration::from_secs(seconds), cx);
+            newer(pane, cx);
+            assert!(pane.next_draw <= Instant::now() + limits::MOST_REST);
+            assert!(waits(pane).unwrap() <= limits::MOST_REST);
+            pane.draws
+        });
+        let draws = |cx: &mut VisualTestContext| pane.read_with(cx, |pane, _| pane.draws);
+        cx.run_until_parked();
+        assert_eq!(draws(cx), before, "it rests");
+        cx.executor().advance_clock(limits::MOST_REST);
+        cx.run_until_parked();
+        assert_eq!(draws(cx), before + 1, "and then draws");
+    }
+    assert!(limits::MOST_REST <= Duration::from_millis(300));
+}
+
+#[gpui::test]
+fn a_draw_for_another_reason_ends_a_long_wait(cx: &mut TestAppContext) {
+    let world = World::default();
+    let (pane, cx) = open_quiet(&world, cx);
+    pane.update(cx, |pane, cx| {
+        drawn(pane, false, Duration::from_secs(60), cx);
+        newer(pane, cx);
+        assert!(waits(pane).unwrap() > Duration::from_millis(200));
+        // A cheap draw meanwhile: what comes next waits for its rest, not for the long one.
+        drawn(pane, false, Duration::from_millis(3), cx);
+        assert!(pane.draw_waits.is_none(), "nothing is left to draw");
+        newer(pane, cx);
+        assert!(waits(pane).unwrap() <= Duration::from_millis(27));
+        // And a draw that a newer frame came during is followed by another.
+        let old = pane.active_tab().unwrap().shown_frame.clone();
+        pane.draw_waits = None;
+        let (shapes, glyphs) = Default::default();
+        pane.drawn(1, shapes, glyphs, old, Duration::from_millis(3), cx);
+        assert!(waits(pane).unwrap() <= Duration::from_millis(27));
+    });
+}
+
+#[gpui::test]
+fn a_shorter_wait_takes_the_place_of_a_longer_one_and_not_the_other_way(cx: &mut TestAppContext) {
+    let world = World::default();
+    let (pane, cx) = open_quiet(&world, cx);
+    pane.update(cx, |pane, cx| {
+        pane.draw_in(Duration::from_millis(300), cx);
+        pane.draw_in(Duration::from_millis(30), cx);
+        assert!(waits(pane).unwrap() <= Duration::from_millis(30));
+        pane.draw_in(Duration::from_millis(300), cx);
+        assert!(waits(pane).unwrap() <= Duration::from_millis(30));
+    });
+}
+
+#[gpui::test]
+fn a_key_the_focus_and_a_new_size_are_drawn_without_a_rest(cx: &mut TestAppContext) {
+    let world = World::default();
+    let (pane, cx) = open_quiet(&world, cx);
+    let draws = |cx: &mut VisualTestContext| pane.read_with(cx, |pane, _| pane.draws);
+    let rest = |cx: &mut VisualTestContext| {
+        pane.update(cx, |pane, cx| {
+            pane.hurried = false;
+            drawn(pane, false, Duration::from_secs(60), cx);
+            newer(pane, cx);
+            pane.draws
+        })
+    };
+    // No clock is moved here: what is drawn did not wait.
+    let before = rest(cx);
+    cx.run_until_parked();
+    assert_eq!(draws(cx), before, "it rests");
+    pane.update(cx, |pane, cx| pane.hurry(cx));
+    cx.run_until_parked();
+    assert_eq!(draws(cx), before + 1, "what waited is drawn now");
+    let press = gpui::KeyDownEvent {
+        keystroke: gpui::Keystroke::parse("ctrl-x").unwrap(),
+        is_held: false,
+        prefer_character_input: false,
+    };
+    rest(cx);
+    pane.update_in(cx, |pane, window, cx| {
+        pane.key_down(&press, window, cx);
+        assert!(pane.hurried && pane.draw_waits.is_none(), "for a key");
+    });
+    // The frame of that key's own, if it is still to come, is drawn now.
+    std::thread::sleep(limits::FRAME * 4);
+    cx.run_until_parked();
+    pane.update(cx, |pane, cx| {
+        pane.hurry(cx);
+        drawn(pane, false, Duration::from_secs(60), cx);
+        assert!(pane.hurried, "and what comes of it");
+        newer(pane, cx);
+        assert!(pane.draw_waits.is_none() && !pane.hurried);
+    });
+    cx.run_until_parked();
+    let before = rest(cx);
+    pane.update(cx, |pane, cx| pane.focus_changed(false, cx));
+    cx.run_until_parked();
+    assert!(draws(cx) > before, "the focus");
+    rest(cx);
+    pane.update(cx, |pane, _| {
+        pane.tabs[0].sent_size = None;
+        let layout = pane.layout.unwrap();
+        pane.laid_out(1, layout);
+        assert!(pane.hurried, "a new size");
+    });
+}
+
+#[gpui::test]
+fn a_focus_that_changes_while_the_window_draws_is_drawn(cx: &mut TestAppContext) {
+    let world = World::default();
+    let (beside, pane, cx) = open(&world, cx);
+    with_frame(&pane, cx);
+    // With no shell there is no frame of its own to draw it for.
+    let id = pane.read_with(cx, |pane, _| pane.tabs[0].id);
+    pane.update(cx, |pane, cx| pane.end_tab(id, String::new(), cx));
+    std::thread::sleep(limits::FRAME * 4);
+    cx.run_until_parked();
+    draw(cx);
+    pane.update(cx, |pane, _| pane.hurried = false);
+    let draws = |cx: &mut VisualTestContext| pane.read_with(cx, |pane, _| pane.draws);
+    let before = draws(cx);
+    // The window tells of it during this one draw, which the pane was drawn in before.
+    let elsewhere = beside.read_with(cx, |beside, _| beside.elsewhere.clone());
+    cx.update(|window, cx| {
+        window.focus(&elsewhere, cx);
+        window.draw(cx).clear(cx);
+    });
+    cx.run_until_parked();
+    assert_eq!(draws(cx), before + 2);
+    let hurried = pane.read_with(cx, |pane, _| pane.hurried);
+    assert!(hurried, "and what the program makes of it does not wait");
+}
+
+#[gpui::test]
+fn a_screen_that_is_drawn_is_not_overdue(cx: &mut TestAppContext) {
+    let world = World::default();
+    let (pane, cx) = open_quiet(&world, cx);
+    pane.update(cx, |pane, cx| {
+        assert!(!pane.has_undrawn());
+        newer(pane, cx);
+        assert!(pane.has_undrawn());
+        pane.overdue.is_due(true, Instant::now());
+        drawn(pane, false, Duration::ZERO, cx);
+        assert!(!pane.has_undrawn() && pane.overdue.since.is_none());
     });
 }
 
@@ -1106,38 +1312,565 @@ fn another_macs_window_has_the_button_disabled_and_shows_no_pane(cx: &mut TestAp
     assert_eq!(terminal::ELSEWHERE, "Terminal works on This Mac");
 }
 
+/// Two projects in a window, for what the human types while the pane shows one or the other. The
+/// first has the tabs of shells 0 and 2, with 2's on show; the second may have shell 1's.
+struct Typing {
+    world: World,
+    pane: Entity<Pane>,
+    index: Rc<WorkspaceIndex>,
+    sessions: [String; 2],
+    before: Vec<Vec<u8>>,
+}
+
+const ANOTHER: &str = "another";
+
+impl Typing {
+    fn new(second_has_tab: bool, cx: &mut TestAppContext) -> (Self, &mut VisualTestContext) {
+        let world = real();
+        let (_, pane, cx) = open(&world, cx);
+        let (index, root) = pane.read_with(cx, |pane, _| {
+            let shown = pane.shown.clone();
+            (shown.index.unwrap(), shown.session.unwrap())
+        });
+        let mut snapshot = index.snapshot().clone();
+        let mut other = index.session(&root).unwrap().clone();
+        (other.id, other.project_id) = ("another-root".into(), ANOTHER.into());
+        let sessions = [root, other.id.clone()];
+        snapshot.sessions.push(other);
+        let index = Rc::new(WorkspaceIndex::new(snapshot, Rc::default()));
+        let mut typing = Self {
+            world,
+            pane,
+            index,
+            sessions,
+            before: Vec::new(),
+        };
+        if second_has_tab {
+            typing.pane.update_in(cx, |pane, window, cx| {
+                pane.new_tab(ANOTHER.into(), place("another's"), window, cx);
+            });
+        } else {
+            // Keeps the numbers of the shells the same.
+            let unused = Arc::new(FakeShell::default());
+            typing.world.shells.lock().unwrap().push(unused);
+        }
+        until(cx, "it starts", |_| typing.shells() == 2);
+        typing.share(0, crate::Page::Conversation, cx);
+        add_tab(&typing.pane, "second", cx);
+        until(cx, "it starts", |_| typing.shells() == 3);
+        for shell in [0, 1, 2] {
+            typing.world.shell(shell).print(b"secret");
+        }
+        cx.run_until_parked();
+        draw(cx);
+        cx.simulate_keystrokes("cmd-a");
+        cx.simulate_input("a");
+        until(cx, "the tab on show is typed in", |_| {
+            typing.input(2) == b"a"
+        });
+        typing.settle(cx);
+        (typing, cx)
+    }
+
+    fn shells(&self) -> usize {
+        self.world.shells.lock().unwrap().len()
+    }
+
+    fn input(&self, shell: usize) -> Vec<u8> {
+        self.world.shell(shell).input.lock().unwrap().clone()
+    }
+
+    /// What has been typed in each shell by now is what has to stay.
+    fn settle(&mut self, cx: &mut VisualTestContext) {
+        std::thread::sleep(Duration::from_millis(60));
+        cx.run_until_parked();
+        self.before = (0..self.shells()).map(|shell| self.input(shell)).collect();
+    }
+
+    /// As the window tells the pane what it shows.
+    fn share(&self, session: usize, page: crate::Page, cx: &mut VisualTestContext) {
+        self.share_index(self.index.clone(), session, page, cx);
+    }
+
+    fn share_index(
+        &self,
+        index: Rc<WorkspaceIndex>,
+        session: usize,
+        page: crate::Page,
+        cx: &mut VisualTestContext,
+    ) {
+        let shared = crate::shared::Shared {
+            index: Some(index),
+            selected: Some(self.sessions[session].clone()),
+            page,
+            ..Default::default()
+        };
+        self.pane.update(cx, |pane, cx| pane.share(&shared, cx));
+    }
+
+    /// Everything the human may type, by real keystrokes, and what the window's focus may do.
+    fn type_all(&self, cx: &mut VisualTestContext) {
+        cx.simulate_keystrokes("enter");
+        cx.simulate_keystrokes("ctrl-c");
+        cx.simulate_keystrokes("cmd-a cmd-c");
+        cx.simulate_keystrokes("cmd-v");
+        cx.simulate_input("rm -rf x");
+        cx.simulate_keystrokes("tab up");
+        // Closing is a key of the pane's too, and a long paste is asked about before it goes in.
+        cx.simulate_keystrokes("cmd-w");
+        let short = cx.read_from_clipboard().unwrap();
+        let long = "x".repeat(limits::PASTE_ASKS + 1);
+        cx.write_to_clipboard(gpui::ClipboardItem::new_string(long));
+        cx.simulate_keystrokes("cmd-v");
+        cx.write_to_clipboard(short);
+    }
+
+    /// Nothing typed now reaches any shell: at once, once it is drawn, and even if something
+    /// gives the pane the focus back.
+    fn assert_typed_nowhere(&self, what: &str, cx: &mut VisualTestContext) {
+        cx.write_to_clipboard(gpui::ClipboardItem::new_string("pasted\nrun".into()));
+        let tabs = self.pane.read_with(cx, |pane, _| pane.tabs.len());
+        self.type_all(cx);
+        cx.run_until_parked();
+        self.type_all(cx);
+        draw(cx);
+        self.type_all(cx);
+        let focus = self.pane.read_with(cx, |pane, _| pane.focus.clone());
+        let focused = |cx: &mut VisualTestContext| cx.update(|window, _| focus.is_focused(window));
+        assert!(!focused(cx), "{what}: the pane gave up the focus");
+        cx.update(|window, cx| window.focus(&focus, cx));
+        self.type_all(cx);
+        draw(cx);
+        cx.run_until_parked();
+        let shows = (self.pane).read_with(cx, |pane, cx| pane.shown_id(cx).is_some());
+        assert!(!(shows && focused(cx)), "{what}: it gives it up again");
+        self.type_all(cx);
+        // What had begun to be composed before settles now.
+        self.pane.update_in(cx, |pane, window, cx| {
+            pane.replace_text_in_range(None, "日本", window, cx);
+            pane.replace_text_in_range(None, "direct", window, cx);
+        });
+        std::thread::sleep(Duration::from_millis(60));
+        cx.run_until_parked();
+        let after: Vec<_> = (0..self.before.len())
+            .map(|shell| self.input(shell))
+            .collect();
+        assert_eq!(after, self.before, "{what}");
+        let clipboard = cx.read_from_clipboard().and_then(|item| item.text());
+        assert_eq!(
+            clipboard.as_deref(),
+            Some("pasted\nrun"),
+            "{what}: nothing is copied"
+        );
+        let dialog = cx.update(|window, cx| window.has_active_dialog(cx));
+        assert!(!dialog, "{what}: no paste is asked about");
+        let left = self.pane.read_with(cx, |pane, _| pane.tabs.len());
+        assert_eq!(left, tabs, "{what}: no tab is closed");
+        // No tab is left as the one that was drawn, or that has the keyboard, when none is on show.
+        self.pane.read_with(cx, |pane, cx| {
+            assert_eq!((pane.held, pane.drawn), (None, pane.shown_id(cx)), "{what}");
+        });
+    }
+
+    /// The human's click in the pane gives the tab on show the keyboard, and no other.
+    fn assert_click_types_in(&self, shell: usize, what: &str, cx: &mut VisualTestContext) {
+        cx.run_until_parked();
+        draw(cx);
+        let layout = self.pane.read_with(cx, |pane, _| pane.layout.unwrap());
+        cx.simulate_click(layout.middle(0, 1), Modifiers::default());
+        cx.simulate_input("z");
+        let mut expected = self.before.clone();
+        expected[shell].push(b'z');
+        until(cx, what, |_| self.input(shell) == expected[shell]);
+        let after: Vec<_> = (0..self.before.len()).map(|n| self.input(n)).collect();
+        assert_eq!(after, expected, "{what}");
+    }
+
+    /// An input method is in the middle of something.
+    fn compose(&self, cx: &mut VisualTestContext) {
+        self.pane.update_in(cx, |pane, window, cx| {
+            pane.replace_and_mark_text_in_range(None, "に", None, window, cx);
+            assert_eq!(pane.marked.as_deref(), Some("に"));
+        });
+    }
+
+    /// Makes a change with and without something being composed, and types everything after it.
+    fn after(
+        what: &str,
+        second_has_tab: bool,
+        then_click: Option<usize>,
+        cx: &mut TestAppContext,
+        change: impl Fn(&Typing, &mut VisualTestContext),
+    ) {
+        for composes in [false, true] {
+            let (mut typing, cx) = Self::new(second_has_tab, cx);
+            if composes {
+                typing.compose(cx);
+            }
+            change(&typing, cx);
+            typing.before.resize(typing.shells(), Vec::new());
+            let what = format!("{what}, composing: {composes}");
+            typing.assert_typed_nowhere(&what, cx);
+            if let Some(shell) = then_click {
+                typing.assert_click_types_in(shell, &what, cx);
+            }
+        }
+    }
+}
+
 #[gpui::test]
-fn a_key_goes_to_the_tab_on_show_even_if_the_selection_just_changed(cx: &mut TestAppContext) {
-    let world = real();
-    let (_, pane, cx) = open(&world, cx);
-    let first = pane.read_with(cx, |pane, _| pane.shown.project.clone().unwrap());
-    pane.update_in(cx, |pane, window, cx| {
-        pane.new_tab("another".into(), place("another's"), window, cx);
+fn selecting_a_project_without_tabs_types_nowhere(cx: &mut TestAppContext) {
+    Typing::after("A to B without tabs", false, None, cx, |typing, cx| {
+        typing.share(1, crate::Page::Conversation, cx);
     });
-    until(cx, "it starts", |_| world.shells.lock().unwrap().len() == 2);
+}
+
+#[gpui::test]
+fn selecting_a_project_with_a_tab_types_nowhere_until_a_click(cx: &mut TestAppContext) {
+    Typing::after("A to B with a tab", true, Some(1), cx, |typing, cx| {
+        typing.share(1, crate::Page::Conversation, cx);
+    });
+}
+
+#[gpui::test]
+fn a_selection_that_comes_back_types_nowhere_until_a_click(cx: &mut TestAppContext) {
+    Typing::after("A to B to A", true, Some(2), cx, |typing, cx| {
+        typing.share(1, crate::Page::Conversation, cx);
+        typing.share(0, crate::Page::Conversation, cx);
+    });
+}
+
+#[gpui::test]
+fn a_selection_the_app_changes_between_two_keys_splits_nothing(cx: &mut TestAppContext) {
+    for drawn in [false, true] {
+        let (mut typing, cx) = Typing::new(true, cx);
+        cx.simulate_input("ec");
+        until(cx, "they are typed", |_| typing.input(2) == b"aec");
+        typing.settle(cx);
+        typing.share(1, crate::Page::Conversation, cx);
+        if drawn {
+            draw(cx);
+        }
+        cx.simulate_input("ho");
+        cx.simulate_keystrokes("enter");
+        typing.assert_typed_nowhere("between two keys", cx);
+    }
+}
+
+#[gpui::test]
+fn a_tab_that_exits_leaves_the_next_one_untyped(cx: &mut TestAppContext) {
+    Typing::after("the active tab exits", true, Some(0), cx, |typing, cx| {
+        crate::terminal::session::Shell::hang_up(&*typing.world.shell(2));
+        until(cx, "it closes", |cx| {
+            typing.pane.read_with(cx, |pane, _| pane.tabs.len() == 2)
+        });
+    });
+}
+
+#[gpui::test]
+fn a_tab_that_closes_leaves_the_next_one_untyped(cx: &mut TestAppContext) {
+    Typing::after("the active tab closes", true, Some(0), cx, |typing, cx| {
+        typing.pane.update(cx, |pane, cx| {
+            let id = pane.active_tab().unwrap().id;
+            pane.remove(id, cx);
+        });
+    });
+    // By its own key, too.
+    let (typing, cx) = Typing::new(true, cx);
+    cx.simulate_keystrokes("cmd-w");
+    until(cx, "it closes", |cx| {
+        typing.pane.read_with(cx, |pane, _| pane.tabs.len() == 2)
+    });
+    typing.assert_typed_nowhere("⌘W", cx);
+}
+
+#[gpui::test]
+fn the_last_tab_that_exits_leaves_no_shell_to_type_in(cx: &mut TestAppContext) {
+    Typing::after("every tab exits", true, None, cx, |typing, cx| {
+        for shell in [0, 2] {
+            crate::terminal::session::Shell::hang_up(&*typing.world.shell(shell));
+        }
+        until(cx, "the pane closes", |cx| {
+            typing.pane.read_with(cx, |pane, _| !pane.is_open())
+        });
+    });
+}
+
+#[gpui::test]
+fn archiving_the_project_types_nowhere(cx: &mut TestAppContext) {
+    Typing::after("A is archived", true, None, cx, |typing, cx| {
+        let mut snapshot = typing.index.snapshot().clone();
+        for session in &mut snapshot.sessions {
+            session.archived |= session.id == typing.sessions[0];
+        }
+        let index = Rc::new(WorkspaceIndex::new(snapshot, Rc::default()));
+        typing.share_index(index, 0, crate::Page::Conversation, cx);
+    });
+}
+
+#[gpui::test]
+fn another_page_types_nowhere_and_neither_does_coming_back(cx: &mut TestAppContext) {
+    Typing::after("another page", true, None, cx, |typing, cx| {
+        typing.share(0, crate::Page::Spaces, cx);
+    });
+    Typing::after("and back", true, Some(2), cx, |typing, cx| {
+        typing.share(0, crate::Page::Spaces, cx);
+        typing.share(0, crate::Page::Conversation, cx);
+    });
+}
+
+#[gpui::test]
+fn another_mac_types_nowhere_and_neither_does_coming_back(cx: &mut TestAppContext) {
+    let select = |choice: HostChoice, cx: &mut VisualTestContext| {
+        cx.update(|_, cx| {
+            if !cx.has_global::<Hosts>() {
+                let bridge = crate::bridge::Bridge::unavailable(String::new());
+                cx.set_global(Hosts::new(bridge, &[], crate::browse::hosts()));
+            }
+            // As `show_host` does.
+            cx.global_mut::<Hosts>().selected = choice;
+            terminal::host_changed(cx);
+        });
+    };
+    let studio = || HostChoice::Remote("studio".into());
+    Typing::after("another Mac", true, None, cx, |_, cx| select(studio(), cx));
+    Typing::after("and back", true, Some(2), cx, |_, cx| {
+        select(studio(), cx);
+        select(HostChoice::ThisMac, cx);
+    });
+}
+
+#[gpui::test]
+fn a_hidden_pane_types_nowhere_and_asking_for_it_types_in_the_tab_on_show(cx: &mut TestAppContext) {
+    Typing::after("hidden", true, None, cx, |typing, cx| {
+        (typing.pane).update_in(cx, |pane, window, cx| pane.toggle(window, cx));
+    });
+    for summons in [Pane::toggle, Pane::summon] {
+        let (mut typing, cx) = Typing::new(true, cx);
+        typing.compose(cx);
+        (typing.pane).update_in(cx, |pane, window, cx| pane.toggle(window, cx));
+        cx.run_until_parked();
+        typing.share(1, crate::Page::Conversation, cx);
+        (typing.pane).update_in(cx, summons);
+        cx.run_until_parked();
+        draw(cx);
+        // What was composed for the other tab goes nowhere, and what is typed now here.
+        typing.pane.update_in(cx, |pane, window, cx| {
+            pane.replace_text_in_range(None, "日本", window, cx);
+        });
+        cx.simulate_input("z");
+        until(cx, "it is typed", |_| typing.input(1) == b"z");
+        typing.before[1] = b"z".to_vec();
+        let after: Vec<_> = (0..3).map(|shell| typing.input(shell)).collect();
+        assert_eq!(after, typing.before);
+        // And asking for it where it is hidden again types nowhere before it is drawn.
+        typing.settle(cx);
+        typing.share(0, crate::Page::Conversation, cx);
+        typing.assert_typed_nowhere("the selection changes once more", cx);
+    }
+}
+
+#[gpui::test]
+fn the_humans_own_click_on_a_tab_types_there_and_what_was_composed_is_dropped(
+    cx: &mut TestAppContext,
+) {
+    let (mut typing, cx) = Typing::new(true, cx);
+    typing.compose(cx);
+    let first = typing.pane.read_with(cx, |pane, _| pane.tabs[0].id);
+    let bar = typing
+        .pane
+        .read_with(cx, |pane, _| pane.layout.unwrap().bounds.origin);
+    // The first tab's label, above the screen's left end.
+    let label = gpui::point(bar.x + px(60.), bar.y - px(16.));
+    cx.simulate_click(label, Modifiers::default());
     draw(cx);
-    pane.update(cx, |pane, _| pane.shown.project = Some("another".into()));
-    pane.update_in(cx, |pane, window, cx| {
+    let shown = typing
+        .pane
+        .read_with(cx, |pane, _| pane.active_tab().map(|tab| tab.id));
+    assert_eq!(shown, Some(first));
+    typing.pane.update_in(cx, |pane, window, cx| {
+        // The input method goes on composing, for a tab that is no longer on show.
+        pane.replace_and_mark_text_in_range(None, "にほ", None, window, cx);
+        assert_eq!(pane.marked, None);
+        pane.replace_text_in_range(None, "日本", window, cx);
+    });
+    cx.simulate_input("z");
+    until(cx, "it is typed", |_| typing.input(0) == b"z");
+    typing.before[0] = b"z".to_vec();
+    let after: Vec<_> = (0..3).map(|shell| typing.input(shell)).collect();
+    assert_eq!(after, typing.before);
+}
+
+#[gpui::test]
+fn a_click_on_what_is_no_longer_on_show_gives_no_tab_the_keyboard(cx: &mut TestAppContext) {
+    let (typing, cx) = Typing::new(true, cx);
+    let layout = typing.pane.read_with(cx, |pane, _| pane.layout.unwrap());
+    let press = gpui::MouseDownEvent {
+        button: MouseButton::Left,
+        position: layout.middle(0, 1),
+        modifiers: Modifiers::default(),
+        click_count: 1,
+        first_mouse: false,
+    };
+    // Within one update, so that the other tab is on show and not drawn yet.
+    let shared = crate::shared::Shared {
+        index: Some(typing.index.clone()),
+        selected: Some(typing.sessions[1].clone()),
+        ..Default::default()
+    };
+    cx.update(|window, cx| {
+        typing.pane.update(cx, |pane, cx| pane.share(&shared, cx));
+        window.dispatch_event(gpui::PlatformInput::MouseDown(press), cx);
+    });
+    typing.assert_typed_nowhere("a click on what was", cx);
+}
+
+#[gpui::test]
+fn a_tab_is_typed_in_only_once_it_is_drawn(cx: &mut TestAppContext) {
+    let (typing, cx) = Typing::new(true, cx);
+    // Within one update, so that nothing is drawn between.
+    typing.pane.update_in(cx, |pane, window, cx| {
+        let project = pane.shown.project.clone().unwrap();
+        pane.active.insert(project, 1);
+        // Not the one that has the keyboard and was drawn, either: it is not on show.
+        assert!(pane.held.is_some() && pane.held == pane.drawn);
+        assert_eq!(pane.keyed_id(cx), None);
+        pane.replace_text_in_range(None, "w", window, cx);
+        pane.take_focus(window, cx);
+        assert_eq!(pane.keyed_id(cx), None);
+        assert!(pane.pointed_session(cx).is_none(), "nor is it clicked");
         pane.replace_text_in_range(None, "x", window, cx);
     });
-    until(cx, "it is typed", |_| typed(&world) == "x");
-    assert!(world.shell(1).input.lock().unwrap().is_empty());
-    // Once the other is drawn, it is the one on show.
-    pane.update(cx, |_, cx| cx.notify());
+    assert_eq!(typing.input(2), b"a");
     cx.run_until_parked();
     draw(cx);
-    pane.update_in(cx, |pane, window, cx| {
-        pane.replace_text_in_range(None, "y", window, cx);
+    let keyed = typing.pane.update(cx, |pane, cx| pane.keyed_id(cx));
+    assert_eq!(keyed, Some(1));
+    assert_eq!(typing.input(0), b"");
+}
+
+#[gpui::test]
+fn a_paste_that_was_asked_about_goes_in_only_while_its_tab_is_on_show(cx: &mut TestAppContext) {
+    for stays in [true, false] {
+        let (typing, cx) = Typing::new(true, cx);
+        cx.write_to_clipboard(gpui::ClipboardItem::new_string("one\ntwo".into()));
+        cx.simulate_keystrokes("cmd-v");
+        until(cx, "it asks", |cx| {
+            cx.update(|window, cx| window.has_active_dialog(cx))
+        });
+        if !stays {
+            typing.share(1, crate::Page::Conversation, cx);
+        }
+        draw(cx);
+        cx.simulate_keystrokes("enter");
+        std::thread::sleep(Duration::from_millis(60));
+        cx.run_until_parked();
+        let pasted = typing.input(2).len() > 1;
+        assert_eq!(pasted, stays);
+        assert_eq!((typing.input(0), typing.input(1)), (vec![], vec![]));
+    }
+}
+
+#[gpui::test]
+fn a_menu_opened_for_a_project_opens_its_tab_there(cx: &mut TestAppContext) {
+    let (typing, cx) = Typing::new(false, cx);
+    let places = typing
+        .pane
+        .read_with(cx, |pane, _| pane.places().unwrap().0);
+    typing.share(1, crate::Page::Conversation, cx);
+    cx.run_until_parked();
+    typing.pane.update_in(cx, |pane, window, cx| {
+        pane.new_tab(places.clone(), place("late"), window, cx);
+        assert!(!pane.focus.is_focused(window), "it takes no focus");
     });
-    until(cx, "it is typed there", |_| {
-        *world.shell(1).input.lock().unwrap() == b"y"
+    typing.pane.read_with(cx, |pane, _| {
+        assert_eq!(pane.tabs.last().unwrap().project, places);
+        assert!(pane.active_tab().is_none() && pane.held.is_none());
     });
-    assert_eq!(typed(&world), "x");
-    // A tab opened from a menu is for the project the menu was for.
-    pane.read_with(cx, |pane, _| {
-        assert_eq!(pane.places().unwrap().0, "another");
-        assert_eq!(pane.tabs[0].project, first);
+}
+
+#[gpui::test]
+fn hiding_and_ending_leave_no_tab_the_keyboard(cx: &mut TestAppContext) {
+    let (typing, cx) = Typing::new(true, cx);
+    typing.pane.update_in(cx, |pane, window, cx| {
+        pane.hide(window, cx);
+        assert_eq!((pane.held, pane.drawn), (None, None));
+        pane.show(window, cx);
+        assert!(pane.held.is_some());
+        drop(pane.end_all(cx));
+        assert_eq!((pane.held, pane.drawn), (None, None));
     });
+}
+
+#[gpui::test]
+fn without_the_keyboard_a_long_paste_asks_nothing_and_the_close_key_closes_nothing(
+    cx: &mut TestAppContext,
+) {
+    let (typing, cx) = Typing::new(true, cx);
+    let long = "x".repeat(limits::PASTE_ASKS + 1);
+    cx.write_to_clipboard(gpui::ClipboardItem::new_string(long));
+    typing.pane.update_in(cx, |pane, window, cx| {
+        pane.held = None;
+        pane.paste(&gpui_component::input::Paste, window, cx);
+        pane.close_keyed(&terminal::CloseTab, window, cx);
+    });
+    std::thread::sleep(Duration::from_millis(60));
+    cx.run_until_parked();
+    assert!(!cx.update(|window, cx| window.has_active_dialog(cx)));
+    assert_eq!(typing.pane.read_with(cx, |pane, _| pane.tabs.len()), 3);
+}
+
+#[gpui::test]
+fn a_focus_taken_again_at_once_is_kept(cx: &mut TestAppContext) {
+    let (typing, cx) = Typing::new(true, cx);
+    let shared = crate::shared::Shared {
+        index: Some(typing.index.clone()),
+        selected: Some(typing.sessions[1].clone()),
+        page: crate::Page::Conversation,
+        ..Default::default()
+    };
+    // The selection changes and the human asks for the pane before the focus was given up.
+    typing.pane.update_in(cx, |pane, window, cx| {
+        pane.share(&shared, cx);
+        pane.show(window, cx);
+    });
+    cx.run_until_parked();
+    typing.pane.update_in(cx, |pane, window, _| {
+        assert!(pane.focus.is_focused(window) && pane.held == pane.drawn);
+    });
+}
+
+#[gpui::test]
+fn a_shell_started_again_is_told_of_the_focus(cx: &mut TestAppContext) {
+    let world = World::default();
+    let (_, pane, cx) = open(&world, cx);
+    draw(cx);
+    let told = || {
+        let requests = world.requests();
+        (requests.iter())
+            .filter(|request| **request == Request::Focus(true))
+            .count()
+    };
+    until(cx, "the first is", |_| told() == 1);
+    let id = pane.read_with(cx, |pane, _| pane.tabs[0].id);
+    pane.update(cx, |pane, cx| pane.restart(id, cx));
+    until(cx, "the second is", |_| told() == 2);
+}
+
+#[gpui::test]
+fn a_long_wait_to_be_drawn_is_said_once_and_only_in_a_visible_window(_: &mut TestAppContext) {
+    let mut overdue = super::Overdue::default();
+    let began = Instant::now();
+    let after = |seconds| began + Duration::from_secs(seconds);
+    assert!(!overdue.is_due(true, began) && !overdue.is_due(true, after(1)));
+    assert!(overdue.is_due(true, after(2)));
+    assert!(!overdue.is_due(true, after(9)), "once");
+    assert!(!overdue.is_due(false, after(10)), "nothing is drawn unseen");
+    assert!(
+        !overdue.is_due(true, after(11)),
+        "and the wait begins again"
+    );
+    assert!(overdue.is_due(true, after(13)));
 }
 
 #[gpui::test]

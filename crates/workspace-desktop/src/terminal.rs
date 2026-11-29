@@ -41,6 +41,8 @@ pub(crate) mod limits {
     pub(crate) const TEXTS: usize = 64 << 10;
     /// How many times a draw's cost the window's thread rests before the next one.
     pub(crate) const REST: u32 = 9;
+    /// The longest it rests, whatever a draw cost.
+    pub(crate) const MOST_REST: Duration = Duration::from_millis(300);
     /// An engine call that takes longer means the tab is not responding.
     pub(crate) const UNRESPONSIVE: Duration = Duration::from_secs(2);
 
@@ -117,6 +119,16 @@ pub(crate) fn install(cx: &mut App) {
 /// The app's pane, where one was set up.
 pub(crate) fn pane(cx: &App) -> Option<Entity<Pane>> {
     cx.try_global::<Terminals>().map(|pane| pane.0.clone())
+}
+
+/// Local and test builds, which say more about themselves. A release's is none.
+const IS_DEVELOPMENT: bool = crate::update::VERSION.is_none();
+
+/// The window shows another host now, or This Mac again.
+pub(crate) fn host_changed(cx: &mut App) {
+    if let Some(pane) = pane(cx) {
+        pane.update(cx, |pane, cx| pane.check_held(cx));
+    }
 }
 
 /// The pane, where a window shows it: open, and for This Mac only.

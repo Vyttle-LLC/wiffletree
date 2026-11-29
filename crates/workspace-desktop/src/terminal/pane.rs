@@ -10,6 +10,7 @@ use super::{
     session::{HangUps, Refused, Session, Shell, Slots, process_name},
 };
 use crate::{
+    hosts::{HostChoice, Hosts},
     palette::{palette, ui_font},
     shared::{Shared, toast_error},
     ui::{font, icon},
@@ -59,6 +60,8 @@ const FAILED: &str = "The terminal failed, so its shell was ended.";
 const NOT_READING: &str = "The program is not reading what you type";
 const TOO_LONG: &str = "That is too long to paste. The most is 1 MB.";
 const BUSY: &str = "The terminal is busy, so that was not sent.";
+
+const NOT_PASTED: &str = "Another terminal was on show, so that was not pasted.";
 
 /// The pane is always Tidal's dark terminal, whatever theme the window shows.
 pub(super) mod colors {
@@ -158,8 +161,8 @@ struct Tab {
     shapes: Shapes,
     sent_size: Option<Grid>,
     frame: Option<Arc<Frame>>,
-    /// The link on show, which may not be the newest frame's.
-    shown_link: Option<Link>,
+    /// The frame that was last drawn, which may not be the newest.
+    shown_frame: Option<Arc<Frame>>,
 }
 
 impl Tab {
@@ -168,6 +171,29 @@ impl Tab {
             State::Running(session) => Some(session),
             _ => None,
         }
+    }
+}
+
+/// A frame that waits this long to be drawn is worth a line in a development build's log.
+const OVERDUE: Duration = Duration::from_secs(2);
+
+/// How long the newest frame has waited to be drawn while the window was visible.
+#[derive(Default)]
+struct Overdue {
+    since: Option<Instant>,
+    said: bool,
+}
+
+impl Overdue {
+    /// Whether to say so now: once for each wait.
+    fn is_due(&mut self, visible: bool, now: Instant) -> bool {
+        if !visible {
+            *self = Self::default();
+            return false;
+        }
+        let since = *self.since.get_or_insert(now);
+        let due = now - since >= OVERDUE;
+        due && !std::mem::replace(&mut self.said, due)
     }
 }
 
@@ -208,8 +234,18 @@ pub(crate) struct Pane {
     selecting: bool,
     /// The link on show where ⌘ was pressed, which a release at the same place opens.
     link_pressed: Option<Link>,
-    /// The tab the human sees, which keys go to even if the selection changes before it is drawn.
-    seen: Option<u64>,
+    /// The tab in the last drawn frame.
+    drawn: Option<u64>,
+    /// The tab the human gave the keyboard to. Another on show in its place takes none.
+    held: Option<u64>,
+    /// While an input method composes: the tab it does so for, or none that takes keys. What it
+    /// settles on goes to no other.
+    composing: Option<Option<u64>>,
+    /// The tab whose program was last told it has the focus.
+    told_focus: Option<u64>,
+    /// The window that gave the pane its focus, which it is given up in.
+    focused_in: Option<AnyWindowHandle>,
+    overdue: Overdue,
     glyphs: Glyphs,
     /// No shell starts any more.
     quitting: Arc<AtomicBool>,
@@ -221,9 +257,12 @@ pub(crate) struct Pane {
     scroll_rest: f32,
     resizing: Rc<Cell<Option<(Pixels, f32)>>>,
     epoch: Instant,
-    /// When the next frame may be drawn, and whether one waits for that.
+    /// When the next frame may be drawn.
     next_draw: Instant,
-    draw_waits: bool,
+    /// The draw that waits, and until when. Dropped, it is no longer asked for.
+    draw_waits: Option<(Instant, Task<()>)>,
+    /// The next frame is drawn without a rest.
+    hurried: bool,
     home: PathBuf,
     _looking: Task<()>,
 }
@@ -270,7 +309,12 @@ impl Pane {
             pressed: false,
             selecting: false,
             link_pressed: None,
-            seen: None,
+            drawn: None,
+            held: None,
+            composing: None,
+            told_focus: None,
+            focused_in: None,
+            overdue: Overdue::default(),
             glyphs: Glyphs::default(),
             quitting: Arc::default(),
             in_sight: HashSet::new(),
@@ -281,7 +325,8 @@ impl Pane {
             resizing: Rc::default(),
             epoch: Instant::now(),
             next_draw: Instant::now(),
-            draw_waits: false,
+            draw_waits: None,
+            hurried: false,
             home,
             _looking: looking,
         }
@@ -299,10 +344,10 @@ impl Pane {
             conversation: shared.page == crate::Page::Conversation,
         };
         if moved {
-            self.marked = None;
             cx.notify();
         }
         self.end_out_of_sight(cx);
+        self.check_held(cx);
     }
 
     /// Ends the tabs of a project that was archived: no shell runs where it cannot be seen.
@@ -381,6 +426,7 @@ impl Pane {
 
     fn hide(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         self.open = false;
+        self.check_held(cx);
         if self.focus.is_focused(window) {
             window.blur(cx);
         }
@@ -388,8 +434,72 @@ impl Pane {
         cx.notify();
     }
 
+    /// The human's own click in the pane, or their asking for it: the tab on show gets the keys.
     fn take_focus(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.held = self.shown_id(cx);
+        self.focused_in = Some(window.window_handle());
+        if self.composing != Some(self.held) {
+            self.marked = None;
+        }
+        let had_focus = self.focus.is_focused(window);
         window.focus(&self.focus, cx);
+        if had_focus {
+            self.tell_focus(self.held);
+        }
+    }
+
+    /// The tab on show: the project's active one, while the window shows the pane.
+    fn shown_id(&self, cx: &App) -> Option<u64> {
+        let hosts = cx.try_global::<Hosts>();
+        let elsewhere = hosts.is_some_and(|hosts| hosts.selected != HostChoice::ThisMac);
+        let visible = self.open && self.shown.conversation && !elsewhere;
+        self.active_tab().map(|tab| tab.id).filter(|_| visible)
+    }
+
+    /// Gives the keyboard up once another tab, or none, is on show than the one it was given to.
+    /// What is typed then reaches no shell until the human clicks the pane or asks for it.
+    pub(super) fn check_held(&mut self, cx: &mut Context<Self>) {
+        let shown = self.shown_id(cx);
+        if shown.is_none() && self.drawn.take().is_some() {
+            cx.notify();
+        }
+        if self.held.is_none() || self.held == shown {
+            return;
+        }
+        (self.held, self.marked, self.link_pressed) = (None, None, None);
+        (self.pressed, self.selecting) = (false, false);
+        self.tell_focus(None);
+        self.blur_later(cx);
+        cx.notify();
+    }
+
+    /// Deferred, because most of what changes the tab on show has no window to blur.
+    fn blur_later(&self, cx: &mut Context<Self>) {
+        let (Some(window), focus) = (self.focused_in, self.focus.clone()) else {
+            return;
+        };
+        let pane = cx.weak_entity();
+        cx.defer(move |cx| {
+            let _ = window.update(cx, |_, window, cx| {
+                let held = pane.read_with(cx, |pane, _| pane.held.is_some());
+                if focus.is_focused(window) && !held.unwrap_or(false) {
+                    window.blur(cx);
+                }
+            });
+        });
+    }
+
+    fn tell_focus(&mut self, id: Option<u64>) {
+        if self.told_focus == id {
+            return;
+        }
+        for (id, gained) in [(self.told_focus, false), (id, true)] {
+            let tab = id.and_then(|id| self.tab(id));
+            if let Some(session) = tab.as_deref().and_then(Tab::session) {
+                let _ = session.request(Request::Focus(gained));
+            }
+        }
+        self.told_focus = id;
     }
 
     fn active_index(&self) -> Option<usize> {
@@ -444,7 +554,7 @@ impl Pane {
             shapes: Shapes::default(),
             sent_size: None,
             frame: None,
-            shown_link: None,
+            shown_frame: None,
         };
         // Full, it is not added at all; `+` and ⌘T say why.
         if self.full().is_some() {
@@ -452,13 +562,13 @@ impl Pane {
             return;
         }
         self.tabs.push(tab);
-        // Opened from a menu that another project has come under since, it is not the one seen.
-        if self.shown.project.as_ref() == Some(&project) {
-            self.seen = Some(id);
-        }
+        // Opened from a menu that another project has come under since, it is not the one on show.
+        let shows = self.shown.project.as_ref() == Some(&project);
         self.active.insert(project, id);
         self.start(id, cx);
-        self.take_focus(window, cx);
+        if shows {
+            self.take_focus(window, cx);
+        }
         cx.notify();
     }
 
@@ -526,6 +636,10 @@ impl Pane {
                 let tab = pane.tab(id)?;
                 tab.state = State::Running(session);
                 tab.sent_size = None;
+                if pane.told_focus == Some(id) {
+                    pane.told_focus = None;
+                    pane.tell_focus(Some(id));
+                }
                 cx.notify();
                 Some(woken)
             });
@@ -607,6 +721,7 @@ impl Pane {
             self.open = false;
             cx.emit(Toggled);
         }
+        self.check_held(cx);
         cx.notify();
     }
 
@@ -621,7 +736,39 @@ impl Pane {
         if self.has_changed() {
             cx.notify();
         }
+        if super::IS_DEVELOPMENT {
+            self.log_overdue(cx);
+        }
         self.shells()
+    }
+
+    /// Says when the newest frame has waited long to be drawn in a window that is visible. What
+    /// the terminal shows is not said.
+    fn log_overdue(&mut self, cx: &mut Context<Self>) {
+        let waits = self.shown_id(cx).is_some() && self.has_undrawn();
+        let Some(window) = self.focused_in.filter(|_| waits) else {
+            self.overdue = Overdue::default();
+            return;
+        };
+        let pane = cx.weak_entity();
+        cx.defer(move |cx| {
+            let state = window.update(cx, |_, window, _| {
+                (window.is_visible(), window.is_window_active())
+            });
+            let Ok((visible, active)) = state else {
+                return;
+            };
+            let _ = pane.update(cx, |pane, _| {
+                if pane.overdue.is_due(visible, Instant::now()) {
+                    let rest = pane.next_draw.saturating_duration_since(Instant::now());
+                    eprintln!(
+                        "Terminal: a frame was not drawn for over {OVERDUE:?}: window active \
+                         {active}, a draw waits {}, for {rest:?}",
+                        pane.draw_waits.is_some()
+                    );
+                }
+            });
+        });
     }
 
     /// Whether what nothing tells of has changed: what does not respond, and whether there is room.
@@ -650,6 +797,12 @@ impl Pane {
                 tab.program = program;
                 cx.notify();
             }
+        }
+    }
+
+    fn close_keyed(&mut self, _: &CloseTab, window: &mut Window, cx: &mut Context<Self>) {
+        if let Some(id) = self.keyed_id(cx) {
+            self.close(id, window, cx);
         }
     }
 
@@ -702,10 +855,18 @@ impl Pane {
         self.quitting.store(true, Ordering::SeqCst);
     }
 
-    /// The tab that keys go to: the one the human sees.
-    fn keyed_index(&self) -> Option<usize> {
-        let seen = self.tabs.iter().position(|tab| Some(tab.id) == self.seen);
-        seen.or_else(|| self.active_index())
+    /// The tab that keys, pastes and an input method's text go to: the one the human gave the
+    /// keyboard to, while it is both on show and what the last frame drew. With none, they go
+    /// nowhere.
+    fn keyed_id(&self, cx: &App) -> Option<u64> {
+        let shown = self.shown_id(cx)?;
+        (self.held == Some(shown) && self.drawn == Some(shown)).then_some(shown)
+    }
+
+    /// The tab the pointer acts on, which needs no keyboard: the one that is on show and drawn.
+    fn pointed_session(&self, cx: &App) -> Option<&Session> {
+        let shown = self.shown_id(cx).filter(|id| self.drawn == Some(*id))?;
+        (self.tabs.iter().find(|tab| tab.id == shown)).and_then(Tab::session)
     }
 
     /// Ends every shell.
@@ -713,19 +874,23 @@ impl Pane {
         self.tabs.clear();
         self.active.clear();
         self.open = false;
+        self.check_held(cx);
         cx.emit(Toggled);
         cx.notify();
         self.hang_ups.clone()
     }
 
     fn ask(&mut self, request: Request, cx: &mut Context<Self>) -> bool {
-        let Some(index) = self.keyed_index() else {
+        let Some(tab) = self.keyed_id(cx).and_then(|id| self.tab(id)) else {
             return false;
         };
-        let tab = &mut self.tabs[index];
         let Some(session) = tab.session() else {
             return false;
         };
+        let types = matches!(
+            request,
+            Request::Key(_) | Request::Text(_) | Request::Paste { .. }
+        );
         let refused = session.request(request).err();
         let notice = refused.map(|refused| match refused {
             Refused::Busy => BUSY,
@@ -734,6 +899,9 @@ impl Pane {
         if tab.notice != notice {
             tab.notice = notice;
             cx.notify();
+        }
+        if types {
+            self.hurry(cx);
         }
         refused.is_none()
     }
@@ -744,7 +912,7 @@ impl Pane {
         _: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        if self.marked.is_some() {
+        if self.marked.is_some() || self.keyed_id(cx).is_none() {
             return;
         }
         if let Some(request) = screen::key_request(event) {
@@ -758,7 +926,7 @@ impl Pane {
             return;
         };
         if text.len() > limits::PASTE_ASKS && text.len() <= limits::PASTE_MOST {
-            let Some(id) = self.keyed_index().map(|index| self.tabs[index].id) else {
+            let Some(id) = self.keyed_id(cx) else {
                 return;
             };
             let question = format!("It is {} KB long.", text.len() >> 10);
@@ -806,13 +974,12 @@ impl Pane {
                 .on_ok(move |_, _, cx| {
                     let text = text.clone();
                     let _ = weak.update(cx, |pane, cx| {
-                        // It is for the tab it was pasted in, whichever is on show by now.
-                        let session = pane.tab(id).and_then(|tab| tab.session());
-                        let confirmed = true;
-                        let refused =
-                            session.map(|s| s.request(Request::Paste { text, confirmed }));
-                        if let (Some(Err(_)), Some(tab)) = (refused, pane.tab(id)) {
-                            tab.notice = Some(BUSY);
+                        // Only into the tab it was pasted in, and only while that is on show.
+                        if pane.keyed_id(cx) == Some(id) {
+                            let confirmed = true;
+                            pane.ask(Request::Paste { text, confirmed }, cx);
+                        } else if let Some(tab) = pane.tab(id) {
+                            tab.notice = Some(NOT_PASTED);
                         }
                         cx.notify();
                     });
@@ -829,7 +996,6 @@ impl Pane {
     /// The screen was laid out: leaves its size for the engine, and lends it the shaped rows.
     pub(super) fn laid_out(&mut self, id: u64, layout: Layout) -> (Shapes, Glyphs) {
         self.layout = Some(layout);
-        self.seen = Some(id);
         let glyphs = std::mem::take(&mut self.glyphs);
         let Some(tab) = self.tab(id) else {
             return (Shapes::default(), glyphs);
@@ -839,6 +1005,10 @@ impl Pane {
         {
             session.resize(layout.grid());
             tab.sent_size = Some(layout.grid());
+            let shapes = std::mem::take(&mut tab.shapes);
+            // The frame of the new size is not waited for. It comes by itself.
+            self.hurried = true;
+            return (shapes, glyphs);
         }
         (std::mem::take(&mut tab.shapes), glyphs)
     }
@@ -849,8 +1019,8 @@ impl Pane {
         id: u64,
         shapes: Shapes,
         glyphs: Glyphs,
-        link: Option<Link>,
-        took: Duration,
+        frame: Option<Arc<Frame>>,
+        cost: Duration,
         cx: &mut Context<Self>,
     ) {
         #[cfg(test)]
@@ -860,11 +1030,33 @@ impl Pane {
         let behind = shapes.behind;
         self.glyphs = glyphs;
         if let Some(tab) = self.tab(id) {
-            (tab.shapes, tab.shown_link) = (shapes, link);
+            (tab.shapes, tab.shown_frame) = (shapes, frame);
         }
-        self.next_draw = Instant::now() + took * limits::REST;
-        if behind {
-            self.draw_soon(cx);
+        self.overdue = Overdue::default();
+        let rest = (cost * limits::REST).min(limits::MOST_REST);
+        self.next_draw = Instant::now() + rest;
+        // What waited for a draw has had one, so it waits for nothing longer than this draw's rest.
+        self.draw_waits = None;
+        if behind || self.has_undrawn() {
+            // Never at once: a view that asks to be drawn while it is being drawn is not heard.
+            self.draw_in(rest, cx);
+        }
+    }
+
+    /// Whether the tab on show has a newer frame than the one that was last drawn.
+    fn has_undrawn(&self) -> bool {
+        self.active_tab().is_some_and(|tab| {
+            let newest = tab.frame.as_ref().map(Arc::as_ptr);
+            newest.is_some() && newest != tab.shown_frame.as_ref().map(Arc::as_ptr)
+        })
+    }
+
+    /// Cuts the rest short, for what the human did: what waits is drawn now, and what comes of it
+    /// as soon as it is there.
+    fn hurry(&mut self, cx: &mut Context<Self>) {
+        self.hurried = true;
+        if self.draw_waits.take().is_some() {
+            cx.notify();
         }
     }
 
@@ -872,19 +1064,29 @@ impl Pane {
     /// screen and however fast its output, drawing takes no more than a share of that thread.
     fn draw_soon(&mut self, cx: &mut Context<Self>) {
         let wait = self.next_draw.saturating_duration_since(Instant::now());
-        if wait.is_zero() {
+        if wait.is_zero() || std::mem::take(&mut self.hurried) {
             return cx.notify();
         }
-        if !std::mem::replace(&mut self.draw_waits, true) {
-            cx.spawn(async move |this, cx| {
-                cx.background_executor().timer(wait).await;
-                let _ = this.update(cx, |pane, cx| {
-                    pane.draw_waits = false;
-                    cx.notify();
-                });
-            })
-            .detach();
+        self.draw_in(wait, cx);
+    }
+
+    /// Draws after a wait, unless a draw waits already for no longer than that.
+    fn draw_in(&mut self, wait: Duration, cx: &mut Context<Self>) {
+        let due = Instant::now() + wait;
+        if self.draw_waits.as_ref().is_some_and(|(at, _)| *at <= due) {
+            return;
         }
+        let waits = cx.spawn(async move |this, cx| {
+            cx.background_executor().timer(wait).await;
+            let _ = this.update(cx, |pane, cx| {
+                // Let go of, not dropped: this is the task itself.
+                if let Some((_, task)) = pane.draw_waits.take() {
+                    task.detach();
+                }
+                cx.notify();
+            });
+        });
+        self.draw_waits = Some((due, waits));
     }
 
     /// Whether the pointer's clicks go to the program: it asked for them, and Shift is not held.
@@ -896,17 +1098,19 @@ impl Pane {
     pub(super) fn mouse_down(
         &mut self,
         event: &MouseDownEvent,
-        window: &mut Window,
+        _: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        self.take_focus(window, cx);
         let Some(layout) = self.layout else {
             return;
         };
         let pointed = layout.pointed(event.position);
         self.link_pressed = None;
         if event.modifiers.platform && event.button == MouseButton::Left {
-            let shown = self.active_tab().and_then(|tab| tab.shown_link.clone());
+            let drawn = self.pointed_session(cx).and(self.active_tab());
+            let shown = drawn
+                .and_then(|tab| tab.shown_frame.as_ref())
+                .and_then(|frame| frame.link.clone());
             self.link_pressed = shown.filter(|link| Some(link.at) == pointed.cell);
             return;
         }
@@ -966,7 +1170,7 @@ impl Pane {
             return;
         };
         let pointed = layout.pointed(event.position);
-        if let Some(session) = self.active_tab().and_then(Tab::session) {
+        if let Some(session) = self.pointed_session(cx) {
             let cell = pointed.cell.filter(|_| over && event.modifiers.platform);
             let shown = self.active_tab().and_then(|tab| tab.frame.as_ref());
             let has_link = shown.is_some_and(|frame| frame.link.is_some());
@@ -994,9 +1198,9 @@ impl Pane {
         &mut self,
         event: &ModifiersChangedEvent,
         window: &mut Window,
-        _: &mut Context<Self>,
+        cx: &mut Context<Self>,
     ) {
-        let Some(session) = self.active_tab().and_then(Tab::session) else {
+        let Some(session) = self.pointed_session(cx) else {
             return;
         };
         let position = window.mouse_position();
@@ -1034,7 +1238,7 @@ impl Pane {
         };
         // A lost move is not worth words: the next one says where the pointer is.
         if action == ghostty_vt::MouseAction::Move {
-            if let Some(session) = self.active_tab().and_then(Tab::session) {
+            if let Some(session) = self.pointed_session(cx) {
                 let _ = session.request(request);
             }
         } else {
@@ -1042,7 +1246,7 @@ impl Pane {
         }
     }
 
-    pub(super) fn scrolled(&mut self, event: &ScrollWheelEvent) {
+    pub(super) fn scrolled(&mut self, event: &ScrollWheelEvent, cx: &mut Context<Self>) {
         let Some(layout) = self.layout else {
             return;
         };
@@ -1056,7 +1260,7 @@ impl Pane {
             at: (x as f32, y as f32),
         };
         if rows != 0.
-            && let Some(session) = self.active_tab().and_then(Tab::session)
+            && let Some(session) = self.pointed_session(cx)
         {
             let _ = session.request(request);
         }
@@ -1142,7 +1346,6 @@ impl Pane {
             .on_click(cx.listener(move |pane, _, window, cx| {
                 if let Some(project) = pane.shown.project.clone() {
                     pane.active.insert(project, id);
-                    pane.seen = Some(id);
                 }
                 pane.take_focus(window, cx);
                 cx.notify();
@@ -1381,6 +1584,7 @@ impl Focusable for Pane {
 impl Render for Pane {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         crate::render_counts::count("Terminal");
+        self.drawn = self.shown_id(cx);
         let tab = self.active_tab();
         let screen = tab.map(|tab| Screen {
             pane: cx.entity(),
@@ -1400,14 +1604,17 @@ impl Render for Pane {
             .flex()
             .flex_col()
             .bg(colors::screen())
+            // Any click in the pane gives its tab the keyboard, as it gives the pane the focus.
+            .capture_any_mouse_down(cx.listener(|pane, _, window, cx| {
+                // Not if what they clicked is no longer what is on show.
+                if pane.drawn == pane.shown_id(cx) {
+                    pane.take_focus(window, cx);
+                }
+            }))
             .on_key_down(cx.listener(Self::key_down))
             .on_modifiers_changed(cx.listener(Self::modifiers_changed))
             .on_action(cx.listener(|pane, _: &NewTab, window, cx| pane.new_tab_here(window, cx)))
-            .on_action(cx.listener(|pane, _: &CloseTab, window, cx| {
-                if let Some(id) = pane.active_tab().map(|tab| tab.id) {
-                    pane.close(id, window, cx);
-                }
-            }))
+            .on_action(cx.listener(Self::close_keyed))
             .on_action(cx.listener(|pane, _: &input::Copy, _, cx| {
                 pane.ask(Request::Copy, cx);
             }))
@@ -1466,7 +1673,7 @@ impl EntityInputHandler for Pane {
         Some(0..marked.encode_utf16().count())
     }
     fn unmark_text(&mut self, _: &mut Window, cx: &mut Context<Self>) {
-        self.marked = None;
+        (self.marked, self.composing) = (None, None);
         cx.notify();
     }
     fn replace_text_in_range(
@@ -1477,6 +1684,10 @@ impl EntityInputHandler for Pane {
         cx: &mut Context<Self>,
     ) {
         self.marked = None;
+        let keyed = self.keyed_id(cx);
+        if self.composing.take().is_some_and(|tab| tab != keyed) {
+            return cx.notify();
+        }
         // Dictation and services insert lines too, which go in as a paste does, asked about and
         // unable to run anything by themselves.
         let request = if text.contains(char::is_control) {
@@ -1500,7 +1711,13 @@ impl EntityInputHandler for Pane {
         _: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        self.marked = (!text.is_empty()).then(|| text.into());
+        let keyed = self.keyed_id(cx);
+        let tab = *self.composing.get_or_insert(keyed);
+        let shows = !text.is_empty() && tab.is_some() && tab == keyed;
+        self.marked = shows.then(|| text.into());
+        if text.is_empty() {
+            self.composing = None;
+        }
         cx.notify();
     }
     fn bounds_for_range(
@@ -1526,13 +1743,22 @@ impl EntityInputHandler for Pane {
 impl Pane {
     /// Tells the program its terminal gained or lost the focus.
     pub(super) fn focus_changed(&mut self, gained: bool, cx: &mut Context<Self>) {
-        if let Some(session) = self.active_tab().and_then(Tab::session) {
-            let _ = session.request(Request::Focus(gained));
-        }
+        self.tell_focus(self.held.filter(|_| gained));
         if !gained {
             self.marked = None;
         }
-        cx.notify();
+        // The focus came back by itself, as after a dialog, to a tab it was not given to.
+        if gained && self.held.is_none() && self.shown_id(cx).is_some() {
+            self.blur_later(cx);
+        }
+        // Deferred: windows tell of the focus while they draw, when a view is not heard.
+        let pane = cx.weak_entity();
+        cx.defer(move |cx| {
+            let _ = pane.update(cx, |pane, cx| {
+                pane.hurry(cx);
+                cx.notify();
+            });
+        });
     }
 
     /// The focus handle, for a window to watch.

@@ -139,8 +139,23 @@ pub(super) struct Painted {
     baseline: Pixels,
     hitbox: Hitbox,
     marked: Option<ShapedLine>,
-    /// What laying it out cost, which its painting adds to.
+    /// What laying it out cost and took, which its painting adds to.
+    cost: Duration,
     took: Duration,
+}
+
+/// What a piece of work costs the thread. A process that was stopped, or a thread that had to wait
+/// for a processor, takes longer and costs no more.
+struct Cost(Duration);
+
+impl Cost {
+    fn begin() -> Self {
+        Self(crate::render_counts::thread_cpu())
+    }
+
+    fn so_far(&self) -> Duration {
+        crate::render_counts::thread_cpu().saturating_sub(self.0)
+    }
 }
 
 impl IntoElement for Screen {
@@ -182,7 +197,7 @@ impl Element for Screen {
         window: &mut Window,
         cx: &mut App,
     ) -> Painted {
-        let began = Instant::now();
+        let (began, cost) = (Instant::now(), Cost::begin());
         let cells = Cells::measure(self.font_size, window);
         let layout = Layout {
             bounds,
@@ -230,6 +245,7 @@ impl Element for Screen {
             baseline: (cells.height - ascent - descent) / 2. + ascent,
             hitbox: window.insert_hitbox(bounds, HitboxBehavior::Normal),
             marked,
+            cost: cost.so_far(),
             took: began.elapsed(),
         }
     }
@@ -243,7 +259,7 @@ impl Element for Screen {
         window: &mut Window,
         cx: &mut App,
     ) {
-        let began = Instant::now();
+        let (began, cost) = (Instant::now(), Cost::begin());
         let handler = ElementInputHandler::new(bounds, self.pane.clone());
         window.handle_input(&self.focus, handler, cx);
         let over_link = (self.frame.as_ref()).is_some_and(|frame| frame.link.is_some());
@@ -262,12 +278,12 @@ impl Element for Screen {
         shapes.behind |= painted.budget.spent;
         let glyphs = std::mem::take(&mut painted.glyphs);
         self.listen(&painted.hitbox, window);
-        let took = painted.took + began.elapsed();
-        crate::render_counts::took("terminal draw", took);
+        crate::render_counts::took("terminal draw", painted.took + began.elapsed());
+        let cost = painted.cost + cost.so_far();
         let tab = self.tab;
-        let link = self.frame.as_ref().and_then(|frame| frame.link.clone());
+        let frame = self.frame.clone();
         self.pane.update(cx, |pane, cx| {
-            pane.drawn(tab, shapes, glyphs, link, took, cx);
+            pane.drawn(tab, shapes, glyphs, frame, cost, cx);
         });
     }
 }
@@ -399,7 +415,7 @@ impl Screen {
         let (pane, hit) = (self.pane.clone(), hitbox.clone());
         window.on_mouse_event(move |event: &ScrollWheelEvent, phase, window, cx| {
             if phase.bubble() && hit.should_handle_scroll(window) {
-                pane.update(cx, |pane, _| pane.scrolled(event));
+                pane.update(cx, |pane, cx| pane.scrolled(event, cx));
                 cx.stop_propagation();
             }
         });
@@ -481,8 +497,8 @@ pub(super) fn key_request(event: &KeyDownEvent) -> Option<Request> {
 mod tests {
     // Not a glob: gpui's `test` attribute would shadow the standard one.
     use super::{
-        Arc, Bounds, Cells, Grid, KeyDownEvent, Keystroke, Layout, Request, Rgb, key_request,
-        limits, point, px, size,
+        Arc, Bounds, Cells, Duration, Grid, KeyDownEvent, Keystroke, Layout, Request, Rgb,
+        key_request, limits, point, px, size,
     };
     use crate::terminal::engine::{Engine, Ghostty};
     use ghostty_vt::Theme;
@@ -499,6 +515,21 @@ mod tests {
         cursor: Rgb(250, 250, 250),
         ansi: [Rgb(200, 0, 0); 16],
     };
+
+    #[test]
+    fn time_in_which_the_thread_does_nothing_costs_nothing() {
+        let cost = super::Cost::begin();
+        std::thread::sleep(Duration::from_millis(300));
+        assert!(cost.so_far() < Duration::from_millis(100));
+        // And what it does costs what it takes of the processor.
+        let cost = super::Cost::begin();
+        let began = std::time::Instant::now();
+        let mut sum = 0u64;
+        while cost.so_far() < Duration::from_millis(20) {
+            sum = std::hint::black_box(sum.wrapping_add(1));
+            assert!(began.elapsed() < Duration::from_secs(20));
+        }
+    }
 
     #[test]
     fn unchanged_rows_are_the_same_rows_in_the_next_frame() {

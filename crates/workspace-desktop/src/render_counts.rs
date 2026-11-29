@@ -234,7 +234,8 @@ fn main_thread_qos() -> libc::qos_class_t {
     class
 }
 
-fn thread_cpu() -> Duration {
+/// The processor time this thread has had.
+pub(super) fn thread_cpu() -> Duration {
     let mut time = libc::timespec {
         tv_sec: 0,
         tv_nsec: 0,
