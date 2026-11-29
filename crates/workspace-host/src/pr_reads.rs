@@ -1,9 +1,10 @@
 //! When each watched ticket's pull request was last read from GitHub and saved, in memory only.
-//! An entry exists only while the ticket's record is what the latest pass read, so a missing one
-//! means unknown. Passes and the host's own changes on GitHub overlap: a pass counts only when it
-//! is the last one sent for its repository and no change was under way since it was sent, through
-//! whichever clone. The
-//! host's clock can be set back, so no order here is taken from it.
+//! A ticket's entry holds what a pass that counts learned of its branch, which may be nothing.
+//! Only an entry's `read` says that the ticket's record is what that pass read, so without one,
+//! or without an entry, the ticket is unknown. Passes and the host's own changes on GitHub
+//! overlap: a pass counts only when it is the last one sent for its row and no change of its
+//! repository, through whichever clone, was under way since it was sent. The host's clock can be
+//! set back, so no order here is taken from it.
 use crate::*;
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
@@ -40,13 +41,16 @@ impl Sent {
         }
     }
 }
+/// What the last pass that counts learned of a ticket's branch.
 struct Entry {
     /// The row in Repositories.
     repository: String,
     names: Vec<String>,
-    /// `None` when only `another_open` is known.
+    /// Set only while the ticket's record is what the pass read. `None` is unknown: the open PR is
+    /// not the recorded one, or the answer does not tell.
     read: Option<PullRequestRead>,
-    /// The branch has an open pull request that is not the ticket's recorded one.
+    /// The pass saw an open pull request on the branch that is not the recorded one; false means
+    /// that it saw none, which proves nothing.
     another_open: bool,
     sent: Sent,
 }

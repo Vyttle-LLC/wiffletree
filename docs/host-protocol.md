@@ -174,7 +174,7 @@ A change counts for the repository on GitHub, so in every clone of it on the Rep
 
 The whole repository's entries go, as one change reaches several pull requests: a merge moves the base under the others. A change made elsewhere, such as by a person or an agent's own push, is known only from the next pass, and GitHub may answer a moment late after any change.
 
-**What is read.** A pass asks for a branch's 2 newest pull requests, and for the numbers of its open ones, 100 at a time and newest first. While all of them are from forks, it asks for the next page, of every such branch in one query, up to 3 pages. Beyond them it is unknown. Which pull request is recorded for a ticket is decided from the 2 newest alone. So these are known limits, in each of which the record is as if the open ones had not been asked for:
+**What is read.** A pass asks for a branch's 2 newest pull requests, and for the numbers of its open ones, 100 at a time and newest first. While all of them are from forks, it asks for the next page, of every such branch in one query, up to 3 pages, after every branch's first answer and only with at least 200 API points left. Beyond them, or without one, it is unknown: a page that fails leaves only its branches unknown, and what was read is recorded as usual. Which pull request is recorded for a ticket is decided from the 2 newest alone. So these are known limits, in each of which the record is as if the open ones had not been asked for:
 
 | The branch has | Recorded | Read |
 | --- | --- | --- |

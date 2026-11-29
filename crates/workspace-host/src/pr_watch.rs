@@ -123,16 +123,29 @@ fn read(query: &Query, gh: impl Fn(&Path, &[&str]) -> Result<String>) -> Result<
         Ok(serde_json::from_str(&gh(&query.repository, &args)?)?)
     };
     let sent = pr_reads::Sent::now(query.pass);
-    let mut found = vec![];
-    let mut finished = vec![];
-    let mut open = HashMap::new();
+    let mut read = vec![];
     let mut rate_limit = None;
     for tickets in query.tickets.chunks(BRANCHES_PER_QUERY) {
         let branches = (tickets.iter().enumerate())
             .map(|(i, t)| format!("h{i}={}", t.branch))
             .collect();
-        let (mut answers, limit) = parse(&ask(graphql(tickets.len()), branches)?, tickets)?;
-        rate_limit = Some(read_past_forks(&mut answers, limit, &ask)?);
+        let (answers, limit) = parse(&ask(graphql(tickets.len()), branches)?, tickets)?;
+        read.push(answers);
+        rate_limit = Some(limit);
+    }
+    let mut rate_limit = rate_limit.context("No ticket branches to read")?;
+    // Last, and never the pass's failure: what was read above is recorded without it, and a
+    // branch whose page is missing stays unknown.
+    for answers in &mut read {
+        if let Err(e) = read_past_forks(answers, &mut rate_limit, &ask) {
+            eprintln!("Workspace PR watch: {owner}/{name}: PRs past forks: {e:#}");
+            break;
+        }
+    }
+    let mut found = vec![];
+    let mut finished = vec![];
+    let mut open = HashMap::new();
+    for answers in read {
         for answer in answers {
             let ticket = answer.ticket;
             open.insert(ticket.ticket_id.clone(), answer.open);
@@ -161,17 +174,17 @@ fn read(query: &Query, gh: impl Fn(&Path, &[&str]) -> Result<String>) -> Result<
         open,
         sent,
         repository: Some(repos::key(&format!("{owner}/{name}"))),
-        rate_limit: rate_limit.context("No ticket branches to read")?,
+        rate_limit,
     }))
 }
 
 /// Reads the next pages of the branches whose open PRs so far are all from forks, all branches'
-/// next page in one query, and returns the rate limit after it.
+/// next page in one query, while the rate limit is above the floor.
 fn read_past_forks(
     answers: &mut [Answer],
-    mut limit: RateLimit,
+    limit: &mut RateLimit,
     ask: &impl Fn(String, Vec<String>) -> Result<Value>,
-) -> Result<RateLimit> {
+) -> Result<()> {
     for _ in 1..OPEN_PAGES {
         let mut variables = vec![];
         let mut paged = vec![];
@@ -183,17 +196,17 @@ fn read_past_forks(
                 paged.push(answer);
             }
         }
-        if paged.is_empty() {
+        if paged.is_empty() || limit.remaining < RATE_LIMIT_FLOOR {
             break;
         }
         let json = ask(open_graphql(paged.len()), variables)?;
         let repository = answered_repository(&json)?;
-        limit = parse_limit(&json)?;
+        *limit = parse_limit(&json)?;
         for (i, answer) in paged.into_iter().enumerate() {
             answer.open = own_open(&repository[format!("o{i}")])?;
         }
     }
-    Ok(limit)
+    Ok(())
 }
 
 /// The GitHub owner and name of the base's remote, when the base is a remote ref on github.com.
@@ -2670,24 +2683,134 @@ pub(crate) mod tests {
         assert!(another_open(&host, &tickets[2]));
     }
 
-    #[test]
-    fn a_failed_page_fails_the_pass_and_records_nothing() {
-        let (_home, mut host, tickets) = on_github(2);
-        let (repository, query) = send(&mut host);
+    /// Reads three tickets' branches: the first's PR is in `first`'s first answer, the second's
+    /// open ones are from forks past every page, and the third's past the first page only. The
+    /// first answer leaves `remaining` points, and the page numbered `fails` gives `failure`.
+    fn read_three(
+        query: &Query,
+        first: Value,
+        remaining: u64,
+        fails: Option<usize>,
+        failure: &dyn Fn() -> Result<String>,
+    ) -> (Outcome, usize) {
         let calls = std::cell::Cell::new(0);
-        let outcome = fetch_with(&query, |_, _| {
+        let outcome = fetch_with(query, |_, _| {
             calls.set(calls.get() + 1);
-            if calls.get() > 1 {
-                bail!("gh failed: API rate limit exceeded");
+            if fails == Some(calls.get()) {
+                return failure();
             }
-            let mut json = answer(vec![vec![clean(12)], vec![]]);
-            json["data"]["repository"]["o1"] = page(vec![fork(9)], Some("A"));
+            let more = || page(vec![fork(9)], Some("A"));
+            let mut json = answer(vec![vec![first.clone()], vec![node(8, "CLOSED")], vec![]]);
+            json["data"]["rateLimit"]["remaining"] = json!(remaining + 1 - calls.get() as u64);
+            let repository = &mut json["data"]["repository"];
+            match calls.get() {
+                1 => {
+                    repository["o1"] = more();
+                    repository["o2"] = more();
+                }
+                2 => {
+                    repository["o0"] = more();
+                    repository["o1"] = page(vec![], None);
+                }
+                _ => repository["o0"] = page(vec![], None),
+            }
             Ok(json.to_string())
         });
-        assert!(matches!(outcome, Outcome::Failed(_)));
-        record_pass(&mut host, &repository, &outcome).unwrap();
-        assert_eq!(recorded(&host, &tickets[0]), None);
-        assert_eq!(entry(&host, &tickets[0]), None);
+        (outcome, calls.get())
+    }
+
+    #[test]
+    fn a_failed_page_leaves_only_its_branches_unknown_and_is_not_a_failed_check() {
+        let failed = || bail!("gh failed: You have exceeded a secondary rate limit");
+        let cut_off = || Ok(json!({"data": {"repository": {}}}).to_string());
+        let no_repository = || Ok(json!({"data": {"repository": null}}).to_string());
+        let no_page = || {
+            let mut json = answer(vec![]);
+            json["data"]["rateLimit"]["remaining"] = json!(0);
+            Ok(json.to_string())
+        };
+        let failures: [(&dyn Fn() -> Result<String>, bool); 4] = [
+            (&failed, true),
+            (&cut_off, true),
+            (&no_repository, true),
+            (&no_page, false),
+        ];
+        for (failure, keeps_limit) in failures {
+            for fails in [2, 3] {
+                let (_home, mut host, tickets) = on_github(3);
+                let (repository, query) = send(&mut host);
+                let (outcome, calls) =
+                    read_three(&query, node(12, "MERGED"), 4000, Some(fails), failure);
+                assert_eq!(calls, fails, "nothing is asked after it");
+                let Outcome::Read(pass) = &outcome else {
+                    panic!("not read");
+                };
+                if keeps_limit {
+                    assert_eq!(pass.rate_limit.remaining, 4002 - fails as u64);
+                }
+                record_pass(&mut host, &repository, &outcome).unwrap();
+                let recorded = [0, 1, 2].map(|i| recorded(&host, &tickets[i]));
+                let merged = Some((12, PrState::Merged));
+                assert_eq!(recorded, [merged, Some((8, PrState::Closed)), None]);
+                // The merge's and the closing's messages went out.
+                assert_eq!(notices(&host).len(), 2);
+                let read = [0, 1, 2].map(|i| found_number(&host, &tickets[i]));
+                let third = (fails == 3).then_some(None);
+                assert_eq!(read, [Some(None), None, third]);
+                let check = host.snapshot().unwrap().pull_request_checks.remove(0);
+                assert_eq!((check.error, check.checked_at), (None, Some(1)));
+            }
+        }
+    }
+
+    #[test]
+    fn no_page_is_read_below_the_rate_limits_floor() {
+        for (remaining, pages) in [
+            (RATE_LIMIT_FLOOR - 1, 0),
+            (RATE_LIMIT_FLOOR, 1),
+            (RATE_LIMIT_FLOOR + 1, 2),
+        ] {
+            let (_home, mut host, tickets) = on_github(3);
+            let (repository, query) = send(&mut host);
+            let (outcome, calls) =
+                read_three(&query, clean(12), remaining, None, &|| unreachable!());
+            assert_eq!(calls, 1 + pages);
+            record_pass(&mut host, &repository, &outcome).unwrap();
+            let recorded = [0, 1, 2].map(|i| recorded(&host, &tickets[i]).map(|(n, _)| n));
+            assert_eq!(recorded, [Some(12), Some(8), None]);
+            let read = [0, 1, 2].map(|i| found_number(&host, &tickets[i]));
+            assert_eq!(
+                read,
+                [
+                    Some(Some(12)),
+                    (pages == 2).then_some(None),
+                    (pages >= 1).then_some(None)
+                ]
+            );
+        }
+    }
+
+    #[test]
+    fn every_branchs_first_answer_is_read_before_any_page() {
+        let folder = repository(Some("https://github.com/o/r"));
+        let mut many = query(folder.path(), "origin/main");
+        many.tickets = branches(101);
+        let calls = std::cell::RefCell::new(vec![]);
+        let outcome = fetch_with(&many, |_, args| {
+            let count = args.iter().filter(|a| a.starts_with('h')).count();
+            let paging = args.iter().any(|a| a.starts_with("c0="));
+            calls.borrow_mut().push((count, paging));
+            if paging {
+                bail!("gh failed");
+            }
+            let mut json = answer(vec![vec![]; count]);
+            json["data"]["repository"]["o0"] = page(vec![fork(9)], Some("A"));
+            Ok(json.to_string())
+        });
+        assert!(matches!(outcome, Outcome::Read(_)));
+        // A failed page ends the paging, as what failed it would fail the next.
+        let first = [(50, false), (50, false), (1, false)];
+        assert_eq!(*calls.borrow(), [&first[..], &[(1, true)]].concat());
     }
 
     #[test]

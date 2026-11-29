@@ -621,6 +621,9 @@ enum StorageChoice {
     CheckMove(SpaceId),
 }
 enum Event {
+    /// A test's look at the host thread's own state.
+    #[cfg(test)]
+    Inspect(Box<dyn FnOnce(&mut Actor) + Send + Sync>),
     KeeperPolled(
         Box<checkout::KeeperPoll>,
         Result<checkout::Ancestry>,
@@ -2452,38 +2455,52 @@ impl Actor {
     /// read only when a pass is due, or at most once a minute after a change, so most events
     /// cost no store read.
     fn refresh_pull_requests(&mut self, at: i64, changed: bool) {
-        self.pr_tickets_stale |= changed;
-        let relist = self.pr_tickets_stale && at >= self.pr_tickets_due_at;
-        if relist || self.pr_watch.next_due().is_some_and(|due| due <= at) {
-            match self.host.pull_request_queries() {
-                Ok(queries) => {
-                    self.pr_tickets_stale = false;
-                    self.pr_tickets_due_at = at.saturating_add(pr_watch::ACTIVE_MS);
-                    self.pr_watch
-                        .keep(queries.iter().map(|(id, _)| id.as_str()));
-                    self.host.pr_reads.keep(
-                        &queries.iter().map(|(id, _)| id.as_str()).collect(),
-                        &(queries.iter().flat_map(|(_, query)| &query.tickets))
-                            .map(|ticket| ticket.ticket_id.as_str())
-                            .collect(),
-                    );
-                    let due = self.pr_watch.start_due(at);
-                    for (repository, mut query) in queries {
-                        if due.contains(&repository) {
-                            query.pass = self.host.pr_reads.send(&repository);
-                            spawn_pull_request_check(self.sender.clone(), repository, move || {
-                                pr_watch::fetch(&query)
-                            });
-                        }
-                    }
-                }
-                Err(e) => eprintln!("Workspace PR watch: {e:#}"),
-            }
+        for (repository, query) in self.due_pull_request_queries(at, changed) {
+            spawn_pull_request_check(self.sender.clone(), repository, move || {
+                pr_watch::fetch(&query)
+            });
         }
         let relist_at = self.pr_tickets_stale.then_some(self.pr_tickets_due_at);
         if let Some(due) = self.pr_watch.next_due().into_iter().chain(relist_at).min() {
             self.wake(due);
         }
+    }
+
+    /// The query of each pass due now, marked as sent: from here its repository runs no other, and
+    /// its number is the only one that counts there.
+    fn due_pull_request_queries(
+        &mut self,
+        at: i64,
+        changed: bool,
+    ) -> Vec<(String, pr_watch::Query)> {
+        self.pr_tickets_stale |= changed;
+        let relist = self.pr_tickets_stale && at >= self.pr_tickets_due_at;
+        if !relist && !self.pr_watch.next_due().is_some_and(|due| due <= at) {
+            return vec![];
+        }
+        let mut queries = match self.host.pull_request_queries() {
+            Ok(queries) => queries,
+            Err(e) => {
+                eprintln!("Workspace PR watch: {e:#}");
+                return vec![];
+            }
+        };
+        self.pr_tickets_stale = false;
+        self.pr_tickets_due_at = at.saturating_add(pr_watch::ACTIVE_MS);
+        self.pr_watch
+            .keep(queries.iter().map(|(id, _)| id.as_str()));
+        self.host.pr_reads.keep(
+            &queries.iter().map(|(id, _)| id.as_str()).collect(),
+            &(queries.iter().flat_map(|(_, query)| &query.tickets))
+                .map(|ticket| ticket.ticket_id.as_str())
+                .collect(),
+        );
+        let due = self.pr_watch.start_due(at);
+        queries.retain(|(repository, _)| due.contains(repository));
+        for (repository, query) in &mut queries {
+            query.pass = self.host.pr_reads.send(repository);
+        }
+        queries
     }
 
     /// Reads each repository's `origin` and, for those whose facts are missing, a day old or
@@ -3695,6 +3712,11 @@ impl Actor {
                     }
                 }
                 true
+            }
+            #[cfg(test)]
+            Event::Inspect(look) => {
+                look(self);
+                false
             }
             Event::Retargeted(outcome) => {
                 self.host.pr_reads.change_ended(&outcome.request_id);
@@ -7090,6 +7112,53 @@ echo '{"type":"result","subtype":"success","is_error":false,"result":"SECRET REP
             // The first one says the repository is on GitHub after all.
             assert_eq!(changes.try_recv().is_ok(), pass == 2);
         }
+    }
+
+    #[test]
+    fn the_query_a_pass_sends_carries_the_number_that_counts() {
+        let (_home, host, ticket, _) = ticket_fixture();
+        let (mut actor, _, _) = idle_actor(host);
+        actor.host.pr_reads.send(&ticket.repository_id);
+        let queries = actor.due_pull_request_queries(1_000, true);
+        let (repository, query) = &queries[0];
+        assert_eq!(queries.len(), 1);
+        let sent = pr_reads::Sent::now(query.pass);
+        (actor.host.pr_reads).saved(repository, &[], &ticket.id, sent, None, true);
+        assert_eq!(actor.host.pr_reads.held().1, 1);
+        assert!(actor.due_pull_request_queries(1_000, true).is_empty());
+    }
+
+    #[test]
+    fn the_started_hosts_git_notes_its_pushes() {
+        let data = tempfile::tempdir().unwrap();
+        let disk = crate::DiskRoots::isolated(data.path());
+        let helper = std::env::current_exe().unwrap();
+        let service =
+            Service::start_with_disk(data.path().into(), helper, Default::default(), disk).unwrap();
+        let (found, finds) = std::sync::mpsc::channel();
+        let look = move |actor: &mut Actor| {
+            let tools = actor.publish_tools.clone();
+            found.send((tools, actor.host.pr_reads.clone())).unwrap();
+        };
+        (service.handle.sender)
+            .send_blocking(Event::Inspect(Box::new(look)))
+            .unwrap();
+        let (tools, reads) = finds.recv().unwrap();
+        // Whether a push overlapped the pass. In a folder that is not there, Git stops before it
+        // would reach GitHub.
+        let overlaps = |url: &str| {
+            let sent = pr_reads::Sent::now(reads.send("row"));
+            let _ = (tools.git)(
+                &data.path().join("missing"),
+                &["push", url, "c:refs/heads/b"],
+            );
+            reads.forget("row");
+            reads.saved("row", &["o/r".into()], "t", sent, None, true);
+            reads.held().1 == 0
+        };
+        assert!(overlaps("https://github.com/o/r"));
+        assert!(!overlaps("https://github.com/o/other"));
+        service.shutdown();
     }
 
     #[test]

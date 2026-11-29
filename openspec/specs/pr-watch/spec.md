@@ -6,10 +6,10 @@ Follows each open ticket's GitHub pull request without a model session, and a fi
 ## Requirements
 
 ### Requirement: Read-only PR watching without a model
-The host SHALL watch the PRs of open tickets whose coordinator is not archived, and the PR of a finished (accepted or closed) ticket whose coordinator is not archived while its recorded state is `open`, using GitHub's API through `gh` and no model session. Each pass SHALL read every such ticket in a repository with one request, or with as few requests as the number of branches requires, and SHALL run off the thread that serves host commands. The watcher SHALL only read from GitHub and Git. It SHALL NOT comment on, label, approve, dismiss reviews of, push to, rebase or merge any PR or branch, and SHALL NOT change any ticket's state. A repository whose base has no remote, or whose remote is not on `github.com`, SHALL NOT be queried and SHALL be shown as not watched, unless a watched ticket in it was created with a `base`: pull requests open on `origin`, so the repository SHALL then be read on `origin`.
+The host SHALL watch the PRs of open tickets whose coordinator is not archived, and the PR of a finished (accepted or closed) ticket whose coordinator is not archived while its recorded state is `open`, using GitHub's API through `gh` and no model session. Each pass SHALL read every such ticket in a repository with one request, or with as few requests as the number of branches requires and the further ones that reading past PRs from forks takes, and SHALL run off the thread that serves host commands. The watcher SHALL only read from GitHub and Git. It SHALL NOT comment on, label, approve, dismiss reviews of, push to, rebase or merge any PR or branch, and SHALL NOT change any ticket's state. A repository whose base has no remote, or whose remote is not on `github.com`, SHALL NOT be queried and SHALL be shown as not watched, unless a watched ticket in it was created with a `base`: pull requests open on `origin`, so the repository SHALL then be read on `origin`.
 
 #### Scenario: One request per repository
-- **WHEN** a repository has three open tickets and a pass is due
+- **WHEN** a repository has three open tickets, a pass is due and no branch's first page of open PRs is all from forks
 - **THEN** the host makes one GitHub request for that repository, covering all three ticket branches
 
 #### Scenario: No GitHub remote
@@ -75,7 +75,7 @@ A ticket's PR SHALL be a PR in the ticket's repository whose head branch is the 
 - **THEN** the ticket shows PR #15
 
 ### Requirement: Each ticket's read time
-The host SHALL keep in memory, for each watched ticket whose branch the latest pass read, when that pass's query was sent, the ticket's open PR or that it has none, and whether GitHub knew its merge state. An entry SHALL exist only while the ticket's record is what that pass read, and a missing one SHALL mean unknown. Entries SHALL be removed when a pass starts saving its repository's tickets, and when a host step or push that may change a PR of that GitHub repository starts, through whichever of its clones. Only the last pass sent for a repository, with no such step under way since, SHALL set one. That a branch has no open PR SHALL be said only when the answer proves it, past PRs from forks; reading past them MAY take up to 2 further requests per 50 branches. A host start SHALL know no read. This SHALL NOT change which PR is recorded, and a pass that only renews reads SHALL send no event.
+The host SHALL keep in memory, for each watched ticket whose branch the latest pass read, when that pass's query was sent, the ticket's open PR or that it has none, and whether GitHub knew its merge state. An entry SHALL exist only while the ticket's record is what that pass read, and a missing one SHALL mean unknown. Entries SHALL be removed when a pass starts saving its repository's tickets, and when a host step or push that may change a PR of that GitHub repository starts, through whichever of its clones. Only the last pass sent for a repository, with no such step under way since, SHALL set one. That a branch has no open PR SHALL be said only when the answer proves it, past PRs from forks; reading past them MAY take up to 2 further requests per 50 branches, made after every branch's first answer and only with at least 200 API points left. A further request that fails SHALL leave only its branches unknown, and SHALL neither fail the check nor keep what was read from being recorded. A host start SHALL know no read. This SHALL NOT change which PR is recorded, and a pass that only renews reads SHALL send no event.
 
 #### Scenario: A read that was not saved
 - **WHEN** a pass reads a ticket's PR as merged and the coordinator's queue is full
@@ -201,7 +201,7 @@ Each pass SHALL also read, for every PR it finds, the head commit of the PR's ba
 - **THEN** no `pull_request` event is logged for that ticket and its stored snapshot is unchanged
 
 #### Scenario: Still one request
-- **WHEN** a repository has three open tickets and a pass is due
+- **WHEN** a repository has three open tickets, a pass is due and no branch's first page of open PRs is all from forks
 - **THEN** the host makes one GitHub request, and it carries each PR's base head
 
 ### Requirement: PR status on ticket cards and repositories
