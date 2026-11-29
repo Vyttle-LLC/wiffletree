@@ -87,7 +87,7 @@ impl Mac {
         mac.ask(ask::terminal_set_network("127.0.0.1/32".into(), true));
         mac
     }
-    fn serve(&mut self) {
+    pub(crate) fn serve(&mut self) {
         let (key, uptime) = (self.key.clone(), self.uptime.clone());
         let home = self.data.path().join("home");
         let binary = std::env::current_exe().unwrap();
@@ -116,7 +116,7 @@ impl Mac {
         let listener = socket::listen(service.clone(), self.data.path(), options).unwrap();
         self.running = Some((service, listener));
     }
-    fn stop(&mut self) {
+    pub(crate) fn stop(&mut self) {
         if let Some((service, listener)) = self.running.take() {
             service.shutdown();
             drop(listener);

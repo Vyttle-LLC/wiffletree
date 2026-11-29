@@ -885,6 +885,10 @@ impl Settings {
                         )
                         .child(
                             button(SharedString::from(format!("remove-network-{network}")))
+                                .debug_selector({
+                                    let name = format!("remove-network-{network}");
+                                    move || name
+                                })
                                 .danger()
                                 .xsmall()
                                 .label("Remove")
@@ -1042,7 +1046,7 @@ fn history_row(row: &HistoryRow, p: Palette) -> Div {
 #[cfg(test)]
 mod tests {
     // Not `super::*`: GPUI's own `test` attribute would shadow the standard one.
-    use super::{Card, Column, EXPLANATION, Settings, card_of, keep_shown};
+    use super::{Card, Column, EXPLANATION, Settings, card_of, keep_shown, main_window_notes};
     use crate::terminal_access::{
         access,
         tests::{Mac, Phone, click, draw, main_window, set_up, until},
@@ -1521,6 +1525,71 @@ mod tests {
             cx.update(|_, cx| crate::terminal_access::refresh(cx));
             !shows("terminal-not-saved-0", cx) && !shows("terminal-not-saved-1", cx)
         });
+    }
+
+    /// The unsaved changes are in the host's memory and their notes in its store, so after a
+    /// restart the note is there, nothing retries, and what it is about is allowed again.
+    #[gpui::test]
+    fn a_not_saved_note_from_before_a_restart_is_true_and_taking_it_away_again_works(
+        cx: &mut TestAppContext,
+    ) {
+        let (mut mac, home) = (Mac::start(), tempfile::tempdir().unwrap());
+        let phone = mac.phone("iPhone");
+        let (_, cx) = main_window(&mac, home.path(), cx);
+        cx.simulate_resize(gpui::size(gpui::px(1200.), gpui::px(6000.)));
+        cx.update(|_, cx| Settings::open_at_remote_access(cx));
+        until("Settings", cx, |cx| {
+            cx.update(|_, cx| Settings::shown(cx).is_some_and(|v| v.read(cx).remote.is_some()))
+        });
+        let tables = ["terminal_keys", "terminal_networks"];
+        for table in tables {
+            mac.sql(&format!(
+                "CREATE TRIGGER keep_{table} BEFORE DELETE ON {table} BEGIN SELECT RAISE(ABORT, 'full'); END"
+            ));
+        }
+        click_switch(&phone, cx);
+        await_card("terminal-not-saved-0", cx);
+        click("remove-network-127.0.0.1/32", cx);
+        await_card("terminal-not-saved-1", cx);
+
+        mac.stop();
+        for table in tables {
+            mac.sql(&format!("DROP TRIGGER keep_{table}"));
+        }
+        mac.serve();
+        let allowed = |cx: &mut VisualTestContext| {
+            cx.update(|_, cx| {
+                let on = Column::of(access(cx), &phone.device.id(), AccessLevel::Control);
+                let networks = access(cx).is_some_and(|a| !a.networks.is_empty());
+                (matches!(on, Column::On { .. }), networks)
+            })
+        };
+        until("both to be allowed again", cx, |cx| {
+            allowed(cx) == (true, true)
+        });
+        // Longer than the host takes between tries: nothing retries.
+        for _ in 0..3 {
+            mac.settle();
+            mac.ask(ask::terminal_access());
+        }
+        let device = format!(
+            "Taking Terminal away from iPhone ({}) was not saved. If it is still allowed, take it away again.",
+            &phone.device.id()[..8]
+        );
+        let network = "Removing the network 127.0.0.1/32 was not saved. If it is still listed, remove it again.";
+        let said = |cx: &mut VisualTestContext| cx.update(|_, cx| main_window_notes(cx));
+        until("the notes", cx, |cx| said(cx).len() == 2);
+        assert_eq!(said(cx), [device, network.to_owned()]);
+        assert_eq!(allowed(cx), (true, true));
+        assert!(shows("terminal-not-saved-0", cx) && shows("terminal-not-saved-1", cx));
+
+        click_switch(&phone, cx);
+        until("the device's line to go", cx, |cx| said(cx) == [network]);
+        assert_eq!(allowed(cx), (false, true));
+        click("remove-network-127.0.0.1/32", cx);
+        until("the network's line to go", cx, |cx| said(cx).is_empty());
+        assert_eq!(allowed(cx), (false, false));
+        until("the red to go", cx, |cx| !shows("terminal-not-saved-0", cx));
     }
 
     #[gpui::test]

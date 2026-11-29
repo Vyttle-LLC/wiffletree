@@ -325,16 +325,20 @@ pub(crate) fn more_found(more: u64) -> String {
     )
 }
 
-/// What a `NotSaved` note says, of a device's Terminal or of a network.
+/// What a `NotSaved` note says, of a device's Terminal or of a network. The note outlives a
+/// restart of the host, after which it is allowed again and nothing tries to save it.
 pub(crate) fn not_saved(note: &TerminalNote) -> String {
-    let what = match note.network.as_deref().map(plain_name) {
-        Some(network) => format!("Removing the network {network}"),
+    match note.network.as_deref().map(plain_name) {
+        Some(network) => format!(
+            "Removing the network {network} was not saved. If it is still listed, remove it again."
+        ),
         None => {
-            let device = ShownName::of(&note.device_name, &note.short_id);
-            format!("Taking Terminal away from {}", device.text())
+            let device = ShownName::of(&note.device_name, &note.short_id).text();
+            format!(
+                "Taking Terminal away from {device} was not saved. If it is still allowed, take it away again."
+            )
         }
-    };
-    format!("{what} was not saved yet; Wiffletree keeps trying")
+    }
 }
 
 /// "on this Mac", "on the device itself" or "from MacBook Air (81c3f09a)".

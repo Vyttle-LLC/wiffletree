@@ -1484,11 +1484,11 @@ mod tests {
         assert!(says("not_allowed", None).contains("key for iPhone (e4519b07)"));
         assert_eq!(
             says("not_saved", None),
-            "Taking Terminal away from iPhone (e4519b07) was not saved yet; Wiffletree keeps trying"
+            "Taking Terminal away from iPhone (e4519b07) was not saved. If it is still allowed, take it away again."
         );
         assert_eq!(
             says("not_saved", Some("10.0.0.0/8\n\u{202e}fine")),
-            "Removing the network 10.0.0.0/8 fine was not saved yet; Wiffletree keeps trying"
+            "Removing the network 10.0.0.0/8 fine was not saved. If it is still listed, remove it again."
         );
         let more = |kind: &str, more: u64| {
             let note = json!({
