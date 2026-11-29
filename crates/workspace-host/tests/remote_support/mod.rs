@@ -33,6 +33,7 @@ pub const LIMITS: remote::Limits = remote::Limits {
     hello: Duration::from_secs(30),
     collect: Duration::from_secs(60),
     wrong_try: Duration::ZERO,
+    turn: Duration::from_secs(30),
 };
 
 /// What the host advertises: its name, port and TXT fields, while it advertises.
@@ -168,14 +169,18 @@ impl Studio {
         remote_client::pair(&self.address(), &code, device, name).unwrap()
     }
     pub fn connect(&self, device: &KeyPair) -> Result<Connection, RemoteError> {
+        let mut client = self.connect_silently(device)?;
+        client.hello();
+        Ok(client)
+    }
+    /// A connection that has not sent `Hello`.
+    pub fn connect_silently(&self, device: &KeyPair) -> Result<Connection, RemoteError> {
         let socket = remote_client::connect(&self.address(), &self.key.public_key(), device)?;
-        let mut client = Connection {
+        Ok(Connection {
             socket,
             asked: 0,
             received: vec![],
-        };
-        client.hello();
-        Ok(client)
+        })
     }
     pub fn devices(&self) -> Vec<PairedDevice> {
         self.state().devices
@@ -198,6 +203,9 @@ pub struct Connection {
 }
 impl Connection {
     pub fn hello(&mut self) {
+        self.try_hello().unwrap();
+    }
+    pub fn try_hello(&mut self) -> Result<(), RemoteError> {
         let hello = HelloLine {
             hello: Hello {
                 protocols: [PROTOCOL_VERSION, PROTOCOL_VERSION],
@@ -210,9 +218,10 @@ impl Connection {
                 credential: None,
             },
         };
-        self.socket.send(&hello).unwrap();
-        let answer: HelloAnswer = self.socket.receive().unwrap();
+        self.socket.send(&hello)?;
+        let answer: HelloAnswer = self.socket.receive()?;
         assert!(matches!(answer, HelloAnswer::Welcome(_)), "{answer:?}");
+        Ok(())
     }
     pub fn send(&mut self, command: Command) -> String {
         self.asked += 1;
@@ -274,7 +283,10 @@ pub fn send(id: &str, recipient: &str) -> Command {
 }
 
 pub fn until(what: &str, mut done: impl FnMut() -> bool) {
-    let deadline = Instant::now() + Duration::from_secs(10);
+    until_within(Duration::from_secs(10), what, &mut done)
+}
+pub fn until_within(limit: Duration, what: &str, mut done: impl FnMut() -> bool) {
+    let deadline = Instant::now() + limit;
     while !done() {
         assert!(Instant::now() < deadline, "timed out waiting for {what}");
         std::thread::sleep(Duration::from_millis(20));

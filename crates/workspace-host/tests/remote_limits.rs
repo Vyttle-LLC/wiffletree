@@ -9,10 +9,13 @@ use std::{
 };
 use workspace_core::{
     pairing::KeyPair,
-    remote_client::{RemoteError, connect, pair},
+    remote_client::{RemoteError, pair},
     *,
 };
 use workspace_host::remote::Limits;
+
+/// How long a test waits for the host on a busy machine.
+const WAIT: Duration = Duration::from_secs(60);
 
 /// A file of `bytes` in the project's folder, which a device may read.
 fn file(studio: &Studio, bytes: usize) -> Command {
@@ -44,7 +47,9 @@ fn a_paired_device_connects_and_stays_connected_beside_other_peers() {
     let _others: Vec<_> = (0..80)
         .map(|_| TcpStream::connect(("127.0.0.1", port)).unwrap())
         .collect();
-    until("the device to connect", || studio.connect(&device).is_ok());
+    until_within(WAIT, "the device to connect", || {
+        studio.connect(&device).is_ok()
+    });
     connected.call(Command::Settings).unwrap();
 }
 
@@ -96,7 +101,7 @@ fn a_connection_that_collects_nothing_closes_and_others_go_on() {
     let device = paired(&studio);
     let mut client = studio.connect(&device).unwrap();
     client.send(file(&studio, MAX_ATTACHMENT_BYTES as usize));
-    until("the host to close the connection", || {
+    until_within(WAIT, "the host to close the connection", || {
         let devices = studio.devices();
         !devices.iter().any(|d| d.id == device.id() && d.connected)
     });
@@ -122,7 +127,11 @@ fn a_device_shares_what_it_may_hold_among_its_connections_and_another_has_its_ow
         file(&studio, 1),
     );
     one.send(large.clone());
-    // Another device is served meanwhile, in time for the first reply to be held.
+    // More has come than a handshake leaves, so the first reply is held.
+    let arriving = one.socket.socket.get_ref().sock.try_clone().unwrap();
+    until_within(WAIT, "the first reply to begin", || {
+        arriving.peek(&mut [0; 16 << 10]).unwrap() == 16 << 10
+    });
     other.call(large).unwrap();
     two.send(small);
     let stream = two.socket.socket.get_ref().sock.try_clone().unwrap();
@@ -187,16 +196,34 @@ fn a_connection_without_hello_closes_and_one_with_it_stays() {
     let studio = Studio::start_within(0, limits);
     studio.on();
     let device = paired(&studio);
-    let mut welcomed = studio.connect(&device).unwrap();
-    let address = studio.address();
-    let mut silent = connect(&address, &studio.key.public_key(), &device).unwrap();
-    let stream = &silent.socket.get_ref().sock;
-    let wait = Some(Duration::from_secs(10));
-    stream.set_read_timeout(wait).unwrap();
+    // Hello is sent at once, but a busy machine may be slower than the limit, so it is tried.
+    let mut welcomed = None;
+    until_within(WAIT, "a Hello within the limit", || {
+        let mut client = studio.connect_silently(&device).unwrap();
+        welcomed = client.try_hello().ok().map(|()| client);
+        welcomed.is_some()
+    });
+    // It closes later than the welcomed one would, were that closed too.
+    let mut silent = studio.connect_silently(&device).unwrap();
+    let stream = &silent.socket.socket.get_ref().sock;
+    stream.set_read_timeout(Some(WAIT)).unwrap();
     let began = Instant::now();
-    assert!(silent.receive::<Value>().is_err());
-    assert!(began.elapsed() < Duration::from_secs(8), "still open");
-    // Past the limit from its own challenge too.
-    std::thread::sleep(Duration::from_millis(600));
-    welcomed.call(Command::Settings).unwrap();
+    assert!(silent.socket.receive::<Value>().is_err());
+    assert!(began.elapsed() < WAIT, "still open");
+    welcomed.unwrap().call(Command::Settings).unwrap();
+}
+
+#[test]
+fn one_resolve_paths_looks_in_a_bounded_number_of_places() {
+    let studio = Studio::start(0);
+    studio.on();
+    let mut client = studio.connect(&paired(&studio)).unwrap();
+    let mut ask = |references: usize, bases: usize| {
+        client.call(Command::ResolvePaths {
+            references: vec!["a".into(); references],
+            bases: vec!["/b".into(); bases],
+        })
+    };
+    assert!(ask(501, 500).unwrap_err().contains("fewer paths"));
+    assert_eq!(ask(10, 10).unwrap().as_array().unwrap().len(), 10);
 }

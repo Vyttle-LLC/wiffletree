@@ -186,10 +186,9 @@ pub(crate) trait Outbox: Send + Sync {
     fn reply(&self, message: Vec<u8>, _large: Option<Permit>) -> Result<bool> {
         self.send(message).map(|()| true)
     }
-    /// Waits until a request whose reply can be large may be answered; `None` once the
-    /// connection has closed.
-    fn begin_large(&self) -> Option<Permit> {
-        Some(Box::new(()))
+    /// Waits until a request whose reply can be large may be answered, or says why it is not.
+    fn begin_large(&self) -> Result<Permit, &'static str> {
+        Ok(Box::new(()))
     }
 }
 /// Lets one reply that can be large be made, until it is dropped.
@@ -219,6 +218,9 @@ pub(crate) struct Session {
     binary: PathBuf,
     outbox: Arc<dyn Outbox>,
     in_flight: Arc<AtomicUsize>,
+    /// The requests in flight whose reply can be large, counted apart so that they leave the
+    /// others their room while they wait for their turn.
+    large_in_flight: Arc<AtomicUsize>,
     /// The listener's count of replies being waited for or written, over every connection.
     replying: Arc<AtomicUsize>,
     stage: Stage,
@@ -242,6 +244,7 @@ impl Session {
             binary,
             outbox,
             in_flight: Arc::default(),
+            large_in_flight: Arc::default(),
             replying,
             stage: Stage::AwaitingHello,
             events: None,
@@ -351,8 +354,13 @@ impl Session {
             Command::Ping => return self.reply(version, id, Ok(serde_json::Value::Null)),
             _ => {}
         }
-        if self.in_flight.fetch_add(1, Ordering::Relaxed) >= MAX_IN_FLIGHT {
-            self.in_flight.fetch_sub(1, Ordering::Relaxed);
+        let large = !local && answers_large(&command);
+        let in_flight = match large {
+            true => self.large_in_flight.clone(),
+            false => self.in_flight.clone(),
+        };
+        if in_flight.fetch_add(1, Ordering::Relaxed) >= MAX_IN_FLIGHT {
+            in_flight.fetch_sub(1, Ordering::Relaxed);
             return self.reply(
                 version,
                 id,
@@ -363,7 +371,6 @@ impl Session {
         // so are the assistant's threads and conversation, the user's jobs and UI evaluator
         // runs, whose reasons can quote what an evaluator said.
         let hides_space_locals = local && !human && matches!(command, Command::Snapshot);
-        let large = !local && answers_large(&command);
         let (requests, device) = match &self.peer {
             Peer::Local { .. } => (self.requests.clone(), None),
             Peer::Device { id } => (self.requests.clone(), Some(id.clone())),
@@ -377,23 +384,21 @@ impl Session {
             true => (None, Some(ask)),
             false => (Some(ask()), None),
         };
-        let (outbox, in_flight) = (self.outbox.clone(), self.in_flight.clone());
+        let outbox = self.outbox.clone();
         let (replying, read_at) = (self.replying.clone(), self.read_at);
         replying.fetch_add(1, Ordering::Relaxed);
         std::thread::spawn(move || {
-            let permit = large.then(|| outbox.begin_large()).flatten();
-            let sent = match ask {
-                Some(_) if permit.is_none() => None,
-                Some(ask) => Some(ask()),
-                None => asked,
+            let (sent, permit) = match (asked, ask) {
+                (Some(asked), _) => (asked, None),
+                (None, Some(ask)) => match outbox.begin_large() {
+                    Ok(permit) => (ask(), Some(permit)),
+                    Err(refusal) => (Err(refusal.into()), None),
+                },
+                (None, None) => unreachable!("a request is asked now or in its turn"),
             };
-            let mut result = match sent {
-                Some(Ok(receive)) => receive
-                    .recv_blocking()
-                    .unwrap_or_else(|_| Err("Workspace stopped".into())),
-                Some(Err(error)) => Err(error),
-                None => Err("The connection closed".into()),
-            };
+            let mut result = sent.and_then(|receive| {
+                (receive.recv_blocking()).unwrap_or_else(|_| Err("Workspace stopped".into()))
+            });
             if hides_space_locals
                 && let Ok(snapshot) = &mut result
                 && let Some(fields) = snapshot.as_object_mut()

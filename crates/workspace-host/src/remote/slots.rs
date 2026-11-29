@@ -1,6 +1,8 @@
 //! Which connections the host keeps. Each counts against the peer behind it, and every peer has
-//! a share. The newest is always kept: when its peer's share or the whole stage is full, the
-//! oldest connection of that peer, or of the peer holding most, is closed in its place.
+//! a share. A connection that enters a stage over its peer's share takes the place of that peer's
+//! oldest there, and one that enters a full stage takes that of the oldest of the peer holding
+//! most. Age counts from when it was accepted, so with as many peers as places, one that moves to
+//! its next stage may itself be the oldest. A new one is refused only while too many are ending.
 use std::{
     collections::HashMap,
     net::{IpAddr, Shutdown, TcpStream},

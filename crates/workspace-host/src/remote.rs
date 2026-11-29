@@ -81,7 +81,7 @@ pub struct Options {
     pub binary: PathBuf,
     pub limits: Limits,
 }
-/// How long a peer may take where the host waits for it.
+/// How long the host waits for a peer, and makes one wait.
 #[derive(Clone, Copy, Debug)]
 pub struct Limits {
     /// From the challenge to `Hello`.
@@ -90,6 +90,8 @@ pub struct Limits {
     pub collect: Duration,
     /// From an address's wrong pairing try to the next one checked from it.
     pub wrong_try: Duration,
+    /// How long one request whose reply can be large may keep its device's others waiting.
+    pub turn: Duration,
 }
 impl Default for Limits {
     fn default() -> Self {
@@ -97,6 +99,7 @@ impl Default for Limits {
             hello: Duration::from_secs(30),
             collect: Duration::from_secs(60),
             wrong_try: Duration::from_secs(5),
+            turn: Duration::from_secs(30),
         }
     }
 }
@@ -154,10 +157,10 @@ pub(crate) enum ToActor {
     Tick,
 }
 
-/// Pairing mode while it is open.
+/// Pairing mode while it is open. Exchanges run side by side, and their checks one at a time.
 struct Mode {
     /// Tells this pairing mode from one opened after it, so an exchange begun under one can only
-    /// complete under it. Exchanges run side by side, and their checks one at a time.
+    /// complete under it.
     generation: u64,
     code: String,
     /// The QR code's one-time secret.
@@ -270,7 +273,7 @@ impl Remote {
             clock: options.clock.clone(),
             pairing: Mutex::default(),
             connections: Mutex::default(),
-            held: held::Devices::default(),
+            held: held::Devices::new(options.limits.turn),
             limits: options.limits,
             next: AtomicU64::new(1),
             replying: Arc::default(),

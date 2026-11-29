@@ -165,8 +165,8 @@ impl Outbox for Frames {
         }
         self.queue(message).map(|()| true)
     }
-    fn begin_large(&self) -> Option<Permit> {
-        Some(Box::new(self.held.begin_large()?))
+    fn begin_large(&self) -> Result<Permit, &'static str> {
+        Ok(Box::new(self.held.begin_large()?))
     }
 }
 impl Frames {
@@ -189,6 +189,20 @@ impl Frames {
     }
 }
 
+/// The messages the I/O thread writes. However it ends, a panic included, what is still queued
+/// goes, and the connection's share is the device's again, though requests still hold `Frames`.
+struct Queued {
+    messages: async_channel::Receiver<Vec<u8>>,
+    outbox: Arc<Frames>,
+}
+impl Drop for Queued {
+    fn drop(&mut self) {
+        self.messages.close();
+        while self.messages.try_recv().is_ok() {}
+        self.outbox.held.close();
+    }
+}
+
 /// Reads requests and writes replies and events on one thread, with the socket non-blocking,
 /// until the device or the host closes the connection.
 fn pump(
@@ -206,6 +220,10 @@ fn pump(
         wake: wake_write,
         held: shared.held.open(&device, connection),
     });
+    let queued = Queued {
+        messages: queued,
+        outbox: outbox.clone(),
+    };
     let mut session = Session::new(
         shared.requests.clone(),
         Peer::Device { id: device },
@@ -248,7 +266,7 @@ fn pump(
                 }
                 outbox.held.release(std::mem::take(&mut writing));
                 pings = 0;
-                let Some(message) = outbox.next(&queued) else {
+                let Some(message) = outbox.next(&queued.messages) else {
                     break false;
                 };
                 writing = message.len();
@@ -287,9 +305,6 @@ fn pump(
     })();
     // What was held is gone before its room is the device's again.
     drop(socket);
-    queued.close();
-    while queued.try_recv().is_ok() {}
-    outbox.held.close();
     served
 }
 
@@ -362,9 +377,13 @@ pub(super) fn pipe() -> Result<(File, File)> {
 #[cfg(test)]
 mod tests {
     use super::{
-        super::held::{Devices, REPLY_BYTES},
+        super::held::{Devices, MAX_WAITING, REPLY_BYTES},
         *,
     };
+    use crate::service::Requests;
+    use workspace_core::{Command, PROTOCOL_VERSION, Request, Response};
+
+    type TestReply = async_channel::Sender<std::result::Result<serde_json::Value, String>>;
 
     fn frames(io_thread: ThreadId) -> (Arc<Frames>, async_channel::Receiver<Vec<u8>>) {
         let (queue, queued) = async_channel::bounded(64);
@@ -373,7 +392,7 @@ mod tests {
             own: Mutex::default(),
             io_thread,
             wake: pipe().unwrap().1,
-            held: Devices::default().open("a", 1),
+            held: Devices::new(Duration::from_secs(3600)).open("a", 1),
         };
         (Arc::new(frames), queued)
     }
@@ -392,6 +411,162 @@ mod tests {
         assert_eq!(queued.len(), 1);
         frames.held.release(1);
         assert!(frames.reply(vec![b' '], None).unwrap());
+    }
+
+    const DEADLINE: Duration = Duration::from_secs(60);
+
+    /// A welcomed connection of a device whose requests `answer` answers, each of its turns kept
+    /// for `turn` at most. Its frames are written by another thread, as a connection's are not,
+    /// so every reply is queued.
+    struct Connected {
+        session: Session,
+        frames: Arc<Frames>,
+        queued: async_channel::Receiver<Vec<u8>>,
+    }
+    impl Connected {
+        fn new(turn: Duration, answer: impl FnMut(Command, TestReply) + Send + 'static) -> Self {
+            let (mut frames, queued) = queued_frames();
+            Arc::get_mut(&mut frames).unwrap().held = Devices::new(turn).open("a", 1);
+            let mut connected = Self {
+                session: Session::new(
+                    Requests::scripted(answer),
+                    Peer::Device { id: "a".into() },
+                    Default::default(),
+                    frames.clone(),
+                    Arc::default(),
+                ),
+                frames,
+                queued,
+            };
+            let hello = r#"{"hello":{"protocols":[1,99],"app_version":"t","client":{"name":"t","kind":"script"}}}"#;
+            connected.receive(hello);
+            connected.next();
+            connected
+        }
+        fn receive(&mut self, message: &str) {
+            (self.session.receive(message.as_bytes(), Instant::now())).unwrap();
+        }
+        fn ask(&mut self, id: &str, command: Command) {
+            let request = Request {
+                version: PROTOCOL_VERSION,
+                id: id.into(),
+                command,
+            };
+            self.receive(&serde_json::to_string(&request).unwrap());
+        }
+        fn next(&self) -> serde_json::Value {
+            let deadline = Instant::now() + DEADLINE;
+            loop {
+                if let Ok(message) = self.queued.try_recv() {
+                    self.frames.held.release(message.len());
+                    return serde_json::from_slice(&message).unwrap();
+                }
+                assert!(Instant::now() < deadline, "no reply came");
+                std::thread::sleep(Duration::from_millis(5));
+            }
+        }
+        fn reply(&self) -> Response {
+            serde_json::from_value(self.next()).unwrap()
+        }
+    }
+    fn folder(name: &str) -> Command {
+        Command::ListFolder { path: name.into() }
+    }
+    /// Answers every request but those for the folder `slow`, whose replies it keeps.
+    fn all_but_slow() -> impl FnMut(Command, TestReply) + Send {
+        let mut kept = vec![];
+        move |command, reply| match command {
+            Command::ListFolder { path } if path.ends_with("slow") => kept.push(reply),
+            _ => reply.try_send(Ok("answered".into())).unwrap(),
+        }
+    }
+
+    #[test]
+    fn other_requests_are_answered_while_a_file_request_is_and_file_requests_after_its_turn() {
+        let mut device = Connected::new(Duration::from_millis(200), all_but_slow());
+        for round in ["1", "2", "3"] {
+            device.ask("slow", folder("slow"));
+            device.ask(round, Command::Settings);
+            assert_eq!(device.reply().id, round);
+            device.ask(round, folder("notes"));
+            let reply = device.reply();
+            assert_eq!((reply.id.as_str(), reply.error), (round, None));
+        }
+    }
+
+    #[test]
+    fn file_requests_that_wait_leave_other_requests_their_room() {
+        let mut held = vec![];
+        let mut device = Connected::new(Duration::from_secs(3600), move |command, reply| {
+            if !matches!(command, Command::Settings) {
+                held.push(reply);
+            } else {
+                reply.try_send(Ok("answered".into())).unwrap();
+            }
+        });
+        device.ask("slow", folder("slow"));
+        // Every one that may wait, then one more.
+        device.frames.held.until_begun();
+        for _ in 0..MAX_WAITING {
+            device.ask("waits", folder("notes"));
+        }
+        device.frames.held.until_waiting(MAX_WAITING);
+        device.ask("over", folder("notes"));
+        let reply = device.reply();
+        assert_eq!(reply.id, "over");
+        assert!(reply.error.unwrap().contains("Ask again"));
+        // As many others in flight as without them, and one that is answered.
+        for _ in 1..64 {
+            device.ask("snapshot", Command::Snapshot);
+        }
+        device.ask("last", Command::Settings);
+        let reply = device.reply();
+        assert_eq!((reply.id.as_str(), reply.error), ("last", None));
+    }
+
+    #[test]
+    fn a_reply_that_does_not_fit_answers_an_error_and_a_later_one_that_does_is_sent() {
+        let mut device = Connected::new(Duration::from_secs(3600), |_, reply| {
+            let _ = reply.try_send(Ok("a".repeat(10_000).into()));
+        });
+        let held = REPLY_BYTES - 5_000;
+        assert!(device.frames.held.reserve(held));
+        device.ask("1", Command::Settings);
+        let reply = device.reply();
+        assert_eq!(reply.id, "1");
+        assert!(reply.error.unwrap().contains("Too much is waiting"));
+        device.frames.held.release(held);
+        device.ask("2", Command::Settings);
+        let reply = device.reply();
+        assert_eq!((reply.id.as_str(), reply.error), ("2", None));
+    }
+
+    #[test]
+    fn a_connection_gives_its_share_back_however_it_ends() {
+        let devices = Devices::new(Duration::from_secs(3600));
+        for panics in [false, true] {
+            let (mut frames, queued) = queued_frames();
+            Arc::get_mut(&mut frames).unwrap().held = devices.open("a", 1);
+            assert!(frames.reply(vec![b' '; 64 << 20], None).unwrap());
+            // A request of the connection's that outlives it waits and keeps the frames.
+            let waiting = std::thread::spawn({
+                let frames = frames.clone();
+                move || frames.held.begin_large().is_ok()
+            });
+            frames.held.until_waiting(1);
+            let queued = Queued {
+                messages: queued,
+                outbox: frames.clone(),
+            };
+            let ended = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                let _queued = queued;
+                assert!(!panics, "the connection's thread ends");
+            }));
+            assert_eq!(ended.is_err(), panics);
+            assert!(!waiting.join().unwrap());
+            assert!(frames.queue.is_empty());
+            assert!(devices.open("a", 2).begin_large().is_ok());
+        }
     }
 
     #[test]
