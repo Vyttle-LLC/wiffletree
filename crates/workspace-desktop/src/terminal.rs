@@ -2,44 +2,54 @@
 //! itself; nothing about them reaches the host, the automation socket or a log.
 pub(crate) mod engine;
 mod folders;
+mod glyphs;
 mod pane;
 mod screen;
 pub(crate) mod session;
 
 use crate::hosts::{HostChoice, Hosts};
 use gpui::{prelude::*, *};
+#[cfg(test)]
+pub(crate) use pane::tests::open_running_shell as open_running;
 pub(crate) use pane::{Pane, Summoned, Terminals, Toggled};
-use std::time::Duration;
 
-/// Every number that bounds the terminal, in one place.
+/// What bounds the terminal's shells, output, input, memory and time.
 pub(crate) mod limits {
     use std::time::Duration;
 
     /// Shells in the whole app, with the engine threads of restarted tabs that have not returned.
     pub(crate) const SHELLS: usize = 8;
     /// The largest grid. A larger pane leaves a margin.
-    pub(crate) const COLUMNS: u16 = 400;
-    pub(crate) const ROWS: u16 = 120;
+    pub(crate) const COLUMNS: u16 = 300;
+    pub(crate) const ROWS: u16 = 80;
 
     /// Output the engine is given in one call, which nothing can interrupt.
     pub(crate) const PIECE: usize = 64;
     /// What the engine thread aims to spend on output before it looks at input again.
     pub(crate) const BUDGET: Duration = Duration::from_millis(8);
     /// How often the engine thread publishes while output keeps coming.
-    pub(crate) const FRAME: Duration = Duration::from_millis(16);
-    /// What one draw may spend on shaping rows. The rest wait for the next draw.
+    pub(crate) const FRAME: Duration = Duration::from_millis(33);
+    /// The same after something the human did, such as a key or scrolling.
+    pub(crate) const ASKED_FRAME: Duration = Duration::from_millis(16);
+    /// What one draw may spend on planning rows, shaping text and making rasters. What is left
+    /// waits for the next draw.
     pub(crate) const SHAPING: Duration = Duration::from_millis(4);
-    /// How many characters a row may draw on top of others, for each of its cells.
-    pub(crate) const STACKED: usize = 1;
-    /// How many characters of the cell under the cursor are drawn again in its color.
-    pub(crate) const UNDER_CURSOR: usize = 16;
+    /// How much a screen may draw besides each cell's background and first character: characters
+    /// on top of others, and lines.
+    pub(crate) const EXTRAS: usize = 8_000;
+    /// Shaped texts kept. More than the largest screen has cells.
+    pub(crate) const TEXTS: usize = 64 << 10;
     /// How many times a draw's cost the window's thread rests before the next one.
-    pub(crate) const REST: u32 = 3;
+    pub(crate) const REST: u32 = 9;
     /// An engine call that takes longer means the tab is not responding.
     pub(crate) const UNRESPONSIVE: Duration = Duration::from_secs(2);
 
-    /// Output read and not yet parsed. The shell waits once it is full.
+    /// Output read and not yet parsed. The shell waits once it is full, or over by one read.
     pub(crate) const OUTPUT: usize = 256 << 10;
+    /// Output read at once.
+    pub(crate) const READ: usize = 16 << 10;
+    /// Input written at once.
+    pub(crate) const WRITE: usize = 4 << 10;
     /// Input the shell has not read. What does not fit is refused, and the tab says so.
     pub(crate) const INPUT: usize = 2 << 20;
     /// Requests the engine thread has not taken.
@@ -51,10 +61,10 @@ pub(crate) mod limits {
 
     /// How long quitting waits for the shells to end: the hang-up's own grace, and a little more.
     pub(crate) const QUIT_WAIT: Duration = Duration::from_millis(6500);
+    /// How long a quit that cannot ask or wait, such as a logout's, gives the shells.
+    pub(crate) const LAST_WAIT: Duration = Duration::from_millis(500);
 }
 
-/// How long a quit that cannot ask or wait, such as a logout's, gives the shells.
-const LAST_WAIT: Duration = Duration::from_millis(500);
 const CONTEXT: &str = "Terminal";
 /// Why the Terminal button is disabled while the window shows another Mac.
 pub(crate) const ELSEWHERE: &str = "Terminal works on This Mac";
@@ -109,6 +119,21 @@ pub(crate) fn pane(cx: &App) -> Option<Entity<Pane>> {
     cx.try_global::<Terminals>().map(|pane| pane.0.clone())
 }
 
+/// The pane, where a window shows it: open, and for This Mac only.
+pub(crate) fn shown(remote: bool, cx: &App) -> Option<Entity<Pane>> {
+    pane(cx).filter(|pane| !remote && pane.read(cx).is_open())
+}
+
+/// The pane in a window, cached, so that what else redraws does not paint the terminal again.
+pub(crate) fn view(pane: Entity<Pane>) -> impl IntoElement {
+    pane.cached(crate::ui::full())
+}
+
+/// The project that archiving a session takes out of sight, when terminals are open in it.
+pub(crate) fn project_of(session: &str, cx: &App) -> Option<String> {
+    pane(cx)?.read(cx).project_of(session)
+}
+
 /// Whether the window shows This Mac, the only one whose folders are here.
 pub(crate) fn is_here(cx: &App) -> bool {
     (cx.try_global::<Hosts>()).is_some_and(|hosts| hosts.selected == HostChoice::ThisMac)
@@ -151,63 +176,106 @@ pub(crate) fn watch_focus(window: &mut Window, cx: &mut App) {
         .detach();
 }
 
-/// The one question before quitting while programs run in any tab, or none to ask.
-pub(crate) fn quit_question(programs: &[(String, String)]) -> Option<String> {
-    let (program, place) = programs.first()?;
-    Some(match programs.len() {
-        1 => format!("{program} is still running in {place}. Quitting ends it."),
-        count => {
-            let each = programs
-                .iter()
-                .map(|(program, place)| format!("{program} in {place}"));
-            let each: Vec<_> = each.collect();
-            format!(
-                "{count} programs are still running in terminals: {}. Quitting ends them.",
-                each.join(", ")
-            )
+/// What is about to end the shells, for the question before it does.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) enum Ending {
+    Quit,
+    Update,
+    CloseWindow,
+    /// Archiving this project, which ends its shells alone.
+    Archive(String),
+}
+
+impl Ending {
+    fn title(&self) -> &'static str {
+        match self {
+            Self::Quit => "Quit and end your terminals?",
+            Self::Update => "Restart to update and end your terminals?",
+            Self::CloseWindow => "Close the window and end your terminals?",
+            Self::Archive(_) => "Archive the project and end its terminals?",
         }
-    })
+    }
+
+    fn button(&self) -> &'static str {
+        match self {
+            Self::Quit => "Quit",
+            Self::Update => "Restart",
+            Self::CloseWindow => "Close",
+            Self::Archive(_) => "Archive",
+        }
+    }
+
+    fn doing(&self) -> &'static str {
+        match self {
+            Self::Quit => "Quitting",
+            Self::Update => "Restarting",
+            Self::CloseWindow => "Closing the window",
+            Self::Archive(_) => "Archiving",
+        }
+    }
+
+    /// The one question while programs run in the tabs, or none to ask.
+    pub(crate) fn question(&self, programs: &[(String, String)]) -> Option<String> {
+        let (program, place) = programs.first()?;
+        let doing = self.doing();
+        Some(match programs.len() {
+            1 => format!(
+                "{program} is still running in {place}. {doing} ends it and every terminal's shell."
+            ),
+            count => {
+                let each = programs.iter();
+                let each: Vec<_> = each
+                    .map(|(program, place)| format!("{program} in {place}"))
+                    .collect();
+                let each = each.join(", ");
+                format!(
+                    "{count} programs are still running in terminals: {each}. {doing} ends them \
+                     and every terminal's shell."
+                )
+            }
+        })
+    }
 }
 
-/// What the tabs run now, as the question needs it.
-fn running(cx: &App) -> Option<String> {
-    quit_question(&pane(cx)?.read(cx).programs())
-}
-
-/// Asks before a quit ends the programs in the tabs, and goes on with `then` unless the human
-/// cancels. Deferred, because ⌘Q arrives while its window is mid-update and cannot ask.
-pub(crate) fn ask_before_quit(
+/// Asks what the tabs run right now, and the human when that is anything, before it ends. Goes on
+/// with `then` unless they cancel. Deferred, because a key or a click arrives while its window is
+/// mid-update and cannot ask.
+pub(crate) fn ask_before(
+    ending: Ending,
     cx: &mut App,
     cancelled: impl FnOnce(&mut App) + 'static,
     then: impl FnOnce(&mut App) + 'static,
 ) {
-    cx.defer(|cx| ask(cx, cancelled, then));
-}
-
-fn ask(
-    cx: &mut App,
-    cancelled: impl FnOnce(&mut App) + 'static,
-    then: impl FnOnce(&mut App) + 'static,
-) {
-    let window = cx.active_window().or_else(|| crate::main_window(cx));
-    let (Some(question), Some(window)) = (running(cx), window) else {
-        return then(cx);
+    let project = match &ending {
+        Ending::Archive(project) => Some(project.clone()),
+        _ => None,
     };
-    let answer = window.update(cx, |_, window, cx| {
-        window.prompt(
-            PromptLevel::Warning,
-            "Quit and end what runs in your terminals?",
-            Some(&question),
-            &["Quit", "Cancel"],
-            cx,
-        )
-    });
-    let Ok(answer) = answer else {
-        return then(cx);
-    };
+    let shells = pane(cx).map(|pane| pane.read(cx).shells_of(project.as_deref()));
+    let shells = shells.unwrap_or_default();
+    if shells.is_empty() {
+        return cx.defer(then);
+    }
+    // Asking a shell makes system calls, which the window does not wait for.
+    let found = cx.background_spawn(async move { pane::programs_of(shells) });
     cx.spawn(async move |cx| {
-        let quits = answer.await == Ok(0);
-        cx.update(|cx| if quits { then(cx) } else { cancelled(cx) });
+        let Some(question) = ending.question(&found.await) else {
+            return cx.update(then);
+        };
+        let answer = cx.update(|cx| {
+            let window = cx.active_window().or_else(|| crate::main_window(cx))?;
+            let ask = |_: AnyView, window: &mut Window, cx: &mut App| {
+                let buttons = [ending.button(), "Cancel"];
+                let level = PromptLevel::Warning;
+                window.prompt(level, ending.title(), Some(&question), &buttons, cx)
+            };
+            window.update(cx, ask).ok()
+        });
+        // With no window left there is nobody to ask.
+        let goes_on = match answer {
+            Some(answer) => answer.await == Ok(0),
+            None => true,
+        };
+        cx.update(|cx| if goes_on { then(cx) } else { cancelled(cx) });
     })
     .detach();
 }
@@ -222,7 +290,7 @@ pub(crate) fn end_all(cx: &mut App) -> session::HangUps {
 /// Ends every shell and goes on once they have ended, or after `QUIT_WAIT`. The wait is on a
 /// thread of its own, and no engine thread is waited for.
 pub(crate) fn end_all_then(cx: &mut App, then: impl FnOnce(&mut App) + 'static) {
-    let hang_ups = end_all(cx);
+    let hang_ups = quit(cx);
     let ended = cx.background_spawn(async move { hang_ups.wait(limits::QUIT_WAIT) });
     cx.spawn(async move |cx| {
         ended.await;
@@ -233,31 +301,29 @@ pub(crate) fn end_all_then(cx: &mut App, then: impl FnOnce(&mut App) + 'static) 
 
 /// Ends every shell where nothing may ask or wait long, as at a logout.
 pub(crate) fn end_all_now(cx: &mut App) {
-    end_all(cx).wait(LAST_WAIT);
+    quit(cx).wait(limits::LAST_WAIT);
 }
 
-/// Whether the main window may close now. While programs run it asks first, and closes it then.
+/// Ends every shell for good: none starts after it.
+fn quit(cx: &mut App) -> session::HangUps {
+    if let Some(pane) = pane(cx) {
+        pane.read(cx).stop_starting();
+    }
+    end_all(cx)
+}
+
+/// Whether the main window may close now. With shells open it looks at what they run, asks if
+/// that is anything, and closes the window then.
 pub(crate) fn window_may_close(window: &mut Window, cx: &mut App) -> bool {
-    let Some(question) = running(cx) else {
+    if pane(cx).is_none_or(|pane| pane.read(cx).shells_of(None).is_empty()) {
         end_all(cx);
         return true;
-    };
-    let answer = window.prompt(
-        PromptLevel::Warning,
-        "Close the window and end what runs in your terminals?",
-        Some(&question),
-        &["Close", "Cancel"],
-        cx,
-    );
+    }
     let window = window.window_handle();
-    cx.spawn(async move |cx| {
-        if answer.await == Ok(0) {
-            cx.update(|cx| {
-                end_all(cx);
-                let _ = window.update(cx, |_, window, _| window.remove_window());
-            });
-        }
-    })
-    .detach();
+    let close = move |cx: &mut App| {
+        end_all(cx);
+        let _ = window.update(cx, |_, window, _| window.remove_window());
+    };
+    ask_before(Ending::CloseWindow, cx, |_| {}, close);
     false
 }

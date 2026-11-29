@@ -160,19 +160,32 @@ impl Ghostty {
     }
 
     fn key(&mut self, press: &Press) -> Result<Vec<u8>, Error> {
-        let unshifted = single(&press.key);
-        let typed = !press.text.is_empty();
+        // GPUI gives Control with a shifted symbol as that symbol, and no Shift.
+        let symbol = single(&press.key).filter(|_| press.modifiers.control);
+        let shifted = symbol.and_then(unshifted);
+        let unshifted = shifted.or_else(|| single(&press.key));
+        let name = shifted.map_or_else(|| press.key.clone(), String::from);
+        let text = if shifted.is_some() {
+            &press.key
+        } else {
+            &press.text
+        };
+        let shift = press.modifiers.shift || shifted.is_some();
+        let typed = !text.is_empty();
         let sent = self.terminal.key(&KeyInput {
             action: press.action,
-            key: Key::named(&press.key),
-            modifiers: press.modifiers,
+            key: Key::named(&name),
+            modifiers: Modifiers {
+                shift,
+                ..press.modifiers
+            },
             // The layout used these up to make the text.
             consumed: Modifiers {
-                shift: press.modifiers.shift && typed,
+                shift: shift && typed,
                 option: press.modifiers.option && typed && !press.modifiers.control,
                 ..Modifiers::default()
             },
-            text: &press.text,
+            text,
             unshifted,
             composing: false,
         })?;
@@ -344,6 +357,14 @@ impl Engine for Ghostty {
 fn single(key: &str) -> Option<char> {
     let mut characters = key.chars();
     characters.next().filter(|_| characters.next().is_none())
+}
+
+/// The key of a US keyboard that types with Shift one of the symbols Control means something with.
+fn unshifted(symbol: char) -> Option<char> {
+    const SHIFTED: &str = "~@^_{}|?";
+    const PLAIN: &str = "`26-[]\\/";
+    let index = SHIFTED.find(symbol)?;
+    PLAIN[index..].chars().next()
 }
 
 /// A size within the pane's own limits, which are tighter than the engine's.

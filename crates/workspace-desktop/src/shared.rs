@@ -363,6 +363,33 @@ pub(super) trait Requests: Sized + 'static {
     ) where
         Self: EventEmitter<Intent>,
     {
+        // A project's terminals end with it, so it asks about them first.
+        let project = archived
+            .then(|| crate::terminal::project_of(&session_id, cx))
+            .flatten();
+        let Some(project) = project else {
+            return self.set_archived_now(session_id, archived, window, cx);
+        };
+        let (weak, window) = (cx.weak_entity(), window.window_handle());
+        let archive = move |cx: &mut App| {
+            let _ = window.update(cx, |_, window, cx| {
+                weak.update(cx, |view, cx| {
+                    view.set_archived_now(session_id, archived, window, cx);
+                })
+            });
+        };
+        let ending = crate::terminal::Ending::Archive(project);
+        crate::terminal::ask_before(ending, cx, |_| {}, archive);
+    }
+    fn set_archived_now(
+        &mut self,
+        session_id: String,
+        archived: bool,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) where
+        Self: EventEmitter<Intent>,
+    {
         if archived && self.bridge().offers(capability::DISCARD_UNCOMMITTED) {
             return self.archive(session_id, false, window, cx);
         }

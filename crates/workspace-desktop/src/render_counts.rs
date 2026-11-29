@@ -31,6 +31,15 @@ struct Stage {
     count: u32,
     total: Duration,
     longest: Duration,
+    each: Vec<Duration>,
+}
+
+impl Stage {
+    fn p95(&self) -> Duration {
+        let mut each = self.each.clone();
+        each.sort_unstable();
+        (each.get(each.len() * 95 / 100).copied()).unwrap_or_default()
+    }
 }
 
 /// Counts one render of `view`.
@@ -83,6 +92,7 @@ fn record(stage: &'static str, took: Duration) {
         stage.count += 1;
         stage.total += took;
         stage.longest = stage.longest.max(took);
+        stage.each.push(took);
     });
 }
 
@@ -253,12 +263,17 @@ fn print_stages(elapsed: Duration, cpu: Duration) {
     let ms = |d: Duration| d.as_secs_f64() * 1000.;
     let lines: Vec<String> = STAGES.with_borrow_mut(|stages| {
         let lines = stages.iter().map(|(name, stage)| match *name {
-            "stall" => format!("longest stall={:.1}ms", ms(stage.longest)),
+            "stall" => format!(
+                "longest stall={:.1}ms p95={:.1}ms",
+                ms(stage.longest),
+                ms(stage.p95())
+            ),
             "missed frame" => format!("missed frames={}", stage.count),
             _ => format!(
-                "{name}={:.1}/s avg={:.2}ms max={:.2}ms",
+                "{name}={:.1}/s avg={:.2}ms p95={:.2}ms max={:.2}ms",
                 stage.count as f64 / elapsed.as_secs_f64(),
                 ms(stage.total) / stage.count as f64,
+                ms(stage.p95()),
                 ms(stage.longest)
             ),
         });

@@ -3,7 +3,8 @@
 //! or quitting with none working, closes the windows and leaves the Dock, and the menu bar icon
 //! shows how many work. Only Quit Wiffletree from the icon, or Stop agents and quit, ends the
 //! app, and only then does a staged update install. A child host stops with the app, so the app
-//! simply quits.
+//! asks nothing about agents. Either way it first asks about programs running in the terminals,
+//! and waits for their shells to end.
 use crate::{bridge::Bridge, menu_bar, native_quit, terminal, update};
 use gpui::*;
 use std::{rc::Rc, time::Duration};
@@ -254,7 +255,8 @@ fn quit(cx: &mut App) {
         return;
     }
     // Going to the background ends the terminals too, so both kinds of quit ask about them.
-    terminal::ask_before_quit(cx, |cx| cx.set_deciding(false), decide_quit);
+    let ending = terminal::Ending::Quit;
+    terminal::ask_before(ending, cx, |cx| cx.set_deciding(false), decide_quit);
 }
 
 fn decide_quit(cx: &mut App) {

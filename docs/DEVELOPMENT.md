@@ -78,8 +78,9 @@ The app and its host are separate processes. The desktop reaches the host only o
 Quitting follows the host:
 
 - With a launchd host and agents working, ⌘Q asks **Quit Wiffletree?**, with **Keep them running** (the default) and **Stop agents and quit**. Keeping them, or quitting with nothing working, closes the windows and leaves the Dock. Closing the last window does the same. The app then runs in the background with an icon in the menu bar, quiet while no agent works and showing the count while any does, turns started later by a timer included. Its menu has **Open Wiffletree**, **Stop agents and quit** and **Quit Wiffletree**, which ends the app and leaves the host and its turns running.
-- With a child host, ⌘Q quits at once, as before, and the child stops with its turns.
-- A quit from the Dock decides as ⌘Q does. Every other quit ends the app at once: a logout, restart or shutdown, and a quit a script or installer sends, as `scripts/install.sh` does before it replaces the app (`crates/workspace-desktop/src/native_quit.rs`). A launchd host keeps running through it; a child host stops with its turns.
+- With a child host, ⌘Q asks nothing about agents, and the child stops with its turns.
+- With either, ⌘Q, closing the window and Restart to update first ask while a program runs in a terminal (see The terminal pane), and ⌘Q and Restart to update wait up to 6.5 seconds for the shells to end.
+- A quit from the Dock decides as ⌘Q does. Every other quit ends the app without asking, after at most half a second for the terminals: a logout, restart or shutdown, and a quit a script or installer sends, as `scripts/install.sh` does before it replaces the app (`crates/workspace-desktop/src/native_quit.rs`). A launchd host keeps running through it; a child host stops with its turns.
 - A downloaded update installs only when the app process exits: on Quit Wiffletree, on Stop agents and quit, or with a child host on ⌘Q. Closing into the background keeps it waiting.
 - While any turn or compaction runs, the host holds one power assertion that keeps the Mac from idle sleep (`pmset -g assertions` lists "Wiffletree agents are working"). The display may still sleep, and a closed lid with no external display still sleeps the Mac.
 
@@ -356,14 +357,27 @@ Full-desktop UI evaluators drive the screen through **Wiffletree Evaluator**, a 
 
 ## The terminal pane
 
-The desktop app starts the human's shells itself, with `workspace_core::login_shell`; nothing about them reaches the host, and nothing typed or shown is stored or logged. `crates/workspace-desktop/src/terminal.rs` holds every limit (`limits`), the keys and what quitting does.
+The desktop app starts the human's shells itself, with `workspace_core::login_shell`; nothing about them reaches the host, and nothing typed or shown is stored or logged. `crates/workspace-desktop/src/terminal.rs` holds what bounds a shell's output, input, memory and time (`limits`), the keys and what quitting does.
 
 - **Threads** (`terminal/session.rs`). Each tab has a reader, a writer and an engine thread that owns its `ghostty_vt::Terminal`. A call into the engine cannot be interrupted, so **the window's thread never calls it and never waits for it**: it adds to bounded queues and draws the latest published `Frame`. Output is parsed in 64-byte pieces; between them the engine thread aims to spend no more than 8 ms before it looks at input again.
 - **A tab that does not respond.** When one call takes over 2 seconds the tab says so and offers Restart, which hangs the shell up, leaves the stuck thread behind and starts another. A thread left behind counts against the limit of shells until its call returns. Every hang-up is on a thread of its own.
 - **Engines** (`terminal/engine.rs`) are behind a trait, so that tests can stand in one that blocks or fails.
-- **Drawing** (`terminal/screen.rs`). Rows the engine did not change are shared between frames, and their shaped text is kept. A draw shapes rows for 4 ms at most and leaves the rest to the next, and the window's thread rests between draws in proportion to what they cost.
+- **Pacing.** A frame is published at most every 33 ms while output keeps coming, and every 16 ms after something the human did. Everything printed meanwhile is parsed first.
+- **Drawing** (`terminal/screen.rs`, `terminal/glyphs.rs`). Rows the engine did not change are shared between frames. Each cell's text is shaped once and kept, and drawn glyph by glyph in one layer, so colors cost no shaping. A draw spends 4 ms at most on what is new and leaves the rest to the next; a screen draws only so much besides each cell's background and first character; and the window's thread rests between draws in proportion to what they cost. The view is cached, so what else redraws does not paint the terminal again. The grid is 300×80 at most, and a larger pane leaves a margin.
+- **What heavy output costs**, against the PRD's 8 ms of main-thread time at p95 for each batch of updates while streaming. Measured on November 29, 2026 with a release build on an M3 Pro, the app at utility priority because a script launched it and the load average 4 to 6. "Dense color" is a text color and a background of its own in every cell, the whole screen again and again. A wake is everything the main run loop did before it waited again, the rest of the window's drawing included. "Beside typing" is while a script typed into the composer, about 12 keys a second.
+
+  | Grid | Output | A draw, p95 | A wake, p95 | Main thread busy | Busy beside typing | A key, p95 |
+  | --- | --- | --- | --- | --- | --- | --- |
+  | 176×33 | ordinary | 0.15 ms | 1.4 ms | 4 % | 6 % | 2.2 ms |
+  | 176×33 | dense color | 1.13 ms | 2.8 ms | 9 % | 12 % | 4.1 ms |
+  | 210×40 | ordinary | 0.18 ms | 1.3 ms | 4 % | 5 % | 1.7 ms |
+  | 210×40 | dense color | 2.08 ms | 3.3 ms | 10 % | 17 % | 5.0 ms |
+  | 276×54 | ordinary | 0.26 ms | 1.4 ms | 4 % | 6 % | 2.0 ms |
+  | 276×54 | dense color | 2.83 ms | 5.1 ms | 15 % | 15 % | 6.3 ms |
+
+  To repeat it, start the app with `WIFFLETREE_RENDER_COUNTS=1`, a scratch data folder and its standard error in a file, and run `scripts/measure_terminal.py flood` in its terminal and `scripts/measure_terminal.py read` on that file. ⌘− makes the grid larger.
 - **Keys.** A key bound to `NoAction` in `terminal::bindings` is the shell's while the terminal has the focus. Keys that only type go through the system's text input, so input methods and dead keys work.
-- **Quitting.** Nothing survives a quit, and no shell runs where it cannot be seen: closing the window and going to the menu bar end the shells too. All three ask first while a program runs. A logout or an installer's quit cannot ask; it hangs up and waits half a second.
+- **Quitting.** No shell runs where it cannot be seen: closing the window, going to the menu bar and archiving a project end the shells too, its own in the last case. Those, quitting and Restart to update look at what runs right then and ask first if that is anything. A program that took the shell's place with `exec` counts; a background job does not, because a shell keeps helpers of its own among them. Once a quit has begun no shell starts. A logout or an installer's quit cannot ask; it hangs up and waits half a second, which a program that ignores the hang-up outlives.
 - **This Mac only.** While the window shows another Mac's host the pane and its button are off.
 
 ## Releases and updates

@@ -1735,7 +1735,7 @@ fn main() -> anyhow::Result<()> {
                     })?))
             }
             _ => anyhow::bail!(
-                "Usage: workspace-desktop --data-dir <directory> [--demo-repository <repository-root>] [--automation-socket <path>]"
+                "Usage: workspace-desktop --data-dir <directory> [--demo-repository <repository-root>] [--automation-socket <path>]\n\nThe automation socket is for development. What connects to it can type anywhere in the app, into its terminals too."
             ),
         }
     }

@@ -501,7 +501,17 @@ impl Sidebar {
                 })
         });
     }
+    /// Installing quits, so it asks about the terminals as quitting does.
     fn install_update(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let (weak, window) = (cx.weak_entity(), window.window_handle());
+        let install = move |cx: &mut App| {
+            let _ = window.update(cx, |_, window, cx| {
+                weak.update(cx, |view, cx| view.install_update_now(window, cx))
+            });
+        };
+        crate::terminal::ask_before(crate::terminal::Ending::Update, cx, |_| {}, install);
+    }
+    fn install_update_now(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         let Some(staged) = cx.global_mut::<PendingUpdate>().0.take() else {
             return;
         };
@@ -3065,6 +3075,32 @@ mod lens_tests {
             ..Default::default()
         };
         cx.update(|window, cx| sidebar.update(cx, |s, cx| s.share(shared, window, cx)));
+    }
+
+    #[gpui::test]
+    fn restarting_to_update_asks_about_the_terminals_before_it_installs(cx: &mut TestAppContext) {
+        let home = tempfile::tempdir().unwrap();
+        let is_hung_up = crate::terminal::open_running(cx);
+        let (sidebar, cx) = open(&home, cx);
+        cx.update(|_, cx| {
+            cx.set_global(super::PendingUpdate(Some(crate::update::Staged::fake("9"))));
+        });
+        // With no agent working, and from the question about agents, which installs next.
+        let ways: [fn(&mut Sidebar, &mut Window, &mut gpui::Context<Sidebar>); 2] =
+            [Sidebar::restart_to_update, Sidebar::install_update];
+        for start in ways {
+            cx.update(|window, cx| sidebar.update(cx, |s, cx| start(s, window, cx)));
+            cx.run_until_parked();
+            let until = std::time::Instant::now() + std::time::Duration::from_secs(20);
+            while !cx.has_pending_prompt() && std::time::Instant::now() < until {
+                cx.run_until_parked();
+            }
+            assert!(cx.has_pending_prompt(), "it asks");
+            cx.simulate_prompt_answer("Cancel");
+            cx.run_until_parked();
+            let staged = cx.update(|_, cx| cx.global::<super::PendingUpdate>().0.is_some());
+            assert!(staged && !is_hung_up(), "nothing happened");
+        }
     }
 
     #[gpui::test]

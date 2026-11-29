@@ -35,6 +35,24 @@ pub(crate) trait Shell: Send + Sync {
     fn hang_up(&self);
 }
 
+/// What a login shell's process is called.
+const SHELLS: [&str; 10] = [
+    "zsh", "bash", "sh", "fish", "dash", "ksh", "tcsh", "csh", "nu", "elvish",
+];
+
+/// A process's name, as a program chose it, made safe to show.
+pub(crate) fn process_name(pid: i32) -> Option<String> {
+    let mut name = [0u8; 256];
+    // SAFETY: the buffer is valid for its length.
+    let length = unsafe { libc::proc_name(pid, name.as_mut_ptr().cast(), name.len() as u32) };
+    shown_name(name.get(..usize::try_from(length).ok()?)?)
+}
+
+fn shown_name(name: &[u8]) -> Option<String> {
+    let name = ghostty_vt::title(&String::from_utf8_lossy(name));
+    (!name.is_empty()).then_some(name)
+}
+
 impl Shell for ShellSession {
     fn read(&self, buffer: &mut [u8]) -> io::Result<usize> {
         io::Read::read(&mut &*self, buffer)
@@ -46,7 +64,13 @@ impl Shell for ShellSession {
         ShellSession::resize(self, size)
     }
     fn foreground_program(&self) -> io::Result<Option<i32>> {
-        ShellSession::foreground_program(self)
+        let program = ShellSession::foreground_program(self)?;
+        // A program that took the shell's place with `exec` has its process too.
+        let replaced = || {
+            let name = process_name(self.leader())?;
+            (!SHELLS.contains(&name.as_str())).then_some(self.leader())
+        };
+        Ok(program.or_else(replaced))
     }
     fn hang_up(&self) {
         // The terminal is closed even when a process outlasts the hang-up.
@@ -99,11 +123,28 @@ impl HangUps {
         });
     }
 
+    /// Counts a shell that is being started, so that quitting waits until it can be hung up.
+    pub(crate) fn hold(&self) -> Hold {
+        *lock(&self.0.0) += 1;
+        Hold(self.clone())
+    }
+
     /// Waits until every hang-up is over, but no longer than `most`. Says whether they are.
     pub(crate) fn wait(&self, most: Duration) -> bool {
         let (running, ended) = &*self.0;
         let waited = ended.wait_timeout_while(lock(running), most, |running| *running > 0);
         *waited.unwrap_or_else(PoisonError::into_inner).0 == 0
+    }
+}
+
+/// A shell being started, among the hang-ups.
+pub(crate) struct Hold(HangUps);
+
+impl Drop for Hold {
+    fn drop(&mut self) {
+        let (running, ended) = &*self.0.0;
+        *lock(running) -= 1;
+        ended.notify_all();
     }
 }
 
@@ -341,7 +382,7 @@ impl Drop for Session {
 }
 
 fn read_output(shared: &Shared, shell: &dyn Shell) {
-    let mut buffer = vec![0; 16 << 10];
+    let mut buffer = vec![0; limits::READ];
     loop {
         let read = shell.read(&mut buffer).unwrap_or(0);
         let inbox = lock(&shared.inbox);
@@ -376,7 +417,7 @@ fn write_input(shared: &Shared, shell: &dyn Shell) {
         if outbox.closed {
             return;
         }
-        let next: Vec<u8> = outbox.bytes.iter().take(4096).copied().collect();
+        let next: Vec<u8> = outbox.bytes.iter().take(limits::WRITE).copied().collect();
         drop(outbox);
         // The bytes stay counted until the shell has them, so the limit holds while it does not.
         match shell.write(&next) {
@@ -394,6 +435,15 @@ struct Work {
     resize: Option<Size>,
     drag: Option<(f64, f64)>,
     point: Option<Option<(u16, u16)>>,
+}
+
+impl Work {
+    fn is_asked(&self) -> bool {
+        !self.requests.is_empty()
+            || self.resize.is_some()
+            || self.drag.is_some()
+            || self.point.is_some()
+    }
 }
 
 /// Waits for work, for no longer than `patience` when there is something left to publish. `None`
@@ -433,11 +483,13 @@ fn take_work(shared: &Shared, patience: Option<Duration>) -> Option<Work> {
 
 /// The engine thread. Returns when the session is closed, or with the error that ends it.
 fn run(shared: &Shared, shell: &dyn Shell, engine: &mut impl Engine) -> Result<(), Error> {
-    let mut published = Instant::now();
+    let mut published: Option<Instant> = None;
     let mut stale = true;
+    // The human did something, and sees what came of it sooner than output by itself.
+    let mut asked = true;
     let mut rest: Vec<u8> = Vec::new();
     loop {
-        let due = limits::FRAME.saturating_sub(published.elapsed());
+        let due = due_in(published, asked);
         let patience = if rest.is_empty() {
             stale.then_some(due)
         } else {
@@ -446,6 +498,7 @@ fn run(shared: &Shared, shell: &dyn Shell, engine: &mut impl Engine) -> Result<(
         let Some(work) = take_work_unless(shared, patience, !rest.is_empty()) else {
             return Ok(());
         };
+        asked |= work.is_asked();
         if let Some(size) = work.resize {
             let (used, replies) = shared.call(|| engine.resize(size))?;
             // The shell hears of the size the engine really has.
@@ -482,18 +535,29 @@ fn run(shared: &Shared, shell: &dyn Shell, engine: &mut impl Engine) -> Result<(
             rest.drain(..fed);
             stale = true;
         }
-        if stale && (published.elapsed() >= limits::FRAME || rest.is_empty()) {
+        let ends = work.output_ended && rest.is_empty();
+        if stale && (ends || due_in(published, asked).is_zero()) {
             let frame = shared.call(|| engine.frame())?;
             *lock(&shared.frame) = Some(Arc::new(frame));
             shared.wake();
-            published = Instant::now();
-            stale = false;
+            published = Some(Instant::now());
+            (stale, asked) = (false, false);
         }
-        if work.output_ended && rest.is_empty() {
+        if ends {
             shared.tell(Event::Exited);
             return Ok(());
         }
     }
+}
+
+/// How long until the next frame may be published. Output that keeps coming is taken meanwhile.
+fn due_in(published: Option<Instant>, asked: bool) -> Duration {
+    let pause = if asked {
+        limits::ASKED_FRAME
+    } else {
+        limits::FRAME
+    };
+    published.map_or(Duration::ZERO, |at| pause.saturating_sub(at.elapsed()))
 }
 
 /// Takes work, leaving the output while some is still being parsed.

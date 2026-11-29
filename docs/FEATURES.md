@@ -215,7 +215,7 @@ Choosing the repository on a Mac is what lets Wiffletree push to it, only to its
 
 **A terminal under the conversation.** The Terminal button, or ⌃\`, opens a pane with your own login shell in the conversation's folder: the ticket's worktree, or the project's folder. The + menu offers the project's folder, its open tickets' worktrees, its repositories and your home folder. Each project has its own tabs, up to 8 shells in all, and they keep running while you look at another project. ⌘-click opens a link; holding ⌘ over one shows where it goes.
 
-**It is yours, not the agents'.** The app starts the shell itself, without the agents' variables or their guarded `git` and `gh`, and nothing passes through the host. Programs that run as you, agents included, could still read it, as with any terminal. Closing a tab or the window, or quitting, asks first while a program runs, and nothing survives a quit. It works on This Mac only.
+**It is yours, not the agents'.** The app starts the shell itself, without the agents' variables or their guarded `git` and `gh`, and nothing passes through the host. Programs that run as you, agents included, could still read it, as with any terminal. Closing a tab or the window, archiving the project, restarting to update or quitting asks first while a program runs, and then ends the shells. At a logout, or when an installer quits the app, it cannot ask, and a program that ignores being hung up may outlive it. It works on This Mac only.
 
 ## Performance
 

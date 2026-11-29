@@ -1,11 +1,12 @@
 //! Draws a frame's cells, and turns the pointer into what the engine is asked.
 use super::{
-    engine::{Frame, Request, Row},
+    engine::{Frame, Request},
+    glyphs::{self, Budget, Glyphs, Line, Shapes, Stroke},
     limits,
     pane::{Pane, colors},
 };
 use crate::palette::mono_font;
-use ghostty_vt::{Attributes, Cell, CursorShape, Rgb, Size as Grid, Underline, Width};
+use ghostty_vt::{CursorShape, Rgb, Size as Grid};
 use gpui::{prelude::*, *};
 use std::{
     ops::Range,
@@ -55,6 +56,14 @@ impl Cells {
         let y = self.height * f32::from(row);
         bounds.origin + PADDING + point(x, y)
     }
+
+    fn span(self, bounds: Bounds<Pixels>, columns: &Range<u16>, row: u16) -> Bounds<Pixels> {
+        let width = self.width * f32::from(columns.end.saturating_sub(columns.start));
+        Bounds::new(
+            self.origin(bounds, columns.start, row),
+            size(width, self.height),
+        )
+    }
 }
 
 /// Where the pointer is, in the engine's pixels, and over which cell.
@@ -99,211 +108,22 @@ impl Layout {
         let cell = size(self.cells.width, self.cells.height);
         Bounds::new(self.cells.origin(self.bounds, column, row), cell)
     }
-}
 
-/// Text that is shaped together: cells next to each other that each take one column, whatever
-/// their styles. Shaping costs far more than a change of color does.
-#[derive(Clone, Debug, PartialEq)]
-pub(super) struct Segment {
-    pub(super) column: u16,
-    pub(super) text: String,
-    /// The styles of its text, each with the bytes it covers.
-    pub(super) styles: Vec<(usize, Style)>,
-    /// Its characters are held to the grid; one that is wide or combined is drawn as it comes.
-    pub(super) gridded: bool,
-}
-
-#[derive(Clone, Copy, Debug, PartialEq)]
-pub(super) struct Style {
-    pub(super) foreground: Rgb,
-    pub(super) underline_color: Option<Rgb>,
-    pub(super) attributes: Attributes,
-    pub(super) linked: bool,
-}
-
-/// A cell's colors once inverse video is applied. No background means the screen's.
-fn cell_colors(cell: &Cell, frame: &Frame) -> (Rgb, Option<Rgb>) {
-    let foreground = cell.foreground.unwrap_or(frame.foreground);
-    if cell.attributes.inverse {
-        let background = cell.background.unwrap_or(frame.background);
-        return (background, Some(foreground));
+    pub(super) fn grid(&self) -> Grid {
+        self.grid
     }
-    (foreground, cell.background)
-}
 
-pub(super) fn segments(row: &Row, frame: &Frame) -> Vec<Segment> {
-    let mut segments: Vec<Segment> = Vec::new();
-    // The column that goes on from the last segment.
-    let mut next = 0;
-    let most = row.cells.len() * limits::STACKED;
-    let mut stacked = 0;
-    for (column, cell) in (0u16..).zip(&row.cells) {
-        let text = &row.text[cell.text.clone()];
-        let blank = text.is_empty() || cell.attributes.invisible;
-        let decorated = cell.attributes.underline != Underline::None
-            || cell.attributes.strikethrough
-            || cell.linked;
-        if cell.width == Width::Spacer || (blank && !decorated) {
-            continue;
-        }
-        let style = Style {
-            foreground: cell_colors(cell, frame).0,
-            underline_color: cell.underline_color,
-            attributes: Attributes {
-                // Drawn as backgrounds, and not at all.
-                inverse: false,
-                invisible: false,
-                ..cell.attributes
-            },
-            linked: cell.linked,
-        };
-        let gridded = cell.width == Width::Narrow && text.chars().nth(1).is_none();
-        let text = if blank { " " } else { text };
-        // A cell stacks as many characters as a program likes, and each costs a glyph.
-        stacked += text.chars().count() - 1;
-        let first = text.chars().next().map_or(0, char::len_utf8);
-        let text = if stacked > most { &text[..first] } else { text };
-        if let Some(last) = segments.last_mut()
-            && last.gridded
-            && gridded
-            && next == column
-        {
-            last.text.push_str(text);
-            match last.styles.last_mut() {
-                Some((length, same)) if *same == style => *length += text.len(),
-                _ => last.styles.push((text.len(), style)),
-            }
-        } else {
-            segments.push(Segment {
-                column,
-                text: text.into(),
-                styles: vec![(text.len(), style)],
-                gridded,
-            });
-        }
-        next = column + 1;
-    }
-    segments
-}
-
-/// The spans of a row with a background of their own.
-pub(super) fn backgrounds(row: &Row, frame: &Frame) -> Vec<(Range<u16>, Rgb)> {
-    let mut spans: Vec<(Range<u16>, Rgb)> = Vec::new();
-    for (column, cell) in (0u16..).zip(&row.cells) {
-        let Some(color) = cell_colors(cell, frame).1 else {
-            continue;
-        };
-        match spans.last_mut() {
-            Some((span, last)) if span.end == column && *last == color => span.end += 1,
-            _ => spans.push((column..column + 1, color)),
-        }
-    }
-    spans
-}
-
-fn text_run(style: &Style, length: usize) -> TextRun {
-    let mut font = font(mono_font());
-    if style.attributes.bold {
-        font = font.bold();
-    }
-    if style.attributes.italic {
-        font = font.italic();
-    }
-    let mut color = rgb(style.foreground);
-    if style.attributes.faint {
-        color.a = 0.6;
-    }
-    let underlined = style.attributes.underline != Underline::None || style.linked;
-    TextRun {
-        len: length,
-        font,
-        color,
-        background_color: None,
-        underline: underlined.then(|| UnderlineStyle {
-            thickness: px(1.),
-            color: Some(style.underline_color.map_or(color, rgb)),
-            wavy: style.attributes.underline == Underline::Curly,
-        }),
-        strikethrough: (style.attributes.strikethrough).then_some(StrikethroughStyle {
-            thickness: px(1.),
-            color: Some(color),
-        }),
-    }
-}
-
-/// A row as it was last drawn, kept while the engine gives the same one.
-struct Drawn {
-    row: Arc<Row>,
-    segments: Vec<(u16, ShapedLine)>,
-    backgrounds: Vec<(Range<u16>, Rgb)>,
-}
-
-/// The shaped rows of one tab.
-#[derive(Default)]
-pub(super) struct Shapes {
-    /// `None` until a row is first shaped.
-    rows: Vec<Option<Drawn>>,
-    font_size: Pixels,
-    font: SharedString,
-    /// Where the next draw starts, so that every row has its turn.
-    next: usize,
-    /// Rows are left that this draw had no time to shape. It shows them as they were.
-    pub(super) behind: bool,
-}
-
-impl Shapes {
-    fn update(
-        &mut self,
-        frame: &Frame,
-        font_size: Pixels,
-        cells: Cells,
-        patience: Duration,
-        window: &Window,
-    ) {
-        if self.font_size != font_size || self.font != mono_font() {
-            self.rows.clear();
-            (self.font_size, self.font) = (font_size, mono_font());
-        }
-        self.rows.resize_with(frame.rows.len(), || None);
-        self.behind = false;
-        let began = Instant::now();
-        let count = frame.rows.len();
-        for index in (0..count).map(|step| (self.next + step) % count) {
-            let row = &frame.rows[index];
-            let kept = self.rows[index].as_ref();
-            if kept.is_some_and(|drawn| Arc::ptr_eq(&drawn.row, row)) {
-                continue;
-            }
-            if began.elapsed() >= patience {
-                (self.next, self.behind) = (index, true);
-                return;
-            }
-            self.rows[index] = Some(Drawn {
-                row: row.clone(),
-                segments: segments(row, frame)
-                    .into_iter()
-                    .map(|segment| {
-                        let styles = segment.styles.iter();
-                        let runs: Vec<_> = styles
-                            .map(|(length, style)| text_run(style, *length))
-                            .collect();
-                        let width = segment.gridded.then_some(cells.width);
-                        let text = SharedString::from(segment.text);
-                        let shaped = window
-                            .text_system()
-                            .shape_line(text, font_size, &runs, width);
-                        (segment.column, shaped)
-                    })
-                    .collect(),
-                backgrounds: backgrounds(row, frame),
-            });
-        }
+    #[cfg(test)]
+    pub(super) fn middle(&self, column: u16, row: u16) -> Point<Pixels> {
+        let half = point(self.cells.width / 2., self.cells.height / 2.);
+        self.cells.origin(self.bounds, column, row) + half
     }
 }
 
 /// The active tab's screen.
 pub(super) struct Screen {
     pub(super) pane: Entity<Pane>,
+    pub(super) tab: u64,
     pub(super) frame: Option<Arc<Frame>>,
     pub(super) font_size: Pixels,
     pub(super) focus: FocusHandle,
@@ -313,8 +133,11 @@ pub(super) struct Screen {
 pub(super) struct Painted {
     layout: Layout,
     shapes: Shapes,
+    glyphs: Glyphs,
+    budget: Budget,
+    /// How far below a cell's top its text stands.
+    baseline: Pixels,
     hitbox: Hitbox,
-    cursor_glyph: Option<ShapedLine>,
     marked: Option<ShapedLine>,
     /// What laying it out cost, which its painting adds to.
     took: Duration,
@@ -359,50 +182,53 @@ impl Element for Screen {
         window: &mut Window,
         cx: &mut App,
     ) -> Painted {
+        let began = Instant::now();
         let cells = Cells::measure(self.font_size, window);
         let layout = Layout {
             bounds,
             cells,
             grid: cells.grid(bounds.size),
         };
-        let began = Instant::now();
         // It never waits: a size is only left for the engine thread to find.
-        let mut shapes = self.pane.update(cx, |pane, _| pane.laid_out(layout));
+        let tab = self.tab;
+        let (mut shapes, mut glyphs) = (self.pane).update(cx, |pane, _| pane.laid_out(tab, layout));
+        let mut budget = Budget::new(limits::SHAPING);
         if let Some(frame) = &self.frame {
-            shapes.update(frame, self.font_size, cells, limits::SHAPING, window);
+            shapes.update(frame, self.font_size, &mut glyphs, &mut budget, window);
         }
-        let shape = |text: String, color: Hsla, underlined: bool| {
-            let run = TextRun {
-                len: text.len(),
-                font: font(mono_font()),
-                color,
-                background_color: None,
-                underline: underlined.then(|| UnderlineStyle {
-                    thickness: px(1.),
-                    color: Some(color),
-                    wavy: false,
-                }),
-                strikethrough: None,
-            };
-            let text = SharedString::from(text);
-            (window.text_system()).shape_line(text, self.font_size, &[run], None)
-        };
-        let cursor_glyph = self.frame.as_ref().and_then(|frame| {
-            let cursor = frame.cursor?;
-            let row = frame.rows.get(usize::from(cursor.row))?;
-            let cell = row.cells.get(usize::from(cursor.column))?;
-            let text = row.text[cell.text.clone()].chars();
-            let text: String = text.take(limits::UNDER_CURSOR).collect();
-            (!text.is_empty()).then(|| shape(text, rgb(frame.background), false))
-        });
+        let text = window.text_system();
+        let font = text.resolve_font(&glyphs::face(false, false));
+        let ascent = text.ascent(font, self.font_size);
+        let descent = text.descent(font, self.font_size).abs();
         let marked = (self.marked.clone())
             .filter(|text| !text.is_empty())
-            .map(|text| shape(text.replace(['\n', '\r'], " "), colors::text(), true));
+            .map(|text| {
+                let run = TextRun {
+                    len: text.len(),
+                    font: glyphs::face(false, false),
+                    color: colors::text(),
+                    background_color: None,
+                    underline: Some(UnderlineStyle {
+                        thickness: px(1.),
+                        color: Some(colors::text()),
+                        wavy: false,
+                    }),
+                    strikethrough: None,
+                };
+                let text = SharedString::from(text.replace(['\n', '\r'], " "));
+                let run = TextRun {
+                    len: text.len(),
+                    ..run
+                };
+                (window.text_system()).shape_line(text, self.font_size, &[run], None)
+            });
         Painted {
             layout,
             shapes,
+            glyphs,
+            budget,
+            baseline: (cells.height - ascent - descent) / 2. + ascent,
             hitbox: window.insert_hitbox(bounds, HitboxBehavior::Normal),
-            cursor_glyph,
             marked,
             took: began.elapsed(),
         }
@@ -432,12 +258,17 @@ impl Element for Screen {
                 self.paint_frame(&frame, bounds, painted, window, cx);
             });
         }
-        let shapes = std::mem::take(&mut painted.shapes);
+        let mut shapes = std::mem::take(&mut painted.shapes);
+        shapes.behind |= painted.budget.spent;
+        let glyphs = std::mem::take(&mut painted.glyphs);
         self.listen(&painted.hitbox, window);
         let took = painted.took + began.elapsed();
         crate::render_counts::took("terminal draw", took);
-        self.pane
-            .update(cx, |pane, cx| pane.drawn(shapes, took, cx));
+        let tab = self.tab;
+        let link = self.frame.as_ref().and_then(|frame| frame.link.clone());
+        self.pane.update(cx, |pane, cx| {
+            pane.drawn(tab, shapes, glyphs, link, took, cx);
+        });
     }
 }
 
@@ -446,40 +277,51 @@ impl Screen {
         &self,
         frame: &Frame,
         bounds: Bounds<Pixels>,
-        painted: &Painted,
+        painted: &mut Painted,
         window: &mut Window,
         cx: &mut App,
     ) {
         let cells = painted.layout.cells;
         // A program that changes the screen's background changes it here too.
         window.paint_quad(fill(bounds, rgb(frame.background)));
-        let span = |columns: &Range<u16>, row: u16| {
-            let width = cells.width * f32::from(columns.end.saturating_sub(columns.start));
-            let origin = cells.origin(bounds, columns.start, row);
-            Bounds::new(origin, size(width, cells.height))
-        };
-        for (row, drawn) in (0u16..).zip(&painted.shapes.rows) {
-            let Some(drawn) = drawn else {
-                continue;
-            };
-            for (columns, color) in &drawn.backgrounds {
-                window.paint_quad(fill(span(columns, row), rgb(*color)));
+        // One layer each for what is below and above, not one for every row or run.
+        window.paint_layer(bounds, |window| {
+            for (row, drawn) in (0u16..).zip(&painted.shapes.rows) {
+                let Some(drawn) = drawn else {
+                    continue;
+                };
+                for (columns, color) in &drawn.plan.backgrounds {
+                    window.paint_quad(fill(cells.span(bounds, columns, row), rgb(*color)));
+                }
+                if let Some(selected) = &drawn.row.selected {
+                    let span = cells.span(bounds, selected, row);
+                    window.paint_quad(fill(span, colors::selection()));
+                }
             }
-            if let Some(selected) = &drawn.row.selected {
-                window.paint_quad(fill(span(selected, row), colors::selection()));
+        });
+        let (baseline, budget) = (painted.baseline, &mut painted.budget);
+        window.paint_layer(bounds, |window| {
+            for (row, drawn) in (0u16..).zip(&painted.shapes.rows) {
+                let Some(drawn) = drawn else {
+                    continue;
+                };
+                for (ink, shaped) in drawn.plan.inks.iter().zip(&drawn.shaped) {
+                    let origin = snapped(cells.origin(bounds, ink.column, row), baseline, window);
+                    let color = glyphs::ink(ink.color, ink.faint);
+                    shaped.paint(origin, self.font_size, color, budget, window);
+                }
+                for line in &drawn.plan.lines {
+                    paint_line(line, cells.span(bounds, &line.columns, row), window);
+                }
             }
-            for (column, text) in &drawn.segments {
-                let origin = cells.origin(bounds, *column, row);
-                let _ = text.paint(origin, cells.height, TextAlign::Left, None, window, cx);
+            if let Some(link) = &frame.link {
+                let (column, row) = link.at;
+                let mut line = cells.span(bounds, &(column..column + 1), row);
+                line.origin.y += cells.height - px(2.);
+                line.size.height = px(1.);
+                window.paint_quad(fill(line, colors::link()));
             }
-        }
-        if let Some(link) = &frame.link {
-            let (column, row) = link.at;
-            let mut line = span(&(column..column + 1), row);
-            line.origin.y += cells.height - px(2.);
-            line.size.height = px(1.);
-            window.paint_quad(fill(line, colors::link()));
-        }
+        });
         self.paint_cursor(frame, bounds, painted, window, cx);
     }
 
@@ -487,7 +329,7 @@ impl Screen {
         &self,
         frame: &Frame,
         bounds: Bounds<Pixels>,
-        painted: &Painted,
+        painted: &mut Painted,
         window: &mut Window,
         cx: &mut App,
     ) {
@@ -522,9 +364,15 @@ impl Screen {
             CursorShape::Block => {}
         }
         window.paint_quad(fill(mark, color));
-        if let (CursorShape::Block, Some(glyph)) = (cursor.shape, &painted.cursor_glyph) {
+        // Its text again, in the screen's color. Concealed text is among none of the row's.
+        let drawn = (painted.shapes.rows.get(usize::from(cursor.row))).and_then(Option::as_ref);
+        if let (CursorShape::Block, Some(drawn)) = (cursor.shape, drawn)
+            && let Some(shaped) = drawn.at(cursor.column)
+        {
             let origin = cells.origin(bounds, cursor.column, cursor.row);
-            let _ = glyph.paint(origin, cells.height, TextAlign::Left, None, window, cx);
+            let origin = snapped(origin, painted.baseline, window);
+            let color = rgb(frame.background);
+            shaped.paint(origin, self.font_size, color, &mut painted.budget, window);
         }
     }
 
@@ -558,15 +406,37 @@ impl Screen {
     }
 }
 
-impl Layout {
-    pub(super) fn grid(&self) -> Grid {
-        self.grid
-    }
+/// Where a cell's text stands, on a whole device pixel, so that each text has one raster.
+fn snapped(cell: Point<Pixels>, baseline: Pixels, window: &Window) -> Point<Pixels> {
+    let scale = window.scale_factor();
+    let snap = |at: Pixels| px((at.as_f32() * scale).round() / scale);
+    point(snap(cell.x), snap(cell.y + baseline))
+}
 
-    #[cfg(test)]
-    pub(super) fn middle(&self, column: u16, row: u16) -> Point<Pixels> {
-        let half = point(self.cells.width / 2., self.cells.height / 2.);
-        self.cells.origin(self.bounds, column, row) + half
+fn paint_line(line: &Line, span: Bounds<Pixels>, window: &mut Window) {
+    let color = glyphs::ink(line.color, line.faint);
+    let at = |y: Pixels| point(span.origin.x, span.origin.y + y);
+    let flat = |y: Pixels, window: &mut Window| {
+        let line = Bounds::new(at(y), size(span.size.width, px(1.)));
+        window.paint_quad(fill(line, color));
+    };
+    let height = span.size.height;
+    match line.stroke {
+        Stroke::Under => flat(height - px(3.), window),
+        Stroke::Double => {
+            flat(height - px(4.), window);
+            flat(height - px(2.), window);
+        }
+        Stroke::Through => flat(height * 0.55, window),
+        Stroke::Over => flat(px(1.), window),
+        Stroke::Wavy => {
+            let style = UnderlineStyle {
+                thickness: px(1.),
+                color: Some(color),
+                wavy: true,
+            };
+            window.paint_underline(at(height - px(4.)), span.size.width, &style);
+        }
     }
 }
 
@@ -611,9 +481,8 @@ pub(super) fn key_request(event: &KeyDownEvent) -> Option<Request> {
 mod tests {
     // Not a glob: gpui's `test` attribute would shadow the standard one.
     use super::{
-        Arc, Bounds, Cells, Duration, FontStyle, FontWeight, Frame, Grid, KeyDownEvent, Keystroke,
-        Layout, Request, Rgb, Segment, Shapes, backgrounds, key_request, limits, point, px,
-        segments, size, text_run,
+        Arc, Bounds, Cells, Grid, KeyDownEvent, Keystroke, Layout, Request, Rgb, key_request,
+        limits, point, px, size,
     };
     use crate::terminal::engine::{Engine, Ghostty};
     use ghostty_vt::Theme;
@@ -624,144 +493,16 @@ mod tests {
         cell_width: 8,
         cell_height: 16,
     };
-    const RED: Rgb = Rgb(200, 0, 0);
-    const WHITE: Rgb = Rgb(250, 250, 250);
-    const DARK: Rgb = Rgb(5, 5, 5);
-
-    /// The frame after a recorded stream.
-    fn frame(output: &str) -> Frame {
-        let theme = Theme {
-            foreground: WHITE,
-            background: DARK,
-            cursor: WHITE,
-            ansi: [RED; 16],
-        };
-        let mut engine = Ghostty::new(GRID, &theme).unwrap();
-        engine.feed(output.as_bytes()).unwrap();
-        engine.frame().unwrap()
-    }
-
-    fn texts(output: &str) -> Vec<(u16, String, bool)> {
-        let frame = frame(output);
-        let segments = segments(&frame.rows[0], &frame);
-        let parts = |s: Segment| (s.column, s.text, s.gridded);
-        segments.into_iter().map(parts).collect()
-    }
-
-    #[test]
-    fn cells_next_to_each_other_are_shaped_together_and_wide_or_combined_ones_alone() {
-        let drawn = |parts: &[(u16, &str, bool)]| -> Vec<_> {
-            let part = |(column, text, gridded): &(u16, &str, bool)| {
-                (*column, (*text).to_owned(), *gridded)
-            };
-            parts.iter().map(part).collect()
-        };
-        assert_eq!(texts("abc"), drawn(&[(0, "abc", true)]));
-        assert_eq!(texts("ab\x1b[31mçd\x1b[0me"), drawn(&[(0, "abçde", true)]));
-        let styled = frame("ab\x1b[31mçd\x1b[0me");
-        let styles = &segments(&styled.rows[0], &styled)[0].styles;
-        let bytes: Vec<_> = styles.iter().map(|(bytes, _)| *bytes).collect();
-        assert_eq!(bytes, [2, 3, 1]);
-        assert_eq!(styles[1].1.foreground, RED);
-        assert_eq!(
-            texts("a界b"),
-            drawn(&[(0, "a", true), (1, "界", false), (3, "b", true)])
-        );
-        assert_eq!(
-            texts("ae\u{301}b"),
-            drawn(&[(0, "a", true), (1, "e\u{301}", false), (2, "b", true)])
-        );
-        // Cells never written to are left out, and text after them keeps its column.
-        assert_eq!(texts("a\x1b[5Gb"), drawn(&[(0, "a", true), (4, "b", true)]));
-    }
-
-    #[gpui::test]
-    fn a_draw_out_of_time_leaves_rows_for_the_next_which_goes_on_there(
-        cx: &mut gpui::TestAppContext,
-    ) {
-        let cx = cx.add_empty_window();
-        cx.update(|window, _| {
-            let frame = frame("a\r\nb\r\nc");
-            let cells = Cells::measure(px(12.), window);
-            let mut shapes = Shapes::default();
-            let mut update = |next, patience| {
-                shapes.next = next;
-                shapes.update(&frame, px(12.), cells, patience, window);
-                let drawn: Vec<_> = shapes.rows.iter().map(Option::is_some).collect();
-                (drawn, shapes.behind, shapes.next)
-            };
-            let (none, all) = (vec![false; 3], vec![true; 3]);
-            assert_eq!(update(1, Duration::ZERO), (none, true, 1));
-            assert_eq!(update(1, Duration::MAX), (all.clone(), false, 1));
-            // Rows that did not change need no time.
-            assert_eq!(update(2, Duration::ZERO), (all, false, 2));
-            let changed = self::frame("a\r\nb\r\nd");
-            let rows = [&frame.rows[0], &frame.rows[1], &changed.rows[2]];
-            let frame = Frame {
-                rows: rows.map(Arc::clone).to_vec(),
-                ..changed
-            };
-            shapes.next = 0;
-            shapes.update(&frame, px(12.), cells, Duration::ZERO, window);
-            assert_eq!((shapes.next, shapes.behind), (2, true));
-        });
-    }
-
-    #[test]
-    fn a_row_draws_only_so_many_stacked_characters() {
-        let marks = "\u{301}".repeat(10);
-        let row = format!("a{marks}").repeat(12);
-        let drawn = texts(&row);
-        let stacked = drawn.iter().map(|(_, text, _)| text.chars().count() - 1);
-        assert!(stacked.sum::<usize>() <= 12 * limits::STACKED + 12);
-        assert_eq!(drawn.first().unwrap().1, format!("a{marks}"));
-        assert!(drawn.last().unwrap().1.starts_with('a'));
-        // Every cell of ordinary text keeps its own.
-        let ordinary = "e\u{301}".repeat(12);
-        let drawn = texts(&ordinary);
-        assert!(drawn.len() == 12 && drawn.iter().all(|(_, text, _)| text == "e\u{301}"));
-        let family = "👩\u{200d}👩\u{200d}👧\u{200d}👦";
-        let drawn = texts(&format!("\x1b[?2027h{family}"));
-        assert_eq!(drawn[0].1, family);
-    }
-
-    #[test]
-    fn styles_reach_what_is_drawn() {
-        let frame = frame("\x1b[1;3;4;9;31mx\x1b[0;8my\x1b[0;7mz");
-        let drawn = segments(&frame.rows[0], &frame);
-        let style = drawn[0].styles[0].1;
-        assert_eq!(style.foreground, RED);
-        let run = text_run(&style, 1);
-        assert_eq!(run.font.weight, FontWeight::BOLD);
-        assert_eq!(run.font.style, FontStyle::Italic);
-        assert!(run.underline.is_some() && run.strikethrough.is_some());
-        // Concealed text is not drawn.
-        assert_eq!(drawn[1].column, 2);
-        assert_eq!(drawn[1].styles[0].1.foreground, DARK);
-        assert_eq!(backgrounds(&frame.rows[0], &frame), [(2..3, WHITE)]);
-    }
-
-    #[test]
-    fn backgrounds_next_to_each_other_are_one_span() {
-        let frame = frame("\x1b[41mab\x1b[0mc\x1b[48;2;1;2;3md");
-        assert_eq!(
-            backgrounds(&frame.rows[0], &frame),
-            [(0..2, RED), (3..4, Rgb(1, 2, 3))]
-        );
-    }
+    const THEME: Theme = Theme {
+        foreground: Rgb(250, 250, 250),
+        background: Rgb(5, 5, 5),
+        cursor: Rgb(250, 250, 250),
+        ansi: [Rgb(200, 0, 0); 16],
+    };
 
     #[test]
     fn unchanged_rows_are_the_same_rows_in_the_next_frame() {
-        let mut engine = Ghostty::new(
-            GRID,
-            &Theme {
-                foreground: WHITE,
-                background: DARK,
-                cursor: WHITE,
-                ansi: [RED; 16],
-            },
-        )
-        .unwrap();
+        let mut engine = Ghostty::new(GRID, &THEME).unwrap();
         engine.feed(b"one\r\ntwo").unwrap();
         let before = engine.frame().unwrap();
         engine.feed(b"!").unwrap();
@@ -816,18 +557,9 @@ mod tests {
 
     #[test]
     fn the_keys_reach_the_shell_as_it_expects_them() {
-        let theme = Theme {
-            foreground: WHITE,
-            background: DARK,
-            cursor: WHITE,
-            ansi: [RED; 16],
-        };
-        let mut engine = Ghostty::new(GRID, &theme).unwrap();
+        let mut engine = Ghostty::new(GRID, &THEME).unwrap();
         for (key, text, expected) in [
-            ("ctrl-k", Some("k"), &b"\x0b"[..]),
-            ("ctrl-[", Some("["), b"\x1b"),
-            ("ctrl-c", Some("c"), b"\x03"),
-            ("enter", Some("\n"), b"\r"),
+            ("enter", Some("\n"), &b"\r"[..]),
             ("tab", Some("\t"), b"\t"),
             ("shift-tab", Some("\t"), b"\x1b[Z"),
             ("up", None, b"\x1b[A"),
@@ -839,6 +571,60 @@ mod tests {
         }
         let typed = Request::Text("/å日".into());
         assert_eq!(engine.apply(typed).unwrap().input, "/å日".as_bytes());
+    }
+
+    /// Every key of a US keyboard with Control, with and without Shift, as GPUI gives them: a
+    /// shifted symbol comes as that symbol, without Shift and without text.
+    #[test]
+    fn every_control_key_of_a_us_keyboard_sends_what_a_terminal_does() {
+        let mut engine = Ghostty::new(GRID, &THEME).unwrap();
+        let mut sent = |key: &str| {
+            let request = key_request(&pressed(key, None)).unwrap();
+            engine.apply(request).unwrap().input
+        };
+        for letter in 'a'..='z' {
+            let expected = [letter as u8 - b'a' + 1];
+            assert_eq!(sent(&format!("ctrl-{letter}")), expected, "{letter}");
+        }
+        for (key, expected) in [
+            ("space", 0x00),
+            ("@", 0x00),
+            ("2", 0x00),
+            ("[", 0x1b),
+            ("3", 0x1b),
+            ("\\", 0x1c),
+            ("4", 0x1c),
+            ("|", 0x1c),
+            ("]", 0x1d),
+            ("5", 0x1d),
+            ("^", 0x1e),
+            ("6", 0x1e),
+            ("~", 0x1e),
+            ("{", 0x1b),
+            ("}", 0x1d),
+            ("_", 0x1f),
+            ("/", 0x1f),
+            ("7", 0x1f),
+            ("8", 0x7f),
+            ("?", 0x7f),
+        ] {
+            assert_eq!(sent(&format!("ctrl-{key}")), [expected], "{key}");
+        }
+        // The others have no control character: a digit is sent as it is, and a symbol not at all.
+        for digit in ["0", "1", "9"] {
+            assert_eq!(sent(&format!("ctrl-{digit}")), digit.as_bytes());
+        }
+        for symbol in "-=;',.`!#$%&*()+:\"<>".chars() {
+            let key = match symbol {
+                '-' => "ctrl--".into(),
+                symbol => format!("ctrl-{symbol}"),
+            };
+            assert_eq!(sent(&key), b"", "{key}");
+        }
+        // A program that asks for every key is told the real one, with its Shift.
+        engine.feed(b"\x1b[>1u").unwrap();
+        let request = key_request(&pressed("ctrl-_", None)).unwrap();
+        assert_eq!(engine.apply(request).unwrap().input, b"\x1b[45;6u");
     }
 
     #[test]

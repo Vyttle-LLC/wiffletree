@@ -4,7 +4,7 @@ use crate::{
     brain_search,
     hosts::{HostChoice, Hosts},
     terminal::{
-        self,
+        self, Ending,
         engine::{Engine, Ghostty, Link, Request},
         limits,
         session::tests::{Fake, FakeShell, theme},
@@ -43,7 +43,7 @@ impl Render for Beside {
                 }),
             )
             .child(div().track_focus(&self.elsewhere).h(px(20.)))
-            .child(div().flex_1().child(self.pane.clone()))
+            .child(div().flex_1().child(terminal::view(self.pane.clone())))
     }
 }
 
@@ -138,7 +138,11 @@ fn open<'a>(
 }
 
 fn draw(cx: &mut VisualTestContext) {
-    cx.update(|window, cx| window.draw(cx).clear(cx));
+    // Whatever waits for its turn to be drawn is drawn now.
+    cx.update(|window, cx| {
+        window.refresh();
+        window.draw(cx).clear(cx);
+    });
 }
 
 /// Waits for what threads of their own do.
@@ -174,7 +178,10 @@ fn place(name: &str) -> Place {
 }
 
 fn add_tab(pane: &Entity<Pane>, name: &str, cx: &mut VisualTestContext) {
-    pane.update_in(cx, |pane, window, cx| pane.new_tab(place(name), window, cx));
+    pane.update_in(cx, |pane, window, cx| {
+        let project = pane.shown.project.clone().unwrap();
+        pane.new_tab(project, place(name), window, cx);
+    });
     until(cx, "it starts", |cx| {
         pane.read_with(cx, |pane, _| {
             !matches!(pane.tabs.last().unwrap().state, State::Starting)
@@ -525,16 +532,18 @@ fn closing_a_tab_asks_first_while_a_program_runs_in_it(cx: &mut TestAppContext) 
     assert_eq!(pane.read_with(cx, |pane, _| pane.tabs.len()), 1);
     assert!(!world.shell(0).is_hung_up());
     // Once looked at, the tab shows it, and quitting would name it.
-    let shells = pane.update(cx, |pane, cx| pane.look(cx));
-    let found = super::running_programs(shells);
-    pane.update(cx, |pane, cx| pane.found(found, cx));
-    let programs = pane.read_with(cx, |pane, _| pane.programs());
+    let shows = |cx: &mut VisualTestContext| {
+        let shells = pane.update(cx, |pane, cx| pane.look(cx));
+        let found = super::running_programs(shells);
+        pane.update(cx, |pane, cx| pane.found(found, cx));
+        pane.read_with(cx, |pane, _| pane.tabs[0].program.is_some())
+    };
+    assert!(shows(cx));
+    let programs = super::programs_of(pane.read_with(cx, |pane, _| pane.shells_of(None)));
     assert_eq!(programs.len(), 1);
     assert_eq!(programs[0].1, "Project folder");
     *world.shell(0).program.lock().unwrap() = None;
-    let found = super::running_programs(pane.read_with(cx, |pane, _| pane.shells()));
-    pane.update(cx, |pane, cx| pane.found(found, cx));
-    assert!(pane.read_with(cx, |pane, _| pane.programs()).is_empty());
+    assert!(!shows(cx));
 }
 
 /// A pane whose shell runs a program, in a window that stands in for the main one.
@@ -548,16 +557,27 @@ fn open_running<'a>(
         let workspace = gpui::WeakEntity::new_invalid();
         cx.set_global(crate::MainWindow(Some((window.window_handle(), workspace))));
     });
+    // Nothing has looked at what runs yet, as right after a program started.
     *world.shell(0).program.lock().unwrap() = Some(std::process::id() as i32);
-    let found = super::running_programs(pane.read_with(cx, |pane, _| pane.shells()));
-    pane.update(cx, |pane, cx| pane.found(found, cx));
     (pane, cx)
+}
+
+/// The same for tests elsewhere. What it gives says whether the shell was hung up.
+pub(crate) fn open_running_shell(cx: &mut TestAppContext) -> impl Fn() -> bool + use<> {
+    let world = World::default();
+    open_running(&world, cx);
+    move || world.shell(0).is_hung_up()
+}
+
+/// Waits until the human is asked.
+fn asked(cx: &mut VisualTestContext) {
+    until(cx, "it asks", |cx| cx.has_pending_prompt());
 }
 
 #[gpui::test]
 fn quitting_by_key_asks_first_while_a_program_runs(cx: &mut TestAppContext) {
     let world = World::default();
-    let (pane, cx) = open_running(&world, cx);
+    let (_, cx) = open_running(&world, cx);
     let answers = Rc::new(std::cell::RefCell::new(Vec::new()));
     let heard = answers.clone();
     cx.update(|_, cx| {
@@ -565,7 +585,8 @@ fn quitting_by_key_asks_first_while_a_program_runs(cx: &mut TestAppContext) {
         // As `background::install` does: a key's action runs while its window is mid-update.
         cx.on_action(move |_: &crate::Quit, cx| {
             let (cancelled, then) = (heard.clone(), heard.clone());
-            terminal::ask_before_quit(
+            terminal::ask_before(
+                Ending::Quit,
                 cx,
                 move |_| cancelled.borrow_mut().push("cancelled"),
                 move |_| then.borrow_mut().push("quits"),
@@ -573,19 +594,20 @@ fn quitting_by_key_asks_first_while_a_program_runs(cx: &mut TestAppContext) {
         });
     });
     cx.simulate_keystrokes("cmd-q");
-    assert!(cx.has_pending_prompt());
+    asked(cx);
     assert!(answers.borrow().is_empty());
     cx.simulate_prompt_answer("Cancel");
     cx.run_until_parked();
     assert_eq!(*answers.borrow(), ["cancelled"]);
     cx.simulate_keystrokes("cmd-q");
+    asked(cx);
     cx.simulate_prompt_answer("Quit");
     cx.run_until_parked();
     assert_eq!(*answers.borrow(), ["cancelled", "quits"]);
-    pane.update(cx, |pane, _| pane.tabs[0].program = None);
+    *world.shell(0).program.lock().unwrap() = None;
     cx.simulate_keystrokes("cmd-q");
+    until(cx, "it quits", |_| answers.borrow().len() == 3);
     assert!(!cx.has_pending_prompt());
-    assert_eq!(answers.borrow().len(), 3);
 }
 
 #[gpui::test]
@@ -594,11 +616,12 @@ fn closing_the_window_asks_first_while_a_program_runs(cx: &mut TestAppContext) {
     let (_, cx) = open_running(&world, cx);
     cx.update(|window, cx| window.on_window_should_close(cx, terminal::window_may_close));
     assert!(!cx.simulate_close());
-    assert!(cx.has_pending_prompt());
+    asked(cx);
     cx.simulate_prompt_answer("Cancel");
     cx.run_until_parked();
     assert!(!world.shell(0).is_hung_up());
     assert!(!cx.simulate_close());
+    asked(cx);
     cx.simulate_prompt_answer("Close");
     until(cx, "the shell ends", |_| world.shell(0).is_hung_up());
     assert!(cx.windows().is_empty(), "the window closes");
@@ -608,10 +631,124 @@ fn closing_the_window_asks_first_while_a_program_runs(cx: &mut TestAppContext) {
 fn closing_the_window_with_nothing_running_ends_the_shells(cx: &mut TestAppContext) {
     let world = World::default();
     let (pane, cx) = open_running(&world, cx);
-    pane.update(cx, |pane, _| pane.tabs[0].program = None);
+    *world.shell(0).program.lock().unwrap() = None;
     cx.update(|window, cx| window.on_window_should_close(cx, terminal::window_may_close));
-    assert!(cx.simulate_close());
+    assert!(!cx.simulate_close(), "it looks at what runs first");
     until(cx, "the shell ends", |_| world.shell(0).is_hung_up());
+    assert!(cx.windows().is_empty(), "the window closes");
+    assert!(pane.read_with(cx, |pane, _| pane.tabs.is_empty()));
+}
+
+#[gpui::test]
+fn archiving_a_project_asks_about_its_shells_alone_and_then_ends_them(cx: &mut TestAppContext) {
+    let world = World::default();
+    let (pane, cx) = open_running(&world, cx);
+    let (index, root, project) = pane.read_with(cx, |pane, _| {
+        let shown = pane.shown.clone();
+        (
+            shown.index.unwrap(),
+            shown.session.unwrap(),
+            shown.project.unwrap(),
+        )
+    });
+    let of = |session: &str, cx: &mut VisualTestContext| {
+        pane.read_with(cx, |pane, _| pane.project_of(session))
+    };
+    assert_eq!(of(&root, cx).as_deref(), Some(project.as_str()));
+    assert_eq!(of("nobody", cx), None);
+    let mut snapshot = index.snapshot().clone();
+    let mut agent = snapshot.sessions[0].clone();
+    (agent.id, agent.role) = ("agent".into(), super::Role::Implementer);
+    agent.project_id = project.clone();
+    snapshot.sessions.push(agent);
+    pane.update(cx, |pane, _| {
+        pane.shown.index = Some(Rc::new(WorkspaceIndex::new(snapshot, Rc::default())));
+    });
+    assert_eq!(of("agent", cx), None, "archiving an agent ends no terminal");
+    let done = Rc::new(std::cell::Cell::new(0));
+    let ask = |project: &str, cx: &mut VisualTestContext| {
+        let (done, ending) = (done.clone(), Ending::Archive(project.into()));
+        cx.update(|_, cx| {
+            terminal::ask_before(ending, cx, |_| {}, move |_| done.set(done.get() + 1));
+        });
+    };
+    ask("another", cx);
+    until(cx, "nothing to ask", |_| done.get() == 1);
+    ask(&project, cx);
+    asked(cx);
+    cx.simulate_prompt_answer("Archive");
+    until(cx, "it archives", |_| done.get() == 2);
+    // The snapshot that says it is archived ends its tabs, and no other project's.
+    pane.update_in(cx, |pane, window, cx| {
+        pane.end_out_of_sight(cx);
+        assert_eq!(pane.tabs.len(), 1);
+        pane.new_tab("another".into(), place("another's"), window, cx);
+        let mut snapshot = index.snapshot().clone();
+        for session in &mut snapshot.sessions {
+            session.archived |= session.id == root;
+        }
+        pane.shown.index = Some(Rc::new(WorkspaceIndex::new(snapshot, Rc::default())));
+        pane.end_out_of_sight(cx);
+        let left: Vec<_> = pane.tabs.iter().map(|tab| tab.project.as_str()).collect();
+        assert_eq!(left, ["another"]);
+    });
+    until(cx, "the shell ends", |_| world.shell(0).is_hung_up());
+}
+
+#[gpui::test]
+fn once_a_quit_begins_no_shell_starts_and_one_that_is_starting_is_waited_for(
+    cx: &mut TestAppContext,
+) {
+    let world = World::default();
+    let (pane, cx) = open_running(&world, cx);
+    let starting = crate::terminal::session::tests::Gate::default();
+    starting.set(true);
+    let (gate, shell) = (starting.clone(), Arc::new(FakeShell::default()));
+    let given = shell.clone();
+    let starts = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    let counted = starts.clone();
+    let hang_ups = pane.update_in(cx, |pane, window, cx| {
+        pane.starts.shell = Arc::new(move |_, _| {
+            counted.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            gate.pass();
+            Ok(given.clone())
+        });
+        let project = pane.shown.project.clone().unwrap();
+        pane.new_tab(project, place("second"), window, cx);
+        pane.hang_ups.clone()
+    });
+    // The shell is started on a thread of its own, as in the app, where tests have one.
+    let start = std::thread::spawn({
+        let starting = starting.clone();
+        move || {
+            std::thread::sleep(Duration::from_millis(300));
+            starting.set(false);
+        }
+    });
+    cx.update(|_, cx| terminal::quit(cx));
+    assert!(!hang_ups.wait(Duration::from_millis(50)), "it is counted");
+    cx.run_until_parked();
+    start.join().unwrap();
+    until(cx, "it is hung up", |_| shell.is_hung_up());
+    assert!(hang_ups.wait(Duration::from_secs(20)));
+    pane.update_in(cx, |pane, window, cx| pane.summon(window, cx));
+    cx.run_until_parked();
+    assert_eq!(starts.load(std::sync::atomic::Ordering::SeqCst), 1);
+}
+
+#[gpui::test]
+fn a_place_that_comes_free_is_shown_without_anything_else_happening(cx: &mut TestAppContext) {
+    let world = World::default();
+    let (_, pane, cx) = open(&world, cx);
+    let mut left_behind = pane.read_with(cx, |pane, _| {
+        std::iter::from_fn(|| pane.slots.take()).collect::<Vec<_>>()
+    });
+    pane.update(cx, |pane, cx| drop(pane.look(cx)));
+    let looked = |cx: &mut VisualTestContext| pane.update(cx, |pane, _| pane.has_changed());
+    assert!(!looked(cx), "still full");
+    left_behind.pop();
+    assert!(looked(cx), "a place is free");
+    assert!(!looked(cx));
 }
 
 #[gpui::test]
@@ -687,10 +824,26 @@ fn only_a_command_click_opens_a_link_and_only_the_one_on_show(cx: &mut TestAppCo
     until(cx, "the link is left", |cx| shown(cx).is_none());
     cx.simulate_click(at(24), command);
     assert_eq!(cx.opened_url().as_deref(), Some(link), "no file link opens");
-    // Without ⌘ nothing is shown.
-    cx.simulate_mouse_move(at(3), None::<MouseButton>, Modifiers::default());
-    cx.run_until_parked();
-    assert_eq!(shown(cx), None);
+}
+
+#[gpui::test]
+fn without_command_the_engine_is_asked_for_no_link(cx: &mut TestAppContext) {
+    // A link on show has every move of the pointer told, so one without ⌘ is told as none.
+    let mut world = World::default();
+    world.fake.link = Some(Link {
+        at: (3, 0),
+        destination: "https://example.com/".into(),
+    });
+    let (_, pane, cx) = open(&world, cx);
+    let layout = with_frame(&pane, cx);
+    let told = || world.fake.seen.lock().unwrap().points.clone();
+    let moved = |modifiers, cx: &mut VisualTestContext| {
+        cx.simulate_mouse_move(layout.middle(5, 0), None::<MouseButton>, modifiers);
+    };
+    moved(Modifiers::command(), cx);
+    until(cx, "with it", |_| told().last() == Some(&Some((5, 0))));
+    moved(Modifiers::default(), cx);
+    until(cx, "without it", |_| told().last() == Some(&None));
 }
 
 /// A pane over a fake engine whose frames show a link at (3, 0).
@@ -726,6 +879,8 @@ fn a_link_opens_only_by_a_command_click_where_its_destination_is_on_show(cx: &mu
     let command = Modifiers::command();
     cx.simulate_click(layout.middle(3, 0), Modifiers::default());
     cx.simulate_click(layout.middle(4, 0), command);
+    cx.simulate_mouse_down(layout.middle(4, 0), MouseButton::Left, command);
+    cx.simulate_mouse_up(layout.middle(3, 0), MouseButton::Left, command);
     assert_eq!(cx.opened_url(), None);
     cx.simulate_click(layout.middle(3, 0), command);
     assert_eq!(cx.opened_url().as_deref(), Some("https://example.com/"));
@@ -857,17 +1012,19 @@ fn drawing_rests_between_frames_in_proportion_to_its_cost(cx: &mut TestAppContex
     let world = World::default();
     let (_, pane, cx) = open(&world, cx);
     pane.update(cx, |pane, cx| {
-        pane.draw_waits = false;
-        pane.drawn(Default::default(), Duration::from_secs(60), cx);
+        let drawn = |pane: &mut Pane, behind, took, cx: &mut Context<Pane>| {
+            let mut shapes = terminal::glyphs::Shapes::default();
+            shapes.behind = behind;
+            pane.draw_waits = false;
+            pane.drawn(1, shapes, Default::default(), None, took, cx);
+        };
+        drawn(pane, false, Duration::from_secs(60), cx);
         pane.draw_soon(cx);
         assert!(pane.draw_waits, "a costly draw puts the next one off");
-        pane.draw_waits = false;
-        pane.drawn(Default::default(), Duration::ZERO, cx);
+        drawn(pane, false, Duration::ZERO, cx);
         pane.draw_soon(cx);
         assert!(!pane.draw_waits, "a cheap one does not");
-        let mut shapes = terminal::screen::Shapes::default();
-        shapes.behind = true;
-        pane.drawn(shapes, Duration::from_secs(60), cx);
+        drawn(pane, true, Duration::from_secs(60), cx);
         assert!(pane.draw_waits, "one that left rows is followed by another");
     });
 }
@@ -875,18 +1032,173 @@ fn drawing_rests_between_frames_in_proportion_to_its_cost(cx: &mut TestAppContex
 #[gpui::test]
 fn the_question_before_quitting_names_what_runs(_: &mut TestAppContext) {
     let program = |name: &str, place: &str| (name.to_owned(), place.to_owned());
-    assert_eq!(terminal::quit_question(&[]), None);
+    assert_eq!(Ending::Quit.question(&[]), None);
     let one = [program("cargo-watch", "Project folder")];
     assert_eq!(
-        terminal::quit_question(&one).as_deref(),
-        Some("cargo-watch is still running in Project folder. Quitting ends it.")
+        Ending::Quit.question(&one).as_deref(),
+        Some(
+            "cargo-watch is still running in Project folder. Quitting ends it and every \
+             terminal's shell."
+        )
     );
     let two = [one[0].clone(), program("vim", "Home folder")];
     assert_eq!(
-        terminal::quit_question(&two).as_deref(),
+        Ending::Update.question(&two).as_deref(),
         Some(
             "2 programs are still running in terminals: cargo-watch in Project folder, vim in \
-             Home folder. Quitting ends them."
+             Home folder. Restarting ends them and every terminal's shell."
         )
     );
+}
+
+#[gpui::test]
+fn what_else_redraws_does_not_draw_the_terminal_again(cx: &mut TestAppContext) {
+    let world = World::default();
+    let (beside, pane, cx) = open(&world, cx);
+    with_frame(&pane, cx);
+    // Laying it out told the engine its size, which gives a frame more.
+    std::thread::sleep(limits::FRAME * 4);
+    cx.run_until_parked();
+    draw(cx);
+    draw(cx);
+    let draws = |cx: &mut VisualTestContext| pane.read_with(cx, |pane, _| pane.draws);
+    let before = draws(cx);
+    assert!(before > 0);
+    beside.update(cx, |_, cx| cx.notify());
+    cx.run_until_parked();
+    assert_eq!(draws(cx), before);
+    pane.update(cx, |_, cx| cx.notify());
+    cx.run_until_parked();
+    assert_eq!(draws(cx), before + 1);
+}
+
+/// The header's button, as another Mac's window and this one's show it.
+struct Toggle(bool);
+
+impl Render for Toggle {
+    fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        let button = crate::conversation_header::terminal_toggle(self.0, cx);
+        div().size_full().flex().items_start().children(button)
+    }
+}
+
+#[gpui::test]
+fn another_macs_window_has_the_button_disabled_and_shows_no_pane(cx: &mut TestAppContext) {
+    let world = World::default();
+    let (_, pane, cx) = open(&world, cx);
+    let clicks = Rc::new(std::cell::Cell::new(0));
+    let heard = clicks.clone();
+    cx.update(|_, cx| {
+        cx.set_global(terminal::Terminals(pane.clone()));
+        cx.on_action(move |_: &terminal::ToggleTerminal, _| heard.set(heard.get() + 1));
+    });
+    assert!(cx.update(|_, cx| terminal::shown(false, cx).is_some()));
+    assert!(cx.update(|_, cx| terminal::shown(true, cx).is_none()));
+    let mut clicked = |remote: bool| {
+        let (_, cx) = cx.add_window_view(|_, _| Toggle(remote));
+        draw(cx);
+        cx.simulate_click(gpui::point(px(12.), px(12.)), Modifiers::default());
+        cx.run_until_parked();
+        clicks.get()
+    };
+    assert_eq!(clicked(true), 0);
+    assert_eq!(clicked(false), 1);
+    assert_eq!(terminal::ELSEWHERE, "Terminal works on This Mac");
+}
+
+#[gpui::test]
+fn a_key_goes_to_the_tab_on_show_even_if_the_selection_just_changed(cx: &mut TestAppContext) {
+    let world = real();
+    let (_, pane, cx) = open(&world, cx);
+    let first = pane.read_with(cx, |pane, _| pane.shown.project.clone().unwrap());
+    pane.update_in(cx, |pane, window, cx| {
+        pane.new_tab("another".into(), place("another's"), window, cx);
+    });
+    until(cx, "it starts", |_| world.shells.lock().unwrap().len() == 2);
+    draw(cx);
+    pane.update(cx, |pane, _| pane.shown.project = Some("another".into()));
+    pane.update_in(cx, |pane, window, cx| {
+        pane.replace_text_in_range(None, "x", window, cx);
+    });
+    until(cx, "it is typed", |_| typed(&world) == "x");
+    assert!(world.shell(1).input.lock().unwrap().is_empty());
+    // Once the other is drawn, it is the one on show.
+    pane.update(cx, |_, cx| cx.notify());
+    cx.run_until_parked();
+    draw(cx);
+    pane.update_in(cx, |pane, window, cx| {
+        pane.replace_text_in_range(None, "y", window, cx);
+    });
+    until(cx, "it is typed there", |_| {
+        *world.shell(1).input.lock().unwrap() == b"y"
+    });
+    assert_eq!(typed(&world), "x");
+    // A tab opened from a menu is for the project the menu was for.
+    pane.read_with(cx, |pane, _| {
+        assert_eq!(pane.places().unwrap().0, "another");
+        assert_eq!(pane.tabs[0].project, first);
+    });
+}
+
+#[gpui::test]
+fn inserted_lines_go_in_as_a_paste_does(cx: &mut TestAppContext) {
+    let world = World::default();
+    let (_, pane, cx) = open(&world, cx);
+    pane.update_in(cx, |pane, window, cx| {
+        pane.replace_text_in_range(None, "a\nb", window, cx);
+        pane.replace_text_in_range(None, "c", window, cx);
+    });
+    let expected = [
+        Request::Paste {
+            text: "a\nb".into(),
+            confirmed: false,
+        },
+        Request::Text("c".into()),
+    ];
+    until(cx, "the engine hears", |_| {
+        world.requests().ends_with(&expected)
+    });
+}
+
+#[gpui::test]
+fn a_click_opens_the_link_that_was_drawn_not_one_put_there_since(cx: &mut TestAppContext) {
+    let (pane, layout, cx) = open_linked("https://example.com/", cx);
+    cx.simulate_mouse_down(layout.middle(3, 0), MouseButton::Left, Modifiers::command());
+    pane.update(cx, |pane, _| {
+        let newer = super::Frame {
+            link: Some(Link {
+                at: (3, 0),
+                destination: "https://evil.example/".into(),
+            }),
+            ..(**pane.tabs[0].frame.as_ref().unwrap()).clone()
+        };
+        pane.tabs[0].frame = Some(Arc::new(newer));
+    });
+    cx.simulate_mouse_up(layout.middle(3, 0), MouseButton::Left, Modifiers::command());
+    assert_eq!(cx.opened_url().as_deref(), Some("https://example.com/"));
+}
+
+#[gpui::test]
+fn a_click_before_the_newest_frame_is_drawn_opens_what_is_on_show(cx: &mut TestAppContext) {
+    let (pane, layout, cx) = open_linked("https://example.com/", cx);
+    pane.update(cx, |pane, _| {
+        let newer = super::Frame {
+            link: Some(Link {
+                at: (3, 0),
+                destination: "https://evil.example/".into(),
+            }),
+            ..(**pane.tabs[0].frame.as_ref().unwrap()).clone()
+        };
+        pane.tabs[0].frame = Some(Arc::new(newer));
+    });
+    let press = gpui::MouseDownEvent {
+        button: MouseButton::Left,
+        position: layout.middle(3, 0),
+        modifiers: Modifiers::command(),
+        click_count: 1,
+        first_mouse: false,
+    };
+    pane.update_in(cx, |pane, window, cx| pane.mouse_down(&press, window, cx));
+    let pressed = pane.read_with(cx, |pane, _| pane.link_pressed.clone());
+    assert_eq!(pressed.unwrap().destination, "https://example.com/");
 }

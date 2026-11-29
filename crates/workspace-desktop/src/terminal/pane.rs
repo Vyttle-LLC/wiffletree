@@ -2,11 +2,12 @@
 //! app's, not a window's or a host's, so switching projects or hosts leaves its shells running.
 use super::{
     CloseTab, LargerText, NewTab, OriginalText, SmallerText,
-    engine::{Engine, Event, Frame, Request},
+    engine::{Engine, Event, Frame, Link, Request},
     folders::{self, Kind, Place},
+    glyphs::{Glyphs, Shapes},
     limits,
-    screen::{self, Layout, Screen, Shapes},
-    session::{HangUps, Refused, Session, Shell, Slots},
+    screen::{self, Layout, Screen},
+    session::{HangUps, Refused, Session, Shell, Slots, process_name},
 };
 use crate::{
     palette::{palette, ui_font},
@@ -24,20 +25,23 @@ use gpui_component::{
 };
 use std::{
     cell::Cell,
-    collections::HashMap,
+    collections::{HashMap, HashSet},
     ops::Range,
     path::{Path, PathBuf},
     rc::Rc,
-    sync::Arc,
+    sync::{
+        Arc,
+        atomic::{AtomicBool, Ordering},
+    },
     time::{Duration, Instant},
 };
 use workspace_core::{
-    WorkspaceIndex,
+    Role, WorkspaceIndex,
     login_shell::{LoginShell, TerminalSize},
 };
 
 #[cfg(test)]
-mod tests;
+pub(super) mod tests;
 
 const TEXT_SIZE: f32 = 12.5;
 const TEXT_SIZES: Range<f32> = 8.0..32.0;
@@ -154,6 +158,8 @@ struct Tab {
     shapes: Shapes,
     sent_size: Option<Grid>,
     frame: Option<Arc<Frame>>,
+    /// The link on show, which may not be the newest frame's.
+    shown_link: Option<Link>,
 }
 
 impl Tab {
@@ -165,7 +171,7 @@ impl Tab {
     }
 }
 
-/// Tells the header and the window that the pane was shown or hidden.
+/// The pane was shown, hidden or resized: the header and the window draw again.
 pub(crate) struct Toggled;
 impl EventEmitter<Toggled> for Pane {}
 
@@ -200,8 +206,18 @@ pub(crate) struct Pane {
     marked: Option<String>,
     pressed: bool,
     selecting: bool,
-    /// Where ⌘ was pressed on a link, which a release at the same place opens.
-    link_pressed: Option<(u16, u16)>,
+    /// The link on show where ⌘ was pressed, which a release at the same place opens.
+    link_pressed: Option<Link>,
+    /// The tab the human sees, which keys go to even if the selection changes before it is drawn.
+    seen: Option<u64>,
+    glyphs: Glyphs,
+    /// No shell starts any more.
+    quitting: Arc<AtomicBool>,
+    /// The projects that were in sight when last told.
+    in_sight: HashSet<String>,
+    was_full: bool,
+    #[cfg(test)]
+    draws: usize,
     scroll_rest: f32,
     resizing: Rc<Cell<Option<(Pixels, f32)>>>,
     epoch: Instant,
@@ -254,6 +270,13 @@ impl Pane {
             pressed: false,
             selecting: false,
             link_pressed: None,
+            seen: None,
+            glyphs: Glyphs::default(),
+            quitting: Arc::default(),
+            in_sight: HashSet::new(),
+            was_full: false,
+            #[cfg(test)]
+            draws: 0,
             scroll_rest: 0.,
             resizing: Rc::default(),
             epoch: Instant::now(),
@@ -279,6 +302,37 @@ impl Pane {
             self.marked = None;
             cx.notify();
         }
+        self.end_out_of_sight(cx);
+    }
+
+    /// Ends the tabs of a project that was archived: no shell runs where it cannot be seen.
+    fn end_out_of_sight(&mut self, cx: &mut Context<Self>) {
+        let Some(index) = &self.shown.index else {
+            return;
+        };
+        let root = |role| role == Role::ProjectOrchestrator;
+        let in_sight: HashSet<String> = (index.snapshot().sessions.iter())
+            .filter(|session| root(session.role) && !session.archived)
+            .map(|session| session.project_id.clone())
+            .collect();
+        let before = std::mem::replace(&mut self.in_sight, in_sight);
+        let gone =
+            |tab: &&Tab| before.contains(&tab.project) && !self.in_sight.contains(&tab.project);
+        let gone: Vec<u64> = self.tabs.iter().filter(gone).map(|tab| tab.id).collect();
+        for id in gone {
+            self.remove(id, cx);
+        }
+    }
+
+    /// The project of a session that leads one with tabs.
+    pub(super) fn project_of(&self, session: &str) -> Option<String> {
+        let session = self.shown.index.as_ref()?.session(session)?;
+        let leads = session.role == Role::ProjectOrchestrator;
+        let has_tabs = self
+            .tabs
+            .iter()
+            .any(|tab| tab.project == session.project_id);
+        (leads && has_tabs).then(|| session.project_id.clone())
     }
 
     pub(crate) fn is_open(&self) -> bool {
@@ -365,13 +419,18 @@ impl Pane {
             }
             _ => return,
         };
-        self.new_tab(place, window, cx);
+        if let Some(project) = self.shown.project.clone() {
+            self.new_tab(project, place, window, cx);
+        }
     }
 
-    fn new_tab(&mut self, place: Place, window: &mut Window, cx: &mut Context<Self>) {
-        let Some(project) = self.shown.project.clone() else {
-            return;
-        };
+    fn new_tab(
+        &mut self,
+        project: String,
+        place: Place,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
         let id = self.next_id;
         self.next_id += 1;
         let tab = Tab {
@@ -385,6 +444,7 @@ impl Pane {
             shapes: Shapes::default(),
             sent_size: None,
             frame: None,
+            shown_link: None,
         };
         // Full, it is not added at all; `+` and ⌘T say why.
         if self.full().is_some() {
@@ -392,6 +452,10 @@ impl Pane {
             return;
         }
         self.tabs.push(tab);
+        // Opened from a menu that another project has come under since, it is not the one seen.
+        if self.shown.project.as_ref() == Some(&project) {
+            self.seen = Some(id);
+        }
         self.active.insert(project, id);
         self.start(id, cx);
         self.take_focus(window, cx);
@@ -400,6 +464,9 @@ impl Pane {
 
     /// Starts a tab's shell and its engine thread, away from the window's thread.
     fn start(&mut self, id: u64, cx: &mut Context<Self>) {
+        if self.quitting.load(Ordering::SeqCst) {
+            return;
+        }
         let Some(slot) = self.slots.take() else {
             if let Some(tab) = self.tab(id) {
                 tab.state = State::Ended(FULL.into());
@@ -429,13 +496,23 @@ impl Pane {
             rows: grid.rows,
             columns: grid.columns,
         };
-        let started = cx.background_spawn(async move { shell(&folder, size) });
+        let quitting = self.quitting.clone();
+        let hold = self.hang_ups.hold();
+        let started = cx.background_spawn(async move {
+            let shell = shell(&folder, size)?;
+            // A quit that began meanwhile waits for this, and the window may not run again.
+            if quitting.load(Ordering::SeqCst) {
+                shell.hang_up();
+                anyhow::bail!("Wiffletree is quitting");
+            }
+            Ok((shell, hold))
+        });
         let hang_ups = self.hang_ups.clone();
         cx.spawn(async move |this, cx| {
             let started = started.await;
             let woken = this.update(cx, |pane, cx| {
-                let shell = match started {
-                    Ok(shell) => shell,
+                let (shell, _hold) = match started {
+                    Ok(started) => started,
                     Err(error) => {
                         if let Some(tab) = pane.tab(id) {
                             tab.state = State::Ended(format!("No shell started: {error:#}."));
@@ -541,15 +618,23 @@ impl Pane {
     }
 
     fn look(&mut self, cx: &mut Context<Self>) -> Vec<(u64, Arc<dyn Shell>)> {
+        if self.has_changed() {
+            cx.notify();
+        }
+        self.shells()
+    }
+
+    /// Whether what nothing tells of has changed: what does not respond, and whether there is room.
+    fn has_changed(&mut self) -> bool {
         let mut changed = false;
         for tab in &mut self.tabs {
             let unresponsive = tab.session().is_some_and(Session::is_unresponsive);
             changed |= std::mem::replace(&mut tab.unresponsive, unresponsive) != unresponsive;
         }
-        if changed {
-            cx.notify();
-        }
-        self.shells()
+        // A thread left behind that returned makes room again.
+        let full = self.full().is_some();
+        changed |= std::mem::replace(&mut self.was_full, full) != full;
+        changed
     }
 
     fn shells(&self) -> Vec<(u64, Arc<dyn Shell>)> {
@@ -603,10 +688,24 @@ impl Pane {
         .detach();
     }
 
-    /// The programs running in any tab, as last looked at, with the names of their tabs.
-    pub(super) fn programs(&self) -> Vec<(String, String)> {
-        let program = |tab: &Tab| Some((tab.program.clone()?, tab.place.name.clone()));
-        self.tabs.iter().filter_map(program).collect()
+    /// The shells of a project's tabs, or of all of them, with the names of their tabs.
+    pub(super) fn shells_of(&self, project: Option<&str>) -> Vec<(Arc<dyn Shell>, String)> {
+        let shell = |tab: &Tab| Some((tab.session()?.shell(), tab.place.name.clone()));
+        (self.tabs.iter())
+            .filter(|tab| project.is_none_or(|project| tab.project == project))
+            .filter_map(shell)
+            .collect()
+    }
+
+    /// No shell starts from now on.
+    pub(super) fn stop_starting(&self) {
+        self.quitting.store(true, Ordering::SeqCst);
+    }
+
+    /// The tab that keys go to: the one the human sees.
+    fn keyed_index(&self) -> Option<usize> {
+        let seen = self.tabs.iter().position(|tab| Some(tab.id) == self.seen);
+        seen.or_else(|| self.active_index())
     }
 
     /// Ends every shell.
@@ -620,7 +719,7 @@ impl Pane {
     }
 
     fn ask(&mut self, request: Request, cx: &mut Context<Self>) -> bool {
-        let Some(index) = self.active_index() else {
+        let Some(index) = self.keyed_index() else {
             return false;
         };
         let tab = &mut self.tabs[index];
@@ -659,7 +758,7 @@ impl Pane {
             return;
         };
         if text.len() > limits::PASTE_ASKS && text.len() <= limits::PASTE_MOST {
-            let Some(id) = self.active_tab().map(|tab| tab.id) else {
+            let Some(id) = self.keyed_index().map(|index| self.tabs[index].id) else {
                 return;
             };
             let question = format!("It is {} KB long.", text.len() >> 10);
@@ -728,26 +827,40 @@ impl Pane {
     }
 
     /// The screen was laid out: leaves its size for the engine, and lends it the shaped rows.
-    pub(super) fn laid_out(&mut self, layout: Layout) -> Shapes {
+    pub(super) fn laid_out(&mut self, id: u64, layout: Layout) -> (Shapes, Glyphs) {
         self.layout = Some(layout);
-        let Some(index) = self.active_index() else {
-            return Shapes::default();
+        self.seen = Some(id);
+        let glyphs = std::mem::take(&mut self.glyphs);
+        let Some(tab) = self.tab(id) else {
+            return (Shapes::default(), glyphs);
         };
-        let tab = &mut self.tabs[index];
         if tab.sent_size != Some(layout.grid())
             && let State::Running(session) = &tab.state
         {
             session.resize(layout.grid());
             tab.sent_size = Some(layout.grid());
         }
-        std::mem::take(&mut tab.shapes)
+        (std::mem::take(&mut tab.shapes), glyphs)
     }
 
     /// The screen was drawn: takes its shaped rows back, and paces the next draw by its cost.
-    pub(super) fn drawn(&mut self, shapes: Shapes, took: Duration, cx: &mut Context<Self>) {
+    pub(super) fn drawn(
+        &mut self,
+        id: u64,
+        shapes: Shapes,
+        glyphs: Glyphs,
+        link: Option<Link>,
+        took: Duration,
+        cx: &mut Context<Self>,
+    ) {
+        #[cfg(test)]
+        {
+            self.draws += 1;
+        }
         let behind = shapes.behind;
-        if let Some(index) = self.active_index() {
-            self.tabs[index].shapes = shapes;
+        self.glyphs = glyphs;
+        if let Some(tab) = self.tab(id) {
+            (tab.shapes, tab.shown_link) = (shapes, link);
         }
         self.next_draw = Instant::now() + took * limits::REST;
         if behind {
@@ -793,7 +906,8 @@ impl Pane {
         let pointed = layout.pointed(event.position);
         self.link_pressed = None;
         if event.modifiers.platform && event.button == MouseButton::Left {
-            self.link_pressed = pointed.cell;
+            let shown = self.active_tab().and_then(|tab| tab.shown_link.clone());
+            self.link_pressed = shown.filter(|link| Some(link.at) == pointed.cell);
             return;
         }
         if self.sends_mouse(event.modifiers) {
@@ -814,7 +928,7 @@ impl Pane {
 
     pub(super) fn mouse_up(&mut self, event: &MouseUpEvent, cx: &mut Context<Self>) {
         if let Some(pressed) = self.link_pressed.take() {
-            self.open_link(pressed, event.position, cx);
+            self.open_link(&pressed, event.position, cx);
         }
         if std::mem::take(&mut self.pressed) {
             self.send_mouse(
@@ -830,15 +944,11 @@ impl Pane {
         }
     }
 
-    /// Opens the link whose destination is on show, when ⌘ was pressed and released on it.
-    fn open_link(&self, pressed: (u16, u16), position: Point<Pixels>, cx: &mut Context<Self>) {
+    /// Opens the link whose destination was on show when ⌘ was pressed on it, if it was let go
+    /// there, whatever the program has made of that cell since.
+    fn open_link(&self, link: &Link, position: Point<Pixels>, cx: &mut Context<Self>) {
         let released = self.layout.and_then(|layout| layout.pointed(position).cell);
-        let shown = (self.active_tab())
-            .and_then(|tab| tab.frame.as_ref())
-            .and_then(|frame| frame.link.clone());
-        if let Some(link) = shown
-            && link.at == pressed
-            && released == Some(pressed)
+        if released == Some(link.at)
             // What the engine gives is checked already; nothing else is ever opened.
             && let Some(destination) = ghostty_vt::web_link(&link.destination)
         {
@@ -1032,6 +1142,7 @@ impl Pane {
             .on_click(cx.listener(move |pane, _, window, cx| {
                 if let Some(project) = pane.shown.project.clone() {
                     pane.active.insert(project, id);
+                    pane.seen = Some(id);
                 }
                 pane.take_focus(window, cx);
                 cx.notify();
@@ -1054,11 +1165,14 @@ impl Pane {
             )
     }
 
+    /// Where the + menu can open a tab, and the project it is for.
+    fn places(&self) -> Option<(String, Vec<folders::Group>)> {
+        let (index, project) = (self.shown.index.as_ref()?, self.shown.project.clone()?);
+        let groups = folders::menu(index.snapshot(), &project, &self.home);
+        Some((project, groups))
+    }
+
     fn plus(&self, cx: &mut Context<Self>) -> impl IntoElement + use<> {
-        let groups = match (&self.shown.index, &self.shown.project) {
-            (Some(index), Some(project)) => folders::menu(index.snapshot(), project, &self.home),
-            _ => Vec::new(),
-        };
         let full = self.full();
         let weak = cx.weak_entity();
         let button = Button::new("new-terminal")
@@ -1077,7 +1191,12 @@ impl Pane {
             return button.into_any_element();
         }
         button
-            .dropdown_menu(move |mut menu, _, _| {
+            .dropdown_menu(move |mut menu, _, cx| {
+                let Some((project, groups)) =
+                    weak.read_with(cx, |pane, _| pane.places()).ok().flatten()
+                else {
+                    return menu;
+                };
                 for (index, group) in groups.iter().enumerate() {
                     if index > 0 {
                         menu = menu.separator();
@@ -1086,7 +1205,8 @@ impl Pane {
                         menu = menu.label(title);
                     }
                     for place in &group.places {
-                        menu = menu.item(place_item(place.clone(), weak.clone()));
+                        let item = place_item(project.clone(), place.clone(), weak.clone());
+                        menu = menu.item(item);
                     }
                 }
                 menu
@@ -1203,7 +1323,7 @@ fn highest(window: &Window) -> f32 {
     (window.viewport_size().height.as_f32() - CONVERSATION).max(LOWEST)
 }
 
-fn place_item(place: Place, pane: WeakEntity<Pane>) -> PopupMenuItem {
+fn place_item(project: String, place: Place, pane: WeakEntity<Pane>) -> PopupMenuItem {
     let glyph = match place.kind {
         Kind::Folder => "folder",
         Kind::Worktree => "branch",
@@ -1228,27 +1348,28 @@ fn place_item(place: Place, pane: WeakEntity<Pane>) -> PopupMenuItem {
     })
     .icon(icon(glyph))
     .on_click(move |_, window, cx| {
-        let _ = pane.update(cx, |pane, cx| pane.new_tab(place.clone(), window, cx));
+        let _ = pane.update(cx, |pane, cx| {
+            pane.new_tab(project.clone(), place.clone(), window, cx);
+        });
     })
 }
 
 /// What runs in the foreground of each shell. Makes system calls.
 fn running_programs(shells: Vec<(u64, Arc<dyn Shell>)>) -> Vec<(u64, Option<String>)> {
-    let program = |shell: Arc<dyn Shell>| {
-        let group = shell.foreground_program().ok().flatten()?;
-        Some(process_name(group).unwrap_or_else(|| "A program".into()))
-    };
     let each = shells.into_iter();
-    each.map(|(id, shell)| (id, program(shell))).collect()
+    each.map(|(id, shell)| (id, program_of(&*shell))).collect()
 }
 
-fn process_name(pid: i32) -> Option<String> {
-    let mut name = [0u8; 256];
-    // SAFETY: the buffer is valid for its length.
-    let length = unsafe { libc::proc_name(pid, name.as_mut_ptr().cast(), name.len() as u32) };
-    let name = name.get(..usize::try_from(length).ok()?)?;
-    let name = String::from_utf8_lossy(name);
-    (!name.is_empty()).then(|| name.into_owned())
+fn program_of(shell: &dyn Shell) -> Option<String> {
+    let process = shell.foreground_program().ok().flatten()?;
+    Some(process_name(process).unwrap_or_else(|| "A program".into()))
+}
+
+/// The programs running in the shells, with the names of their tabs. Makes system calls.
+pub(super) fn programs_of(shells: Vec<(Arc<dyn Shell>, String)>) -> Vec<(String, String)> {
+    let each = shells.into_iter();
+    each.filter_map(|(shell, place)| Some((program_of(&*shell)?, place)))
+        .collect()
 }
 
 impl Focusable for Pane {
@@ -1263,6 +1384,7 @@ impl Render for Pane {
         let tab = self.active_tab();
         let screen = tab.map(|tab| Screen {
             pane: cx.entity(),
+            tab: tab.id,
             frame: tab.frame.clone(),
             font_size: px(self.text_size),
             focus: self.focus.clone(),
@@ -1355,8 +1477,18 @@ impl EntityInputHandler for Pane {
         cx: &mut Context<Self>,
     ) {
         self.marked = None;
+        // Dictation and services insert lines too, which go in as a paste does, asked about and
+        // unable to run anything by themselves.
+        let request = if text.contains(char::is_control) {
+            Request::Paste {
+                text: text.into(),
+                confirmed: false,
+            }
+        } else {
+            Request::Text(text.into())
+        };
         if !text.is_empty() {
-            self.ask(Request::Text(text.into()), cx);
+            self.ask(request, cx);
         }
         cx.notify();
     }

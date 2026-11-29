@@ -41,7 +41,7 @@ impl Gate {
         *lock(&self.0.0) = shut;
         self.0.1.notify_all();
     }
-    fn pass(&self) {
+    pub(in crate::terminal) fn pass(&self) {
         drop(self.0.1.wait_while(lock(&self.0.0), |shut| *shut));
     }
 }
@@ -53,7 +53,7 @@ pub(in crate::terminal) struct Seen {
     pub(in crate::terminal) requests: Vec<Request>,
     pub(in crate::terminal) resizes: Vec<Size>,
     drags: usize,
-    points: Vec<Option<(u16, u16)>>,
+    pub(in crate::terminal) points: Vec<Option<(u16, u16)>>,
     frames: usize,
 }
 
@@ -134,6 +134,7 @@ pub(in crate::terminal) struct FakeShell {
     changed: Condvar,
     pub(in crate::terminal) input: Mutex<Vec<u8>>,
     reading: Gate,
+    writing: AtomicBool,
     hung_up: Mutex<bool>,
     /// The program in its foreground.
     pub(in crate::terminal) program: Mutex<Option<i32>>,
@@ -165,7 +166,9 @@ impl Shell for FakeShell {
         Ok(next.len())
     }
     fn write(&self, bytes: &[u8]) -> io::Result<usize> {
+        self.writing.store(true, Ordering::SeqCst);
         self.reading.pass();
+        self.writing.store(false, Ordering::SeqCst);
         if self.is_hung_up() {
             return Err(io::ErrorKind::BrokenPipe.into());
         }
@@ -433,14 +436,69 @@ fn the_engine_hears_where_the_pointer_is() {
 }
 
 #[test]
+fn bulk_output_is_published_only_so_often_and_all_of_it_in_the_end() {
+    let rig = rig();
+    let began = Instant::now();
+    let mut printed = 0;
+    while began.elapsed() < Duration::from_millis(500) {
+        rig.shell.print(&[b'x'; 1000]);
+        printed += 1000;
+        thread::sleep(Duration::from_millis(1));
+    }
+    await_that("all is parsed", || {
+        lock(&rig.engine.seen).parsed() == printed
+    });
+    let frames = lock(&rig.engine.seen).frames as u128;
+    let most = began.elapsed().as_millis() / limits::FRAME.as_millis() + 2;
+    assert!(frames <= most, "{frames} frames, at most {most}");
+    assert!(frames >= 2, "{frames}: it is seen meanwhile");
+    // What came last is published too, with nothing more to wake the engine thread.
+    await_that("the last frame", || {
+        lock(&rig.engine.seen).frames as u128 > frames || began.elapsed() > Duration::from_secs(2)
+    });
+    rig.shell.print(b"end");
+    let before = lock(&rig.engine.seen).frames;
+    await_that("a frame for it", || lock(&rig.engine.seen).frames > before);
+}
+
+#[test]
+fn what_the_human_does_is_published_sooner_and_still_only_so_often() {
+    let rig = rig();
+    let began = Instant::now();
+    while began.elapsed() < Duration::from_millis(500) {
+        rig.session.point(Some((1, 1)));
+        thread::sleep(Duration::from_millis(1));
+    }
+    let frames = lock(&rig.engine.seen).frames as u128;
+    let most = began.elapsed().as_millis() / limits::ASKED_FRAME.as_millis() + 2;
+    assert!(frames <= most, "{frames} frames, at most {most}");
+    // How much sooner is told by the wait, which a busy machine does not change.
+    let now = Some(Instant::now());
+    assert!(due_in(now, true) <= limits::ASKED_FRAME);
+    assert!(due_in(now, false) > limits::ASKED_FRAME);
+    assert!(due_in(None, false).is_zero());
+}
+
+#[test]
 fn every_thread_of_an_ended_session_returns_whatever_it_was_waiting_for() {
-    let rig = stalled();
-    // The reader waits for room and the writer for the shell.
+    let rig = rig();
+    // The writer waits for a shell that does not read what it has been sent.
+    rig.shell.reading.set(true);
+    rig.shell.print(b"output");
+    await_that("there is an answer to write", || {
+        !lock(&rig.session.shared.outbox).bytes.is_empty()
+    });
+    await_that("the writer waits for the shell", || {
+        rig.shell.writing.load(Ordering::SeqCst)
+    });
+    // The engine thread is in a call, and the reader waits for room.
+    rig.engine.gate.set(true);
     for _ in 0..40 {
         rig.shell.print(&[b'x'; 16 << 10]);
     }
-    rig.shell.reading.set(true);
-    thread::sleep(AT_ONCE);
+    await_that("the reader waits for room", || {
+        lock(&rig.session.shared.inbox).output_bytes >= limits::OUTPUT
+    });
     drop(rig.session);
     rig.engine.gate.set(false);
     await_that("they let go of the shell", || {
@@ -655,6 +713,28 @@ fn a_real_shell_hears_the_size_the_engine_has() {
     session.request(key("enter")).unwrap();
     let expected = format!("7 {}", limits::COLUMNS);
     await_that("it hears it", || shows(&session, &expected));
+}
+
+#[test]
+fn a_program_that_took_the_shells_place_counts_as_running() {
+    let home = tempfile::tempdir().unwrap();
+    let script = "echo ready; read line; exec /bin/sleep 60";
+    let (session, _slots) = real(&home, script);
+    await_that("it is ready", || shows(&session, "ready"));
+    let program = || session.shell().foreground_program().unwrap();
+    assert_eq!(program(), None, "the shell itself is no program");
+    session.request(key("enter")).unwrap();
+    await_that("the program counts", || program().is_some());
+    assert_eq!(process_name(program().unwrap()).as_deref(), Some("sleep"));
+}
+
+#[test]
+fn a_programs_name_is_made_safe_to_show() {
+    let name = "vim\u{202e}\n\x1b[31m x".as_bytes();
+    assert_eq!(shown_name(name).as_deref(), Some("vim[31m x"));
+    assert_eq!(shown_name(b"\n\x07"), None);
+    assert_eq!(process_name(-1), None);
+    assert!(process_name(std::process::id() as i32).is_some());
 }
 
 #[test]

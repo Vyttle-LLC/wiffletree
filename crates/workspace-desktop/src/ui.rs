@@ -1126,8 +1126,7 @@ impl Render for Workspace {
             Page::Conversation if self.shared.selected_session().is_some() => {
                 // Not cached: GPUI draws every view inside a cached view that renders again,
                 // so the transcript is cached only below an uncached conversation.
-                let pane = (terminal::pane(cx))
-                    .filter(|pane| self.shared.host.remote.is_none() && pane.read(cx).is_open());
+                let pane = terminal::shown(self.shared.host.remote.is_some(), cx);
                 // Beside the conversation, which takes what is typed and dropped inside it.
                 div()
                     .size_full()
@@ -1141,7 +1140,7 @@ impl Render for Workspace {
                             .h(height)
                             .border_t_1()
                             .border_color(p.edge)
-                            .child(pane)
+                            .child(terminal::view(pane))
                     }))
                     .into_any_element()
             }
