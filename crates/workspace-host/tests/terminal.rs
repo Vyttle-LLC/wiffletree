@@ -82,6 +82,21 @@ impl Phone {
     fn call(&mut self, json: Value) -> Result<Value, String> {
         self.line.call(command(json))
     }
+    /// The answer to a request sent before. Each has a thread of its own, so one sent later may
+    /// have been answered first.
+    fn answer(&mut self, id: &str) -> Value {
+        let deadline = Instant::now() + Duration::from_secs(20);
+        loop {
+            let found = (self.line.received.iter())
+                .map(|message| serde_json::from_str::<Value>(message).unwrap())
+                .find(|message| message["id"] == id);
+            if let Some(answer) = found {
+                return answer;
+            }
+            assert!(Instant::now() < deadline, "{id} is answered");
+            self.ok(json!({"type": "ping"}));
+        }
+    }
     fn ok(&mut self, json: Value) -> Value {
         let asked = json["type"].clone();
         self.call(json)
@@ -1454,18 +1469,15 @@ fn a_revoke_beats_an_open_and_an_attach_on_their_way() {
                         "cols": 80, "rows": 24, "resume_token": token});
     let before = phone.line.send(command(attach.clone()));
     studio.host(off).unwrap();
-    let off = Err("Terminal is off for this device. Allow it on Studio Mac".to_owned());
-    assert_eq!(phone.call(attach), off);
+    let off = "Terminal is off for this device. Allow it on Studio Mac";
+    assert_eq!(phone.call(attach), Err(off.to_owned()));
     assert!(access(&studio).devices[0].sessions.is_empty());
-    let answer = (phone.line.received.iter())
-        .map(|message| serde_json::from_str::<Value>(message).unwrap())
-        .find(|message| message["id"] == before.as_str())
-        .expect("it is answered");
+    let answer = phone.answer(&before);
     if answer["result"]["attached"].is_object() {
         // It came first, and was then revoked.
         assert_eq!(phone.closed(&terminal), (TerminalEndReason::Revoked, None));
     } else {
-        assert_eq!(answer["error"], off.unwrap_err(), "{answer}");
+        assert_eq!(answer["error"], off, "{answer}");
     }
 }
 
@@ -1534,16 +1546,7 @@ fn a_terminal_still_starting_ends_with_its_network_and_counts_toward_the_limits(
     network(&studio, "127.0.0.1/32", false);
     std::fs::remove_file(studio.home().join("hold")).unwrap();
     for (phone, id) in asked {
-        let reply = loop {
-            let received = phones[phone].line.received.iter();
-            let found = received
-                .map(|message| serde_json::from_str::<Value>(message).unwrap())
-                .find(|message| message["id"] == id.as_str());
-            match found {
-                Some(reply) => break reply,
-                None => phones[phone].ok(json!({"type": "ping"})),
-            };
-        };
+        let reply = phones[phone].answer(&id);
         assert_eq!(reply["error"], GONE, "{reply}");
     }
     assert!(history(&studio).sessions.is_empty());
