@@ -1,11 +1,19 @@
 ## ADDED Requirements
 
 ### Requirement: A change needs a check while the switch is on
-While Require Face ID for Control is on, the host SHALL run a command of the Check class for a device only when that device's connection is checked or the device is exempt, as decided when the command is run. Reads are an allow-list that names every command, with no wildcard. The host's own socket and app SHALL never be checked. A device with no key and no exemption SHALL have the reads and Terminal's own rules. `list_folder` on an unchecked connection SHALL run as for View only and SHALL never answer a code. While the switch is off, nothing SHALL be refused for want of a check.
+While Require Face ID for Control is on, the host SHALL run a command of the Check class for a device only when that device's connection is checked or the device is exempt, as decided when the command is run. A command whose connection has closed by then SHALL be refused, also when remote access was turned off and on again. A command held back for a checkout after it was so decided SHALL be decided again only as to whether the device was revoked meanwhile, and SHALL have no upper time limit. Reads are an allow-list that names every command, with no wildcard. The host's own socket and app SHALL never be checked. A device with no key and no exemption SHALL have the reads and Terminal's own rules. `list_folder` on an unchecked connection SHALL run as for View only and SHALL never answer a code. While the switch is off, no command but `control_forget` SHALL be refused for want of a check. No build SHALL have the switch or the capability `control-check` before it makes the check.
 
 #### Scenario: An unchecked send
 - **WHEN** a device with a key in force sends a message on a connection that is not checked
 - **THEN** it is refused with the code `face_id_needed`, stores nothing and wakes no one
+
+#### Scenario: Off and on again
+- **WHEN** an exempt device's command waits, and remote access is turned off and on before it is run
+- **THEN** it is refused
+
+#### Scenario: A build without the check
+- **WHEN** the human turns the switch on in a build that does not make the check
+- **THEN** it is refused, and nothing changes
 
 #### Scenario: A device with no key
 - **WHEN** a Control device with no key and no exemption answers an Inbox item
@@ -39,7 +47,7 @@ A check SHALL need an ECDSA P-256 signature by the device's tagged key over the 
 - **THEN** the command is not run
 
 ### Requirement: A key is enrolled by a scan and allowed at the Mac
-Set-up SHALL use Terminal's method with a secret, label, request and commands of its own. The first right proof SHALL make the request; another key with a right proof SHALL refuse Allow for good. Allow SHALL name the full key id and SHALL be refused unless the request is for it, is 6 seconds old, remote access is on, and the device has Control and is not denied. A device's pairing key and its Terminal key SHALL be refused as its Control key. The key before it SHALL stay in force until the new one is stored.
+Setup SHALL use Terminal's method with a secret, label, request and commands of its own. The first right proof SHALL make the request; another key with a right proof SHALL refuse Allow for good. Allow SHALL name the full key id and SHALL be refused unless the request is for it, is 6 seconds old, remote access is on, and the device has Control and is not denied. A device's pairing key and its Terminal key SHALL be refused as its Control key. The key before it SHALL stay in force until the new one is stored.
 
 #### Scenario: Terminal's code
 - **WHEN** a proof made under Terminal's label, or with a Terminal code's secret, is sent to `control_enroll`
@@ -98,7 +106,7 @@ No command on the host's own socket SHALL need a check; only the commands that a
 - **THEN** the human at the Mac turns the switch off or sets a device up
 
 ### Requirement: Older and newer versions read each other
-A refusal SHALL be an ordinary error with an optional `code`. A client from before `control-check` SHALL be sent no note it could not read. A device SHALL be told to prompt only by the code `face_id_needed`. A command whose reply was lost SHALL be sent again by itself only where the host answers it once: a message with its id, and a piece of an upload.
+A refusal SHALL be an ordinary error with an optional `code`. A client from before `control-check` SHALL be sent no note it could not read. A device SHALL be told to prompt only by the code `face_id_needed`. A command whose reply was lost SHALL be sent again by itself only when it is `send`, with its message id, or a piece of an upload.
 
 #### Scenario: An old phone
 - **WHEN** an app that does not know `code` sends a message while the switch is on

@@ -1,6 +1,6 @@
 ## Why
 
-A paired device with Control can do all that the person at the Mac can, and proves only that it has its pairing key. Whoever holds an unlocked iPhone, or a copy of that key, can message agents, which run commands as the user. Michael approved a check by Face ID that the Mac itself makes, after Terminal's host part, which merged as `27b92117` (#320).
+A paired device with Control can do all that the person at the Mac can, and proves only that it has its pairing key. Whoever holds an unlocked iPhone, or a copy of that key, can message agents, which run commands as the user. Michael approved a check by Face ID that the Mac itself makes, after Terminal's host part, which merged as `27b92117` (#320). It was checked against `d08ac1e8`.
 
 This change is the contract that the host's and the iPhone's tickets are built from. It has no code.
 
@@ -18,7 +18,7 @@ This change is the contract that the host's and the iPhone's tickets are built f
 
 ### New Capabilities
 
-- `control-face-id`: the check, set-up, recovery, the switch, exemptions, and what each device may do.
+- `control-face-id`: the check, setup, recovery, the switch, exemptions, and what each device may do.
 
 ### Modified Capabilities
 
