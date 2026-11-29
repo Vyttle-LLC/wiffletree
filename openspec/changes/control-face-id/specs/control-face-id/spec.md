@@ -68,9 +68,9 @@ A key, an exemption and a recovery code in the store SHALL count only with a tag
 - **THEN** that code recovers nothing
 
 ### Requirement: The switch is a sealed row
-The switch SHALL be one row of the store with its state, a number raised at each change, a random change id, and a tag under Control's derived key over all three. It SHALL be read once, when the host reads its own key and before it listens, and held in memory until the host restarts. A row without its tag, damaged or unreadable SHALL count as on. A missing row SHALL count as on when a tagged Control key or exemption exists, or when that cannot be known, and as off otherwise. A transaction that stores, replaces or deletes a Control key or exemption SHALL also write the row, in memory's state, when there is none, or do neither. The host key's Keychain item SHALL NOT be written or changed for this.
+The switch SHALL be one row of the store with its state, a number raised at each change, a random change id, and a tag under Control's derived key over all three. It SHALL be read once, when the host reads its own key and before it listens, and held in memory until the host restarts. A row without its tag, damaged or unreadable SHALL count as on. A missing row SHALL count as on when a tagged Control key or exemption exists, or when that cannot be known, and as off otherwise. A transaction that stores, replaces or deletes a Control key or exemption SHALL also write the row, in memory's state, when there is none, or do neither; while the switch is off only until the restart, it SHALL write it as required. The host key's Keychain item SHALL NOT be written or changed for this.
 
-This does not stop a program that edits the store. An older sealed row put back, the whole older store put back, the row deleted together with every key and exemption or with all their tags damaged, and a build from before the row started on that data each leave the switch off or unasked, and the Mac says nothing of them.
+This does not stop a program that edits the store. An older sealed row put back, the whole older store put back, the row deleted together with every key and exemption or with all their tags damaged or made not to fit, the row alone deleted or lost where no tagged key or exemption is left, and a build from before the row started on that data each leave the switch off or unasked, and the Mac says nothing of the switch.
 
 #### Scenario: The update
 - **WHEN** a key was allowed or a device exempted before the host had a check, and it is updated to one that has
@@ -103,6 +103,14 @@ This does not stop a program that edits the store. An older sealed row put back,
 #### Scenario: A limit, everything of Control's deleted
 - **WHEN** the row, every key and every exemption are deleted and the host is started again
 - **THEN** the switch is off, with no note at the Mac
+
+#### Scenario: A limit, the row lost after the last key
+- **WHEN** the switch is on, the last key is forgotten with no exemption left, the row alone is then deleted or lost, and the host is started again
+- **THEN** the switch is off, with no note at the Mac
+
+#### Scenario: Off until the restart, and a key forgotten
+- **WHEN** the row is missing, the switch was turned off and not saved, and one of two keys is then forgotten
+- **THEN** the row is written as required, the switch stays off until the restart, and the next start is on
 
 #### Scenario: A limit, an older build
 - **WHEN** a build from before the row is started where the switch is on

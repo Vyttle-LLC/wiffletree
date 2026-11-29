@@ -298,13 +298,13 @@ The table `control_switch` has one row: `id` 1, `state` (text, `required` or `no
 | None | off | **on** | null, or `missing` |
 
 - *A tagged key or exemption* is one whose tag fits with its device's row, whatever that device's level. It **counts as there** when either table, or `devices`, cannot be read, and when either table has more than the 1,000 rows that are looked at: rows planted first must not hide one [E46, E48].
-- None, with no tagged key or exemption, is every host from before this, and one that never used it. That is why it is off.
+- None, with no tagged key or exemption, is every host from before this, and one that never used it. That is why it is off. It is also a host that had the switch on, whose last key and exemption went by the human's own Forget, Remove, View only, pairing again or ended exemption, and whose row was then lost. The two cannot be told apart.
 
 **Written:**
 
 | When | What is written |
 | --- | --- |
-| A transaction that stores, replaces or deletes a key or an exemption (Allow, recovery, `control_exempt` both ways, Forget, and each of the deletes of Remove, View only and pairing again, a cascade of the device's row included) | **Only if there is no row:** one, in that transaction, in the state that memory holds, with memory's number and change id, or 1 and a new one if memory has none. A row that is there, good or not, or that cannot be read, is left |
+| A transaction that stores, replaces or deletes a key or an exemption (Allow, recovery, `control_exempt` both ways, Forget, and each of the deletes of Remove, View only and pairing again, a cascade of the device's row included) | **Only if there is no row:** one, in that transaction, in the state that memory holds, but **`required` while `switch_problem` is `not_saved`**, with memory's number and change id, or 1 and a new one if memory has none. After the commit memory has that number and change id, its state is as it was, and `missing` becomes null; every other `switch_problem` stays, `not_saved` too. A row that is there, good or not, or that cannot be read, is left |
 | `control_set_required`, when that changes it | In one transaction the table is dropped and made again, and one row written: the new state, a new change id, and a number one above the higher of memory's and that of a good row in the store. Made again, so that neither other columns nor a trigger on it can keep the old one |
 | Anything else: the level, removing what is not allowed, a code made | Nothing |
 
@@ -312,7 +312,7 @@ The table `control_switch` has one row: `id` 1, `state` (text, `required` or `no
 - **Deleting needs it too.** With no row there, the last tagged key's deletion would turn a switch that is on off at the next start. A delete whose row cannot be written, or cannot be sealed for want of the host's key, has not happened: what it would have removed is denied in memory and tried again (section 7).
 - A delete that finds no key or exemption to delete writes no row, so a host that never used Control is not touched.
 - Each is one transaction, begun with `BEGIN IMMEDIATE`, that looks for the row inside it, as Terminal's records are one [E49]. It waits about 0.2 s for another's lock, as today [E50]. Memory changes only after the commit.
-- **Switching off goes off even if the write fails**, for any reason, the host's key included: memory says off, `switch_problem` is `not_saved`, the number and change id stay, and the answer says so (section 9). It is not read or tried again. The restart reads what is stored. Clicking again tries again.
+- **Switching off goes off even if the write fails**, for any reason, the host's key included: memory says off, `switch_problem` is `not_saved`, the number and change id stay, and the answer says so (section 9). It is not read or tried again. No other transaction saves it. The restart reads what is stored. Clicking again tries again.
 - **Switching on that fails** changes nothing.
 - There is no read-back. A write that reports success is believed, as in section 7.
 
@@ -322,11 +322,11 @@ The table `control_switch` has one row: `id` 1, `state` (text, `required` or `no
 
 - **An older good row put back,** and the host started again. One `not_required` row exists from the first Allow on, and whoever copied it then can put it back later.
 - **The whole store from before** put back.
-- **The row deleted together with every key and exemption**, or with all of their tags damaged, and the host started again. The same when a trigger ignores the write of a row where there was none, and the last key then goes.
+- **The row deleted together with every key and exemption**, or with all of their tags damaged or made not to fit, such as by editing `devices.public_key`, and the host started again. **The row deleted or lost alone, where no tagged key or exemption is left**, does it too: forgetting the last one leaves the switch on, and only the row then says so. The same when a trigger ignores the write of a row where there was none, and the last key then goes.
 - **A build from before H1 started on that data.** It knows no row and checks nothing.
 - Whatever can give the Mac's own commands, such as the genuine host run at the same folder with a credential of its starter's choice [E21].
 
-In the first three **the Mac raises no note**: nothing in the store tells them from the truth. Each of them is a limit that a test pins, and the older build one that H2 shows by hand, so that no one later says it is closed. The phone may say that something changed (section 13), and that stops nothing.
+In the first three **the Mac raises no note of the switch**: nothing in the store tells them from the truth. A key or exemption whose tag no longer fits raises its own `not_allowed`. Each of them is a limit that a test pins, and the older build one that H2 shows by hand, so that no one later says it is closed. The phone may say that something changed (section 13), and that stops nothing.
 
 **H1, which has the row and not the check,** reads and writes it all the same. While the table above gives on, it counts every device as View only, for every command, at sign-in and in `welcome`, so that a host that cannot check is not open, and everyone can still read. `control_set_required` with `false` works there, and closes every device's connection, so that each signs in again at its own level.
 
