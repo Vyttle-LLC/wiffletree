@@ -1131,6 +1131,89 @@ fn output_lost_while_away_is_reported() {
     assert!(holds(&kept, b"end"));
 }
 
+/// Shrinks the buffers of a connection's socket and of the host's end of it, so the network
+/// holds little while the device does not read.
+fn narrow(line: &mut Connection) {
+    use std::os::fd::{AsRawFd, BorrowedFd, RawFd};
+    let shrink = |socket: RawFd, option| {
+        let size: libc::c_int = 32 * 1024;
+        // SAFETY: the option takes one `c_int`.
+        let set = unsafe {
+            libc::setsockopt(
+                socket,
+                libc::SOL_SOCKET,
+                option,
+                (&raw const size).cast(),
+                size_of::<libc::c_int>() as libc::socklen_t,
+            )
+        };
+        assert_eq!(set, 0);
+    };
+    let ours = line.socket.socket.get_ref().sock.as_raw_fd();
+    shrink(ours, libc::SO_RCVBUF);
+    let address = |socket: RawFd| {
+        // SAFETY: the descriptor is only looked at and cloned; one that is not open fails.
+        let socket = unsafe { BorrowedFd::borrow_raw(socket) };
+        let stream = std::net::TcpStream::from(socket.try_clone_to_owned().ok()?);
+        Some((stream.local_addr().ok()?, stream.peer_addr().ok()?))
+    };
+    let (local, peer) = address(ours).unwrap();
+    let theirs = (3..1024).find(|socket| address(*socket) == Some((peer, local)));
+    shrink(theirs.expect("the host's end"), libc::SO_SNDBUF);
+}
+
+#[test]
+fn what_a_slow_phone_has_not_been_sent_is_dropped_by_a_stop_and_a_revoke() {
+    use TerminalEndReason::{Exited, Revoked, Stopped};
+    const PRINTED: usize = 1_000_000;
+    for (type_, exits, reason) in [
+        ("terminal_stop", false, Stopped),
+        ("terminal_disable", false, Revoked),
+        ("terminal_disable", true, Exited),
+    ] {
+        let studio = studio();
+        let mut phone = Phone::allowed(&studio, "iPhone");
+        let (terminal, token) = phone.open(&studio);
+        std::fs::write(studio.home().join("much"), vec![b'x'; PRINTED]).unwrap();
+        let script = "stty -echo; until [ -e go ]; do sleep 0.02; done; cat much; : >printed; \
+                      until [ -e leave ]; do sleep 0.02; done; exit 0\n";
+        phone.typed(&terminal, 1, script);
+        phone.drop_line(&studio, &terminal);
+        std::fs::write(studio.home().join("go"), "").unwrap();
+        until("the output", || studio.home().join("printed").exists());
+        std::thread::sleep(Duration::from_millis(300));
+        narrow(&mut phone.line);
+        phone.attach(&terminal, 0, &token).unwrap();
+        if exits {
+            std::fs::write(studio.home().join("leave"), "").unwrap();
+        }
+        // It reads nothing, but what it sends wakes the host's end all the while.
+        for _ in 0..50 {
+            phone.line.send(Command::Ping);
+            std::thread::sleep(Duration::from_millis(20));
+        }
+        if exits {
+            until("the exit", || {
+                history(&studio).sessions[0].closed_at.is_some()
+            });
+        }
+        let end = json!({"type": type_, "terminal_id": terminal, "device_id": phone.device.id()});
+        studio.host(command(end)).unwrap();
+        let mut read = 0;
+        let ended = loop {
+            match phone.next() {
+                TerminalMessage::TerminalOutput { bytes, .. } => {
+                    read += BASE64.decode(bytes).unwrap().len();
+                }
+                TerminalMessage::TerminalClosed { reason, .. } => break reason,
+            }
+        };
+        assert_eq!(ended, reason, "{type_}");
+        // What the network and one message held, and no more.
+        assert!(read < PRINTED * 3 / 4, "{type_}: {read} bytes came after");
+    }
+}
+
 #[test]
 fn a_takeover_tells_the_old_connection_and_nothing_more_reaches_it() {
     let studio = studio();

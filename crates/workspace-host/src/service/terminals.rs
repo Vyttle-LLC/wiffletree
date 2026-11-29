@@ -506,7 +506,7 @@ impl Actor {
     }
 
     /// Ends a terminal, and returns what its connection has still to be sent.
-    fn end_terminal(
+    pub(super) fn end_terminal(
         &mut self,
         id: &str,
         reason: TerminalEndReason,

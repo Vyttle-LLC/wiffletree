@@ -9834,6 +9834,46 @@ echo '{"type":"result","subtype":"success","is_error":false,"result":"SECRET REP
         assert_eq!(sent_after(network_gone), (0, "revoked".into()));
         let quit = |actor: &mut Actor, _: &_| actor.quit_terminals();
         assert_eq!(sent_after(quit), (0, "host_quit".into()));
+        let closed = |actor: &mut Actor, _: &_| {
+            actor.end_terminal("t", TerminalEndReason::Closed, None);
+        };
+        assert_eq!(sent_after(closed), (all, "closed".into()));
+        let host_command =
+            |actor: &mut Actor, command: Command| actor.remote_access(&command).map(drop).unwrap();
+        let view_only = sent_after(|actor, device| {
+            let (device_id, level) = (device.id.clone(), AccessLevel::ViewOnly);
+            host_command(actor, Command::SetDeviceLevel { device_id, level });
+        });
+        assert_eq!(view_only, (0, "revoked".into()));
+        let removed = sent_after(|actor, device| {
+            let device_id = device.id.clone();
+            host_command(actor, Command::RemoveDevice { device_id });
+        });
+        assert_eq!(removed, (0, "revoked".into()));
+        let paired_again = sent_after(|actor, device| {
+            let key = (actor.host.device(&device.id).unwrap().unwrap()).public_key;
+            let (reply, _stored) = async_channel::bounded(1);
+            actor.remote_message(remote::ToActor::Paired {
+                key,
+                name: "iPhone".into(),
+                by_qr: true,
+                reply,
+            });
+        });
+        assert_eq!(paired_again, (0, "revoked".into()));
+        let replaced = sent_after(|actor, device| {
+            let key = pairing::KeyPair::generate().unwrap();
+            let (id, now) = (&device.id, actor.terminals.now());
+            let secret = actor.terminals.setups.open(id, now).unwrap();
+            let (label, public) = (TERMINAL_SETUP_LABEL, key.public_key());
+            let message = face_id::setup_message(label, &public, "", id).unwrap();
+            let proof = face_id::setup_proof(&secret, &message);
+            let here = std::net::Ipv4Addr::LOCALHOST;
+            (actor.terminals.setups).offer("", id, &public, &proof, here, now);
+            let (device_id, key_id) = (id.clone(), key.id());
+            host_command(actor, Command::TerminalAllow { device_id, key_id });
+        });
+        assert_eq!(replaced, (0, "revoked".into()));
         // A revoke also reaches what one that had exited was still being sent.
         for (after, revoke) in [
             (
