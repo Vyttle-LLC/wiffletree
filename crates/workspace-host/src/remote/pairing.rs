@@ -1,17 +1,29 @@
 //! The host's side of a pairing exchange on `/pair`. The code is checked only through SPAKE2
 //! key confirmation, and the QR code's secret only through the device's proof; each failed
 //! check is a wrong try, and the third closes pairing mode.
-use super::{Identity, Shared, ToActor, listener::ServerSocket, websocket};
+use super::{
+    Identity, ToActor,
+    listener::{ServerSocket, Tracked},
+    websocket,
+};
 use anyhow::{Context, Result};
 use base64::{Engine as _, engine::general_purpose::STANDARD as BASE64};
+use std::time::{Duration, Instant};
 use workspace_core::{
     PAIR_METHOD_CODE, PAIR_METHOD_QR, PAIRING_TRIES, PairConfirm, PairReply, PairStart,
     pairing::{self, CodeExchange, Side},
 };
 
-pub(super) fn serve(mut socket: ServerSocket, identity: &Identity, shared: &Shared) -> Result<()> {
+/// How often a try that waits its turn looks again.
+const TURN_POLL: Duration = Duration::from_millis(50);
+
+pub(super) fn serve(
+    mut socket: ServerSocket,
+    identity: &Identity,
+    tracked: &Tracked,
+) -> Result<()> {
     let start: PairStart = websocket::receive(&mut socket)?;
-    let reply = match exchange(&mut socket, start, identity, shared) {
+    let reply = match exchange(&mut socket, start, identity, tracked) {
         Ok(reply) => reply,
         Err(error) => PairReply::Refused {
             reason: format!("{error:#}"),
@@ -28,8 +40,9 @@ fn exchange(
     socket: &mut ServerSocket,
     start: PairStart,
     identity: &Identity,
-    shared: &Shared,
+    tracked: &Tracked,
 ) -> Result<PairReply> {
+    let shared = &tracked.shared;
     let host = &identity.name;
     let by_qr = match start.method.as_str() {
         PAIR_METHOD_CODE => false,
@@ -51,18 +64,12 @@ fn exchange(
         .decode(theirs.as_deref().unwrap_or_default())
         .context("Malformed pairing message")?;
     let (code, secret, generation) = {
-        let mut pairing = shared.open_pairing();
+        let pairing = shared.open_pairing();
         let mode = pairing
-            .as_mut()
+            .as_ref()
             .with_context(|| format!("Pairing is not open on {host}. Turn it on there first."))?;
-        anyhow::ensure!(
-            !mode.busy,
-            "Another device is pairing with {host}. Try again in a moment."
-        );
-        mode.busy = true;
         (mode.code.clone(), mode.secret.clone(), mode.generation)
     };
-    let _release = Release(shared, generation);
     let transcript =
         pairing::transcript(&identity.key.public_key(), &device_key, &device_name, host);
     let (key, given) = match by_qr {
@@ -81,24 +88,12 @@ fn exchange(
             (key, BASE64.decode(&confirm.confirm).unwrap_or_default())
         }
     };
-    if !pairing::confirms(&key, Side::Device, &transcript, &given) {
-        wrong_try(shared, generation);
+    let right = pairing::confirms(&key, Side::Device, &transcript, &given);
+    if !take_try(tracked, generation, host, right)? {
         match by_qr {
             true => anyhow::bail!("The QR code did not match"),
             false => anyhow::bail!("The code did not match"),
         }
-    }
-    // The code and QR code work once: this exchange takes its own pairing mode, still open, or
-    // fails.
-    {
-        let mut pairing = shared.open_pairing();
-        anyhow::ensure!(
-            pairing
-                .as_ref()
-                .is_some_and(|mode| mode.generation == generation),
-            "Pairing closed on {host} before the code was typed"
-        );
-        *pairing = None;
     }
     let (reply, stored) = async_channel::bounded(1);
     shared.requests.tell_first(ToActor::Paired {
@@ -117,29 +112,38 @@ fn exchange(
     })
 }
 
-/// Counts a failed confirmation against the pairing mode it was made under; the third closes
-/// that mode.
-fn wrong_try(shared: &Shared, generation: u64) {
-    let mut pairing = shared.pairing();
-    let closed = (pairing.as_mut())
-        .filter(|mode| mode.generation == generation)
-        .is_some_and(|mode| {
-            mode.wrong += 1;
-            mode.wrong >= PAIRING_TRIES
+/// Counts a try against its pairing mode, in its turn, and answers whether it was right. A right
+/// one takes the mode, so the code and QR code work once; the third wrong one closes it. After a
+/// wrong try, the next from its address waits, and those from other addresses do not.
+fn take_try(tracked: &Tracked, generation: u64, host: &str, right: bool) -> Result<bool> {
+    let shared = &tracked.shared;
+    loop {
+        let mut pairing = shared.open_pairing();
+        let mode = pairing
+            .as_mut()
+            .filter(|mode| mode.generation == generation)
+            .with_context(|| format!("Pairing closed on {host} before the code was typed"))?;
+        let waits = (mode.wrong.iter()).any(|(address, at)| {
+            *address == tracked.address && at.elapsed() < shared.limits.wrong_try
         });
-    if closed {
-        *pairing = None;
-        drop(pairing);
-        let _ = shared.requests.tell(ToActor::Changed);
-    }
-}
-
-/// Lets another exchange start under the same pairing mode once this one ends, however it ends.
-struct Release<'a>(&'a Shared, u64);
-impl Drop for Release<'_> {
-    fn drop(&mut self) {
-        if let Some(mode) = (self.0.pairing().as_mut()).filter(|mode| mode.generation == self.1) {
-            mode.busy = false;
+        if !waits {
+            if right {
+                *pairing = None;
+                return Ok(true);
+            }
+            mode.wrong.push((tracked.address, Instant::now()));
+            if mode.wrong.len() >= PAIRING_TRIES as usize {
+                *pairing = None;
+                drop(pairing);
+                let _ = shared.requests.tell(ToActor::Changed);
+            }
+            return Ok(false);
         }
+        drop(pairing);
+        anyhow::ensure!(
+            shared.connections().is_open(tracked.id),
+            "The connection made room for another"
+        );
+        std::thread::sleep(TURN_POLL);
     }
 }

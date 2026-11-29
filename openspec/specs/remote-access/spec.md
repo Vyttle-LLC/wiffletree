@@ -21,7 +21,7 @@ Settings › Remote access SHALL have the switch "Let other devices use this Mac
 - **THEN** the MacBook's connection closes at once, it cannot reconnect, and it is still listed under Paired devices
 
 ### Requirement: Pairing uses a one-time code at the host
-Only the host itself SHALL open pairing mode, from Settings › Remote access › Pair a device. Pairing mode SHALL show a random 4-digit code, "Type this code on the other Mac or iPhone. It works once, for 2 minutes.", the time left and Cancel. The code SHALL be checked only through a SPAKE2 exchange whose key confirmation covers both sides' long-term public keys, the host's key as the device saw it in TLS, and both names, and SHALL never be sent or compared in any other form. A successful pairing SHALL store the device with the access level Control and close pairing mode. Each failed confirmation SHALL count as a wrong try, and the third wrong try SHALL close pairing mode. Pairing mode SHALL also close when its 2 minutes end or the human cancels it. One exchange SHALL run at a time.
+Only the host itself SHALL open pairing mode, from Settings › Remote access › Pair a device. Pairing mode SHALL show a random 4-digit code, "Type this code on the other Mac or iPhone. It works once, for 2 minutes.", the time left and Cancel. The code SHALL be checked only through a SPAKE2 exchange whose key confirmation covers both sides' long-term public keys, the host's key as the device saw it in TLS, and both names, and SHALL never be sent or compared in any other form. A successful pairing SHALL store the device with the access level Control and close pairing mode. Each failed confirmation SHALL count as a wrong try, and the third wrong try SHALL close pairing mode. Pairing mode SHALL also close when its 2 minutes end or the human cancels it. Exchanges MAY run side by side, so that one device's pairing does not wait for another's. Their tries SHALL be checked one at a time, no try SHALL be checked after the third wrong one, and a try that follows a wrong one from the same address SHALL be checked 5 seconds after it.
 
 #### Scenario: Pairing a MacBook
 - **WHEN** the human opens pairing on Studio Mac and types its code on a MacBook within 2 minutes
@@ -34,6 +34,10 @@ Only the host itself SHALL open pairing mode, from Settings › Remote access �
 #### Scenario: Wrong guesses
 - **WHEN** a device sends three wrong codes
 - **THEN** pairing mode closes, the code no longer works even if typed correctly, and no device is stored
+
+#### Scenario: A try begun before the third wrong one
+- **WHEN** a device begins an exchange with the right code and sends its confirmation after the third wrong try
+- **THEN** the host does not check it, and no device is stored
 
 #### Scenario: A machine in the middle
 - **WHEN** another machine relays the pairing while presenting its own certificate to the device

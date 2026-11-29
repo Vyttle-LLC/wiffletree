@@ -5,8 +5,10 @@ pub(crate) mod access;
 #[cfg(target_os = "macos")]
 pub mod bonjour;
 pub(crate) mod devices;
+mod held;
 mod listener;
 mod pairing;
+mod slots;
 pub(crate) mod uploads;
 mod websocket;
 
@@ -14,14 +16,15 @@ use crate::service::Requests;
 use anyhow::{Context, Result};
 use base64::{Engine as _, engine::general_purpose::STANDARD as BASE64};
 use std::{
-    collections::{HashMap, HashSet},
+    collections::HashSet,
     io::Read,
-    net::{Ipv4Addr, Shutdown, TcpStream},
+    net::{IpAddr, Ipv4Addr},
     path::{Path, PathBuf},
     sync::{
         Arc, Mutex,
         atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering},
     },
+    time::{Duration, Instant},
 };
 use workspace_core::{
     AccessLevel, Command, PAIRING_MS, Pairing, PairingQr, QR_SECRET_BYTES, QrPayload,
@@ -76,6 +79,29 @@ pub struct Options {
     pub clock: Clock,
     /// What `Welcome` names as the host's binary.
     pub binary: PathBuf,
+    pub limits: Limits,
+}
+/// How long the host waits for a peer, and makes one wait.
+#[derive(Clone, Copy, Debug)]
+pub struct Limits {
+    /// From the challenge to `Hello`.
+    pub hello: Duration,
+    /// How long a device that collects too little may keep replies waiting.
+    pub collect: Duration,
+    /// From an address's wrong pairing try to the next one checked from it.
+    pub wrong_try: Duration,
+    /// How long one request whose reply can be large may keep its device's others waiting.
+    pub turn: Duration,
+}
+impl Default for Limits {
+    fn default() -> Self {
+        Self {
+            hello: Duration::from_secs(30),
+            collect: Duration::from_secs(60),
+            wrong_try: Duration::from_secs(5),
+            turn: Duration::from_secs(30),
+        }
+    }
 }
 impl Default for Options {
     /// A host whose key and advertising are not set up: turning remote access on fails.
@@ -87,6 +113,7 @@ impl Default for Options {
             name: None,
             clock: Arc::new(crate::now),
             binary: PathBuf::new(),
+            limits: Limits::default(),
         }
     }
 }
@@ -130,7 +157,7 @@ pub(crate) enum ToActor {
     Tick,
 }
 
-/// Pairing mode while it is open.
+/// Pairing mode while it is open. Exchanges run side by side, and their checks one at a time.
 struct Mode {
     /// Tells this pairing mode from one opened after it, so an exchange begun under one can only
     /// complete under it.
@@ -139,9 +166,8 @@ struct Mode {
     /// The QR code's one-time secret.
     secret: Vec<u8>,
     expires_at: i64,
-    wrong: u32,
-    /// An exchange is running; another device is told to wait.
-    busy: bool,
+    /// Each wrong try: the address it came from, and when.
+    wrong: Vec<(IpAddr, Instant)>,
 }
 
 /// What the actor and the listener's threads share.
@@ -150,15 +176,17 @@ pub(crate) struct Shared {
     binary: PathBuf,
     clock: Clock,
     pairing: Mutex<Option<Mode>>,
-    connections: Mutex<HashMap<u64, Open>>,
+    connections: Mutex<slots::Slots>,
+    held: held::Devices,
+    limits: Limits,
     next: AtomicU64,
     replying: Arc<AtomicUsize>,
+    /// When a failed connection was last logged.
+    logged: Mutex<Option<Instant>>,
 }
-/// An open remote connection: its device once the challenge names one.
-struct Open {
-    device: Option<String>,
-    stream: TcpStream,
-}
+/// How often a failed connection is logged, and how much of why.
+const LOG_EVERY: Duration = Duration::from_secs(1);
+const LOG_CHARACTERS: usize = 200;
 impl Shared {
     fn now(&self) -> i64 {
         (self.clock)()
@@ -166,36 +194,31 @@ impl Shared {
     fn pairing(&self) -> std::sync::MutexGuard<'_, Option<Mode>> {
         self.pairing.lock().unwrap_or_else(|e| e.into_inner())
     }
-    fn connections(&self) -> std::sync::MutexGuard<'_, HashMap<u64, Open>> {
+    fn connections(&self) -> std::sync::MutexGuard<'_, slots::Slots> {
         self.connections.lock().unwrap_or_else(|e| e.into_inner())
     }
-    /// Tracks a connection so it can be closed; returns its id.
-    fn track(&self, stream: &TcpStream) -> Result<u64> {
-        let id = self.next.fetch_add(1, Ordering::Relaxed);
-        let stream = stream.try_clone()?;
-        self.connections().insert(
-            id,
-            Open {
-                device: None,
-                stream,
-            },
-        );
-        Ok(id)
+    /// Logs why a connection failed, which can hold what the device sent.
+    fn log_failure(&self, error: &anyhow::Error) {
+        let mut logged = self.logged.lock().unwrap_or_else(|e| e.into_inner());
+        if logged.is_some_and(|at| at.elapsed() < LOG_EVERY) {
+            return;
+        }
+        *logged = Some(Instant::now());
+        eprintln!("Remote connection: {}", loggable(error));
     }
+    /// Names the device a connection says it is; see `slots::Open` for what that may decide.
     fn claim(&self, connection: u64, device: &str) {
-        if let Some(open) = self.connections().get_mut(&connection) {
+        if let Some(open) = self.connections().get_mut(connection) {
             open.device = Some(device.into());
         }
     }
-    fn forget(&self, connection: u64) {
-        self.connections().remove(&connection);
-    }
     /// Closes the connections `which` picks.
-    fn close(&self, which: impl Fn(&Open) -> bool) {
-        for open in self.connections().values().filter(|open| which(open)) {
-            let _ = open.stream.shutdown(Shutdown::Both);
+    fn close(&self, which: impl Fn(&slots::Open) -> bool) {
+        for open in self.connections().values_mut().filter(|open| which(open)) {
+            open.close();
         }
     }
+    /// The devices shown as connected, which nothing may be decided by; see `slots::Open`.
     fn connected(&self) -> HashSet<String> {
         let connections = self.connections();
         connections
@@ -214,6 +237,12 @@ impl Shared {
         }
         pairing
     }
+}
+
+/// The start of `error` on one line, with nothing a terminal would act on.
+fn loggable(error: &anyhow::Error) -> String {
+    let text: String = format!("{error:#}").chars().take(LOG_CHARACTERS).collect();
+    text.escape_debug().to_string()
 }
 
 /// The key, name and port a listening host serves with.
@@ -244,8 +273,11 @@ impl Remote {
             clock: options.clock.clone(),
             pairing: Mutex::default(),
             connections: Mutex::default(),
+            held: held::Devices::new(options.limits.turn),
+            limits: options.limits,
             next: AtomicU64::new(1),
             replying: Arc::default(),
+            logged: Mutex::default(),
         });
         Self {
             options,
@@ -329,8 +361,7 @@ impl Remote {
             code: new_code()?,
             secret: random_bytes(QR_SECRET_BYTES)?,
             expires_at,
-            wrong: 0,
-            busy: false,
+            wrong: vec![],
         });
         self.tailscale.refresh();
         // The advertisement says pairing is off again once the time is up.
@@ -586,6 +617,36 @@ mod tests {
             Err(error) => panic!("A device the host could not check is told {error}"),
             Ok(_) => panic!("A host that has stopped accepted a device"),
         }
+    }
+
+    #[test]
+    fn the_listener_stops_though_nothing_can_connect_to_it() {
+        let key = KeyPair::generate().unwrap();
+        let options = Options {
+            port: 0,
+            key: Box::new(move || Ok(key.clone())),
+            name: Some("Studio Mac".into()),
+            ..Options::default()
+        };
+        let mut remote = Remote::new(options, Requests::stopped());
+        remote.apply(true);
+        let listening = remote.listening.as_mut().unwrap();
+        let port = std::mem::replace(&mut listening.port, 0);
+        let (stopped, stops) = std::sync::mpsc::channel();
+        std::thread::spawn(move || {
+            remote.apply(false);
+            let _ = stopped.send(());
+        });
+        assert!(stops.recv_timeout(Duration::from_secs(20)).is_ok());
+        assert!(std::net::TcpStream::connect((Ipv4Addr::LOCALHOST, port)).is_err());
+    }
+
+    #[test]
+    fn what_a_device_sent_is_cut_short_and_kept_on_one_line_in_the_log() {
+        let sent = anyhow::anyhow!("bad: \n\u{1b}[2J{}", "a".repeat(100_000));
+        let logged = loggable(&sent);
+        assert!(logged.starts_with("bad: \\n\\u{1b}[2J"), "{logged}");
+        assert!(logged.len() < 2 * LOG_CHARACTERS, "{}", logged.len());
     }
 
     #[test]

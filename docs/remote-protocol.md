@@ -28,7 +28,8 @@ Binary values are standard base64 with padding in JSON, unless this page says he
 - Over TLS, the device opens a WebSocket on one of two paths: `/pair` while pairing mode is open, and `/v1` for a paired device. Any other path is closed.
 - Each message is one JSON value in one text frame. Binary frames are ignored.
 - A message from the device is at most 256 KiB, as a line on the host's socket is. A longer one closes the connection. Messages from the host have no such bound: a `read_file` reply carries up to 50 MB as base64, so accept at least 70 MiB.
-- Each step before `Hello` must come within 30 seconds.
+- Each step before `Hello` must end within 30 seconds, and so must `Hello` after the challenge.
+- The host bounds what one peer holds. A connection over its peer's share takes the place of that peer's oldest, and one that finds every place taken takes that of the oldest of the peer holding most; a peer is an address before the challenge and a device after it. Age counts from when a connection was accepted, so one that has just passed the challenge may itself be the oldest. A new connection is refused only while too many are ending. A connection refused, or closed to make room, may be tried again. Before the challenge this protection is only partial for devices that share an address: one may be turned away, and trying again may not be enough. A request whose answer does not fit beside the replies the device has not collected answers "Too much is waiting to be read on this connection for this answer. Read it, then ask again." `read_file`, `resolve_paths` and `list_folder` are answered one at a time across a device's connections, each once the replies before it are mostly collected. One that takes longer than 30 seconds goes on, and the next no longer waits for it. A bounded number wait, and more answer "Many file requests from this device are waiting. Ask again in a moment." Other requests are answered meanwhile. A device that stops collecting a large reply is disconnected.
 - The host answers WebSocket pings. To tell a quiet host from one that is gone, send the `ping` command, which the connection answers without waiting for the host's work.
 
 ## Pairing
@@ -39,7 +40,7 @@ The human opens pairing mode at the host: Settings › Remote access › Pair a 
 {"method": "code", "device_name": "Michael's MacBook Air", "device_key": "BCLPdewVJEdcQR628…", "spake": "Qe7h3aCbmDx3IQJG…"}
 ```
 
-Every method ends the same way: both sides hold each other's public key, the host stores the device with level Control, and pairing mode closes, so whatever was shown works once. Each failed check is a wrong try; the third closes pairing mode, and the human opens it again at the host. One exchange runs at a time; a second device is told to wait.
+Every method ends the same way: both sides hold each other's public key, the host stores the device with level Control, and pairing mode closes, so whatever was shown works once. Each failed check is a wrong try; the third closes pairing mode, and the human opens it again at the host. Exchanges may run side by side; tries are checked one at a time, and one that follows a wrong try from the same address is checked 5 seconds after it.
 
 The host's messages are `PairReply`: `{"spake": {…}}`, `{"paired": {…}}` or `{"refused": {"reason": "…"}}`. A refusal's reason is a sentence for a person, and the host closes the connection after it.
 
@@ -163,7 +164,7 @@ The level is read from the store for every command, so a change at the host appl
 | Remote access, pairing, devices and levels | yes | refused | refused |
 | `stop_agents_and_quit`, `restart_host` | yes | refused | refused |
 
-`docs/host-protocol.md` lists the roots. Every path is resolved, symlinks and `..` included, before it is checked. A refused command runs nothing and answers with one of these errors:
+`docs/host-protocol.md` lists the roots. Every path is resolved, symlinks and `..` included, before it is checked. A `resolve_paths` whose references times bases pass 250,000 is refused with "Ask for fewer paths at once". A refused command runs nothing and answers with one of these errors:
 
 - "View only: Studio Mac refuses changes from this device"
 - "Remote devices attach files by uploading them", for `inspect_attachments` and for a `send` with `attachments`
@@ -180,7 +181,7 @@ A device attaches a file by uploading it, since the host cannot read the device'
 2. The host stores a piece only where the upload ends, so a piece sent again changes nothing. It answers `{"upload_id": "…", "stored": 131072}`: where the next piece starts. After a dropped connection, resume from the `stored` of the last answer.
 3. Name the finished upload in `send`'s `uploads`, in place of `attachments`. Sent again with the same message `id`, the message is stored once, with its uploads.
 
-The 50 MB attachment limit applies. An upload no `send` names is deleted after an hour.
+The 50 MB attachment limit applies. An upload no `send` names is deleted after an hour. Two upload ids may not differ only in what the host's file system ignores, such as case; use random ones. The host holds a bounded number of uploads and bytes at once and refuses more with a sentence for a person.
 
 ## Errors
 

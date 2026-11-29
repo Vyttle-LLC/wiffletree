@@ -5,6 +5,10 @@ use base64::Engine as _;
 use std::{collections::HashMap, io::Write as _};
 
 const FOLDER: &str = "uploads";
+/// How many uploads the host remembers at once, those a message used within the hour included,
+/// and how much it stores for messages still to be sent.
+const MAX_UPLOADS: usize = 1000;
+const MAX_STORED_BYTES: u64 = 40 * MAX_ATTACHMENT_BYTES;
 
 /// An upload the host holds.
 #[derive(Debug)]
@@ -101,6 +105,11 @@ impl Host {
             "A piece is at most 128 KiB"
         );
         let path = self.upload_path(id, name);
+        let known = self.uploads.0.len();
+        let stored: u64 = (self.uploads.0.values())
+            .filter(|upload| !upload.used)
+            .map(|upload| upload.stored)
+            .sum();
         let upload = match self.uploads.0.get_mut(id) {
             Some(upload) => {
                 ensure!(!upload.used, "That upload was already sent");
@@ -108,8 +117,11 @@ impl Host {
                 upload
             }
             None if offset == 0 => {
-                fs::create_dir_all(path.parent().context("An upload has a folder")?)?;
-                fs::write(&path, b"")?;
+                ensure!(
+                    known < MAX_UPLOADS,
+                    "Too many files were uploaded in the last hour; try again later"
+                );
+                self.begin_upload(&path)?;
                 self.uploads.0.entry(id.into()).or_insert(Upload {
                     name: name.into(),
                     stored: 0,
@@ -124,6 +136,10 @@ impl Host {
                 upload.stored + piece.len() as u64 <= MAX_ATTACHMENT_BYTES,
                 "{name} is over 50 MB"
             );
+            ensure!(
+                stored + piece.len() as u64 <= MAX_STORED_BYTES,
+                "Too many uploaded files wait for their messages; send those or try again later"
+            );
             fs::OpenOptions::new()
                 .append(true)
                 .open(&path)?
@@ -136,6 +152,22 @@ impl Host {
             stored: upload.stored,
         })
     }
+    /// Makes an upload's folder and empty file. The file system says whether another upload has
+    /// its folder, as under an id that differs only in case.
+    fn begin_upload(&self, path: &Path) -> Result<()> {
+        let folder = path.parent().context("An upload has a folder")?;
+        fs::create_dir_all(self.uploads_folder())?;
+        match fs::create_dir(folder) {
+            Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => {
+                bail!("Another upload has that id")
+            }
+            made => made?,
+        }
+        fs::write(path, b"").inspect_err(|_| {
+            let _ = fs::remove_dir_all(folder);
+        })?;
+        Ok(())
+    }
     /// The staged files `ids` name, in order, for a message to attach.
     pub(crate) fn upload_files(&self, ids: &[String]) -> Result<Vec<PathBuf>> {
         ids.iter()
@@ -146,11 +178,11 @@ impl Host {
             .collect()
     }
     /// Deletes the files of uploads a message stored, keeping their names for an hour so the
-    /// message can be sent again.
+    /// message can be sent again, and their folders, so no other upload has an id that names one.
     pub(crate) fn uploads_used(&mut self, ids: &[String], at: i64) {
         for id in ids {
             if let Some(upload) = self.uploads.0.get_mut(id) {
-                let _ = fs::remove_dir_all(self.home.join(FOLDER).join(id));
+                let _ = fs::remove_file(self.home.join(FOLDER).join(id).join(&upload.name));
                 upload.used = true;
                 upload.touched_at = at;
             }
@@ -213,6 +245,67 @@ mod tests {
         assert_eq!(fits.unwrap().stored, MAX_ATTACHMENT_BYTES);
         let crossing = host.upload_piece("big", "video.mov", MAX_ATTACHMENT_BYTES, &piece(&[1]), 2);
         assert!(crossing.unwrap_err().to_string().contains("over 50 MB"));
+    }
+
+    #[test]
+    fn two_uploads_never_share_a_file() {
+        let home = tempfile::tempdir().unwrap();
+        let mut host = Host::open(home.path()).unwrap();
+        host.upload_piece("u", "a.txt", 0, &piece(b"first"), 0)
+            .unwrap();
+        // They are one folder only where the file system ignores case, and stay so while the
+        // first is remembered.
+        let ignores_case = home.path().join("uploads/U").exists();
+        let path = host.upload_files(&["u".into()]).unwrap().remove(0);
+        for used in [false, true] {
+            if used {
+                host.uploads_used(&["u".into()], 1);
+            }
+            assert_eq!(path.exists(), !used);
+            assert!(path.parent().unwrap().exists());
+            if ignores_case {
+                let other = host.upload_piece("U", "a.txt", 0, &piece(b"second"), 2);
+                let refused = other.unwrap_err().to_string();
+                assert!(refused.contains("Another upload"), "{refused}");
+            }
+        }
+        // It is free again once the hour is over, and what is stored there then stays.
+        let later = 1 + UPLOAD_KEPT_MS;
+        host.upload_piece("U", "a.txt", 0, &piece(b"second"), later)
+            .unwrap();
+        host.expire_uploads(later + UPLOAD_KEPT_MS - 1);
+        let path = host.upload_files(&["U".into()]).unwrap().remove(0);
+        assert_eq!(fs::read(path).unwrap(), b"second");
+        assert!(host.upload_files(&["u".into()]).is_err());
+    }
+
+    #[test]
+    fn uploads_are_refused_past_the_caps_until_the_hour_is_over() {
+        let home = tempfile::tempdir().unwrap();
+        let mut host = Host::open(home.path()).unwrap();
+        for n in 0..MAX_UPLOADS {
+            host.uploads.0.insert(
+                format!("u{n}"),
+                Upload {
+                    name: "a".into(),
+                    stored: 0,
+                    touched_at: 0,
+                    used: n > 0,
+                },
+            );
+        }
+        let refused = host.upload_piece("one-more", "a", 0, &piece(b"x"), 1);
+        assert!(refused.unwrap_err().to_string().contains("last hour"));
+        host.expire_uploads(UPLOAD_KEPT_MS);
+        host.upload_piece("first", "a", 0, &piece(b"x"), UPLOAD_KEPT_MS)
+            .unwrap();
+        // As though pieces up to the most it stores had arrived.
+        host.uploads.0.get_mut("first").unwrap().stored = MAX_STORED_BYTES;
+        let refused = host.upload_piece("next", "a", 0, &piece(b"x"), UPLOAD_KEPT_MS);
+        assert!(refused.unwrap_err().to_string().contains("wait for their"));
+        host.uploads_used(&["first".into()], UPLOAD_KEPT_MS);
+        let sent = host.upload_piece("next", "a", 0, &piece(b"x"), UPLOAD_KEPT_MS);
+        assert_eq!(sent.unwrap().stored, 1);
     }
 
     #[test]

@@ -924,6 +924,27 @@ impl Requests {
     pub fn working(&self) -> usize {
         self.working.load(Ordering::Relaxed)
     }
+    /// Requests that `answer` answers on a thread of its own, each with its reply.
+    #[cfg(test)]
+    pub(crate) fn scripted(answer: impl FnMut(Command, Reply) + Send + 'static) -> Self {
+        let (sender, commands) = async_channel::unbounded();
+        let mut answer = answer;
+        std::thread::spawn(move || {
+            while let Ok(event) = commands.recv_blocking() {
+                match event {
+                    Event::Command(command, reply)
+                    | Event::Remote(remote::ToActor::Command { command, reply, .. }) => {
+                        answer(command, reply)
+                    }
+                    _ => {}
+                }
+            }
+        });
+        Self {
+            commands: sender,
+            ..Self::stopped()
+        }
+    }
     /// Requests to a host that has stopped, which refuses every one.
     #[cfg(test)]
     pub(crate) fn stopped() -> Self {
