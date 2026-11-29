@@ -45,7 +45,8 @@ pub(crate) fn migrate(db: &Connection) -> Result<()> {
              network TEXT,
              more INTEGER,
              by_id TEXT,
-             by_name TEXT
+             by_name TEXT,
+             unsaved INTEGER
          );",
     )?;
     // A host that did not stop in order left them open; its terminals ended with it.
@@ -177,7 +178,12 @@ impl Host {
                     self.note_terminal_change(*kind, about, by.as_ref(), at)?;
                 }
             }
-            Record::Saved { subject } => self.forget_not_saved(subject)?,
+            Record::NotSaved {
+                about,
+                change,
+                first,
+            } => self.note_not_saved(about, *change, *first, at)?,
+            Record::Saved { subject, change } => self.note_saved(subject, *change)?,
         }
         Ok(transaction.commit()?)
     }
@@ -263,10 +269,42 @@ impl Host {
         )?;
         Ok(())
     }
-    /// Takes back the note that a change was not saved, once it was.
-    fn forget_not_saved(&self, subject: &str) -> Result<()> {
-        let kind = tag(&TerminalChangeKind::NotSaved)?;
-        self.dismiss_terminal_note(&format!("{kind}:{subject}"))
+    /// Adds a change, a bit of its own, to what the one note of its subject says was not saved,
+    /// and raises the note for the first. One dismissed meanwhile is not raised for another.
+    fn note_not_saved(&self, about: &About, change: u8, first: bool, at: i64) -> Result<()> {
+        let kind = TerminalChangeKind::NotSaved;
+        let id = format!("{}:{}", tag(&kind)?, about.subject());
+        // What one from before the host restarted says, which raising it again would lose.
+        let before: Option<Option<i64>> = (self.db)
+            .query_row(
+                "SELECT unsaved FROM terminal_notes WHERE id = ?1",
+                [&id],
+                |row| row.get(0),
+            )
+            .optional()?;
+        if first {
+            self.record_terminal_change(kind, about, None, at)?;
+            self.note_terminal_change(kind, about, None, at)?;
+        }
+        let unsaved = before.flatten().unwrap_or(0) | i64::from(change);
+        self.db.execute(
+            "UPDATE terminal_notes SET unsaved = ?2 WHERE id = ?1",
+            params![id, unsaved],
+        )?;
+        Ok(())
+    }
+    /// Takes the change from what the note says was not saved, and the note with the last.
+    fn note_saved(&self, subject: &str, change: u8) -> Result<()> {
+        let id = format!("{}:{subject}", tag(&TerminalChangeKind::NotSaved)?);
+        self.db.execute(
+            "UPDATE terminal_notes SET unsaved = unsaved & ~?2 WHERE id = ?1",
+            params![id, change],
+        )?;
+        self.db.execute(
+            "DELETE FROM terminal_notes WHERE id = ?1 AND coalesce(unsaved, 0) = 0",
+            [id],
+        )?;
+        Ok(())
     }
     pub(crate) fn dismiss_terminal_note(&self, id: &str) -> Result<()> {
         self.db
@@ -444,9 +482,16 @@ pub(crate) enum Record {
         by: Option<PairedName>,
         place: Place,
     },
-    /// What was taken from the subject is saved, so the note that it was not goes.
+    /// A change that takes away was not saved, the first of its subject's or another.
+    NotSaved {
+        about: About,
+        change: u8,
+        first: bool,
+    },
+    /// It is saved, so the note that it was not goes, unless it is about others too.
     Saved {
         subject: String,
+        change: u8,
     },
 }
 /// Where a change is kept.
@@ -460,12 +505,8 @@ impl Record {
     pub(crate) fn subject(&self) -> &str {
         match self {
             Self::Opened { terminal, .. } | Self::Closed { terminal, .. } => terminal,
-            Self::Change { about, .. } => match about {
-                About::Device(device) => &device.id,
-                About::Network(network) => network,
-                About::More(_) => "",
-            },
-            Self::Saved { subject } => subject,
+            Self::Change { about, .. } | Self::NotSaved { about, .. } => about.subject(),
+            Self::Saved { subject, .. } => subject,
         }
     }
     /// The kind of the note it raises.
@@ -477,6 +518,7 @@ impl Record {
                 place: Place::Inbox | Place::Both,
                 ..
             } => Some(*kind),
+            Self::NotSaved { first: true, .. } => Some(TerminalChangeKind::NotSaved),
             _ => None,
         }
     }
@@ -490,6 +532,13 @@ pub(crate) enum About {
     More(usize),
 }
 impl About {
+    fn subject(&self) -> &str {
+        match self {
+            Self::Device(device) => &device.id,
+            Self::Network(network) => network,
+            Self::More(_) => "",
+        }
+    }
     fn parts(&self) -> (Option<&PairedName>, Option<&String>, Option<usize>) {
         match self {
             Self::Device(device) => (Some(device), None, None),

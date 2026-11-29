@@ -118,6 +118,15 @@ impl Unsaved {
             Self::Network(_) => None,
         }
     }
+    /// Which of its subject's changes it is, as the note that it was not saved stores it.
+    pub(crate) fn bit(&self) -> u8 {
+        match self {
+            Self::Key(_) => 1,
+            Self::Level(_) => 2,
+            Self::Row(_) => 4,
+            Self::Network(_) => 8,
+        }
+    }
     /// What it was taken from.
     pub(crate) fn subject(&self) -> String {
         match self {

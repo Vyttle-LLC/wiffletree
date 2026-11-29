@@ -11122,6 +11122,58 @@ echo '{"type":"result","subtype":"success","is_error":false,"result":"SECRET REP
     }
 
     #[test]
+    fn the_note_of_what_was_not_saved_stays_until_everything_it_is_about_is() {
+        use terminal::Unsaved::{Key, Level, Row};
+        let home = tempfile::tempdir().unwrap();
+        let (mut actor, phone, _) = allowed_phone(home.path());
+        let device_id = phone.device.clone();
+        for failed in [Level, Row] {
+            actor.saved(failed(device_id.clone()), false);
+        }
+        actor.signal(false);
+        // Restarts do this, and what they left unsaved stays in the note the next one raises.
+        actor.terminals.unsaved.clear();
+        actor.saved(Key(device_id.clone()), false);
+        actor.signal(false);
+        actor.terminals.unsaved.clear();
+        assert_eq!(not_saved(&actor), (1, 2));
+
+        let disable = Command::TerminalDisable {
+            device_id: device_id.clone(),
+        };
+        actor.remote_access(&disable).unwrap();
+        actor.signal(false);
+        assert_eq!(not_saved(&actor), (1, 2), "the level and the removal");
+        let view_only = Command::SetDeviceLevel {
+            device_id: device_id.clone(),
+            level: AccessLevel::ViewOnly,
+        };
+        actor.remote_access(&view_only).unwrap();
+        actor.signal(false);
+        assert_eq!(not_saved(&actor), (1, 2), "the removal");
+        actor
+            .remote_access(&Command::RemoveDevice { device_id })
+            .unwrap();
+        actor.signal(false);
+        assert_eq!(not_saved(&actor), (0, 2));
+    }
+
+    #[test]
+    fn a_dismissed_note_of_what_was_not_saved_is_not_raised_for_another_change() {
+        use terminal::Unsaved::{Key, Level};
+        let home = tempfile::tempdir().unwrap();
+        let (mut actor, phone, _) = allowed_phone(home.path());
+        actor.saved(Key(phone.device.clone()), false);
+        actor.signal(false);
+        for note in actor.host.terminal_notes().unwrap() {
+            actor.host.dismiss_terminal_note(&note.id).unwrap();
+        }
+        actor.saved(Level(phone.device.clone()), false);
+        actor.signal(false);
+        assert_eq!(not_saved(&actor), (0, 1));
+    }
+
+    #[test]
     fn a_device_removed_leaves_nothing_unsaved_though_its_key_was_not_forgotten() {
         let home = tempfile::tempdir().unwrap();
         let (mut actor, phone, _) = allowed_phone(home.path());

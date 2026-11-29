@@ -881,28 +881,34 @@ impl Actor {
     /// all the same.
     pub(super) fn saved(&mut self, change: Unsaved, saved: bool) {
         let subject = change.subject();
-        if saved {
-            self.terminals.unsaved.remove(&change);
-        }
-        let others = (self.terminals.unsaved.iter()).any(|other| other.subject() == subject);
+        let bit = change.bit();
         match saved {
-            true if !others => {
+            true => {
+                self.terminals.unsaved.remove(&change);
                 // The note may also be from before the host restarted.
-                let saved = Record::Saved { subject };
+                let saved = Record::Saved {
+                    subject,
+                    change: bit,
+                };
                 self.terminals.keep(self.remote.now(), saved);
             }
-            true => {}
             false => {
                 self.terminals.expect_retry();
+                let mut unsaved = self.terminals.unsaved.iter();
+                let first = !unsaved.any(|other| other.subject() == subject);
                 let about = match change.device() {
                     Some(device) => About::Device(self.named(device)),
                     None => About::Network(subject),
                 };
-                self.terminals.unsaved.insert(change);
-                self.terminals.tick();
-                if !others {
-                    self.record(TerminalChangeKind::NotSaved, about, None, Place::Both);
+                if self.terminals.unsaved.insert(change) {
+                    let not_saved = Record::NotSaved {
+                        about,
+                        change: bit,
+                        first,
+                    };
+                    self.terminals.keep(self.remote.now(), not_saved);
                 }
+                self.terminals.tick();
             }
         }
         self.terminals.changed = true;
