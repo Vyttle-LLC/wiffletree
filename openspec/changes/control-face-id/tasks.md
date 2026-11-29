@@ -23,7 +23,7 @@ Mutations: each label swapped for Terminal's; a field left out of each tag; the 
 - [ ] 2.1 `control_class`, naming every command, and its test over the enum's source.
 - [ ] 2.2 Marks, tokens, nonces, `control_check`, `control_resume`, `control_forget`, `control_recover` on the wire.
 - [ ] 2.3 The order of refusals, `Response.code`, and `list_folder` as View only.
-- [ ] 2.4 Revocation for Control in every path of contract section 7, and denial by kind: a level or row for every command, a row at sign-in, a key or exemption for Control.
+- [ ] 2.4 Revocation for Control in every path of contract section 7, and denial by kind: a level as View only, a row as unpaired at sign-in too, a key or exemption for Control.
 - [ ] 2.5 The sign-in that compares key and id.
 - [ ] 2.6 A command held back for a checkout keeps its device and revocation number.
 - [ ] 2.7 `docs/remote-protocol.md`, `docs/host-protocol.md`.
