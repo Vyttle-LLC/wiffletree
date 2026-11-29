@@ -390,7 +390,7 @@ The desktop app starts the human's shells itself, with `workspace_core::login_sh
 
 The targets use proptest, which was already in the lockfile through GPUI and runs on the pinned stable toolchain as ordinary tests. cargo-fuzz needs a nightly compiler for its instrumentation and a tool of its own. The price is that inputs are generated and mutated, not guided by coverage.
 
-A target fails on a wrong answer, on a panic in any thread of the host, on a wait longer than 25 seconds, and when the host no longer answers. It prints the smallest input it found and the seed that replays it:
+A target fails on a wrong answer, on a panic in any thread of the host, on a wait longer than 25 seconds, and when the host no longer answers. However it ends, it prints the seed and the input that replay it. A failed case prints both at once, and then the smallest input that still fails. A case that runs for a minute, or a host that does not end after the last one, aborts the process, which prints them, as do a crash, a stack overflow and a signal to stop, such as nextest's when a test runs too long. Only SIGKILL leaves nothing. An input is printed up to 64 KiB, and the seed makes it whole. A seed replays its batch of up to 16 cases from a new host, so a failure that needed an earlier batch's leftovers may not come back:
 
 ```sh
 WIFFLETREE_FUZZ_SEED=<seed> cargo test -p workspace-host --test fuzz_remote <target> -- --nocapture

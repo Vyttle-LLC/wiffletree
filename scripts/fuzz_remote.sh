@@ -36,6 +36,10 @@ echo "$targets" | xargs -P "$at_once" -I{} bash -c '
 ' fuzz "$logs" {} "${run[@]}" || failed=1
 for target in $targets; do
   grep -aE "(fuzz .* executions in|failed after .* executions)" "$logs/${target##*::}.log" |
-    sed 's/.*fuzz /fuzz /' || { echo "$target ended early; see its log"; failed=1; }
+    sed 's/.*fuzz /fuzz /' || {
+      echo "$target ended early"
+      grep -a "replay with WIFFLETREE_FUZZ_SEED" "$logs/${target##*::}.log" || echo "see its log"
+      failed=1
+    }
 done
 exit "$failed"
