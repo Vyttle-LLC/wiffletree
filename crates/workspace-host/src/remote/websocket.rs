@@ -315,6 +315,9 @@ fn pump(
                     break false;
                 };
                 writing = message.len();
+                // Keeps the message being written counted as held by the connection, for the
+                // limits and for closing one that holds too long. No test tells whether it is
+                // counted: in each, more is queued behind it, which counts either way.
                 _writing = dropped;
                 match socket.write(text(message)) {
                     Ok(()) => {}
