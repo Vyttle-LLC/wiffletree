@@ -1,7 +1,7 @@
 ## ADDED Requirements
 
 ### Requirement: A change needs a check while the switch is on
-While Require Face ID for Control is on, the host SHALL run a command of the Check class for a device only when that device's connection is checked or the device is exempt, as decided when the command is run. A command whose connection has closed by then SHALL be refused, also when remote access was turned off and on again. A command held back for a checkout after it was so decided SHALL be decided again only as to whether the device was revoked meanwhile, and SHALL have no upper time limit. Reads are an allow-list that names every command, with no wildcard. The host's own socket and app SHALL never be checked. A device with no key and no exemption SHALL have the reads and Terminal's own rules. `list_folder` on an unchecked connection SHALL run as for View only and SHALL never answer a code. While the switch is off, no command but `control_forget` SHALL be refused for want of a check. No build SHALL have the switch or the capability `control-check` before it makes the check.
+While Require Face ID for Control is on, the host SHALL run a command of the Check class for a device only when that device's connection is checked or the device is exempt, as decided when the command is run. A command whose connection has closed by then SHALL be refused, also when remote access was turned off and on again. A command held back for a checkout after it was so decided SHALL be decided again only as to whether the device was revoked meanwhile, and not as to its connection, however that closed, and SHALL have no upper time limit. Reads are an allow-list that names every command, with no wildcard. The host's own socket and app SHALL never be checked. A device with no key and no exemption SHALL have the reads and Terminal's own rules. `list_folder` on an unchecked connection SHALL run as for View only and SHALL never answer a code. While the switch is off, no command but `control_forget` SHALL be refused for want of a check. No build SHALL have the switch or the capability `control-check` before it makes the check.
 
 #### Scenario: An unchecked send
 - **WHEN** a device with a key in force sends a message on a connection that is not checked
@@ -58,7 +58,7 @@ Setup SHALL use Terminal's method with a secret, label, request and commands of 
 - **THEN** the old key is still in force, its check has ended, and the answer says it failed
 
 ### Requirement: Only what the host allowed counts
-A key, an exemption and a recovery code in the store SHALL count only with a tag under Control's own derived key, checked on every read that decides anything. One without SHALL be as if absent, listed at the Mac as not allowed and removable, recorded, and noted once while the host runs. The switch SHALL NOT be in the store: no edit, deletion or restoring of the store SHALL turn it off. A host that cannot read where it is kept SHALL have no remote access.
+A key, an exemption and a recovery code in the store SHALL count only with a tag under Control's own derived key, checked on every read that decides anything. A recovery code SHALL recover only when what is typed fits its tag, which the host cannot tell before. A key or exemption without its tag SHALL be as if absent, listed at the Mac as not allowed and removable, recorded, and noted once while the host runs. The switch SHALL NOT be in the store: no edit, deletion or restoring of the store SHALL turn it off. A host that cannot read where it is kept SHALL have no remote access.
 
 #### Scenario: A planted recovery code
 - **WHEN** a program writes a hash of a code of its own into a device's row
@@ -84,11 +84,15 @@ Remove, View only, forgetting, ending an exemption, pairing again and turning re
 - **THEN** the device signs in and checks with the old key, and the code still recovers
 
 ### Requirement: A recovery code replaces the key once
-Only the Mac SHALL make a code, show it once, and store it only as a tag that covers the device, its keys and the code. Recovering SHALL replace the key, remove the code, and write the history and the note in one transaction, or none of them. Forgetting, View only, Remove, pairing again and a replacement key SHALL remove it. Wrong codes SHALL all be answered alike and not limited. The note SHALL be dismissed only at the Mac and SHALL outlive the device.
+Only the Mac SHALL make a code, show it once, and store it only as a tag that covers the device, its keys and the code. Recovering SHALL replace the key, remove the code, and write the history and the note in one transaction, or none of them. Forgetting, View only, Remove, pairing again and a replacement key SHALL remove it. Wrong codes SHALL all be answered alike and not limited. The note SHALL be dismissed only at the Mac and SHALL outlive the device. The Mac and the phone SHALL tell the person to destroy a used code. A code spent or removed SHALL NOT turn the switch off or block a check, resume or exemption, and the Mac and the phone SHALL say that there is none and how to make one. Each device MAY have one.
 
 #### Scenario: A lost reply
 - **WHEN** a recovery is stored and its reply is lost
 - **THEN** `control_status` gives the new key's id, and the code recovers nothing more while that row stays
+
+#### Scenario: The only code is spent
+- **WHEN** the switch is on and the only code is spent, or goes with its key
+- **THEN** the switch is still on, every other device checks as before, the recovered one checks with its new key, and the Mac and the phone say that there is no code
 
 #### Scenario: The note cannot be written
 - **WHEN** the store refuses the note
@@ -99,14 +103,18 @@ Only the Mac SHALL make a code, show it once, and store it only as a tag that co
 - **THEN** it is refused as a change of remote access
 
 ### Requirement: The Mac can always undo it
-No command on the host's own socket SHALL need a check; only the commands that are a device's own are refused there. The switch SHALL go on only while some Control device's key is in force. A failed change to the switch SHALL leave it, and the host's key, as they were.
+No command on the host's own socket SHALL need a check; only the commands that are a device's own are refused there. The switch SHALL go on only while some Control device has both a key in force and a recovery code, with nothing to skip that, and SHALL go off without either. A failed change to the switch SHALL leave it, and the host's key, as they were.
+
+#### Scenario: No code
+- **WHEN** the human turns the switch on and no device whose key is in force has a code
+- **THEN** it is refused with "Make a recovery code for a device first", and nothing changes
 
 #### Scenario: Every key is dead
 - **WHEN** no device can make a check
 - **THEN** the human at the Mac turns the switch off or sets a device up
 
 ### Requirement: Older and newer versions read each other
-A refusal SHALL be an ordinary error with an optional `code`. A client from before `control-check` SHALL be sent no note it could not read. A device SHALL be told to prompt only by the code `face_id_needed`. A command whose reply was lost SHALL be sent again by itself only when it is `send`, with its message id, or a piece of an upload.
+A refusal SHALL be an ordinary error with an optional `code`. A client from before `control-check` SHALL be sent no note it could not read. The Mac's own app SHALL list it. A recovery, a key allowed, a device exempted and the switch turned off SHALL each raise a note, dismissed only at the Mac. A device SHALL be told to prompt only by the code `face_id_needed`. A command whose reply was lost SHALL be sent again by itself only when it is `send`, with its message id, or a piece of an upload.
 
 #### Scenario: An old phone
 - **WHEN** an app that does not know `code` sends a message while the switch is on
