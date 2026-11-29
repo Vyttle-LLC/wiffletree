@@ -1,7 +1,7 @@
 //! A paired device's connection on `/v1`: the challenge, then the host protocol, one JSON
 //! message per text frame, until either side closes it.
 use super::{
-    Identity, Shared, ToActor,
+    DeviceConnection, Identity, Shared, ToActor,
     held::{IDLE_BYTES, Share},
     listener::{self, ServerSocket, Tracked},
     slots::Holder,
@@ -15,7 +15,10 @@ use std::{
     fs::File,
     io::{ErrorKind, Read, Write},
     os::fd::{AsRawFd, FromRawFd},
-    sync::{Arc, Mutex},
+    sync::{
+        Arc, Mutex,
+        atomic::{AtomicBool, Ordering},
+    },
     thread::ThreadId,
     time::{Duration, Instant},
 };
@@ -92,7 +95,7 @@ pub(super) fn serve(
     };
     tracked.advance(Holder::Device(answer.device_id.clone()))?;
     send(&mut socket, &ChallengeVerdict::Accepted { level })?;
-    let served = pump(socket, tracked.id, answer.device_id, shared);
+    let served = pump(socket, tracked, answer.device_id, level);
     let _ = shared.requests.tell(ToActor::Changed);
     served
 }
@@ -136,11 +139,23 @@ const READ_AT_ONCE: usize = 64;
 /// threads wait for room in `queue`; the I/O thread's own replies go to `own`, since it is the
 /// one that drains both and must never wait on itself.
 struct Frames {
-    queue: async_channel::Sender<Vec<u8>>,
+    queue: async_channel::Sender<Frame>,
     own: Mutex<VecDeque<Vec<u8>>>,
     io_thread: ThreadId,
     wake: File,
     held: Share,
+}
+/// A message for the device, its size counted as held until the network has it.
+struct Frame {
+    message: Vec<u8>,
+    /// It is not sent once this is set. Kept until the network has the message, as whoever may
+    /// set it counts those that keep it.
+    dropped: Option<Arc<AtomicBool>>,
+}
+impl Frame {
+    fn is_dropped(&self) -> bool {
+        (self.dropped.as_ref()).is_some_and(|dropped| dropped.load(Ordering::SeqCst))
+    }
 }
 impl Outbox for Frames {
     fn send(&self, message: Vec<u8>) -> Result<()> {
@@ -154,7 +169,14 @@ impl Outbox for Frames {
             return Ok(());
         }
         self.held.add(message.len());
-        self.queue(message)
+        self.queue(message, None)
+    }
+    fn send_unless(&self, message: Vec<u8>, dropped: &Arc<AtomicBool>) -> Result<()> {
+        self.held.add(message.len());
+        self.queue(message, Some(dropped.clone()))
+    }
+    fn is_waiting(&self) -> bool {
+        !self.queue.is_empty()
     }
     fn reply(&self, message: Vec<u8>, large: Option<Permit>) -> Result<bool> {
         let fits = self.held.reserve(message.len());
@@ -163,7 +185,7 @@ impl Outbox for Frames {
         if !fits {
             return Ok(false);
         }
-        self.queue(message).map(|()| true)
+        self.queue(message, None).map(|()| true)
     }
     fn begin_large(&self) -> Result<Permit, &'static str> {
         Ok(Box::new(self.held.begin_large()?))
@@ -171,28 +193,40 @@ impl Outbox for Frames {
 }
 impl Frames {
     /// Queues a message already counted as held.
-    fn queue(&self, message: Vec<u8>) -> Result<()> {
+    fn queue(&self, message: Vec<u8>, dropped: Option<Arc<AtomicBool>>) -> Result<()> {
         self.queue
-            .send_blocking(message)
+            .send_blocking(Frame { message, dropped })
             .map_err(|_| anyhow::anyhow!("The device's connection closed"))?;
         let _ = (&self.wake).write(&[1]);
         Ok(())
     }
     /// The next message to write: the I/O thread's own replies first.
-    fn next(&self, queued: &async_channel::Receiver<Vec<u8>>) -> Option<Vec<u8>> {
+    fn next(&self, queued: &async_channel::Receiver<Frame>) -> Option<Frame> {
         let own = self
             .own
             .lock()
             .unwrap_or_else(|e| e.into_inner())
             .pop_front();
-        own.or_else(|| queued.try_recv().ok())
+        if let Some(message) = own {
+            return Some(Frame {
+                message,
+                dropped: None,
+            });
+        }
+        loop {
+            let frame = queued.try_recv().ok()?;
+            if !frame.is_dropped() {
+                return Some(frame);
+            }
+            self.held.release(frame.message.len());
+        }
     }
 }
 
 /// The messages the I/O thread writes. However it ends, a panic included, what is still queued
 /// goes, and the connection's share is the device's again, though requests still hold `Frames`.
 struct Queued {
-    messages: async_channel::Receiver<Vec<u8>>,
+    messages: async_channel::Receiver<Frame>,
     outbox: Arc<Frames>,
 }
 impl Drop for Queued {
@@ -203,14 +237,59 @@ impl Drop for Queued {
     }
 }
 
+/// The message being written, held until the network has all of it.
+#[derive(Default)]
+struct Writing {
+    bytes: usize,
+    /// Keeps it counted as held by the connection, for the limits and for closing one that
+    /// holds too long.
+    _dropped: Option<Arc<AtomicBool>>,
+    /// The WebSocket pings read since everything was last written.
+    pings: usize,
+}
+impl Writing {
+    /// Writes what waits until there is no more or the network is full, and says which. One
+    /// message at a time, so what is held is known, and the rest stays queued, where it can
+    /// still be dropped.
+    fn write<S: Read + Write>(
+        &mut self,
+        socket: &mut tungstenite::WebSocket<S>,
+        outbox: &Frames,
+        queued: &async_channel::Receiver<Frame>,
+    ) -> tungstenite::Result<bool> {
+        loop {
+            match socket.flush() {
+                Ok(()) => {}
+                Err(tungstenite::Error::Io(error)) if error.kind() == ErrorKind::WouldBlock => {
+                    return Ok(true);
+                }
+                Err(error) => return Err(error),
+            }
+            outbox.held.release(self.bytes);
+            *self = Self::default();
+            let Some(Frame { message, dropped }) = outbox.next(queued) else {
+                return Ok(false);
+            };
+            (self.bytes, self._dropped) = (message.len(), dropped);
+            match socket.write(text(message)) {
+                Ok(()) => {}
+                Err(tungstenite::Error::Io(error)) if error.kind() == ErrorKind::WouldBlock => {}
+                Err(error) => return Err(error),
+            }
+        }
+    }
+}
+
 /// Reads requests and writes replies and events on one thread, with the socket non-blocking,
 /// until the device or the host closes the connection.
 fn pump(
     mut socket: ServerSocket,
-    connection: u64,
+    tracked: &Tracked,
     device: String,
-    shared: &Arc<Shared>,
+    level: AccessLevel,
 ) -> Result<()> {
+    let shared = &tracked.shared;
+    keep_alive(&socket.get_ref().sock)?;
     let (wake_read, wake_write) = pipe()?;
     let (queue, queued) = async_channel::bounded(64);
     let outbox = Arc::new(Frames {
@@ -218,15 +297,22 @@ fn pump(
         own: Mutex::default(),
         io_thread: std::thread::current().id(),
         wake: wake_write,
-        held: shared.held.open(&device, connection),
+        held: shared.held.open(&device, tracked.id),
     });
     let queued = Queued {
         messages: queued,
         outbox: outbox.clone(),
     };
+    let device = shared.of_device(tracked.id, device, tracked.caller, outbox.clone())?;
+    let device = Arc::new(device);
+    let _gone = Gone(&device, shared);
     let mut session = Session::new(
         shared.requests.clone(),
-        Peer::Device { id: device },
+        Peer::Device {
+            connection: device.clone(),
+            level,
+            terminals: shared.terminals_on,
+        },
         shared.binary.clone(),
         outbox.clone(),
         shared.replying.clone(),
@@ -235,10 +321,7 @@ fn pump(
     let limits = shared.limits;
     let served = (|| -> Result<()> {
         let hello_ends = Instant::now() + limits.hello;
-        // The size of the message being written, held until the network has all of it.
-        let mut writing = 0;
-        // The WebSocket pings read since everything was last written.
-        let mut pings = 0;
+        let mut writing = Writing::default();
         let (mut collecting_since, mut collected) = (Instant::now(), 0);
         loop {
             let mut more = true;
@@ -246,7 +329,7 @@ fn pump(
                 match socket.read() {
                     Ok(Message::Text(text)) => session.receive(text.as_bytes(), Instant::now())?,
                     Ok(Message::Close(_)) => return Ok(()),
-                    Ok(Message::Ping(_)) => pings += 1,
+                    Ok(Message::Ping(_)) => writing.pings += 1,
                     Ok(_) => {}
                     Err(tungstenite::Error::Io(error)) if error.kind() == ErrorKind::WouldBlock => {
                         more = false;
@@ -255,34 +338,16 @@ fn pump(
                     Err(error) => return closed_or_failed(error),
                 }
             }
-            // One message at a time, so what is held is known.
-            let blocked = loop {
-                match socket.flush() {
-                    Ok(()) => {}
-                    Err(tungstenite::Error::Io(error)) if error.kind() == ErrorKind::WouldBlock => {
-                        break true;
-                    }
-                    Err(error) => return closed_or_failed(error),
-                }
-                outbox.held.release(std::mem::take(&mut writing));
-                pings = 0;
-                let Some(message) = outbox.next(&queued.messages) else {
-                    break false;
-                };
-                writing = message.len();
-                match socket.write(text(message)) {
-                    Ok(()) => {}
-                    Err(tungstenite::Error::Io(error)) if error.kind() == ErrorKind::WouldBlock => {
-                    }
-                    Err(error) => return closed_or_failed(error),
-                }
+            let blocked = match writing.write(&mut socket, &outbox, &queued.messages) {
+                Ok(blocked) => blocked,
+                Err(error) => return closed_or_failed(error),
             };
             let now = Instant::now();
             if session.awaits_hello() && now >= hello_ends {
                 return Ok(());
             }
             anyhow::ensure!(
-                pings <= OWN_REPLIES,
+                writing.pings <= OWN_REPLIES,
                 "The device does not collect its replies"
             );
             let written = socket.get_ref().sock.written;
@@ -306,6 +371,54 @@ fn pump(
     // What was held is gone before its room is the device's again.
     drop(socket);
     served
+}
+
+/// Tells the actor the connection closed however serving it ends, a panic included, so a
+/// terminal is never left attached to it.
+struct Gone<'a>(&'a DeviceConnection, &'a Shared);
+impl Drop for Gone<'_> {
+    fn drop(&mut self) {
+        self.0.close();
+        let _ = self.1.requests.tell(ToActor::Closed {
+            connection: self.0.id,
+        });
+    }
+}
+
+/// Has TCP notice within about a minute that a device has gone, such as a phone out of reach, so
+/// its terminals are no longer attached: by probes while the connection is quiet, and while it
+/// is not, which probes leave alone, by how long what was sent may go unacknowledged.
+fn keep_alive(stream: &impl AsRawFd) -> Result<()> {
+    #[cfg(target_os = "macos")]
+    const IDLE: libc::c_int = libc::TCP_KEEPALIVE;
+    #[cfg(not(target_os = "macos"))]
+    const IDLE: libc::c_int = libc::TCP_KEEPIDLE;
+    /// `TCP_RXT_CONNDROPTIME` in seconds, which `libc` does not name.
+    #[cfg(target_os = "macos")]
+    const UNACKNOWLEDGED: (libc::c_int, libc::c_int) = (0x80, 60);
+    #[cfg(not(target_os = "macos"))]
+    const UNACKNOWLEDGED: (libc::c_int, libc::c_int) = (libc::TCP_USER_TIMEOUT, 60_000);
+    for (level, option, value) in [
+        (libc::SOL_SOCKET, libc::SO_KEEPALIVE, 1),
+        (libc::IPPROTO_TCP, IDLE, 30),
+        (libc::IPPROTO_TCP, libc::TCP_KEEPINTVL, 10),
+        (libc::IPPROTO_TCP, libc::TCP_KEEPCNT, 3),
+        (libc::IPPROTO_TCP, UNACKNOWLEDGED.0, UNACKNOWLEDGED.1),
+    ] {
+        let value: libc::c_int = value;
+        // SAFETY: each option takes one `c_int`, whose size is given.
+        let set = unsafe {
+            libc::setsockopt(
+                stream.as_raw_fd(),
+                level,
+                option,
+                (&raw const value).cast(),
+                size_of::<libc::c_int>() as libc::socklen_t,
+            )
+        };
+        anyhow::ensure!(set == 0, std::io::Error::last_os_error());
+    }
+    Ok(())
 }
 
 /// `Ok` when `error` means the device has gone, so only real failures are logged.
@@ -385,7 +498,7 @@ mod tests {
 
     type TestReply = async_channel::Sender<std::result::Result<serde_json::Value, String>>;
 
-    fn frames(io_thread: ThreadId) -> (Arc<Frames>, async_channel::Receiver<Vec<u8>>) {
+    fn frames(io_thread: ThreadId) -> (Arc<Frames>, async_channel::Receiver<Frame>) {
         let (queue, queued) = async_channel::bounded(64);
         let frames = Frames {
             queue,
@@ -397,7 +510,7 @@ mod tests {
         (Arc::new(frames), queued)
     }
     /// Frames another thread than this one writes.
-    fn queued_frames() -> (Arc<Frames>, async_channel::Receiver<Vec<u8>>) {
+    fn queued_frames() -> (Arc<Frames>, async_channel::Receiver<Frame>) {
         let other = std::thread::spawn(|| std::thread::current().id());
         frames(other.join().unwrap())
     }
@@ -421,16 +534,23 @@ mod tests {
     struct Connected {
         session: Session,
         frames: Arc<Frames>,
-        queued: async_channel::Receiver<Vec<u8>>,
+        queued: async_channel::Receiver<Frame>,
     }
     impl Connected {
         fn new(turn: Duration, answer: impl FnMut(Command, TestReply) + Send + 'static) -> Self {
+            Self::to(Requests::scripted(answer), turn)
+        }
+        fn to(requests: Requests, turn: Duration) -> Self {
             let (mut frames, queued) = queued_frames();
             Arc::get_mut(&mut frames).unwrap().held = Devices::new(turn).open("a", 1);
             let mut connected = Self {
                 session: Session::new(
-                    Requests::scripted(answer),
-                    Peer::Device { id: "a".into() },
+                    requests,
+                    Peer::Device {
+                        connection: DeviceConnection::for_tests(1, "a"),
+                        level: AccessLevel::Control,
+                        terminals: true,
+                    },
                     Default::default(),
                     frames.clone(),
                     Arc::default(),
@@ -457,7 +577,7 @@ mod tests {
         fn next(&self) -> serde_json::Value {
             let deadline = Instant::now() + DEADLINE;
             loop {
-                if let Ok(message) = self.queued.try_recv() {
+                if let Ok(Frame { message, .. }) = self.queued.try_recv() {
                     self.frames.held.release(message.len());
                     return serde_json::from_slice(&message).unwrap();
                 }
@@ -472,6 +592,25 @@ mod tests {
     fn folder(name: &str) -> Command {
         Command::ListFolder { path: name.into() }
     }
+    #[test]
+    fn what_takes_a_terminal_away_waits_for_no_large_reply() {
+        let mut device = Connected::new(Duration::from_secs(3600), all_but_slow());
+        device.ask("slow", folder("slow"));
+        device.frames.held.until_begun();
+        let (device_id, terminal_id) = (String::new(), None);
+        let turn_off = Command::TerminalTurnOff {
+            device_id,
+            terminal_id,
+        };
+        let terminal_id = String::new();
+        let close = Command::TerminalClose { terminal_id };
+        for command in [turn_off, Command::TerminalForget, close] {
+            device.ask("away", command);
+            let reply = device.reply();
+            assert_eq!((reply.id.as_str(), reply.error), ("away", None));
+        }
+    }
+
     /// Answers every request but those for the folder `slow`, whose replies it keeps.
     fn all_but_slow() -> impl FnMut(Command, TestReply) + Send {
         let mut kept = vec![];
@@ -570,10 +709,184 @@ mod tests {
     }
 
     #[test]
+    fn a_device_that_attached_is_answered_so_however_much_waits() {
+        let mut device = Connected::new(Duration::from_secs(3600), |_, reply| {
+            let _ = reply.try_send(Ok("answered".into()));
+        });
+        assert!(device.frames.held.reserve(REPLY_BYTES - 1000));
+        device.frames.held.add(1000);
+        let (cols, rows) = (80, 24);
+        let open = Command::TerminalOpen {
+            nonce: String::new(),
+            signature: String::new(),
+            cols,
+            rows,
+        };
+        let attach = Command::TerminalAttach {
+            terminal_id: String::new(),
+            from: 0,
+            cols,
+            rows,
+            nonce: None,
+            signature: None,
+            resume_token: None,
+        };
+        for command in [open, attach] {
+            device.ask("attached", command);
+            let reply = device.reply();
+            assert_eq!((reply.id.as_str(), reply.error), ("attached", None));
+        }
+        device.ask("other", Command::TerminalStatus);
+        let refused = device.reply().error.unwrap();
+        assert!(refused.contains("Too much is waiting"), "{refused}");
+    }
+
+    #[test]
+    fn the_actor_learns_a_reply_was_sent_only_once_it_is_queued() {
+        let (told, heard) = async_channel::unbounded();
+        let mut device = Connected::to(Requests::telling(told), Duration::from_secs(3600));
+        device.ask("1", Command::TerminalStatus);
+        let Ok(ToActor::Command { reply, sent, .. }) = heard.recv_blocking() else {
+            panic!("the actor is asked")
+        };
+        // With the queue full the reply waits for room in it.
+        while device.queued.len() < 64 {
+            device.frames.send(b"{}".to_vec()).unwrap();
+        }
+        reply.try_send(Ok("answered".into())).unwrap();
+        std::thread::sleep(Duration::from_millis(100));
+        assert!(!sent.is_closed(), "it waits still");
+        device.next();
+        assert!(sent.recv_blocking().is_err(), "closed, with nothing sent");
+        assert_eq!(device.queued.len(), 64, "and the reply is queued");
+    }
+
+    #[test]
+    fn a_terminals_last_words_wait_while_anything_is_queued() {
+        let (frames, queued) = queued_frames();
+        let here = std::net::Ipv4Addr::LOCALHOST;
+        let words = crate::terminal::LastWords {
+            connection: Arc::new(DeviceConnection::new(1, "a".into(), here, frames.clone())),
+            senders: vec![],
+        };
+        assert!(!words.waiting());
+        frames.send(b"closed".to_vec()).unwrap();
+        assert!(words.waiting());
+        frames.next(&queued).unwrap();
+        assert!(!words.waiting());
+    }
+
+    #[test]
+    fn a_connections_end_marks_it_closed_and_tells_the_actor_a_panic_included() {
+        for panics in [false, true] {
+            let (told, heard) = async_channel::unbounded();
+            let requests = Requests::telling(told);
+            let remote = super::super::Remote::new(Default::default(), requests);
+            let device = DeviceConnection::for_tests(7, "a");
+            let ended = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                let _gone = Gone(&device, &remote.shared);
+                assert!(!panics, "the connection's thread ends");
+            }));
+            assert_eq!(ended.is_err(), panics);
+            assert!(device.is_closed());
+            let message = heard.recv_blocking().unwrap();
+            assert!(matches!(message, ToActor::Closed { connection: 7 }));
+        }
+    }
+
+    #[test]
     fn the_connections_own_replies_count_against_what_it_may_hold() {
         let (frames, _queued) = frames(std::thread::current().id());
         frames.send(vec![b' '; REPLY_BYTES]).unwrap();
         assert!(frames.send(vec![b' ']).is_err());
+    }
+
+    #[test]
+    fn what_is_dropped_while_it_waits_is_not_written_and_the_rest_is() {
+        let (frames, queued) = queued_frames();
+        let (gone, kept) = (Arc::new(AtomicBool::new(false)), Arc::default());
+        for (message, dropped) in [("1", Some(&gone)), ("2", None), ("3", Some(&gone))] {
+            match dropped {
+                Some(dropped) => frames.send_unless(message.into(), dropped).unwrap(),
+                None => frames.send(message.into()).unwrap(),
+            }
+        }
+        frames.send_unless("4".into(), &kept).unwrap();
+        gone.store(true, Ordering::SeqCst);
+        assert_eq!(frames.held.bytes(), 4, "each counts as held");
+        assert_eq!(Arc::strong_count(&kept), 2, "counted while it waits");
+        let written: Vec<_> = std::iter::from_fn(|| frames.next(&queued))
+            .map(|frame| frame.message)
+            .collect();
+        assert_eq!((Arc::strong_count(&kept), Arc::strong_count(&gone)), (1, 1));
+        // What still waits when the connection goes is counted no more, though others keep it.
+        frames.send_unless("5".into(), &kept).unwrap();
+        assert_eq!(frames.held.bytes(), 3, "what was dropped is held no more");
+        drop(Queued {
+            messages: queued,
+            outbox: frames.clone(),
+        });
+        assert_eq!(Arc::strong_count(&kept), 1);
+        assert!(frames.send_unless("6".into(), &kept).is_err());
+        assert_eq!(written, [b"2", b"4"]);
+        assert_eq!(frames.held.bytes(), 0);
+    }
+
+    /// A network that takes as many bytes as there is room for.
+    struct Network {
+        room: usize,
+    }
+    impl Read for Network {
+        fn read(&mut self, _: &mut [u8]) -> std::io::Result<usize> {
+            Err(ErrorKind::WouldBlock.into())
+        }
+    }
+    impl Write for Network {
+        fn write(&mut self, bytes: &[u8]) -> std::io::Result<usize> {
+            let taken = bytes.len().min(self.room);
+            self.room -= taken;
+            match taken {
+                0 => Err(ErrorKind::WouldBlock.into()),
+                _ => Ok(taken),
+            }
+        }
+        fn flush(&mut self) -> std::io::Result<()> {
+            Ok(())
+        }
+    }
+
+    #[test]
+    fn a_message_is_held_until_the_network_has_all_of_it_and_the_next_waits_till_then() {
+        use tungstenite::protocol::{Role, WebSocket};
+        let (frames, queued) = queued_frames();
+        let network = Network { room: 500 };
+        let mut socket = WebSocket::from_raw_socket(network, Role::Server, None);
+        let [first, second] = [(); 2].map(|()| Arc::new(AtomicBool::new(false)));
+        for dropped in [&first, &second] {
+            frames.send_unless(vec![b'a'; 1000], dropped).unwrap();
+        }
+        let mut writing = Writing {
+            pings: 3,
+            ..Default::default()
+        };
+        assert!(writing.write(&mut socket, &frames, &queued).unwrap());
+        assert_eq!(writing.pings, 0, "everything had been written");
+        writing.pings = 3;
+        assert!(writing.write(&mut socket, &frames, &queued).unwrap());
+        assert_eq!(writing.pings, 3);
+        assert_eq!(frames.held.bytes(), 2000);
+        assert_eq!(Arc::strong_count(&first), 2, "counted while it is written");
+        assert_eq!(queued.len(), 1, "the next can still be dropped");
+        second.store(true, Ordering::SeqCst);
+        socket.get_mut().room = 10_000;
+        assert!(!writing.write(&mut socket, &frames, &queued).unwrap());
+        assert_eq!(frames.held.bytes(), 0);
+        assert_eq!(
+            (Arc::strong_count(&first), Arc::strong_count(&second)),
+            (1, 1)
+        );
+        let taken = 10_000 - socket.get_ref().room;
+        assert!(taken < 600, "the rest of the first and no more: {taken}");
     }
 
     #[test]

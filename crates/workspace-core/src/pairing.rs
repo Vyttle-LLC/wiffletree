@@ -51,6 +51,19 @@ impl KeyPair {
         let signature: Signature = self.0.sign(message);
         signature.to_bytes().to_vec()
     }
+    /// A tag only a holder of this key makes over the fields: HMAC-SHA256 under a key derived
+    /// with HKDF-SHA256 from the secret, with the label as its info, for that use alone.
+    pub fn tag(&self, label: &str, fields: &[&[u8]]) -> Vec<u8> {
+        let mac = |key: &[u8], message: &[u8]| {
+            let mut mac = <Hmac<Sha256> as KeyInit>::new_from_slice(key).expect("any key");
+            mac.update(message);
+            mac.finalize().into_bytes()
+        };
+        // HKDF's extract, with no salt, and the one block of expand that 32 bytes take.
+        let extracted = mac(&[0; 32], &self.secret());
+        let derived = mac(&extracted, &[label.as_bytes(), &[1]].concat());
+        mac(&derived, &crate::face_id::framed("", fields)).to_vec()
+    }
     /// The secret key as PKCS#8 DER, for a TLS certificate.
     pub fn pkcs8_der(&self) -> Result<Vec<u8>> {
         use p256::pkcs8::EncodePrivateKey;
@@ -115,17 +128,15 @@ pub fn transcript(
     device_name: &str,
     host_name: &str,
 ) -> Vec<u8> {
-    let mut transcript = b"wiffletree-pair-v1".to_vec();
-    for field in [
-        host_key,
-        device_key,
-        device_name.as_bytes(),
-        host_name.as_bytes(),
-    ] {
-        transcript.extend((field.len() as u32).to_be_bytes());
-        transcript.extend(field);
-    }
-    transcript
+    crate::face_id::framed(
+        "wiffletree-pair-v1",
+        &[
+            host_key,
+            device_key,
+            device_name.as_bytes(),
+            host_name.as_bytes(),
+        ],
+    )
 }
 
 /// Which side computes a confirmation or proof.
@@ -212,6 +223,25 @@ pub fn device_name(name: &str) -> String {
     name.trim().chars().take(MAX_DEVICE_NAME).collect()
 }
 
+/// A device's name as a person is shown it: without control and bidirectional characters, which
+/// could make it read as something else. The name kept, and the transcript's, stay as given.
+pub fn shown_name(name: &str) -> String {
+    let hidden = |c: char| {
+        c.is_control()
+            || matches!(c, '\u{061c}' | '\u{200e}' | '\u{200f}' | '\u{2028}'..='\u{202e}' | '\u{2066}'..='\u{2069}')
+    };
+    let shown: String = name.chars().filter(|c| !hidden(*c)).collect();
+    match shown.trim() {
+        "" => "A device".into(),
+        shown => shown.into(),
+    }
+}
+
+/// The first 8 characters of a device's id, which tell apart two that give one name.
+pub fn name_id(id: &str) -> String {
+    id.chars().take(8).collect()
+}
+
 /// Whether `code` is a 4-digit code.
 pub fn is_code(code: &str) -> bool {
     code.len() == 4 && code.bytes().all(|b| b.is_ascii_digit())
@@ -234,6 +264,39 @@ mod tests {
         assert!(unhex("zz").is_err());
         let again = KeyPair::from_secret(&device.secret()).unwrap();
         assert_eq!(again.id(), device.id());
+    }
+
+    /// Recomputed with Python's `hmac` from RFC 5869 and the fields' framing.
+    #[test]
+    fn a_tag_is_an_hmac_under_a_key_hkdf_derives_for_its_label() {
+        let key = KeyPair::from_secret(&Sha256::digest(b"wiffletree host key")).unwrap();
+        let tag = key.tag("wiffletree-terminal-store-v1", &[b"network", b"10.0.0.0/8"]);
+        assert_eq!(
+            hex(&tag),
+            "7779881295a9dcfb522adddfd7cb48f8c1d2a977b119e28db56807d66a157641"
+        );
+        let other = KeyPair::generate().unwrap();
+        for different in [
+            key.tag("another-label", &[b"network", b"10.0.0.0/8"]),
+            key.tag("wiffletree-terminal-store-v1", &[b"network1", b"0.0.0.0/8"]),
+            other.tag("wiffletree-terminal-store-v1", &[b"network", b"10.0.0.0/8"]),
+        ] {
+            assert_ne!(different, tag);
+        }
+    }
+
+    #[test]
+    fn a_shown_name_has_no_control_or_bidirectional_characters() {
+        let hidden = [
+            '\0', '\u{7}', '\u{1b}', '\n', '\u{7f}', '\u{9b}', '\u{061c}', '\u{200e}', '\u{200f}',
+            '\u{2028}', '\u{2029}', '\u{202a}', '\u{202e}', '\u{2066}', '\u{2069}',
+        ];
+        for c in hidden {
+            assert_eq!(shown_name(&format!("Mac{c}Book")), "MacBook", "{c:?}");
+        }
+        assert_eq!(shown_name("Zoë’s 📱 iPhone"), "Zoë’s 📱 iPhone");
+        assert_eq!(shown_name("\u{202e}\u{1b}"), "A device");
+        assert_eq!(name_id("0123456789ab"), "01234567");
     }
 
     #[test]

@@ -1,6 +1,7 @@
 //! Event-driven host actor: all SQLite access stays on one thread; provider I/O never blocks it.
 mod remote_access;
 mod scheduling;
+mod terminals;
 
 use crate::agent_processes::StopReason;
 use crate::compaction::CompactionRecord;
@@ -22,7 +23,7 @@ use std::{
     time::{Duration, Instant},
 };
 
-type Reply = Sender<std::result::Result<Value, String>>;
+pub(crate) type Reply = Sender<std::result::Result<Value, String>>;
 /// How long a turn runs before it checks in with its parent, and how often after that.
 const CHECK_IN_MS: i64 = 30 * 60_000;
 /// How long an idle parent waits after a child's first progress report, so a burst of
@@ -880,18 +881,20 @@ impl Requests {
             .map_err(|_| "The host has stopped".to_string())?;
         Ok(receive)
     }
-    /// A command from the paired device `device`, which the host checks against the device's
-    /// access level first.
-    pub fn request_from(
+    /// A command from a paired device's connection, which the host checks against the device's
+    /// access level first. `sent` closes once its reply has been sent.
+    pub(crate) fn request_from(
         &self,
-        device: &str,
+        connection: &Arc<remote::DeviceConnection>,
         command: Command,
+        sent: Receiver<()>,
     ) -> std::result::Result<Receiver<std::result::Result<Value, String>>, String> {
         let (reply, receive) = async_channel::bounded(1);
         let request = remote::ToActor::Command {
-            device: device.into(),
+            connection: connection.clone(),
             command,
             reply,
+            sent,
         };
         self.commands
             .try_send(Event::Remote(request))
@@ -923,6 +926,23 @@ impl Requests {
     }
     pub fn working(&self) -> usize {
         self.working.load(Ordering::Relaxed)
+    }
+    /// Requests that pass on what a remote connection tells the actor.
+    #[cfg(test)]
+    pub(crate) fn telling(told: Sender<remote::ToActor>) -> Self {
+        let (sender, events) = async_channel::unbounded();
+        std::thread::spawn(move || {
+            while let Ok(event) = events.recv_blocking() {
+                if let Event::Remote(message) = event {
+                    let _ = told.send_blocking(message);
+                }
+            }
+        });
+        Self {
+            commands: sender.clone(),
+            sender,
+            ..Self::stopped()
+        }
     }
     /// Requests that `answer` answers on a thread of its own, each with its reply.
     #[cfg(test)]
@@ -1108,6 +1128,7 @@ struct Actor {
     brain_paces: std::collections::BTreeMap<String, repos::Pace>,
     /// The listener for paired devices, open while remote access is on.
     remote: remote::Remote,
+    terminals: terminal::Terminals,
     /// The count of things that need the human, as last sent.
     attention: Option<usize>,
 }
@@ -1280,6 +1301,7 @@ impl Service {
                     storage_paces: Default::default(),
                     pull_scans: Default::default(),
                     brain_paces: Default::default(),
+                    terminals: terminal::Terminals::new(remote.terminal.clone(), requests.clone()),
                     remote: remote::Remote::new(remote, requests),
                     attention: None,
                 };
@@ -4225,6 +4247,7 @@ impl Actor {
     /// that could not be stopped stays recorded, so the next start stops both.
     fn stop(&mut self, events: &Receiver<Event>) {
         self.stopping = true;
+        self.quit_terminals();
         let turns = self.active.values().map(|a| &a.cancel);
         for cancel in turns.chain(self.compacting.values().map(|c| &c.cancel)) {
             cancel.store(true, Ordering::Relaxed);
@@ -4284,8 +4307,10 @@ impl Actor {
     }
     /// Wakes clients with at most one event of each kind for what changed since the last.
     fn signal(&mut self, state_changed: bool) {
+        self.save_terminals();
         let mut changes = std::mem::take(&mut self.changes);
         changes.state |= state_changed;
+        changes.terminal = self.terminals.take_changed();
         if changes.state || self.attention.is_none() {
             match (self.host.attention_count(), self.attention) {
                 // The first count is only known, for subscribers to start from.
@@ -5662,6 +5687,7 @@ impl Actor {
 mod tests {
     use super::*;
     use crate::test_support::git;
+    use base64::{Engine as _, engine::general_purpose::STANDARD as BASE64};
 
     #[test]
     fn slow_keeper_ancestry_does_not_block_reads_and_polling_coalesces() {
@@ -6377,6 +6403,13 @@ echo '{"type":"result","subtype":"success","is_error":false,"result":"SECRET REP
             storage_paces: Default::default(),
             pull_scans: Default::default(),
             brain_paces: Default::default(),
+            terminals: terminal::Terminals::new(
+                terminal::Options {
+                    on: true,
+                    ..Default::default()
+                },
+                requests.clone(),
+            ),
             remote: remote::Remote::new(remote::Options::default(), requests),
             attention: None,
         };
@@ -9717,6 +9750,1900 @@ echo '{"type":"result","subtype":"success","is_error":false,"result":"SECRET REP
         ));
     }
 
+    /// Gives the host a key of its own, which no test reads from the Keychain.
+    fn give_host_key(actor: &mut Actor) {
+        let key = pairing::KeyPair::generate().unwrap();
+        let options = remote::Options {
+            port: 0,
+            key: Box::new(move || Ok(key.clone())),
+            name: Some("Studio Mac".into()),
+            ..Default::default()
+        };
+        actor.remote = remote::Remote::new(options, Requests::stopped());
+        actor.remote.read_key().unwrap();
+    }
+
+    fn allow_loopback(actor: &mut Actor) {
+        let network = terminal::networks::Network::parse("127.0.0.1").unwrap();
+        let tag = actor.network_tag(network).unwrap();
+        actor.host.add_terminal_network(network, &tag).unwrap();
+    }
+
+    fn allow_key(actor: &mut Actor, device: &str, key: &[u8]) {
+        let paired = actor.host.device(device).unwrap().unwrap();
+        let tag = actor.key_tag(&paired, key).unwrap();
+        actor.host.set_terminal_key(device, key, &tag).unwrap();
+    }
+
+    /// A slow device's connection: output waits at `gate`, and is then written unless dropped.
+    struct SlowDevice {
+        /// Told of each output message before it waits.
+        arrived: Sender<()>,
+        gate: Receiver<()>,
+        written: Sender<String>,
+    }
+    impl crate::socket::Outbox for SlowDevice {
+        fn send(&self, message: Vec<u8>) -> Result<()> {
+            Ok(self.written.send_blocking(String::from_utf8(message)?)?)
+        }
+        fn send_unless(&self, message: Vec<u8>, dropped: &Arc<AtomicBool>) -> Result<()> {
+            let _ = self.arrived.try_send(());
+            let _ = self.gate.recv_blocking();
+            match dropped.load(Ordering::SeqCst) {
+                true => Ok(()),
+                false => self.send(message),
+            }
+        }
+    }
+
+    /// What a slow device is sent of a terminal that printed 200,000 bytes, once `ended` has
+    /// ended it: how many bytes, and the reason.
+    fn sent_after(ended: impl FnOnce(&mut Actor, &terminal::store::PairedName)) -> (usize, String) {
+        let home = tempfile::tempdir().unwrap();
+        let (mut actor, ..) = idle_actor(Host::open_set_up(home.path()).unwrap());
+        let key = pairing::KeyPair::generate().unwrap();
+        let device = (actor.host)
+            .add_device(&key.public_key(), "iPhone", 1)
+            .unwrap();
+        give_host_key(&mut actor);
+        allow_loopback(&mut actor);
+        std::fs::write(
+            home.path().join(".profile"),
+            "printf %200000s x; : >printed; read line",
+        )
+        .unwrap();
+        let shell = workspace_core::login_shell::LoginShell::new("/bin/dash", home.path(), "t");
+        let size = workspace_core::login_shell::TerminalSize {
+            rows: 24,
+            columns: 80,
+        };
+        let shell = shell.start(home.path(), size).unwrap();
+        let mut session = actor.terminals.run("t", shell);
+        let deadline = Instant::now() + Duration::from_secs(20);
+        while session.counts().1 < 200_000 {
+            assert!(Instant::now() < deadline);
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        let (opening, gate) = async_channel::bounded(1);
+        let (written, messages) = async_channel::unbounded();
+        let (arrived, first) = async_channel::bounded(1);
+        let slow = SlowDevice {
+            arrived,
+            gate,
+            written,
+        };
+        let connection = Arc::new(remote::DeviceConnection::new(
+            1,
+            device.id.clone(),
+            std::net::Ipv4Addr::LOCALHOST,
+            Arc::new(slow),
+        ));
+        session.attach(&connection, 0, None, |_, _, _| terminal::session::Answer {
+            send: Box::new(|| {}),
+            sent: async_channel::bounded(1).1,
+        });
+        let open = terminal::Open {
+            device: device.id.clone(),
+            opened_at: 1,
+            session,
+            away_until: None,
+        };
+        actor.terminals.open.insert("t".into(), open);
+        // Its first piece is on its way.
+        first.recv_blocking().unwrap();
+        ended(&mut actor, &device.into());
+        drop(opening);
+        let mut bytes = 0;
+        loop {
+            let message = messages.recv_blocking().unwrap();
+            match serde_json::from_str(&message).unwrap() {
+                TerminalMessage::TerminalOutput { bytes: sent, .. } => {
+                    bytes += BASE64.decode(sent).unwrap().len();
+                }
+                TerminalMessage::TerminalClosed { reason, .. } => {
+                    return (bytes, tag(&reason).unwrap());
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn a_revoked_or_stopped_device_is_sent_no_more_output() {
+        let all = 200_000;
+        let exit = |actor: &mut Actor| actor.terminal_exited("t", Some(0));
+        assert_eq!(sent_after(|actor, _| exit(actor)), (all, "exited".into()));
+        let revoked = |actor: &mut Actor, device: &terminal::store::PairedName| {
+            actor.turn_terminal_off(&device.id, None).1.unwrap()
+        };
+        assert_eq!(sent_after(revoked), (0, "revoked".into()));
+        let stopped = |actor: &mut Actor, _: &_| {
+            let stop = Command::TerminalStop {
+                terminal_id: "t".into(),
+            };
+            actor.terminal_access_command(&stop).map(drop).unwrap()
+        };
+        assert_eq!(sent_after(stopped), (0, "stopped".into()));
+        let network_gone = |actor: &mut Actor, _: &_| {
+            let remove = Command::TerminalSetNetwork {
+                network: "127.0.0.1".into(),
+                allowed: false,
+            };
+            actor.terminal_access_command(&remove).map(drop).unwrap()
+        };
+        assert_eq!(sent_after(network_gone), (0, "revoked".into()));
+        let quit = |actor: &mut Actor, _: &_| actor.quit_terminals();
+        assert_eq!(sent_after(quit), (0, "host_quit".into()));
+        let closed = |actor: &mut Actor, _: &_| {
+            actor.end_terminal("t", TerminalEndReason::Closed, None);
+        };
+        assert_eq!(sent_after(closed), (all, "closed".into()));
+        let host_command =
+            |actor: &mut Actor, command: Command| actor.remote_access(&command).map(drop).unwrap();
+        let view_only = sent_after(|actor, device| {
+            let (device_id, level) = (device.id.clone(), AccessLevel::ViewOnly);
+            host_command(actor, Command::SetDeviceLevel { device_id, level });
+        });
+        assert_eq!(view_only, (0, "revoked".into()));
+        let removed = sent_after(|actor, device| {
+            let device_id = device.id.clone();
+            host_command(actor, Command::RemoveDevice { device_id });
+        });
+        assert_eq!(removed, (0, "revoked".into()));
+        let paired_again = sent_after(|actor, device| {
+            let key = (actor.host.device(&device.id).unwrap().unwrap()).public_key;
+            let (reply, _stored) = async_channel::bounded(1);
+            actor.remote_message(remote::ToActor::Paired {
+                key,
+                name: "iPhone".into(),
+                by_qr: true,
+                reply,
+            });
+        });
+        assert_eq!(paired_again, (0, "revoked".into()));
+        let replaced = sent_after(|actor, device| {
+            actor.remote.apply(true);
+            let key = pairing::KeyPair::generate().unwrap();
+            let (id, now) = (&device.id, actor.terminals.now());
+            let secret = actor.terminals.setups.open(id, now).unwrap();
+            let (label, public) = (TERMINAL_SETUP_LABEL, key.public_key());
+            let message = face_id::setup_message(label, &public, "", id).unwrap();
+            let proof = face_id::setup_proof(&secret, &message);
+            let here = std::net::Ipv4Addr::LOCALHOST;
+            (actor.terminals.setups).offer("", id, &public, &proof, here, now);
+            let settled = now + remote::setup::SETTLE;
+            actor.terminals.options.uptime = Arc::new(move || settled);
+            let (device_id, key_id) = (id.clone(), key.id());
+            host_command(actor, Command::TerminalAllow { device_id, key_id });
+        });
+        assert_eq!(replaced, (0, "revoked".into()));
+        // Taken over, the old connection is still being sent some of it; then nothing attaches
+        // and it is away too long.
+        let away = sent_after(|actor, _| {
+            let other = remote::DeviceConnection::for_tests(2, "other");
+            let open = actor.terminals.open.get_mut("t").unwrap();
+            let attach =
+                open.session
+                    .attach(&other, 0, None, |_, _, _| terminal::session::Answer {
+                        send: Box::new(|| {}),
+                        sent: async_channel::bounded(1).1,
+                    });
+            attach.unwrap();
+            actor.connection_closed(2);
+            let now = actor.terminals.now();
+            actor.terminals.open.get_mut("t").unwrap().away_until = Some(now);
+            actor.expire_terminals();
+            let ending = &actor.terminals.endings["t"];
+            assert_eq!(ending.reason, TerminalEndReason::AwayTooLong);
+        });
+        assert_eq!(away, (0, "taken_over".into()));
+        // A revoke also reaches what one that had exited or been closed was still being sent.
+        for (after, revoke) in [
+            (
+                "turned off",
+                &revoked as &dyn Fn(&mut Actor, &terminal::store::PairedName),
+            ),
+            ("off its network", &network_gone),
+            ("remote access off", &|actor, _| {
+                actor.end_all_terminals();
+            }),
+        ] {
+            for (first, name) in [
+                (TerminalEndReason::Exited, "exited"),
+                (TerminalEndReason::Closed, "closed"),
+            ] {
+                let sent = sent_after(|actor, device| {
+                    actor.end_terminal("t", first, None);
+                    actor.expire_terminals();
+                    revoke(actor, device);
+                });
+                assert_eq!(sent, (0, name.into()), "{name}, then {after}");
+            }
+        }
+    }
+
+    /// A connection whose queue holds all the output it was sent.
+    #[derive(Default)]
+    struct Holding(std::sync::Mutex<Vec<Arc<AtomicBool>>>);
+    impl Holding {
+        /// Whether each message it holds is still to be sent.
+        fn sends(&self) -> Vec<bool> {
+            let held = self.0.lock().unwrap();
+            held.iter().map(|d| !d.load(Ordering::SeqCst)).collect()
+        }
+    }
+    impl crate::socket::Outbox for Holding {
+        fn send(&self, _: Vec<u8>) -> Result<()> {
+            Ok(())
+        }
+        fn send_unless(&self, _: Vec<u8>, dropped: &Arc<AtomicBool>) -> Result<()> {
+            self.0.lock().unwrap().push(dropped.clone());
+            Ok(())
+        }
+    }
+
+    #[test]
+    fn a_removed_network_reaches_a_connection_from_it_that_was_taken_over_and_no_other() {
+        use TerminalEndReason::{AwayTooLong, Closed, Exited};
+        for ended in [None, Some(Exited), Some(Closed), Some(AwayTooLong)] {
+            let home = tempfile::tempdir().unwrap();
+            let (mut actor, ..) = idle_actor(Host::open_set_up(home.path()).unwrap());
+            let key = pairing::KeyPair::generate().unwrap();
+            let device = (actor.host)
+                .add_device(&key.public_key(), "iPhone", 1)
+                .unwrap();
+            give_host_key(&mut actor);
+            for network in ["127.0.0.1/32", "10.0.0.0/8"] {
+                let (network, allowed) = (network.into(), true);
+                let set = Command::TerminalSetNetwork { network, allowed };
+                actor.terminal_access_command(&set).unwrap();
+            }
+            std::fs::write(home.path().join(".profile"), "printf %1000s x; read line").unwrap();
+            let shell = workspace_core::login_shell::LoginShell::new("/bin/dash", home.path(), "t");
+            let size = workspace_core::login_shell::TerminalSize {
+                rows: 24,
+                columns: 80,
+            };
+            let shell = shell.start(home.path(), size).unwrap();
+            let session = actor.terminals.run("t", shell);
+            let open = terminal::Open {
+                device: device.id.clone(),
+                opened_at: 1,
+                session,
+                away_until: None,
+            };
+            actor.terminals.open.insert("t".into(), open);
+            let until = |done: &dyn Fn() -> bool| {
+                let deadline = Instant::now() + Duration::from_secs(20);
+                while !done() {
+                    assert!(Instant::now() < deadline);
+                    std::thread::sleep(Duration::from_millis(5));
+                }
+            };
+            until(&|| actor.terminals.open["t"].session.counts().1 == 1000);
+            // Each takes over from the one before, and the removed network is the first one's.
+            let addresses = [[127, 0, 0, 1], [10, 0, 0, 1], [10, 0, 0, 2]];
+            let held: Vec<_> = (1..)
+                .zip(addresses)
+                .map(|(id, address)| {
+                    let holding = Arc::new(Holding::default());
+                    let (device, outbox) = (device.id.clone(), holding.clone());
+                    let connection =
+                        remote::DeviceConnection::new(id, device, address.into(), outbox);
+                    let session = &mut actor.terminals.open.get_mut("t").unwrap().session;
+                    let attach = session.attach(&Arc::new(connection), 0, None, |_, _, _| {
+                        terminal::session::Answer {
+                            send: Box::new(|| {}),
+                            sent: async_channel::bounded(1).1,
+                        }
+                    });
+                    attach.unwrap();
+                    until(&|| !holding.sends().is_empty());
+                    holding
+                })
+                .collect();
+            if let Some(reason) = ended {
+                actor.end_terminal("t", reason, None);
+            }
+            let before: Vec<_> = held.iter().map(|held| held.sends()).collect();
+
+            let remove = Command::TerminalSetNetwork {
+                network: "127.0.0.1/32".into(),
+                allowed: false,
+            };
+            actor.terminal_access_command(&remove).unwrap();
+
+            assert!(!held[0].sends().contains(&true), "{ended:?}");
+            for other in [1, 2] {
+                assert_eq!(held[other].sends(), before[other], "{ended:?}");
+            }
+            let open = actor.terminals.open.get("t");
+            assert_eq!(open.is_some(), ended.is_none());
+            assert!(open.is_none_or(|open| open.session.is_attached_to(3)));
+            assert!(actor.terminals.still_holding().is_empty(), "in a moment");
+            std::thread::sleep(Duration::from_millis(1200));
+            assert_eq!(actor.terminals.still_holding(), [1], "{ended:?}");
+            // What it passed on by then would have kept it open.
+            held[0].0.lock().unwrap().clear();
+            assert!(actor.terminals.still_holding().is_empty());
+            actor.quit_terminals();
+        }
+    }
+
+    /// A device's terminal command as the actor gets it, and its answer if it has one at once.
+    fn terminal_command(
+        actor: &mut Actor,
+        connection: &Arc<remote::DeviceConnection>,
+        command: Command,
+    ) -> Option<std::result::Result<Value, String>> {
+        let (reply, answer) = async_channel::bounded(1);
+        let sent = async_channel::bounded(1).1;
+        actor.remote_message(remote::ToActor::Command {
+            connection: connection.clone(),
+            command,
+            reply,
+            sent,
+        });
+        answer.try_recv().ok()
+    }
+
+    #[test]
+    fn a_terminal_command_on_its_way_when_remote_access_or_its_connection_ends_does_nothing() {
+        let home = tempfile::tempdir().unwrap();
+        let host = Host::open_set_up(home.path()).unwrap();
+        let (mut actor, ..) = idle_actor(host);
+        let key = pairing::KeyPair::generate().unwrap();
+        let options = remote::Options {
+            port: 0,
+            key: Box::new({
+                let key = key.clone();
+                move || Ok(key.clone())
+            }),
+            name: Some("Studio Mac".into()),
+            ..Default::default()
+        };
+        actor.remote = remote::Remote::new(options, Requests::stopped());
+        actor.remote.apply(true);
+        let (device, face) = (
+            pairing::KeyPair::generate().unwrap(),
+            pairing::KeyPair::generate().unwrap(),
+        );
+        actor
+            .host
+            .add_device(&device.public_key(), "iPhone", 1)
+            .unwrap();
+        allow_key(&mut actor, &device.id(), &face.public_key());
+        allow_loopback(&mut actor);
+        let connection = remote::DeviceConnection::for_tests(1, &device.id());
+
+        // A connection that closed before its attach came here attaches nothing.
+        let shell = workspace_core::login_shell::LoginShell::new("/bin/dash", home.path(), "t");
+        let size = workspace_core::login_shell::TerminalSize {
+            rows: 24,
+            columns: 80,
+        };
+        let shell = shell.start(home.path(), size).unwrap();
+        let session = actor.terminals.run("t", shell);
+        let open = terminal::Open {
+            device: device.id(),
+            opened_at: 1,
+            session,
+            away_until: Some(actor.terminals.now() + terminal::AWAY_LIFE),
+        };
+        actor.terminals.open.insert("t".into(), open);
+        let now = actor.terminals.now();
+        let token = actor.terminals.new_token("t", &device.id(), now).unwrap();
+        let attach = Command::TerminalAttach {
+            terminal_id: "t".into(),
+            from: 0,
+            cols: 80,
+            rows: 24,
+            nonce: None,
+            signature: None,
+            resume_token: Some(BASE64.encode(token)),
+        };
+        let gone = remote::DeviceConnection::for_tests(2, &device.id());
+        gone.close();
+        assert!(
+            terminal_command(&mut actor, &gone, attach.clone())
+                .unwrap()
+                .is_err()
+        );
+        assert!(actor.terminals.open["t"].away_until.is_some());
+        let terminal_id = || "t".to_owned();
+        for command in [
+            Command::TerminalEnroll {
+                public_key: String::new(),
+                proof: String::new(),
+            },
+            Command::TerminalNonce,
+            Command::TerminalInput {
+                terminal_id: terminal_id(),
+                seq: 1,
+                bytes: "YQ==".into(),
+            },
+            Command::TerminalResize {
+                terminal_id: terminal_id(),
+                cols: 80,
+                rows: 24,
+            },
+            Command::TerminalAck {
+                terminal_id: terminal_id(),
+                offset: 0,
+            },
+        ] {
+            let answer = terminal_command(&mut actor, &gone, command.clone());
+            let closed = Some(Err("The connection closed".into()));
+            assert_eq!(answer, closed, "{command:?}");
+        }
+        assert_eq!(
+            terminal_command(&mut actor, &connection, attach),
+            None,
+            "its sender answers"
+        );
+        assert!(actor.terminals.open["t"].away_until.is_none());
+
+        // Its shell never reports back, so a terminal that starts stays one that is starting.
+        actor.terminals.options.shell = Arc::new(|| bail!("No shell in this test"));
+        let open = |actor: &mut Actor| {
+            let nonce = connection.nonce.issue(actor.terminals.now()).unwrap();
+            let message = face_id::signed_message(
+                TERMINAL_SIGNATURE_LABEL,
+                TERMINAL_OPEN,
+                &nonce,
+                &key.id(),
+                &device.id(),
+                "",
+            );
+            let signature = face.sign(&message.unwrap());
+            let open = Command::TerminalOpen {
+                nonce: BASE64.encode(nonce),
+                signature: BASE64.encode(signature),
+                cols: 80,
+                rows: 24,
+            };
+            terminal_command(actor, &connection, open)
+        };
+        assert_eq!(open(&mut actor), None, "it is starting");
+        assert_eq!(actor.terminals.starting.len(), 1);
+        actor.end_all_terminals();
+        actor.remote.apply(false);
+        assert!(open(&mut actor).unwrap().is_err());
+        assert!(actor.terminals.starting.is_empty() && actor.terminals.open.is_empty());
+    }
+
+    #[test]
+    fn what_only_takes_a_terminal_away_runs_though_its_connection_closed() {
+        let by = pairing::KeyPair::generate().unwrap();
+        let connection = remote::DeviceConnection::for_tests(1, &by.id());
+        connection.close();
+        let commands = [
+            Command::TerminalTurnOff {
+                device_id: by.id(),
+                terminal_id: None,
+            },
+            Command::TerminalTurnOff {
+                device_id: by.id(),
+                terminal_id: Some("t".into()),
+            },
+            Command::TerminalForget,
+            Command::TerminalClose {
+                terminal_id: "t".into(),
+            },
+        ];
+        for command in commands {
+            let home = tempfile::tempdir().unwrap();
+            let (mut actor, ..) = idle_actor(Host::open_set_up(home.path()).unwrap());
+            actor
+                .host
+                .add_device(&by.public_key(), "iPhone", 1)
+                .unwrap();
+            give_host_key(&mut actor);
+            allow_key(&mut actor, &by.id(), b"key");
+            allow_loopback(&mut actor);
+            let shell = workspace_core::login_shell::LoginShell::new("/bin/dash", home.path(), "t");
+            let size = workspace_core::login_shell::TerminalSize {
+                rows: 24,
+                columns: 80,
+            };
+            let session = (actor.terminals).run("t", shell.start(home.path(), size).unwrap());
+            let open = terminal::Open {
+                device: by.id(),
+                opened_at: 1,
+                session,
+                away_until: Some(actor.terminals.now() + terminal::AWAY_LIFE),
+            };
+            actor.terminals.open.insert("t".into(), open);
+            let answer = terminal_command(&mut actor, &connection, command.clone());
+            assert_eq!(answer, Some(Ok(json!({}))), "{command:?}");
+            assert!(actor.terminals.open.is_empty(), "{command:?}");
+        }
+    }
+
+    /// An actor that listens, with an iPhone allowed from loopback, and a connection of it and
+    /// of a MacBook.
+    fn allowed_phone(
+        home: &Path,
+    ) -> (
+        Actor,
+        Arc<remote::DeviceConnection>,
+        Arc<remote::DeviceConnection>,
+    ) {
+        let (mut actor, ..) = idle_actor(Host::open_set_up(home).unwrap());
+        give_host_key(&mut actor);
+        actor.remote.apply(true);
+        let [phone, mac] = [(1, "iPhone"), (2, "MacBook")].map(|(id, name)| {
+            let key = pairing::KeyPair::generate().unwrap();
+            let device = actor.host.add_device(&key.public_key(), name, 1).unwrap();
+            remote::DeviceConnection::for_tests(id, &device.id)
+        });
+        let key = pairing::KeyPair::generate().unwrap().public_key();
+        allow_key(&mut actor, &phone.device, &key);
+        allow_loopback(&mut actor);
+        // A write waits for no one here.
+        actor.host.db.busy_timeout(Duration::ZERO).unwrap();
+        (actor, phone, mac)
+    }
+
+    /// A request of the phone's that has settled, and its key's id.
+    fn settled_request(actor: &mut Actor, phone: &str) -> String {
+        let key = pairing::KeyPair::generate().unwrap();
+        let host_id = actor.remote.host_id();
+        let now = actor.terminals.now();
+        let secret = actor.terminals.setups.open(phone, now).unwrap();
+        let (label, public) = (TERMINAL_SETUP_LABEL, key.public_key());
+        let message = face_id::setup_message(label, &public, &host_id, phone).unwrap();
+        let proof = face_id::setup_proof(&secret, &message);
+        let here = std::net::Ipv4Addr::LOCALHOST;
+        (actor.terminals.setups).offer(&host_id, phone, &public, &proof, here, now);
+        let settled = now + remote::setup::SETTLE;
+        actor.terminals.options.uptime = Arc::new(move || settled);
+        key.id()
+    }
+
+    fn not_saved(actor: &Actor) -> (usize, usize) {
+        let kind = TerminalChangeKind::NotSaved;
+        let notes = actor.host.terminal_notes().unwrap();
+        let changes = (actor.host.terminal_history(now()).unwrap()).changes;
+        (
+            notes.iter().filter(|note| note.kind == kind).count(),
+            changes.iter().filter(|change| change.kind == kind).count(),
+        )
+    }
+
+    type Take = fn(
+        &mut Actor,
+        &Arc<remote::DeviceConnection>,
+        &Arc<remote::DeviceConnection>,
+    ) -> std::result::Result<Value, String>;
+
+    /// Each way of taking access away, and the write of it that a trigger fails.
+    fn ways_of_taking_away() -> Vec<(&'static str, &'static str, Take)> {
+        fn host(actor: &mut Actor, command: Command) -> std::result::Result<Value, String> {
+            (actor.remote_access(&command)).map_err(|error| format!("{error:#}"))
+        }
+        let (key, level, row) = (
+            "DELETE ON terminal_keys",
+            "UPDATE OF level ON devices",
+            "DELETE ON devices",
+        );
+        let disable: Take = |actor, phone, _| {
+            let device_id = phone.device.clone();
+            host(actor, Command::TerminalDisable { device_id })
+        };
+        let forget: Take =
+            |actor, phone, _| terminal_command(actor, phone, Command::TerminalForget).unwrap();
+        let another: Take = |actor, phone, mac| {
+            let (device_id, terminal_id) = (phone.device.clone(), None);
+            let off = Command::TerminalTurnOff {
+                device_id,
+                terminal_id,
+            };
+            terminal_command(actor, mac, off).unwrap()
+        };
+        let view_only: Take = |actor, phone, _| {
+            let (device_id, level) = (phone.device.clone(), AccessLevel::ViewOnly);
+            host(actor, Command::SetDeviceLevel { device_id, level })
+        };
+        let remove: Take = |actor, phone, _| {
+            let device_id = phone.device.clone();
+            host(actor, Command::RemoveDevice { device_id })
+        };
+        let pair_again: Take = |actor, phone, _| {
+            let device = actor.host.device(&phone.device).unwrap().unwrap();
+            let (reply, stored) = async_channel::bounded(1);
+            actor.remote_message(remote::ToActor::Paired {
+                key: device.public_key,
+                name: "iPhone".into(),
+                by_qr: false,
+                reply,
+            });
+            stored.try_recv().unwrap().map(|()| Value::Null)
+        };
+        let network: Take = |actor, _, _| {
+            let (network, allowed) = ("127.0.0.1/32".into(), false);
+            host(actor, Command::TerminalSetNetwork { network, allowed })
+        };
+        vec![
+            ("disable", key, disable),
+            ("forget", key, forget),
+            ("another device", key, another),
+            ("View only", key, view_only),
+            ("View only", level, view_only),
+            ("Remove", key, remove),
+            ("Remove", row, remove),
+            ("paired again", key, pair_again),
+            ("network", "DELETE ON terminal_networks", network),
+        ]
+    }
+
+    #[test]
+    fn what_was_taken_away_and_not_saved_stays_away_until_it_is() {
+        for (locked, by_retry) in [(false, false), (false, true), (true, false), (true, true)] {
+            for (name, write, take) in ways_of_taking_away() {
+                let what = format!("{name}, {write}, locked: {locked}, retry: {by_retry}");
+                let home = tempfile::tempdir().unwrap();
+                let (mut actor, phone, mac) = allowed_phone(home.path());
+                let answer = |actor: &mut Actor, command| {
+                    let answer = terminal_command(actor, &phone, command);
+                    answer.expect("answered at once")
+                };
+                assert!(answer(&mut actor, Command::TerminalNonce).is_ok(), "{what}");
+                let store = Connection::open(home.path().join(STORE_FILE)).unwrap();
+                let trigger = format!(
+                    "CREATE TRIGGER no BEFORE {write} BEGIN SELECT RAISE(ABORT, 'no'); END"
+                );
+                let damage = if locked { "BEGIN IMMEDIATE" } else { &trigger };
+                store.execute_batch(damage).unwrap();
+
+                let failed = take(&mut actor, &phone, &mac);
+                let words = "refused only until Wiffletree restarts";
+                assert!(
+                    failed.clone().unwrap_err().contains(words),
+                    "{what}: {failed:?}"
+                );
+                actor.signal(false);
+                assert_eq!(actor.terminals.tries, 0, "{what}: not yet");
+                let wait = actor.terminals.retry - Instant::now();
+                assert!(wait > terminal::RETRY / 2 && wait <= terminal::RETRY);
+                // The log ends, and the trying does not.
+                for logged in [true, true, true, false, false] {
+                    actor.terminals.retry = Instant::now();
+                    actor.signal(false);
+                    assert_eq!(actor.logs_tries(), logged, "{what}");
+                }
+                assert!(actor.terminals.retry > Instant::now(), "{what}");
+                actor.terminals.rest();
+                assert!(actor.terminals.is_ticking(), "{what}");
+                if locked {
+                    assert_eq!(not_saved(&actor), (0, 0), "{what}: nothing can be written");
+                    store.execute_batch("ROLLBACK").unwrap();
+                    // Said once the store takes it, here before the change itself is tried.
+                    actor.terminals.new_records = true;
+                    actor.signal(false);
+                }
+                assert_eq!(not_saved(&actor), (1, 1), "{what}: once");
+                actor.host.db.busy_timeout(Duration::ZERO).unwrap();
+
+                // The store may be well again, and it is away all the same.
+                let words = match name {
+                    "network" => "Connect to your VPN",
+                    _ => "Terminal is off for this device",
+                };
+                let nonce = || String::new();
+                for command in [
+                    Command::TerminalNonce,
+                    Command::TerminalOpen {
+                        nonce: nonce(),
+                        signature: nonce(),
+                        cols: 80,
+                        rows: 24,
+                    },
+                    Command::TerminalAttach {
+                        terminal_id: "t".into(),
+                        from: 0,
+                        cols: 80,
+                        rows: 24,
+                        nonce: None,
+                        signature: None,
+                        resume_token: Some(nonce()),
+                    },
+                ] {
+                    let refused = answer(&mut actor, command).unwrap_err();
+                    // With its level or key changed it is refused for that besides.
+                    assert!(
+                        refused.contains(words) || refused.contains("View only"),
+                        "{what}: {refused}"
+                    );
+                }
+                let access = actor.terminal_access_command(&Command::TerminalAccess);
+                let access: TerminalAccess = serde_json::from_value(access.unwrap()).unwrap();
+                if name == "network" {
+                    assert!(access.networks.is_empty(), "{what}");
+                } else {
+                    let enabled =
+                        |d: &TerminalAccessDevice| d.device_id == phone.device && d.enabled;
+                    assert!(!access.devices.iter().any(enabled), "{what}");
+                    let enrol = Command::TerminalEnroll {
+                        public_key: nonce(),
+                        proof: nonce(),
+                    };
+                    let refused = answer(&mut actor, enrol).unwrap_err();
+                    let lowered = refused.contains("View only");
+                    assert!(
+                        refused.contains("Turn it off again") || lowered,
+                        "{what}: {refused}"
+                    );
+                    let (device_id, key_id) = (
+                        phone.device.clone(),
+                        settled_request(&mut actor, &phone.device),
+                    );
+                    let allow = Command::TerminalAllow { device_id, key_id };
+                    let refused = actor.terminal_access_command(&allow).unwrap_err();
+                    let refused = format!("{refused:#}");
+                    assert!(
+                        refused.contains("was not saved") || refused.contains("needs Control"),
+                        "{what}: {refused}"
+                    );
+                }
+
+                if !locked {
+                    store.execute_batch("DROP TRIGGER no").unwrap();
+                }
+                // Either the host's own next try saves it, or the human doing it again does.
+                if by_retry {
+                    actor.terminals.retry = Instant::now();
+                } else {
+                    let again = take(&mut actor, &phone, &mac);
+                    assert!(again.is_ok(), "{what}: {again:?}");
+                }
+                actor.signal(false);
+                assert!(actor.terminals.unsaved.is_empty(), "{what}");
+                assert_eq!(not_saved(&actor), (0, 1), "{what}: the note is taken back");
+                let device = actor.host.device(&phone.device).unwrap();
+                let level = device.map(|device| device.level);
+                match name {
+                    "View only" => assert_eq!(level, Some(AccessLevel::ViewOnly), "{what}"),
+                    "Remove" => assert_eq!(level, None, "{what}"),
+                    _ => assert_eq!(level, Some(AccessLevel::Control), "{what}"),
+                }
+                let table = match name {
+                    "network" => terminal::store::Table::Networks,
+                    _ => terminal::store::Table::Keys,
+                };
+                let (rows, _) = actor.host.terminal_rows(table).unwrap();
+                assert!(rows.is_empty(), "{what}: what is stored");
+            }
+        }
+    }
+
+    #[test]
+    fn a_device_command_waits_only_briefly_for_the_store_and_the_next_write_as_usual() {
+        let home = tempfile::tempdir().unwrap();
+        let (mut actor, phone, _) = allowed_phone(home.path());
+        actor.host.db.busy_timeout(BUSY_TIMEOUT).unwrap();
+        let store = Connection::open(home.path().join(STORE_FILE)).unwrap();
+        store.execute_batch("BEGIN IMMEDIATE").unwrap();
+        let started = Instant::now();
+        let forgotten = terminal_command(&mut actor, &phone, Command::TerminalForget).unwrap();
+        assert!(forgotten.is_err());
+        assert!(started.elapsed() < BUSY_TIMEOUT / 2);
+        let waits: u64 = (actor.host.db)
+            .query_row("PRAGMA busy_timeout", [], |row| row.get(0))
+            .unwrap();
+        assert_eq!(u128::from(waits), BUSY_TIMEOUT.as_millis(), "as before");
+    }
+
+    #[test]
+    fn a_retry_waits_for_no_store_and_one_that_fails_holds_back_no_other() {
+        let home = tempfile::tempdir().unwrap();
+        let (mut actor, phone, mac) = allowed_phone(home.path());
+        allow_key(&mut actor, &mac.device, b"key");
+        let store = Connection::open(home.path().join(STORE_FILE)).unwrap();
+        store.execute_batch("BEGIN IMMEDIATE").unwrap();
+        for device in [&phone.device, &mac.device] {
+            let device_id = device.clone();
+            let disable = Command::TerminalDisable { device_id };
+            assert!(actor.remote_access(&disable).is_err());
+        }
+        actor.host.db.busy_timeout(BUSY_TIMEOUT).unwrap();
+        actor.terminals.retry = Instant::now();
+        let started = Instant::now();
+        actor.save_terminals();
+        assert!(started.elapsed() < Duration::from_secs(1));
+        let waits: u64 = (actor.host.db)
+            .query_row("PRAGMA busy_timeout", [], |row| row.get(0))
+            .unwrap();
+        assert_eq!(u128::from(waits), BUSY_TIMEOUT.as_millis(), "as before");
+
+        store.execute_batch("ROLLBACK").unwrap();
+        // Each in turn, whichever is tried first.
+        for (fails, other) in [(&phone, &mac), (&mac, &phone)] {
+            for connection in [fails, other] {
+                allow_key(&mut actor, &connection.device, b"key");
+                actor.saved(terminal::Unsaved::Key(connection.device.clone()), false);
+            }
+            let trigger = format!(
+                "DROP TRIGGER IF EXISTS no;
+                 CREATE TRIGGER no BEFORE DELETE ON terminal_keys WHEN OLD.device_id = '{}'
+                 BEGIN SELECT RAISE(ABORT, 'no'); END",
+                fails.device
+            );
+            store.execute_batch(&trigger).unwrap();
+            actor.terminals.retry = Instant::now();
+            actor.save_terminals();
+            assert!(actor.terminals.denies(&fails.device));
+            assert!(!actor.terminals.denies(&other.device));
+            store.execute_batch("DROP TRIGGER no").unwrap();
+        }
+    }
+
+    #[test]
+    fn only_the_same_change_saved_drops_what_was_not() {
+        let home = tempfile::tempdir().unwrap();
+        let (mut actor, phone, _) = allowed_phone(home.path());
+        let store = Connection::open(home.path().join(STORE_FILE)).unwrap();
+        let trigger = "CREATE TRIGGER no BEFORE UPDATE OF level ON devices
+                       BEGIN SELECT RAISE(ABORT, 'no'); END";
+        store.execute_batch(trigger).unwrap();
+        let level = |level| Command::SetDeviceLevel {
+            device_id: phone.device.clone(),
+            level,
+        };
+        assert!(actor.remote_access(&level(AccessLevel::ViewOnly)).is_err());
+        let device_id = phone.device.clone();
+        let disable = Command::TerminalDisable { device_id };
+        actor.remote_access(&disable).unwrap();
+        assert!(actor.terminals.denies(&phone.device), "another change");
+        assert!(actor.remote_access(&level(AccessLevel::Control)).is_err());
+        assert!(actor.terminals.denies(&phone.device), "nor one that failed");
+        store.execute_batch("DROP TRIGGER no").unwrap();
+        actor.remote_access(&level(AccessLevel::Control)).unwrap();
+        assert!(!actor.terminals.denies(&phone.device));
+
+        // Nothing failed for a device the store does not have.
+        let device_id = String::from("no such device");
+        assert!(
+            actor
+                .remote_access(&Command::RemoveDevice { device_id })
+                .is_err()
+        );
+        assert!(actor.terminals.unsaved.is_empty());
+    }
+
+    #[test]
+    fn after_a_restart_the_stored_row_decides() {
+        let home = tempfile::tempdir().unwrap();
+        let (mut actor, phone, _) = allowed_phone(home.path());
+        let key = actor.remote.read_key().unwrap().clone();
+        let store = Connection::open(home.path().join(STORE_FILE)).unwrap();
+        let trigger = "CREATE TRIGGER no BEFORE DELETE ON terminal_keys
+                       BEGIN SELECT RAISE(ABORT, 'no'); END";
+        store.execute_batch(trigger).unwrap();
+        let device_id = phone.device.clone();
+        let disable = Command::TerminalDisable { device_id };
+        assert!(actor.remote_access(&disable).is_err());
+        actor.signal(false);
+        actor.quit_terminals();
+        drop(actor);
+
+        let (mut actor, ..) = idle_actor(Host::open_set_up(home.path()).unwrap());
+        let options = remote::Options {
+            port: 0,
+            key: Box::new(move || Ok(key.clone())),
+            ..Default::default()
+        };
+        actor.remote = remote::Remote::new(options, Requests::stopped());
+        actor.remote.apply(true);
+        let nonce = terminal_command(&mut actor, &phone, Command::TerminalNonce);
+        assert!(nonce.unwrap().is_ok(), "the row is still allowed");
+        actor.signal(false);
+        assert_eq!(not_saved(&actor), (1, 1), "and nothing more is said of it");
+        let notes = actor.host.terminal_notes().unwrap();
+        let note = notes
+            .iter()
+            .find(|n| n.kind == TerminalChangeKind::NotSaved);
+        assert_eq!(note.unwrap().device_name, "iPhone");
+    }
+
+    #[test]
+    fn nothing_that_ends_waits_for_the_store() {
+        let home = tempfile::tempdir().unwrap();
+        let (mut actor, phone, _) = allowed_phone(home.path());
+        for id in ["first", "second"] {
+            let shell = workspace_core::login_shell::LoginShell::new("/bin/dash", home.path(), "t");
+            let size = workspace_core::login_shell::TerminalSize {
+                rows: 24,
+                columns: 80,
+            };
+            let session = (actor.terminals).run(id, shell.start(home.path(), size).unwrap());
+            let open = terminal::Open {
+                device: phone.device.clone(),
+                opened_at: 1,
+                session,
+                away_until: None,
+            };
+            actor.terminals.open.insert(id.into(), open);
+        }
+        let store = Connection::open(home.path().join(STORE_FILE)).unwrap();
+        store.execute_batch("BEGIN IMMEDIATE").unwrap();
+        // Any write waits this long.
+        actor.host.db.busy_timeout(Duration::from_secs(2)).unwrap();
+        let started = Instant::now();
+        actor.end_device(&phone.device);
+        assert!(actor.terminals.open.is_empty());
+        assert!(started.elapsed() < Duration::from_secs(1));
+        assert_eq!(actor.terminals.records.len(), 2, "recorded after");
+        store.execute_batch("ROLLBACK").unwrap();
+        actor.quit_terminals();
+        assert!(actor.terminals.records.is_empty());
+    }
+
+    /// Opens terminals of the connection's device, recorded as open.
+    fn open_terminals(
+        actor: &mut Actor,
+        home: &Path,
+        connection: &remote::DeviceConnection,
+        ids: &[&str],
+    ) {
+        for id in ids {
+            let shell = workspace_core::login_shell::LoginShell::new("/bin/dash", home, "t");
+            let size = workspace_core::login_shell::TerminalSize {
+                rows: 24,
+                columns: 80,
+            };
+            let session = actor.terminals.run(id, shell.start(home, size).unwrap());
+            let device = actor.host.device(&connection.device).unwrap().unwrap();
+            let device = terminal::store::PairedName::from(device);
+            actor.host.terminal_opened(id, &device, now()).unwrap();
+            let open = terminal::Open {
+                device: connection.device.clone(),
+                opened_at: 1,
+                session,
+                away_until: None,
+            };
+            actor.terminals.open.insert((*id).into(), open);
+        }
+    }
+
+    /// Each change in the history, oldest first, and who made it.
+    fn changes(actor: &Actor) -> Vec<(TerminalChangeKind, Option<String>)> {
+        let history = actor.host.terminal_history(now()).unwrap();
+        let changes = history.changes.into_iter().rev();
+        changes
+            .map(|change| (change.kind, change.by_name))
+            .collect()
+    }
+
+    #[test]
+    fn what_ends_while_the_store_is_locked_is_recorded_once_it_is_not() {
+        use TerminalChangeKind::{NetworkRemoved, NotSaved, Stopped, TurnedOff};
+        let disable: Take = |actor, phone, _| {
+            let device_id = phone.device.clone();
+            let answer = actor.remote_access(&Command::TerminalDisable { device_id });
+            answer.map_err(|error| format!("{error:#}"))
+        };
+        let another: Take = |actor, phone, mac| {
+            let (device_id, terminal_id) = (phone.device.clone(), None);
+            let off = Command::TerminalTurnOff {
+                device_id,
+                terminal_id,
+            };
+            terminal_command(actor, mac, off).unwrap()
+        };
+        let another_stops: Take = |actor, phone, mac| {
+            let (device_id, terminal_id) = (phone.device.clone(), Some("t".into()));
+            let off = Command::TerminalTurnOff {
+                device_id,
+                terminal_id,
+            };
+            terminal_command(actor, mac, off).unwrap()
+        };
+        let network: Take = |actor, phone, _| {
+            let open = actor.terminals.open.get_mut("t").unwrap();
+            let attach = open
+                .session
+                .attach(phone, 0, None, |_, _, _| terminal::session::Answer {
+                    send: Box::new(|| {}),
+                    sent: async_channel::bounded(1).1,
+                });
+            attach.unwrap();
+            let (network, allowed) = ("127.0.0.1/32".into(), false);
+            let answer = actor.remote_access(&Command::TerminalSetNetwork { network, allowed });
+            answer.map_err(|error| format!("{error:#}"))
+        };
+        let mac_name = || Some("MacBook".to_owned());
+        for (name, take, recorded, reason) in [
+            (
+                "disable",
+                disable,
+                vec![(NotSaved, None), (TurnedOff, None)],
+                TerminalEndReason::Revoked,
+            ),
+            (
+                "another device",
+                another,
+                vec![(NotSaved, None), (TurnedOff, mac_name())],
+                TerminalEndReason::Revoked,
+            ),
+            (
+                "another device stops one",
+                another_stops,
+                vec![(Stopped, mac_name())],
+                TerminalEndReason::Stopped,
+            ),
+            (
+                "network",
+                network,
+                vec![(NotSaved, None), (NetworkRemoved, None)],
+                TerminalEndReason::Revoked,
+            ),
+        ] {
+            let home = tempfile::tempdir().unwrap();
+            let (mut actor, phone, mac) = allowed_phone(home.path());
+            open_terminals(&mut actor, home.path(), &phone, &["t"]);
+            let store = Connection::open(home.path().join(STORE_FILE)).unwrap();
+            store.execute_batch("BEGIN IMMEDIATE").unwrap();
+            let _ = take(&mut actor, &phone, &mac);
+            let taken = now();
+            std::thread::sleep(Duration::from_millis(20));
+            actor.signal(false);
+            for _ in 0..3 {
+                actor.terminals.retry = Instant::now();
+                actor.signal(false);
+            }
+            assert!(changes(&actor).is_empty(), "{name}: nothing can be written");
+            actor.terminals.rest();
+            assert!(actor.terminals.is_ticking(), "{name}");
+            store.execute_batch("ROLLBACK").unwrap();
+
+            actor.terminals.retry = Instant::now();
+            actor.signal(false);
+
+            assert_eq!(
+                changes(&actor),
+                recorded,
+                "{name}: before the retry saved it"
+            );
+            let history = actor.host.terminal_history(taken).unwrap();
+            let session = &history.sessions[0];
+            assert_eq!(session.reason, Some(reason), "{name}");
+            assert!(session.closed_at.unwrap() <= taken, "{name}: when it ended");
+            assert!(history.changes.iter().all(|c| c.at <= taken), "{name}");
+            assert!(!actor.terminals.waits_for_store(), "{name}");
+            let notes = actor.host.terminal_notes().unwrap();
+            let notes: Vec<_> = notes
+                .into_iter()
+                .map(|n| (n.kind, n.turned_off_by))
+                .collect();
+            match name {
+                "another device" | "another device stops one" => {
+                    assert_eq!(notes, [(TurnedOff, mac_name())], "{name}")
+                }
+                _ => assert!(notes.is_empty(), "{name}: {notes:?}"),
+            }
+        }
+    }
+
+    #[test]
+    fn remote_access_off_under_a_lock_holds_nothing_and_loses_nothing() {
+        let home = tempfile::tempdir().unwrap();
+        let (mut actor, phone, mac) = allowed_phone(home.path());
+        open_terminals(&mut actor, home.path(), &phone, &["a", "b"]);
+        open_terminals(&mut actor, home.path(), &mac, &["c", "d"]);
+        settled_request(&mut actor, &phone.device);
+        actor.host.db.busy_timeout(BUSY_TIMEOUT).unwrap();
+        let store = Connection::open(home.path().join(STORE_FILE)).unwrap();
+        store.execute_batch("BEGIN IMMEDIATE").unwrap();
+        // The setting cannot be saved either.
+        std::fs::set_permissions(
+            home.path(),
+            std::os::unix::fs::PermissionsExt::from_mode(0o500),
+        )
+        .unwrap();
+        let started = Instant::now();
+        let off = Command::SetRemoteAccess { enabled: false };
+        let answer = actor.remote_access(&off);
+        std::fs::set_permissions(
+            home.path(),
+            std::os::unix::fs::PermissionsExt::from_mode(0o700),
+        )
+        .unwrap();
+        actor.signal(false);
+        assert!(answer.is_err(), "the setting");
+        assert!(actor.terminals.open.is_empty());
+        // The answer of another command, with all of that before it.
+        let status = actor.terminal_access_command(&Command::TerminalAccess);
+        assert!(status.is_ok());
+        let took = started.elapsed();
+        assert!(took < Duration::from_secs(1), "{took:?}");
+        store.execute_batch("ROLLBACK").unwrap();
+        actor.terminals.retry = Instant::now();
+        actor.signal(false);
+        let history = actor.host.terminal_history(now()).unwrap();
+        assert_eq!(history.sessions.len(), 4);
+        for session in history.sessions {
+            assert_eq!(session.reason, Some(TerminalEndReason::Revoked));
+        }
+        assert_eq!(changes(&actor), [(TerminalChangeKind::Withdrawn, None)]);
+    }
+
+    #[test]
+    fn view_only_and_remove_end_what_is_in_memory_before_they_write() {
+        let view_only: fn(String) -> Command = |device_id| Command::SetDeviceLevel {
+            device_id,
+            level: AccessLevel::ViewOnly,
+        };
+        let remove: fn(String) -> Command = |device_id| Command::RemoveDevice { device_id };
+        for command in [view_only, remove] {
+            let home = tempfile::tempdir().unwrap();
+            let (mut actor, phone, _) = allowed_phone(home.path());
+            std::fs::write(home.path().join(".profile"), "printf %1000s x; read line").unwrap();
+            open_terminals(&mut actor, home.path(), &phone, &["t"]);
+            let holding = Arc::new(Holding::default());
+            let here = std::net::Ipv4Addr::LOCALHOST;
+            let connection =
+                remote::DeviceConnection::new(1, phone.device.clone(), here, holding.clone());
+            let session = &mut actor.terminals.open.get_mut("t").unwrap().session;
+            session.attach(&Arc::new(connection), 0, None, |_, _, _| {
+                terminal::session::Answer {
+                    send: Box::new(|| {}),
+                    sent: async_channel::bounded(1).1,
+                }
+            });
+            let deadline = Instant::now() + Duration::from_secs(20);
+            while holding.sends().is_empty() {
+                assert!(Instant::now() < deadline);
+                std::thread::sleep(Duration::from_millis(5));
+            }
+            let store = Connection::open(home.path().join(STORE_FILE)).unwrap();
+            store.execute_batch("BEGIN IMMEDIATE").unwrap();
+            let dropped = std::thread::spawn(move || {
+                while holding.sends().contains(&true) {
+                    std::thread::sleep(Duration::from_millis(1));
+                }
+                Instant::now()
+            });
+            let answer = actor.remote_access(&command(phone.device.clone()));
+            let answered = Instant::now();
+            assert!(answer.is_err());
+            // Each of its two writes waited after that.
+            let after = answered.duration_since(dropped.join().unwrap());
+            assert!(after > Duration::from_millis(300), "{after:?}");
+        }
+    }
+
+    #[test]
+    fn a_device_command_under_a_lock_is_answered_well_within_its_wait() {
+        let home = tempfile::tempdir().unwrap();
+        let (mut actor, phone, mac) = allowed_phone(home.path());
+        let store = Connection::open(home.path().join(STORE_FILE)).unwrap();
+        store.execute_batch("BEGIN IMMEDIATE").unwrap();
+        for (name, _, take) in ways_of_taking_away() {
+            actor.host.db.busy_timeout(BUSY_TIMEOUT).unwrap();
+            let started = Instant::now();
+            let _ = take(&mut actor, &phone, &mac);
+            actor.signal(false);
+            let took = started.elapsed();
+            assert!(took < Duration::from_secs(1), "{name}: {took:?}");
+            let started = Instant::now();
+            let status = terminal_command(&mut actor, &mac, Command::TerminalStatus);
+            actor.signal(false);
+            assert!(status.unwrap().is_ok());
+            assert!(started.elapsed() < Duration::from_millis(300), "{name}");
+        }
+        // A device that connects writes when it did.
+        let key = pairing::KeyPair::generate().unwrap();
+        store.execute_batch("ROLLBACK").unwrap();
+        let device = (actor.host)
+            .add_device(&key.public_key(), "iPad", 1)
+            .unwrap();
+        store.execute_batch("BEGIN IMMEDIATE").unwrap();
+        let (reply, verdict) = async_channel::bounded(1);
+        let started = Instant::now();
+        actor.remote_message(remote::ToActor::Authenticate {
+            device: device.id,
+            signed: b"challenge".into(),
+            signature: key.sign(b"challenge"),
+            reply,
+        });
+        assert!(verdict.try_recv().unwrap().is_some());
+        assert!(started.elapsed() < Duration::from_secs(1));
+    }
+
+    #[test]
+    fn a_host_that_quits_while_the_store_is_locked_waits_for_nothing() {
+        for unlocked in [false, true] {
+            let home = tempfile::tempdir().unwrap();
+            let (mut actor, phone, _) = allowed_phone(home.path());
+            open_terminals(&mut actor, home.path(), &phone, &["a", "b"]);
+            actor.host.db.busy_timeout(BUSY_TIMEOUT).unwrap();
+            let store = Connection::open(home.path().join(STORE_FILE)).unwrap();
+            store.execute_batch("BEGIN IMMEDIATE").unwrap();
+            actor.end_terminal("a", TerminalEndReason::Closed, None);
+            actor.signal(false);
+            if unlocked {
+                store.execute_batch("ROLLBACK").unwrap();
+            }
+            let started = Instant::now();
+            actor.quit_terminals();
+            assert!(started.elapsed() < Duration::from_millis(1500));
+            assert!(actor.terminals.open.is_empty());
+            assert_eq!(actor.terminals.records.is_empty(), unlocked);
+            let history = actor.host.terminal_history(now()).unwrap();
+            let closed = history.sessions.iter().filter(|s| s.closed_at.is_some());
+            assert_eq!(closed.count(), if unlocked { 2 } else { 0 });
+        }
+    }
+
+    #[test]
+    fn a_terminal_opened_under_a_lock_opens_and_is_recorded_with_its_note_later() {
+        let home = tempfile::tempdir().unwrap();
+        let (mut actor, phone, _) = allowed_phone(home.path());
+        let store = Connection::open(home.path().join(STORE_FILE)).unwrap();
+        let open = |actor: &mut Actor, id: &str| {
+            let (reply, answer) = async_channel::bounded(1);
+            let starting = terminal::Starting {
+                connection: phone.clone(),
+                reply,
+                sent: async_channel::bounded(1).1,
+                signed_at: actor.terminals.now(),
+            };
+            actor.terminals.starting.insert(id.into(), starting);
+            let shell = workspace_core::login_shell::LoginShell::new("/bin/dash", home.path(), "t");
+            let size = workspace_core::login_shell::TerminalSize {
+                rows: 24,
+                columns: 80,
+            };
+            actor.terminal_started(id, shell.start(home.path(), size));
+            actor.signal(false);
+            assert!(answer.recv_blocking().unwrap().is_ok());
+        };
+        let told = |actor: &Actor| {
+            let sessions = actor.host.terminal_history(now()).unwrap().sessions;
+            (sessions.len(), actor.host.terminal_notes().unwrap().len())
+        };
+        store.execute_batch("BEGIN IMMEDIATE").unwrap();
+        open(&mut actor, "t");
+        actor.end_terminal("t", TerminalEndReason::Exited, Some(3));
+        actor.signal(false);
+        assert_eq!(told(&actor), (0, 0));
+        store.execute_batch("ROLLBACK").unwrap();
+        // With its note failing, neither is written, nor is how it ended before it.
+        let trigger = "CREATE TRIGGER no BEFORE INSERT ON terminal_notes
+                       BEGIN SELECT RAISE(ABORT, 'no'); END";
+        store.execute_batch(trigger).unwrap();
+        actor.terminals.retry = Instant::now();
+        actor.signal(false);
+        assert_eq!(told(&actor), (0, 0));
+        store.execute_batch("DROP TRIGGER no").unwrap();
+        actor.terminals.noted.clear();
+        actor.terminals.retry = Instant::now();
+        actor.save_terminals();
+        assert_eq!(told(&actor), (1, 1));
+        assert_eq!(actor.terminals.noted, [TerminalChangeKind::Opened]);
+        let session = &actor.host.terminal_history(now()).unwrap().sessions[0];
+        assert_eq!(session.reason, Some(TerminalEndReason::Exited));
+    }
+
+    #[test]
+    fn one_record_that_fails_holds_back_only_those_about_the_same_and_the_list_is_bounded() {
+        let home = tempfile::tempdir().unwrap();
+        let (mut actor, phone, mac) = allowed_phone(home.path());
+        let store = Connection::open(home.path().join(STORE_FILE)).unwrap();
+        let trigger = format!(
+            "CREATE TRIGGER no BEFORE INSERT ON terminal_changes
+             WHEN NEW.device_id = '{}' AND NEW.kind = 'turned_off'
+             BEGIN SELECT RAISE(ABORT, 'no'); END",
+            phone.device
+        );
+        store.execute_batch(&trigger).unwrap();
+        let record = |actor: &mut Actor, device: &str, kind| {
+            let device = actor.host.device(device).unwrap().unwrap();
+            let about = terminal::store::About::Device(device.into());
+            let change = terminal::store::Record::Change {
+                kind,
+                about,
+                by: None,
+                place: terminal::store::Place::History,
+            };
+            actor.terminals.keep(now(), change);
+        };
+        use TerminalChangeKind::{Declined, Expired, NotRecorded, TurnedOff};
+        record(&mut actor, &phone.device, TurnedOff);
+        record(&mut actor, &phone.device, Declined);
+        record(&mut actor, &mac.device, Expired);
+        actor.signal(false);
+        assert_eq!(changes(&actor), [(Expired, None)]);
+        store.execute_batch("DROP TRIGGER no").unwrap();
+        actor.terminals.retry = Instant::now();
+        actor.signal(false);
+        let in_order = [(Expired, None), (TurnedOff, None), (Declined, None)];
+        let mut written: Vec<_> = changes(&actor);
+        written.sort_by_key(|(kind, _)| in_order.iter().position(|(other, _)| other == kind));
+        assert_eq!(written, in_order);
+
+        store.execute_batch("BEGIN IMMEDIATE").unwrap();
+        for _ in 0..terminal::MAX_RECORDS + 7 {
+            record(&mut actor, &mac.device, Expired);
+        }
+        assert_eq!(actor.terminals.records.len(), terminal::MAX_RECORDS);
+        actor.signal(false);
+        actor.terminals.rest();
+        assert!(actor.terminals.is_ticking(), "for the records alone");
+        store.execute_batch("ROLLBACK").unwrap();
+        actor.terminals.retry = Instant::now();
+        actor.signal(false);
+        let history = actor.host.terminal_history(now()).unwrap().changes;
+        assert_eq!(history.len(), 3 + terminal::MAX_RECORDS + 1);
+        let lost: Vec<_> = (history.iter())
+            .filter(|change| change.kind == NotRecorded)
+            .map(|change| change.more)
+            .collect();
+        assert_eq!(lost, [Some(7)]);
+    }
+
+    #[test]
+    fn a_failure_that_keeps_coming_puts_no_other_off() {
+        let home = tempfile::tempdir().unwrap();
+        let (mut actor, phone, mac) = allowed_phone(home.path());
+        actor.saved(terminal::Unsaved::Key(phone.device.clone()), false);
+        let due = actor.terminals.retry;
+        std::thread::sleep(Duration::from_millis(5));
+        actor.saved(terminal::Unsaved::Key(mac.device.clone()), false);
+        actor.saved(terminal::Unsaved::Key(mac.device.clone()), false);
+        assert_eq!(actor.terminals.retry, due);
+    }
+
+    #[test]
+    fn control_drops_a_failed_removal_and_not_a_failed_key_delete() {
+        let home = tempfile::tempdir().unwrap();
+        let (mut actor, phone, _) = allowed_phone(home.path());
+        for failed in [terminal::Unsaved::Row, terminal::Unsaved::Key] {
+            actor.saved(failed(phone.device.clone()), false);
+        }
+        let control = Command::SetDeviceLevel {
+            device_id: phone.device.clone(),
+            level: AccessLevel::Control,
+        };
+        actor.remote_access(&control).unwrap();
+        let key = terminal::Unsaved::Key(phone.device.clone());
+        assert!(actor.terminals.unsaved.contains(&key));
+        assert_eq!(actor.terminals.unsaved.len(), 1);
+        actor.terminals.retry = Instant::now();
+        actor.signal(false);
+        assert!(actor.host.device(&phone.device).unwrap().is_some(), "kept");
+    }
+
+    #[test]
+    fn the_note_of_what_was_not_saved_goes_once_it_is_even_after_a_restart() {
+        let home = tempfile::tempdir().unwrap();
+        let (mut actor, phone, _) = allowed_phone(home.path());
+        let key = terminal::Unsaved::Key(phone.device.clone());
+        actor.saved(key.clone(), false);
+        actor.signal(false);
+        assert_eq!(not_saved(&actor), (1, 1));
+        // As a restart does.
+        actor.terminals.unsaved.clear();
+        let device_id = phone.device.clone();
+        let disable = Command::TerminalDisable { device_id };
+        // The note's removal fails once.
+        let store = Connection::open(home.path().join(STORE_FILE)).unwrap();
+        let trigger = "CREATE TRIGGER no BEFORE DELETE ON terminal_notes
+                       BEGIN SELECT RAISE(ABORT, 'no'); END";
+        store.execute_batch(trigger).unwrap();
+        actor.remote_access(&disable).unwrap();
+        actor.signal(false);
+        assert_eq!(not_saved(&actor), (1, 1));
+        store.execute_batch("DROP TRIGGER no").unwrap();
+        actor.terminals.retry = Instant::now();
+        actor.signal(false);
+        assert_eq!(not_saved(&actor), (0, 1));
+        assert!(!actor.terminals.waits_for_store());
+    }
+
+    #[test]
+    fn a_host_without_terminals_counts_no_key_and_clears_what_the_store_holds() {
+        let home = tempfile::tempdir().unwrap();
+        let (mut actor, phone, mac) = allowed_phone(home.path());
+        let status = |actor: &mut Actor| {
+            let status = terminal_command(actor, &phone, Command::TerminalStatus);
+            serde_json::from_value::<TerminalStatus>(status.unwrap().unwrap()).unwrap()
+        };
+        let on = status(&mut actor);
+        assert!(on.enabled && on.network_allowed && on.key_id.is_some());
+        let nonce = terminal_command(&mut actor, &phone, Command::TerminalNonce).unwrap();
+        assert!(nonce.is_ok(), "with terminals the key counts");
+        let key_id = settled_request(&mut actor, &phone.device);
+
+        actor.terminals.options.on = false;
+        let off = status(&mut actor);
+        assert!(!off.enabled && !off.network_allowed && off.key_id.is_none());
+        let device_id = phone.device.clone();
+        let (network, allowed) = ("10.0.0.0/8".into(), true);
+        let changes_before = changes(&actor).len();
+        let nonce = terminal_command(&mut actor, &phone, Command::TerminalNonce).unwrap();
+        assert_eq!(nonce, Err(TERMINALS_OFF.into()));
+        for gives in [
+            Command::TerminalEnrollOpen {
+                device_id: device_id.clone(),
+            },
+            Command::TerminalAllow {
+                device_id: device_id.clone(),
+                key_id,
+            },
+            Command::TerminalSetNetwork { network, allowed },
+        ] {
+            let refused = actor.remote_access(&gives).unwrap_err();
+            assert_eq!(refused.to_string(), TERMINALS_OFF);
+        }
+        assert_eq!(changes(&actor).len(), changes_before);
+
+        // What is there is listed, and may be cleared.
+        let access = |actor: &mut Actor, command| {
+            let access = actor.remote_access(&command).unwrap();
+            serde_json::from_value::<TerminalAccess>(access).unwrap()
+        };
+        let listed = access(&mut actor, Command::TerminalAccess);
+        let device = (listed.devices.iter()).find(|d| d.device_id == device_id);
+        assert!(device.is_some_and(|d| d.enabled && d.key_id.is_some()));
+        assert_eq!(listed.networks, ["127.0.0.1/32"]);
+        let others = terminal_command(&mut actor, &mac, Command::TerminalDevices).unwrap();
+        let others: TerminalDevices = serde_json::from_value(others.unwrap()).unwrap();
+        assert!((others.devices.iter()).any(|d| d.device_id == device_id && d.enabled));
+        let (network, allowed) = ("127.0.0.1/32".into(), false);
+        let remove = Command::TerminalSetNetwork { network, allowed };
+        assert!(access(&mut actor, remove).networks.is_empty());
+        assert!(actor.remote_access(&Command::TerminalHistory).is_ok());
+        let (tag, network) = ([0; 32], terminal::networks::Network::parse("10.0.0.0/8"));
+        (actor.host)
+            .add_terminal_network(network.unwrap(), &tag)
+            .unwrap();
+        let planted = access(&mut actor, Command::TerminalAccess).not_allowed;
+        let id = planted[0].id.clone();
+        let remove = Command::TerminalRemoveNotAllowed { id };
+        assert!(access(&mut actor, remove).not_allowed.is_empty());
+        let disable = Command::TerminalDisable {
+            device_id: device_id.clone(),
+        };
+        access(&mut actor, disable);
+        for table in [
+            terminal::store::Table::Keys,
+            terminal::store::Table::Networks,
+        ] {
+            assert!(actor.host.terminal_rows(table).unwrap().0.is_empty());
+        }
+
+        // Refused before the device's row is read, which cannot be here.
+        (actor.host.db)
+            .execute_batch("UPDATE devices SET paired_at = 'x'")
+            .unwrap();
+        let nonce = terminal_command(&mut actor, &phone, Command::TerminalNonce).unwrap();
+        assert_eq!(nonce, Err(TERMINALS_OFF.into()));
+        let open = Command::TerminalEnrollOpen { device_id };
+        let refused = actor.remote_access(&open).unwrap_err();
+        assert_eq!(refused.to_string(), TERMINALS_OFF);
+    }
+
+    #[test]
+    fn each_way_of_taking_access_away_works_on_a_host_without_terminals() {
+        for (name, _, take) in ways_of_taking_away() {
+            let home = tempfile::tempdir().unwrap();
+            let (mut actor, phone, mac) = allowed_phone(home.path());
+            actor.terminals.options.on = false;
+            assert!(take(&mut actor, &phone, &mac).is_ok(), "{name}");
+            let keys = actor.host.terminal_rows(terminal::store::Table::Keys);
+            let networks = actor.host.terminal_rows(terminal::store::Table::Networks);
+            let left = (keys.unwrap().0.len(), networks.unwrap().0.len());
+            assert!(left == (0, 1) || left == (1, 0), "{name}: {left:?}");
+        }
+    }
+
+    #[test]
+    fn the_note_of_what_was_not_saved_stays_until_everything_it_is_about_is() {
+        use terminal::Unsaved::{Key, Level, Row};
+        let home = tempfile::tempdir().unwrap();
+        let (mut actor, phone, _) = allowed_phone(home.path());
+        let device_id = phone.device.clone();
+        for failed in [Level, Row] {
+            actor.saved(failed(device_id.clone()), false);
+        }
+        actor.signal(false);
+        // Restarts do this, and what they left unsaved stays in the note the next one raises.
+        actor.terminals.unsaved.clear();
+        actor.saved(Key(device_id.clone()), false);
+        actor.signal(false);
+        actor.terminals.unsaved.clear();
+        assert_eq!(not_saved(&actor), (1, 2));
+
+        let disable = Command::TerminalDisable {
+            device_id: device_id.clone(),
+        };
+        actor.remote_access(&disable).unwrap();
+        actor.signal(false);
+        assert_eq!(not_saved(&actor), (1, 2), "the level and the removal");
+        let view_only = Command::SetDeviceLevel {
+            device_id: device_id.clone(),
+            level: AccessLevel::ViewOnly,
+        };
+        actor.remote_access(&view_only).unwrap();
+        actor.signal(false);
+        assert_eq!(not_saved(&actor), (1, 2), "the removal");
+        actor
+            .remote_access(&Command::RemoveDevice { device_id })
+            .unwrap();
+        actor.signal(false);
+        assert_eq!(not_saved(&actor), (0, 2));
+    }
+
+    #[test]
+    fn a_removal_saved_by_a_retry_takes_the_note_from_before_a_restart_with_it() {
+        use terminal::Unsaved::{Key, Level};
+        let home = tempfile::tempdir().unwrap();
+        let (mut actor, phone, _) = allowed_phone(home.path());
+        let device_id = phone.device.clone();
+        for failed in [Key, Level] {
+            actor.saved(failed(device_id.clone()), false);
+        }
+        actor.signal(false);
+        // As a restart does.
+        actor.terminals.unsaved.clear();
+        let store = Connection::open(home.path().join(STORE_FILE)).unwrap();
+        store.execute_batch("BEGIN IMMEDIATE").unwrap();
+        let remove = Command::RemoveDevice { device_id };
+        assert!(actor.remote_access(&remove).is_err());
+        store.execute_batch("ROLLBACK").unwrap();
+        actor.signal(false);
+        assert_eq!(not_saved(&actor).0, 1);
+        actor.terminals.retry = Instant::now();
+        actor.signal(false);
+        assert!(actor.host.device(&phone.device).unwrap().is_none());
+        assert!(actor.terminals.unsaved.is_empty());
+        assert_eq!(not_saved(&actor).0, 0);
+    }
+
+    #[test]
+    fn a_dismissed_note_of_what_was_not_saved_is_not_raised_for_another_change() {
+        use terminal::Unsaved::{Key, Level};
+        let home = tempfile::tempdir().unwrap();
+        let (mut actor, phone, _) = allowed_phone(home.path());
+        actor.saved(Key(phone.device.clone()), false);
+        actor.signal(false);
+        for note in actor.host.terminal_notes().unwrap() {
+            actor.host.dismiss_terminal_note(&note.id).unwrap();
+        }
+        actor.saved(Level(phone.device.clone()), false);
+        actor.signal(false);
+        assert_eq!(not_saved(&actor), (0, 1));
+    }
+
+    #[test]
+    fn a_device_removed_leaves_nothing_unsaved_though_its_key_was_not_forgotten() {
+        let home = tempfile::tempdir().unwrap();
+        let (mut actor, phone, _) = allowed_phone(home.path());
+        let level = terminal::Unsaved::Level(phone.device.clone());
+        actor.saved(level, false);
+        actor
+            .host
+            .db
+            .execute_batch("DROP TABLE terminal_keys")
+            .unwrap();
+        let device_id = phone.device.clone();
+        let removed = actor.remote_access(&Command::RemoveDevice { device_id });
+        assert!(removed.is_ok(), "{removed:?}");
+        assert!(actor.terminals.unsaved.is_empty());
+    }
+
+    #[test]
+    fn access_given_is_answered_so_though_its_records_cannot_be_written() {
+        let home = tempfile::tempdir().unwrap();
+        let (mut actor, phone, _) = allowed_phone(home.path());
+        actor
+            .host
+            .db
+            .execute_batch(
+                "CREATE TRIGGER no_change BEFORE INSERT ON terminal_changes
+                 BEGIN SELECT RAISE(ABORT, 'no'); END;
+                 CREATE TRIGGER no_note BEFORE INSERT ON terminal_notes
+                 BEGIN SELECT RAISE(ABORT, 'no'); END;",
+            )
+            .unwrap();
+        let key_id = settled_request(&mut actor, &phone.device);
+        let device_id = phone.device.clone();
+        let allow = Command::TerminalAllow { device_id, key_id };
+        let add = Command::TerminalSetNetwork {
+            network: "10.0.0.0/8".into(),
+            allowed: true,
+        };
+        for command in [allow, add] {
+            actor.terminals.take_changed();
+            let answer = actor.remote_access(&command);
+            assert!(answer.is_ok(), "{answer:?}");
+            assert!(actor.terminals.take_changed().is_some(), "an event says so");
+            actor.signal(false);
+        }
+        actor
+            .host
+            .db
+            .execute_batch("DROP TRIGGER no_change; DROP TRIGGER no_note")
+            .unwrap();
+        actor.terminals.retry = Instant::now();
+        actor.signal(false);
+        let kinds: Vec<_> = changes(&actor).into_iter().map(|(kind, _)| kind).collect();
+        use TerminalChangeKind::{KeyAllowed, NetworkAdded};
+        assert_eq!(kinds, [KeyAllowed, NetworkAdded]);
+        assert_eq!(actor.host.terminal_notes().unwrap().len(), 2);
+    }
+
+    #[test]
+    fn text_that_names_no_device_adds_nothing_to_refuse() {
+        let home = tempfile::tempdir().unwrap();
+        let (mut actor, _, mac) = allowed_phone(home.path());
+        let store = Connection::open(home.path().join(STORE_FILE)).unwrap();
+        store.execute_batch("BEGIN IMMEDIATE").unwrap();
+        for device_id in ["no such device", ""] {
+            let (device_id, terminal_id) = (device_id.into(), None);
+            let off = Command::TerminalTurnOff {
+                device_id,
+                terminal_id,
+            };
+            let refused = terminal_command(&mut actor, &mac, off).unwrap();
+            assert!(refused.unwrap_err().contains("No paired device"));
+        }
+        assert!(actor.terminals.unsaved.is_empty());
+        assert!(actor.terminals.records.is_empty());
+        // One whose row does not read may be there.
+        store.execute_batch("ROLLBACK").unwrap();
+        let odd = "UPDATE devices SET paired_at = 'x' WHERE name = 'iPhone'; BEGIN IMMEDIATE";
+        store.execute_batch(odd).unwrap();
+        let id = store
+            .query_row("SELECT id FROM devices WHERE name = 'iPhone'", [], |row| {
+                row.get::<_, String>(0)
+            })
+            .unwrap();
+        let (_, forgotten) = actor.turn_terminal_off(&id, None);
+        assert!(forgotten.is_err() && actor.terminals.denies(&id));
+    }
+
+    #[test]
+    fn the_opposite_change_drops_what_was_not_saved() {
+        use terminal::Unsaved::{Key, Level, Network, Row};
+        let home = tempfile::tempdir().unwrap();
+        let (mut actor, phone, mac) = allowed_phone(home.path());
+        let loopback = terminal::networks::Network::parse("127.0.0.1").unwrap();
+        actor.saved(Network(loopback), false);
+        assert!(actor.terminals.denies_network(loopback));
+        let (network, allowed) = ("127.0.0.1/32".into(), true);
+        let add = Command::TerminalSetNetwork { network, allowed };
+        actor.remote_access(&add).unwrap();
+        assert!(!actor.terminals.denies_network(loopback), "added again");
+
+        for failed in [Key, Level, Row] {
+            actor.saved(failed(phone.device.clone()), false);
+        }
+        let (.., pair_again) = ways_of_taking_away()
+            .into_iter()
+            .find(|(name, ..)| *name == "paired again")
+            .unwrap();
+        pair_again(&mut actor, &phone, &mac).unwrap();
+        assert!(!actor.terminals.denies(&phone.device), "paired again");
+        actor.terminals.retry = Instant::now();
+        actor.signal(false);
+        let device = actor.host.device(&phone.device).unwrap().unwrap();
+        assert_eq!(device.level, AccessLevel::Control, "and nothing undoes it");
+    }
+
+    #[test]
+    fn a_host_that_cannot_read_its_key_allows_nothing_and_still_takes_away() {
+        let home = tempfile::tempdir().unwrap();
+        let (mut actor, ..) = idle_actor(Host::open_set_up(home.path()).unwrap());
+        let device = pairing::KeyPair::generate().unwrap();
+        (actor.host)
+            .add_device(&device.public_key(), "iPhone", 1)
+            .unwrap();
+        give_host_key(&mut actor);
+        allow_key(&mut actor, &device.id(), b"key");
+        allow_loopback(&mut actor);
+        let options = remote::Options {
+            key: Box::new(|| bail!("The Keychain is locked")),
+            ..Default::default()
+        };
+        actor.remote = remote::Remote::new(options, Requests::stopped());
+        let set = |allowed| Command::TerminalSetNetwork {
+            network: "127.0.0.1/32".into(),
+            allowed,
+        };
+
+        let access = (actor.terminal_access_command(&Command::TerminalAccess)).unwrap();
+        let access: TerminalAccess = serde_json::from_value(access).unwrap();
+        assert!(!access.devices[0].enabled && access.networks.is_empty());
+        assert_eq!(access.not_allowed.len(), 2);
+        assert!(actor.host.terminal_notes().unwrap().is_empty());
+        let refused = actor.terminal_access_command(&set(true)).unwrap_err();
+        assert!(format!("{refused:#}").contains("The Keychain is locked"));
+
+        actor.terminal_access_command(&set(false)).unwrap();
+        let disable = Command::TerminalDisable {
+            device_id: device.id(),
+        };
+        actor.terminal_access_command(&disable).unwrap();
+        for table in [
+            terminal::store::Table::Keys,
+            terminal::store::Table::Networks,
+        ] {
+            assert!(actor.host.terminal_rows(table).unwrap().0.is_empty());
+        }
+    }
+
+    #[test]
+    fn a_terminal_starting_open_or_still_going_out_keeps_the_tick_on_its_own() {
+        let home = tempfile::tempdir().unwrap();
+        let (mut actor, ..) = idle_actor(Host::open_set_up(home.path()).unwrap());
+        let terminals = &mut actor.terminals;
+        let rests = |terminals: &mut terminal::Terminals| {
+            terminals.tick();
+            terminals.rest();
+            !terminals.is_ticking()
+        };
+        assert!(rests(terminals));
+        let starting = terminal::Starting {
+            connection: remote::DeviceConnection::for_tests(1, "d"),
+            reply: async_channel::bounded(1).0,
+            sent: async_channel::bounded(1).1,
+            signed_at: terminals.now(),
+        };
+        terminals.starting.insert("t".into(), starting);
+        assert!(!rests(terminals), "starting");
+        terminals.starting.clear();
+        assert!(rests(terminals));
+
+        let shell = workspace_core::login_shell::LoginShell::new("/bin/dash", home.path(), "t");
+        let size = workspace_core::login_shell::TerminalSize {
+            rows: 24,
+            columns: 80,
+        };
+        let session = terminals.run("t", shell.start(home.path(), size).unwrap());
+        // With no token left: that of an attached one expires before it does.
+        let open = terminal::Open {
+            device: "d".into(),
+            opened_at: 1,
+            session,
+            away_until: None,
+        };
+        terminals.open.insert("t".into(), open);
+        assert!(!rests(terminals), "open");
+        let mut session = terminals.open.remove("t").unwrap().session;
+        assert!(rests(terminals));
+
+        // Its answer has not gone out, so neither has the rest.
+        let (answering, sent) = async_channel::bounded::<()>(1);
+        let connection = remote::DeviceConnection::for_tests(1, "d");
+        session.attach(&connection, 0, None, |_, _, _| terminal::session::Answer {
+            send: Box::new(|| {}),
+            sent,
+        });
+        let ended = session.end(TerminalEndReason::Closed, None);
+        terminals.let_go_out("d".into(), session);
+        terminals.expire(terminals.now());
+        assert!(!rests(terminals), "going out");
+        // Its connection holds none of its output, so taking access away does not close it.
+        terminals.drop_output(|_| true);
+        std::thread::sleep(Duration::from_millis(1200));
+        assert_eq!(terminals.still_holding(), Vec::<u64>::new());
+        drop(answering);
+        ended.join().unwrap();
+        let deadline = Instant::now() + Duration::from_secs(20);
+        while !rests(terminals) {
+            assert!(Instant::now() < deadline);
+            std::thread::sleep(Duration::from_millis(5));
+            terminals.expire(terminals.now());
+        }
+    }
+
+    #[test]
+    fn the_tick_stops_with_the_last_deadline_and_starts_with_the_next() {
+        let home = tempfile::tempdir().unwrap();
+        let (mut actor, ..) = idle_actor(Host::open_set_up(home.path()).unwrap());
+        let (commands, received) = async_channel::unbounded();
+        let requests = Requests {
+            sender: commands.clone(),
+            commands,
+            events: EventLog::default(),
+            host_id: String::new(),
+            working: Arc::default(),
+        };
+        let time = Arc::new(std::sync::atomic::AtomicU64::new(1000));
+        let options = terminal::Options {
+            on: true,
+            uptime: Arc::new({
+                let time = time.clone();
+                move || Duration::from_secs(time.load(Ordering::SeqCst))
+            }),
+            shell: Arc::new(|| bail!("No shell in this test")),
+        };
+        actor.terminals = terminal::Terminals::new(options, requests);
+        // Takes in what comes within the time, and says how often it ticked.
+        let ticks = |actor: &mut Actor, time: Duration| {
+            let (deadline, mut ticks) = (Instant::now() + time, 0);
+            while Instant::now() < deadline {
+                match received.try_recv() {
+                    Ok(Event::Remote(message)) => {
+                        ticks += usize::from(matches!(message, remote::ToActor::TerminalTick));
+                        actor.remote_message(message);
+                    }
+                    _ => std::thread::sleep(Duration::from_millis(5)),
+                }
+            }
+            ticks
+        };
+        let settle = Duration::from_millis(500);
+        assert_eq!(ticks(&mut actor, settle), 0, "nothing yet");
+        for what in ["a code", "a code again", "a start", "a token", "an ending"] {
+            let now = actor.terminals.now();
+            match what {
+                "a code" | "a code again" => {
+                    actor.terminals.setups.open("d", now).unwrap();
+                    actor.terminals.tick();
+                }
+                "a token" | "an ending" => {
+                    // Each comes from a terminal, which ticks from its start.
+                    actor.terminals.tick();
+                    if what == "a token" {
+                        actor.terminals.new_token("t", "d", now).unwrap();
+                    } else {
+                        let ending = terminal::Ending {
+                            device: "d".into(),
+                            reason: TerminalEndReason::Exited,
+                            exit_status: None,
+                            until: now + terminal::ENDING_LIFE,
+                        };
+                        actor.terminals.endings.insert("t".into(), ending);
+                    }
+                }
+                _ => {
+                    let starting = terminal::Starting {
+                        connection: remote::DeviceConnection::for_tests(1, "d"),
+                        reply: async_channel::bounded(1).0,
+                        sent: async_channel::bounded(1).1,
+                        signed_at: now,
+                    };
+                    let size = workspace_core::login_shell::TerminalSize {
+                        rows: 24,
+                        columns: 80,
+                    };
+                    actor.terminals.start("t", size, starting);
+                }
+            }
+            let alive = ticks(&mut actor, settle);
+            assert!(alive >= 1, "{what} ticks");
+            if what != "a start" {
+                assert!(alive >= 2, "{what} goes on ticking");
+            }
+            time.fetch_add(60 * 60, Ordering::SeqCst);
+            ticks(&mut actor, settle);
+            assert_eq!(ticks(&mut actor, settle), 0, "nothing is left after {what}");
+        }
+    }
+
     #[test]
     fn a_device_command_is_taken_before_a_full_queue_of_agent_output() {
         let (sender, events) = async_channel::bounded(256);
@@ -9733,7 +11660,11 @@ echo '{"type":"result","subtype":"success","is_error":false,"result":"SECRET REP
 
         let dismiss = Command::DismissAttention { id: "q".into() };
         let _reply = requests
-            .request_from("phone", dismiss)
+            .request_from(
+                &remote::DeviceConnection::for_tests(1, "phone"),
+                dismiss,
+                async_channel::bounded(1).1,
+            )
             .expect("a full queue refuses no command");
         assert!(matches!(
             inbound.next(),

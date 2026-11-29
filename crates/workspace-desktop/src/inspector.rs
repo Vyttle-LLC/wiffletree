@@ -1113,7 +1113,9 @@ impl Inspector {
             .partition(|note| {
                 matches!(
                     note,
-                    WorkspaceNote::Alert(_) | WorkspaceNote::DevicePaired(_)
+                    WorkspaceNote::Alert(_)
+                        | WorkspaceNote::DevicePaired(_)
+                        | WorkspaceNote::Terminal(_)
                 )
             });
         let (issues, others): (Vec<&WorkspaceNote>, Vec<&WorkspaceNote>) =
@@ -1174,6 +1176,9 @@ impl Inspector {
             WorkspaceNote::DevicePaired(notice) => self
                 .inbox
                 .update(cx, |inbox, cx| inbox.paired_card(notice, p, cx)),
+            WorkspaceNote::Terminal(note) => self
+                .inbox
+                .update(cx, |inbox, cx| inbox.terminal_card(note, p, cx)),
             WorkspaceNote::Issue(note) => {
                 let (inspector, id) = (cx.entity().downgrade(), note.id.clone());
                 let open: inbox::OpenIssue = Rc::new(move |_, cx| {

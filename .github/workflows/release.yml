@@ -49,6 +49,20 @@ jobs:
           fi
           echo "WIFFLETREE_VERSION=$version" >> "$GITHUB_ENV"
 
+      # The CI job above tests a local build. A filter that matches nothing fails here too.
+      - name: Test that terminals are as the constant has them, in a release and in the beta
+        run: |
+          set -o pipefail
+          test -n "$WIFFLETREE_VERSION"
+          core=(cargo test --locked -p workspace-core --lib -- --exact
+            terminal::tests::this_build_has_terminals_as_its_kind_of_build_does)
+          host=(cargo test --locked -p workspace-host --test terminal -- --exact
+            this_builds_host_offers_terminals_as_its_kind_of_build_does)
+          passed='^test result: ok\. 1 passed'
+          "${core[@]}" | tee /dev/stderr | grep "$passed"
+          "${host[@]}" | tee /dev/stderr | grep "$passed"
+          env -u WIFFLETREE_VERSION WIFFLETREE_CHANNEL=beta "${core[@]}" | tee /dev/stderr | grep "$passed"
+
       - name: Import the Developer ID certificate
         run: |
           keychain="$RUNNER_TEMP/signing.keychain-db"

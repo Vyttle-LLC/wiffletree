@@ -77,6 +77,8 @@ impl Wakes {
                 *self.needs_you.lock().unwrap_or_else(|e| e.into_inner()) = Some(*count);
                 vec![&self.attention]
             }
+            // Nothing here shows terminals yet but their notes, which `State` brings.
+            EventKind::Terminal { .. } => vec![],
             EventKind::Resync => {
                 self.progress_resynced.store(true, Ordering::Relaxed);
                 self.changed_steps().all = true;

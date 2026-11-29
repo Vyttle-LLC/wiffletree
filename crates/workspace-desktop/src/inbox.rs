@@ -967,7 +967,33 @@ impl Inbox {
         p: Palette,
         cx: &mut Context<Self>,
     ) -> Div {
-        let device_id = notice.device_id.clone();
+        let dismiss = Command::DismissPairedNotice {
+            device_id: notice.device_id.clone(),
+        };
+        let (id, text) = (&notice.device_id, paired_text(&notice.device_name));
+        self.remote_card(id, "New device", text, dismiss, p, cx)
+    }
+    /// Something about terminals the human should know; `kind` says what.
+    pub(super) fn terminal_card(
+        &self,
+        note: &TerminalNote,
+        p: Palette,
+        cx: &mut Context<Self>,
+    ) -> Div {
+        let dismiss = Command::TerminalDismissNote {
+            note_id: note.id.clone(),
+        };
+        self.remote_card(&note.id, "Terminal", terminal_text(note), dismiss, p, cx)
+    }
+    fn remote_card(
+        &self,
+        id: &str,
+        kind: &'static str,
+        text: String,
+        dismiss: Command,
+        p: Palette,
+        cx: &mut Context<Self>,
+    ) -> Div {
         let on_this_mac = self.bridge.remote().is_none();
         card(p)
             .bg(p.surface)
@@ -979,13 +1005,13 @@ impl Inbox {
                     .justify_between()
                     .gap_2()
                     .child(hint("Workspace · Remote access", p))
-                    .child(pill("New device", p.yellow)),
+                    .child(pill(kind, p.yellow)),
             )
             .child(
                 div()
                     .text_size(px(font::TEXT))
                     .line_height(relative(1.5))
-                    .child(paired_text(&notice.device_name)),
+                    .child(text),
             )
             .when(on_this_mac, |card| {
                 card.child(
@@ -993,20 +1019,18 @@ impl Inbox {
                         .flex()
                         .gap_2()
                         .child(
-                            button(SharedString::from(format!("remote-{}", notice.device_id)))
+                            button(SharedString::from(format!("remote-{id}")))
                                 .small()
                                 .label("Remote access")
                                 .on_click(|_, _, cx| settings::Settings::open_at_remote_access(cx)),
                         )
                         .child(
-                            button(SharedString::from(format!("seen-{}", notice.device_id)))
+                            button(SharedString::from(format!("seen-{id}")))
                                 .ghost()
                                 .small()
                                 .label("Dismiss")
                                 .on_click(cx.listener(move |inbox, _, window, cx| {
-                                    let device_id = device_id.clone();
-                                    let command = Command::DismissPairedNotice { device_id };
-                                    inbox.request(command, window, cx);
+                                    inbox.request(dismiss.clone(), window, cx);
                                 })),
                         ),
                 )
@@ -1143,6 +1167,47 @@ pub(super) fn escalated_via(item: &Attention, project_id: &str) -> bool {
 
 fn paired_text(device_name: &str) -> String {
     format!("A phone was paired: {device_name}. Not you? Remove it in Remote access.")
+}
+
+fn terminal_text(note: &TerminalNote) -> String {
+    let device = &note.device_name;
+    let network = note.network.as_deref().unwrap_or_default();
+    match note.kind {
+        TerminalChangeKind::TurnedOff => {
+            let by = note.turned_off_by.as_deref().unwrap_or_default();
+            format!("{by} turned off Terminal for {device}")
+        }
+        TerminalChangeKind::NetworkAdded => {
+            format!("Terminal was allowed from the network {network}")
+        }
+        TerminalChangeKind::KeyAllowed => format!("Terminal was allowed on {device}"),
+        TerminalChangeKind::NotSaved => {
+            let what = match &note.network {
+                Some(network) => format!("from the network {network}"),
+                None => format!("from {device}"),
+            };
+            format!(
+                "Taking Terminal away {what} could not be saved. It is refused only until Wiffletree restarts"
+            )
+        }
+        TerminalChangeKind::NotAllowed => {
+            let what = match (&note.network, note.more) {
+                (_, Some(more)) => {
+                    return format!(
+                        "Something put {more} more Terminal keys and networks in Wiffletree's store. They are not allowed on this Mac"
+                    );
+                }
+                (Some(network), _) => format!("the network {network}"),
+                (None, _) => format!("a Terminal key for {device}"),
+            };
+            format!("Something put {what} in Wiffletree's store. It is not allowed on this Mac")
+        }
+        _ => {
+            let at = chrono::DateTime::from_timestamp_millis(note.at).unwrap_or_default();
+            let at = wording::time_of_day(at.with_timezone(&chrono::Local));
+            format!("Terminal opened from {device} at {at}")
+        }
+    }
 }
 
 /// A repository or folder in full, wrapping rather than cut off: this is what approving adds.

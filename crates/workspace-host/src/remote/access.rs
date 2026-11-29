@@ -15,10 +15,12 @@ pub(crate) enum Row {
     HostAttachments,
     /// Every other workspace command, settings and uploads included: Control only.
     Change,
-    /// Remote access, pairing, devices and levels: the host itself only.
+    /// Remote access, pairing, devices, levels and who may use a terminal: the host itself only.
     RemoteAccess,
     /// Stopping or restarting the host process: the host itself only.
     HostProcess,
+    /// Using a terminal, and cutting a device off: only a device with Control, never the host.
+    Terminal,
 }
 
 /// The row each command belongs to. Every command is named, so a new one must be classified.
@@ -227,7 +229,30 @@ pub(crate) fn row(command: &Command) -> Row {
         | Command::PairingQr
         | Command::DismissPairedNotice { .. }
         | Command::SetDeviceLevel { .. }
-        | Command::RemoveDevice { .. } => Row::RemoteAccess,
+        | Command::RemoveDevice { .. }
+        | Command::TerminalAccess
+        | Command::TerminalHistory
+        | Command::TerminalEnrollOpen { .. }
+        | Command::TerminalEnrollClose { .. }
+        | Command::TerminalAllow { .. }
+        | Command::TerminalDecline { .. }
+        | Command::TerminalDisable { .. }
+        | Command::TerminalStop { .. }
+        | Command::TerminalSetNetwork { .. }
+        | Command::TerminalDismissNote { .. }
+        | Command::TerminalRemoveNotAllowed { .. } => Row::RemoteAccess,
+        Command::TerminalStatus
+        | Command::TerminalEnroll { .. }
+        | Command::TerminalForget
+        | Command::TerminalNonce
+        | Command::TerminalOpen { .. }
+        | Command::TerminalAttach { .. }
+        | Command::TerminalInput { .. }
+        | Command::TerminalResize { .. }
+        | Command::TerminalAck { .. }
+        | Command::TerminalClose { .. }
+        | Command::TerminalDevices
+        | Command::TerminalTurnOff { .. } => Row::Terminal,
         Command::StopAgentsAndQuit | Command::RestartHost { .. } => Row::HostProcess,
     }
 }
@@ -238,7 +263,8 @@ pub(crate) fn check(command: &Command, level: AccessLevel, host: &str) -> Result
     let view_only = || format!("View only: {host} refuses changes from this device");
     match (row(command), level) {
         (Row::Read | Row::HostPath, _) => Ok(()),
-        (Row::Scan | Row::Change, AccessLevel::ViewOnly) => Err(view_only()),
+        (Row::Scan | Row::Change | Row::Terminal, AccessLevel::ViewOnly) => Err(view_only()),
+        (Row::Terminal, AccessLevel::Control) => Ok(()),
         (Row::Change, AccessLevel::Control) => match command {
             Command::Send { attachments, .. } | Command::SendToAssistant { attachments, .. }
                 if !attachments.is_empty() =>

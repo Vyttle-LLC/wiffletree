@@ -173,6 +173,9 @@ fn admit(
     if stream.set_nonblocking(false).is_err() {
         return;
     }
+    let Ok(caller) = super::caller_of(&stream) else {
+        return;
+    };
     let stream = Arc::new(stream);
     let id = shared.next.fetch_add(1, Ordering::Relaxed);
     if !shared.connections().add(id, address, stream.clone()) {
@@ -184,6 +187,7 @@ fn admit(
         shared: shared.clone(),
         id,
         address,
+        caller,
     };
     let (config, identity) = (config.clone(), identity.clone());
     let _ = std::thread::Builder::new().spawn(move || {
@@ -256,6 +260,8 @@ pub(super) struct Tracked {
     pub(super) shared: Arc<Shared>,
     pub(super) id: u64,
     pub(super) address: IpAddr,
+    /// Where it counts as coming from for a terminal, as it was when it was accepted.
+    pub(super) caller: Ipv4Addr,
 }
 impl Tracked {
     pub(super) fn advance(&self, holder: Holder) -> Result<()> {

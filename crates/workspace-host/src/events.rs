@@ -21,6 +21,8 @@ pub(crate) struct Changes {
     pub usage: bool,
     /// The new count of things that need the human, when it changed.
     pub attention: Option<usize>,
+    /// The kinds of the terminal notes just raised, when terminals changed.
+    pub terminal: Option<Vec<workspace_core::TerminalChangeKind>>,
 }
 impl Changes {
     fn kinds(self) -> Vec<EventKind> {
@@ -41,6 +43,9 @@ impl Changes {
         }
         if let Some(count) = self.attention {
             kinds.push(EventKind::Attention { count });
+        }
+        if let Some(noted) = self.terminal {
+            kinds.push(EventKind::Terminal { noted });
         }
         kinds
     }
@@ -78,7 +83,7 @@ impl PingSenders {
             EventKind::Steps { .. } => vec![&self.steps],
             EventKind::Progress => vec![&self.progress],
             EventKind::Usage => vec![&self.usage],
-            EventKind::Attention { .. } => vec![],
+            EventKind::Attention { .. } | EventKind::Terminal { .. } => vec![],
             EventKind::Resync => vec![&self.state, &self.steps, &self.progress, &self.usage],
         };
         for sender in senders {
@@ -319,6 +324,7 @@ mod tests {
             progress: true,
             usage: false,
             attention: None,
+            terminal: None,
         });
         let kinds: Vec<_> = drain(&subscription.events)
             .into_iter()

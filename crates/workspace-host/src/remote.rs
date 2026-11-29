@@ -7,18 +7,23 @@ pub mod bonjour;
 pub(crate) mod devices;
 mod held;
 mod listener;
+pub(crate) mod nonce;
 mod pairing;
+pub(crate) mod setup;
 mod slots;
 pub(crate) mod uploads;
+pub mod uptime;
 mod websocket;
 
 use crate::service::Requests;
+use crate::socket::Outbox;
+use crate::terminal;
 use anyhow::{Context, Result};
 use base64::{Engine as _, engine::general_purpose::STANDARD as BASE64};
 use std::{
     collections::HashSet,
     io::Read,
-    net::{IpAddr, Ipv4Addr},
+    net::{IpAddr, Ipv4Addr, TcpStream},
     path::{Path, PathBuf},
     sync::{
         Arc, Mutex,
@@ -28,7 +33,7 @@ use std::{
 };
 use workspace_core::{
     AccessLevel, Command, PAIRING_MS, Pairing, PairingQr, QR_SECRET_BYTES, QrPayload,
-    pairing::KeyPair,
+    login_shell::ShellSession, pairing::KeyPair,
 };
 
 type Reply = async_channel::Sender<std::result::Result<serde_json::Value, String>>;
@@ -80,6 +85,7 @@ pub struct Options {
     /// What `Welcome` names as the host's binary.
     pub binary: PathBuf,
     pub limits: Limits,
+    pub terminal: terminal::Options,
 }
 /// How long the host waits for a peer, and makes one wait.
 #[derive(Clone, Copy, Debug)]
@@ -114,6 +120,7 @@ impl Default for Options {
             clock: Arc::new(crate::now),
             binary: PathBuf::new(),
             limits: Limits::default(),
+            terminal: terminal::Options::default(),
         }
     }
 }
@@ -126,14 +133,94 @@ impl Advertiser for NoAdvertiser {
     fn withdraw(&mut self) {}
 }
 
+/// The connection of a device that signed the challenge on it.
+pub(crate) struct DeviceConnection {
+    pub(crate) id: u64,
+    pub(crate) device: String,
+    /// Where the connection comes from, as TCP has it.
+    pub(crate) address: Ipv4Addr,
+    pub(crate) outbox: Arc<dyn Outbox>,
+    pub(crate) nonce: nonce::NonceSlot,
+    /// Also set by the host's closing it, before its thread knows.
+    closed: Arc<AtomicBool>,
+}
+impl DeviceConnection {
+    pub(crate) fn new(id: u64, device: String, address: Ipv4Addr, outbox: Arc<dyn Outbox>) -> Self {
+        Self {
+            id,
+            device,
+            address,
+            outbox,
+            nonce: nonce::NonceSlot::default(),
+            closed: Arc::default(),
+        }
+    }
+    /// One whose messages go nowhere.
+    #[cfg(test)]
+    pub(crate) fn for_tests(id: u64, device: &str) -> Arc<Self> {
+        struct Nowhere;
+        impl Outbox for Nowhere {
+            fn send(&self, _: Vec<u8>) -> Result<()> {
+                Ok(())
+            }
+        }
+        let outbox = Arc::new(Nowhere);
+        Arc::new(Self::new(id, device.into(), Ipv4Addr::LOCALHOST, outbox))
+    }
+    pub(crate) fn is_closed(&self) -> bool {
+        self.closed.load(Ordering::SeqCst)
+    }
+    /// Called before the actor is told, so a command of it still waiting there attaches nothing.
+    pub(crate) fn close(&self) {
+        self.closed.store(true, Ordering::SeqCst);
+    }
+}
+
+/// Where a connection counts as coming from. One from any of this machine's `own` addresses was
+/// made by a program on it, which is not on their networks, and so may any be while those cannot
+/// be read.
+fn caller(peer: Ipv4Addr, local: IpAddr, own: Option<Vec<Ipv4Addr>>) -> Ipv4Addr {
+    let here = peer.is_loopback()
+        || IpAddr::V4(peer) == local
+        || own.is_none_or(|own| own.contains(&peer));
+    match here {
+        true => Ipv4Addr::LOCALHOST,
+        false => peer,
+    }
+}
+
+/// Where a connection just accepted counts as coming from.
+fn caller_of(stream: &TcpStream) -> Result<Ipv4Addr> {
+    let IpAddr::V4(peer) = stream.peer_addr()?.ip() else {
+        anyhow::bail!("The listener accepts only IPv4 connections");
+    };
+    Ok(caller(peer, stream.local_addr()?.ip(), own_addresses()))
+}
+
 /// What the listener's threads tell the actor, which owns the store.
 pub(crate) enum ToActor {
     /// A command from a paired device, run if its access level allows it.
     Command {
-        device: String,
+        connection: Arc<DeviceConnection>,
         command: Command,
         reply: Reply,
+        /// Closes once the reply has been sent.
+        sent: async_channel::Receiver<()>,
     },
+    /// The connection of a device closed.
+    Closed { connection: u64 },
+    /// A terminal's shell started, or did not.
+    TerminalStarted {
+        terminal: String,
+        shell: Result<ShellSession>,
+    },
+    /// A terminal's shell ended by itself.
+    TerminalExited {
+        terminal: String,
+        exit_status: Option<i32>,
+    },
+    /// Time passed while there were terminals.
+    TerminalTick,
     /// A device answered the challenge: the actor checks the signature against the stored key
     /// and answers with the device's level, or `None` when the device is unknown or removed.
     Authenticate {
@@ -179,6 +266,7 @@ pub(crate) struct Shared {
     connections: Mutex<slots::Slots>,
     held: held::Devices,
     limits: Limits,
+    terminals_on: bool,
     next: AtomicU64,
     replying: Arc<AtomicUsize>,
     /// When a failed connection was last logged.
@@ -205,6 +293,21 @@ impl Shared {
         }
         *logged = Some(Instant::now());
         eprintln!("Remote connection: {}", loggable(error));
+    }
+    /// The tracked connection as a device's, which the host's closing it also closes.
+    fn of_device(
+        &self,
+        id: u64,
+        device: String,
+        address: Ipv4Addr,
+        outbox: Arc<dyn Outbox>,
+    ) -> Result<DeviceConnection> {
+        let mut connections = self.connections();
+        let open = connections.get_mut(id).context("The connection closed")?;
+        Ok(DeviceConnection {
+            closed: open.closed.clone(),
+            ..DeviceConnection::new(id, device, address, outbox)
+        })
     }
     /// Names the device a connection says it is; see `slots::Open` for what that may decide.
     fn claim(&self, connection: u64, device: &str) {
@@ -275,6 +378,7 @@ impl Remote {
             connections: Mutex::default(),
             held: held::Devices::new(options.limits.turn),
             limits: options.limits,
+            terminals_on: options.terminal.on,
             next: AtomicU64::new(1),
             replying: Arc::default(),
             logged: Mutex::default(),
@@ -311,11 +415,8 @@ impl Remote {
         self.error = self.listen().err().map(|error| format!("{error:#}"));
     }
     fn listen(&mut self) -> Result<()> {
-        if self.key.is_none() {
-            self.key = Some((self.options.key)().context("Read the host's key")?);
-        }
         let identity = Arc::new(Identity {
-            key: self.key.clone().context("The key was just read")?,
+            key: self.read_key()?.clone(),
             name: self.name.clone(),
         });
         let listening = listener::listen(self.options.port, identity, self.shared.clone())?;
@@ -387,6 +488,11 @@ impl Remote {
         self.shared
             .close(|open| open.device.as_deref() == Some(device));
     }
+    pub(crate) fn close_connection(&self, connection: u64) {
+        if let Some(open) = self.shared.connections().get_mut(connection) {
+            open.close();
+        }
+    }
     pub(crate) fn pairing(&self) -> Option<Pairing> {
         self.shared.open_pairing().as_ref().map(|mode| Pairing {
             code: mode.code.clone(),
@@ -423,6 +529,17 @@ impl Remote {
     pub(crate) fn error(&self) -> Option<String> {
         self.error.clone()
     }
+    /// The host's key, read from where it is kept the first time it is needed.
+    pub(crate) fn read_key(&mut self) -> Result<&KeyPair> {
+        if self.key.is_none() {
+            self.key = Some((self.options.key)().context("Read the host's key")?);
+        }
+        self.key.as_ref().context("The key was just read")
+    }
+    /// A tag this host alone makes over the fields, once it has read its key.
+    pub(crate) fn tag(&self, label: &str, fields: &[&[u8]]) -> Option<Vec<u8>> {
+        Some(self.key.as_ref()?.tag(label, fields))
+    }
     pub(crate) fn host_id(&self) -> String {
         self.key.as_ref().map(KeyPair::id).unwrap_or_default()
     }
@@ -451,7 +568,7 @@ fn new_code() -> Result<String> {
     }
 }
 
-fn random_bytes(count: usize) -> Result<Vec<u8>> {
+pub(crate) fn random_bytes(count: usize) -> Result<Vec<u8>> {
     let mut bytes = vec![0u8; count];
     std::fs::File::open("/dev/urandom")?.read_exact(&mut bytes)?;
     Ok(bytes)
@@ -562,30 +679,35 @@ fn magic_dns_name(status: &[u8]) -> Option<String> {
 
 /// This Mac's IPv4 addresses, other than loopback and link-local ones.
 fn ipv4_addresses() -> Vec<Ipv4Addr> {
-    let mut addresses = vec![];
+    let mut addresses = own_addresses().unwrap_or_default();
+    addresses.retain(|ip| !ip.is_loopback() && !ip.is_link_local());
+    addresses
+}
+
+/// Every IPv4 address of this machine, or `None` when they cannot be read.
+fn own_addresses() -> Option<Vec<Ipv4Addr>> {
     let mut interfaces: *mut libc::ifaddrs = std::ptr::null_mut();
     // SAFETY: getifaddrs fills the pointer with a list freed below.
-    if unsafe { libc::getifaddrs(&mut interfaces) } == 0 {
-        let mut interface = interfaces;
-        while !interface.is_null() {
-            // SAFETY: a node of the list getifaddrs returned.
-            let node = unsafe { &*interface };
-            if !node.ifa_addr.is_null()
-                && i32::from(unsafe { (*node.ifa_addr).sa_family }) == libc::AF_INET
-            {
-                // SAFETY: an AF_INET address is a `sockaddr_in`.
-                let address = unsafe { &*(node.ifa_addr as *const libc::sockaddr_in) };
-                let ip = Ipv4Addr::from(u32::from_be(address.sin_addr.s_addr));
-                if !ip.is_loopback() && !ip.is_link_local() {
-                    addresses.push(ip);
-                }
-            }
-            interface = node.ifa_next;
-        }
-        // SAFETY: the list getifaddrs returned, freed once.
-        unsafe { libc::freeifaddrs(interfaces) };
+    if unsafe { libc::getifaddrs(&mut interfaces) } != 0 {
+        return None;
     }
-    addresses
+    let mut addresses = vec![];
+    let mut interface = interfaces;
+    while !interface.is_null() {
+        // SAFETY: a node of the list getifaddrs returned.
+        let node = unsafe { &*interface };
+        if !node.ifa_addr.is_null()
+            && i32::from(unsafe { (*node.ifa_addr).sa_family }) == libc::AF_INET
+        {
+            // SAFETY: an AF_INET address is a `sockaddr_in`.
+            let address = unsafe { &*(node.ifa_addr as *const libc::sockaddr_in) };
+            addresses.push(Ipv4Addr::from(u32::from_be(address.sin_addr.s_addr)));
+        }
+        interface = node.ifa_next;
+    }
+    // SAFETY: the list getifaddrs returned, freed once.
+    unsafe { libc::freeifaddrs(interfaces) };
+    Some(addresses)
 }
 
 #[cfg(test)]
@@ -647,6 +769,111 @@ mod tests {
         let logged = loggable(&sent);
         assert!(logged.starts_with("bad: \\n\\u{1b}[2J"), "{logged}");
         assert!(logged.len() < 2 * LOG_CHARACTERS, "{}", logged.len());
+    }
+
+    /// A connection that passed the challenge as `device`, from the one listened for.
+    fn connected(
+        remote: &Remote,
+        listener: &std::net::TcpListener,
+        device: &str,
+    ) -> DeviceConnection {
+        let stream = std::net::TcpStream::connect(listener.local_addr().unwrap()).unwrap();
+        let shared = &remote.shared;
+        let id = shared.next.fetch_add(1, Ordering::Relaxed);
+        let address = Ipv4Addr::LOCALHOST;
+        let added = (shared.connections()).add(id, address.into(), Arc::new(stream));
+        assert!(added);
+        shared.claim(id, device);
+        let holder = slots::Holder::Device(device.into());
+        assert!(shared.connections().advance(id, holder));
+        let outbox = DeviceConnection::for_tests(id, device).outbox.clone();
+        (shared.of_device(id, device.into(), address, outbox)).unwrap()
+    }
+
+    #[test]
+    fn a_caller_at_this_machines_own_address_counts_as_loopback() {
+        let [lan, other, vpn, loopback] =
+            ["192.168.2.7", "192.168.2.8", "100.101.7.9", "127.0.0.3"]
+                .map(|ip| ip.parse().unwrap());
+        let here = Ipv4Addr::LOCALHOST;
+        let from = |peer, own: &[Ipv4Addr]| caller(peer, IpAddr::V4(lan), Some(own.into()));
+        assert_eq!(from(other, &[lan, vpn]), other);
+        assert_eq!(from(lan, &[]), here, "the connection's own address");
+        assert_eq!(from(vpn, &[lan, vpn]), here, "another of its addresses");
+        assert_eq!(from(loopback, &[lan]), here);
+        assert_eq!(caller(other, IpAddr::V4(lan), None), here, "unreadable");
+    }
+
+    #[test]
+    fn a_program_that_binds_another_of_this_machines_addresses_counts_as_loopback() {
+        use std::os::fd::FromRawFd;
+        assert!(own_addresses().unwrap().contains(&Ipv4Addr::LOCALHOST));
+        let (mut connections, mut checked) = (0, 0);
+        // A machine with no network has no other address to bind.
+        for own in ipv4_addresses() {
+            let listener = std::net::TcpListener::bind((Ipv4Addr::UNSPECIFIED, 0)).unwrap();
+            let address = |ip: Ipv4Addr, port: u16| {
+                // SAFETY: all zeros is a `sockaddr_in`.
+                let mut address: libc::sockaddr_in = unsafe { std::mem::zeroed() };
+                address.sin_family = libc::AF_INET as libc::sa_family_t;
+                address.sin_port = port.to_be();
+                address.sin_addr.s_addr = u32::from(ip).to_be();
+                address
+            };
+            let size = size_of::<libc::sockaddr_in>() as libc::socklen_t;
+            // SAFETY: the socket is owned by the stream, and the addresses outlive the calls.
+            let connected = unsafe {
+                let socket = libc::socket(libc::AF_INET, libc::SOCK_STREAM, 0);
+                let stream = TcpStream::from_raw_fd(socket);
+                let from = address(own, 0);
+                let to = address(Ipv4Addr::LOCALHOST, listener.local_addr().unwrap().port());
+                let bound = libc::bind(socket, (&raw const from).cast(), size) == 0;
+                (bound && libc::connect(socket, (&raw const to).cast(), size) == 0)
+                    .then_some(stream)
+            };
+            // A tunnel's address may not reach loopback.
+            let Some(_stream) = connected else { continue };
+            let (accepted, peer) = listener.accept().unwrap();
+            connections += 1;
+            // Not always the one bound: Docker's masquerade rule, for one, rewrites its bridge's
+            // to another of this machine's, which counts the same. Only loopback, which is also
+            // the connection's own address, would count without the rule for those.
+            if peer.ip().is_loopback() {
+                continue;
+            }
+            assert_ne!(accepted.local_addr().unwrap().ip(), peer.ip());
+            checked += 1;
+            let address = caller_of(&accepted).unwrap();
+            assert_eq!(address, Ipv4Addr::LOCALHOST, "{own}, seen as {peer}");
+        }
+        assert!(checked > 0 || connections == 0, "nothing was checked");
+    }
+
+    #[test]
+    fn a_connection_that_makes_room_is_marked_closed_before_its_thread_knows() {
+        let remote = Remote::new(Options::default(), Requests::stopped());
+        let listener = std::net::TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).unwrap();
+        let first = connected(&remote, &listener, "phone");
+        let _others: Vec<_> = (0..8)
+            .map(|_| connected(&remote, &listener, "phone"))
+            .collect();
+        assert!(first.is_closed());
+    }
+
+    #[test]
+    fn closing_a_connection_marks_it_before_its_thread_knows() {
+        let mut remote = Remote::new(Options::default(), Requests::stopped());
+        let listener = std::net::TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).unwrap();
+        let [removed, turned_off] = [(); 2].map(|()| connected(&remote, &listener, "phone"));
+        assert!(!removed.is_closed());
+        remote.shared.claim(removed.id, "another");
+        remote.close_device("another");
+        assert!(
+            removed.is_closed() && !turned_off.is_closed(),
+            "only that one"
+        );
+        remote.apply(false);
+        assert!(turned_off.is_closed());
     }
 
     #[test]

@@ -86,6 +86,7 @@ mod storage_move;
 mod stream;
 mod sync;
 mod telemetry;
+pub mod terminal;
 #[cfg(test)]
 mod test_support;
 mod tracker;
@@ -285,6 +286,8 @@ fn tag<T: Serialize>(value: &T) -> Result<String> {
 }
 /// The store's database, inside the host's home folder.
 pub(crate) const STORE_FILE: &str = "workspace.sqlite3";
+/// How long a read or write waits for another connection to the store.
+pub(crate) const BUSY_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(2);
 /// Prefix of the inbox items the host raises for a long turn; agents and clients cannot use it.
 pub(crate) const CHECK_IN: &str = "check-in:";
 /// Prefix of the inbox item raised when the project coordinator has run many turns without the
@@ -393,7 +396,7 @@ impl Host {
             .context("Another host already owns this store")?;
         let lock = StoreLock(lock);
         let db = Connection::open(home.join(STORE_FILE))?;
-        db.busy_timeout(std::time::Duration::from_secs(2))?;
+        db.busy_timeout(BUSY_TIMEOUT)?;
         db.execute_batch(
             "PRAGMA foreign_keys=ON; PRAGMA journal_mode=WAL; PRAGMA synchronous=FULL;",
         )?;
@@ -436,6 +439,7 @@ impl Host {
         remote::devices::migrate(&db)?;
         spaces::migrate(&db)?;
         repositories::migrate_to_added(&db)?;
+        terminal::store::migrate(&db)?;
         let mut host = Self {
             db,
             _lock: lock,
@@ -2747,9 +2751,34 @@ impl Host {
             | Command::PairingQr
             | Command::DismissPairedNotice { .. }
             | Command::SetDeviceLevel { .. }
-            | Command::RemoveDevice { .. } => {
+            | Command::RemoveDevice { .. }
+            | Command::TerminalAccess
+            | Command::TerminalHistory
+            | Command::TerminalEnrollOpen { .. }
+            | Command::TerminalEnrollClose { .. }
+            | Command::TerminalAllow { .. }
+            | Command::TerminalDecline { .. }
+            | Command::TerminalDisable { .. }
+            | Command::TerminalStop { .. }
+            | Command::TerminalSetNetwork { .. }
+            | Command::TerminalDismissNote { .. }
+            | Command::TerminalRemoveNotAllowed { .. } => {
                 bail!("Remote access runs only in the host's service")
             }
+            // A device's connection gives these straight to the service; here they came from
+            // anything else, such as the host's own socket or its standard input.
+            Command::TerminalStatus
+            | Command::TerminalEnroll { .. }
+            | Command::TerminalForget
+            | Command::TerminalNonce
+            | Command::TerminalOpen { .. }
+            | Command::TerminalAttach { .. }
+            | Command::TerminalInput { .. }
+            | Command::TerminalResize { .. }
+            | Command::TerminalAck { .. }
+            | Command::TerminalClose { .. }
+            | Command::TerminalDevices
+            | Command::TerminalTurnOff { .. } => bail!(socket::ONLY_FROM_A_DEVICE),
         })
     }
 }

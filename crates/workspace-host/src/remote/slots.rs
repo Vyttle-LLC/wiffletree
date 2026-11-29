@@ -6,7 +6,10 @@
 use std::{
     collections::HashMap,
     net::{IpAddr, Shutdown, TcpStream},
-    sync::Arc,
+    sync::{
+        Arc,
+        atomic::{AtomicBool, Ordering},
+    },
 };
 
 /// The stage a connection is in, with the peer it counts against. A connection whose device has
@@ -49,10 +52,14 @@ pub(super) struct Open {
     address: IpAddr,
     stream: Arc<TcpStream>,
     closing: bool,
+    /// Set as it is told to close, whatever for, so the actor runs nothing more of it that would
+    /// attach a terminal. Its own end sets it too, which takes it no place here.
+    pub(super) closed: Arc<AtomicBool>,
 }
 impl Open {
     pub(super) fn close(&mut self) {
         self.closing = true;
+        self.closed.store(true, Ordering::SeqCst);
         let _ = self.stream.shutdown(Shutdown::Both);
     }
 }
@@ -77,6 +84,7 @@ impl Slots {
                 address,
                 stream,
                 closing: false,
+                closed: Arc::default(),
             },
         );
         self.make_room(&holder);

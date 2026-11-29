@@ -3,18 +3,20 @@
 #![allow(dead_code)]
 use serde_json::Value;
 use std::{
+    path::{Path, PathBuf},
     sync::{
         Arc, Mutex,
-        atomic::{AtomicI64, Ordering},
+        atomic::{AtomicI64, AtomicU64, Ordering},
     },
     time::{Duration, Instant},
 };
 use workspace_core::{
+    login_shell::LoginShell,
     pairing::KeyPair,
     remote_client::{self, PairedHost, RemoteError, RemoteSocket},
     *,
 };
-use workspace_host::{Host, remote, service::Service};
+use workspace_host::{Host, remote, service::Service, terminal};
 
 /// Points both providers at a missing binary, so a message the host delivers starts no real
 /// agent, whatever this Mac has signed in.
@@ -51,6 +53,17 @@ impl remote::Advertiser for Recorder {
     }
 }
 
+/// A plain shell in a home folder of its own. While the folder has a file `hold`, it waits.
+fn test_shell(home: &Path) -> anyhow::Result<LoginShell> {
+    if home.join("hold").exists() {
+        std::fs::write(home.join("holding"), "")?;
+        while home.join("hold").exists() {
+            std::thread::sleep(Duration::from_millis(5));
+        }
+    }
+    Ok(LoginShell::new("/bin/dash", home, "tester"))
+}
+
 /// A host named Studio Mac with a fixed key, a clock the test moves and a recorded
 /// advertisement, and one project whose coordinator takes no turns and has asked the human one
 /// question.
@@ -59,6 +72,8 @@ pub struct Studio {
     pub service: Service,
     pub key: KeyPair,
     pub clock: Arc<AtomicI64>,
+    /// In milliseconds.
+    pub uptime: Arc<AtomicU64>,
     pub advertised: Advertised,
     pub coordinator: String,
 }
@@ -67,6 +82,18 @@ impl Studio {
         Self::start_within(port, LIMITS)
     }
     pub fn start_within(port: u16, limits: remote::Limits) -> Self {
+        Self::start_with(port, limits, true)
+    }
+    /// A host without terminals, as a release is.
+    pub fn without_terminals() -> Self {
+        Self::start_with(0, LIMITS, false)
+    }
+    /// A host with terminals if this build has them.
+    pub fn as_built() -> Self {
+        let options = remote::Options::default();
+        Self::start_with(0, LIMITS, options.terminal.on)
+    }
+    fn start_with(port: u16, limits: remote::Limits, terminals: bool) -> Self {
         no_providers();
         let data = tempfile::tempdir().unwrap();
         let mut host = Host::open_set_up(data.path()).unwrap();
@@ -81,20 +108,23 @@ impl Studio {
         host.request_attention(&coordinator, "host", "Merge", "Merge the alerts PR?", &[])
             .unwrap();
         drop(host);
-        Self::within(data, port, coordinator, limits)
+        Self::within(data, port, coordinator, limits, terminals)
     }
     pub fn from(data: tempfile::TempDir, port: u16, coordinator: String) -> Self {
-        Self::within(data, port, coordinator, LIMITS)
+        Self::within(data, port, coordinator, LIMITS, true)
     }
     fn within(
         data: tempfile::TempDir,
         port: u16,
         coordinator: String,
         limits: remote::Limits,
+        terminals: bool,
     ) -> Self {
         let key = KeyPair::generate().unwrap();
         let clock = Arc::new(AtomicI64::new(workspace_host::now()));
         let advertised = Advertised::default();
+        let uptime = Arc::new(AtomicU64::new(1_000_000));
+        std::fs::create_dir_all(data.path().join("home")).unwrap();
         let options = remote::Options {
             port,
             key: Box::new({
@@ -109,6 +139,17 @@ impl Studio {
             }),
             binary: env!("CARGO_BIN_EXE_wiffletree-host").into(),
             limits,
+            terminal: terminal::Options {
+                on: terminals,
+                uptime: Arc::new({
+                    let uptime = uptime.clone();
+                    move || Duration::from_millis(uptime.load(Ordering::SeqCst))
+                }),
+                shell: Arc::new({
+                    let home = data.path().join("home");
+                    move || test_shell(&home)
+                }),
+            },
         };
         let service = Service::start_with_disk(
             data.path().into(),
@@ -122,9 +163,18 @@ impl Studio {
             service,
             key,
             clock,
+            uptime,
             advertised,
             coordinator,
         }
+    }
+    /// Moves the clock deadlines are on.
+    pub fn pass(&self, time: Duration) {
+        (self.uptime).fetch_add(time.as_millis() as u64, Ordering::SeqCst);
+    }
+    /// The home folder of the terminals' shell.
+    pub fn home(&self) -> PathBuf {
+        self.data.path().join("home")
     }
     /// A command from the host itself.
     pub fn host(&self, command: Command) -> Result<Value, String> {
@@ -169,8 +219,16 @@ impl Studio {
         remote_client::pair(&self.address(), &code, device, name).unwrap()
     }
     pub fn connect(&self, device: &KeyPair) -> Result<Connection, RemoteError> {
+        self.connect_listing(device, &[])
+    }
+    /// Connects as a client whose `Hello` lists `capabilities`.
+    pub fn connect_listing(
+        &self,
+        device: &KeyPair,
+        capabilities: &[&str],
+    ) -> Result<Connection, RemoteError> {
         let mut client = self.connect_silently(device)?;
-        client.hello();
+        client.hello(capabilities);
         Ok(client)
     }
     /// A connection that has not sent `Hello`.
@@ -180,6 +238,7 @@ impl Studio {
             socket,
             asked: 0,
             received: vec![],
+            capabilities: vec![],
         })
     }
     pub fn devices(&self) -> Vec<PairedDevice> {
@@ -200,12 +259,28 @@ pub struct Connection {
     asked: u64,
     /// Every message the host sent, as received.
     pub received: Vec<String>,
+    /// What `Welcome` listed.
+    pub capabilities: Vec<String>,
 }
 impl Connection {
-    pub fn hello(&mut self) {
-        self.try_hello().unwrap();
+    /// A connection over a socket past the challenge.
+    pub fn over(socket: RemoteSocket) -> Self {
+        let mut client = Self {
+            socket,
+            asked: 0,
+            received: vec![],
+            capabilities: vec![],
+        };
+        client.hello(&[]);
+        client
+    }
+    fn hello(&mut self, capabilities: &[&str]) {
+        self.try_hello_listing(capabilities).unwrap();
     }
     pub fn try_hello(&mut self) -> Result<(), RemoteError> {
+        self.try_hello_listing(&[])
+    }
+    fn try_hello_listing(&mut self, capabilities: &[&str]) -> Result<(), RemoteError> {
         let hello = HelloLine {
             hello: Hello {
                 protocols: [PROTOCOL_VERSION, PROTOCOL_VERSION],
@@ -214,13 +289,16 @@ impl Connection {
                     name: "Wiffletree".into(),
                     kind: "desktop".into(),
                 },
-                capabilities: vec![],
+                capabilities: capabilities.iter().map(|c| c.to_string()).collect(),
                 credential: None,
             },
         };
         self.socket.send(&hello)?;
         let answer: HelloAnswer = self.socket.receive()?;
-        assert!(matches!(answer, HelloAnswer::Welcome(_)), "{answer:?}");
+        let HelloAnswer::Welcome(welcome) = answer else {
+            panic!("{answer:?}")
+        };
+        self.capabilities = welcome.capabilities;
         Ok(())
     }
     pub fn send(&mut self, command: Command) -> String {
@@ -250,14 +328,21 @@ impl Connection {
             }
         }
     }
+    /// Whether a read waits for `time` at most: macOS refuses that for a socket its peer has
+    /// shut down, where a read waits for nothing.
+    pub fn set_read_timeout(&mut self, time: Option<Duration>) -> bool {
+        let stream = &self.socket.socket.get_mut().sock;
+        match stream.set_read_timeout(time) {
+            Ok(()) => true,
+            Err(e) if e.kind() == std::io::ErrorKind::InvalidInput => false,
+            Err(e) => panic!("{e}"),
+        }
+    }
     /// Whether the host has closed the connection.
     pub fn closed(&mut self) -> bool {
-        self.socket
-            .socket
-            .get_mut()
-            .sock
-            .set_read_timeout(Some(Duration::from_secs(5)))
-            .unwrap();
+        if !self.set_read_timeout(Some(Duration::from_secs(5))) {
+            return true;
+        }
         loop {
             match self.socket.socket.read() {
                 Ok(tungstenite::Message::Close(_)) => return true,
