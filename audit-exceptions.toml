@@ -7,3 +7,9 @@ id = "RUSTSEC-2026-0459"
 package = "libsqlite3-sys"
 reason = "Local only: it needs a crafted database and WAL that the host then opens. The host opens only databases it made, in a folder only its user can write. The fix is SQLite 3.54 in rusqlite 0.41, a new minor version to adopt on its own."
 expires = 2027-01-31
+
+[[exception]]
+id = "RUSTSEC-2026-0620"
+package = "curve25519-dalek"
+reason = "Not built. 4.1.3 has the AVX-512 backend only for x86_64 and only where its build script finds a nightly compiler. Everything is built with the stable 1.100.0 pinned in rust-toolchain.toml: releases and CI's macOS jobs for arm64, where there is no such backend, and CI's Linux jobs for x86_64, where stable leaves it out. The fix is in 5.1.0, which spake2 0.4.0, its latest release, does not allow."
+expires = 2027-01-28
