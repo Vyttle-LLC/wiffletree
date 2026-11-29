@@ -1025,6 +1025,31 @@ fn input_for_a_program_that_does_not_read_waits_in_the_queue_and_then_is_refused
 }
 
 #[test]
+fn queued_input_survives_a_drop_and_a_takeover() {
+    let studio = studio();
+    let mut phone = Phone::allowed(&studio, "iPhone");
+    let (terminal, token) = phone.open(&studio);
+    let script = "stty raw -echo; : >ready; until [ -e go ]; do sleep 0.02; done; \
+                  head -c 196608 >got; stty sane; : >done\n";
+    phone.typed(&terminal, 1, script);
+    until("the script", || studio.home().join("ready").exists());
+    let piece = |letter: u8| vec![letter; TERMINAL_PIECE_BYTES];
+    let next = |seq: u64| Ok(json!({"next_input": seq, "full": false}));
+    assert_eq!(phone.input(&terminal, 2, &piece(b'a')), next(3));
+    phone.drop_line(&studio, &terminal);
+    let reply = phone.attach(&terminal, 0, &token).unwrap();
+    assert_eq!(reply["attached"]["next_input"], 3);
+    assert_eq!(phone.input(&terminal, 3, &piece(b'b')), next(4));
+    let mut second = phone.another(&studio);
+    second.attach(&terminal, 0, &token).unwrap();
+    assert_eq!(second.input(&terminal, 4, &piece(b'c')), next(5));
+    std::fs::write(studio.home().join("go"), "").unwrap();
+    until("the program", || studio.home().join("done").exists());
+    let got = std::fs::read(studio.home().join("got")).unwrap();
+    assert!(got == [piece(b'a'), piece(b'b'), piece(b'c')].concat());
+}
+
+#[test]
 fn the_shell_gets_the_size_asked_for() {
     let studio = studio();
     let mut phone = Phone::allowed(&studio, "iPhone");
@@ -1346,6 +1371,35 @@ fn a_terminal_away_too_long_ends_and_nothing_attaches_to_it() {
 }
 
 #[test]
+fn a_detached_terminal_outlives_its_network_but_not_its_ten_minutes() {
+    let studio = studio();
+    let mut phone = Phone::allowed(&studio, "iPhone");
+    let (terminal, token) = phone.open(&studio);
+    phone.drop_line(&studio, &terminal);
+    network(&studio, "127.0.0.1/32", false);
+    studio.pass(10 * MINUTE - MOMENT);
+    let sessions = phone.status().sessions;
+    assert_eq!(sessions.len(), 1, "it lives on");
+    assert_eq!(sessions[0].terminal_id, terminal);
+    let refused = Err("Connect to your VPN to use Terminal on Studio Mac".to_owned());
+    assert_eq!(phone.attach(&terminal, 0, &token), refused);
+    studio.pass(MOMENT);
+    assert!(phone.status().sessions.is_empty());
+    let ended = history(&studio).sessions[0].reason;
+    assert_eq!(ended, Some(TerminalEndReason::AwayTooLong));
+}
+
+#[test]
+fn a_shell_killed_by_a_signal_gives_128_and_the_signal() {
+    let studio = studio();
+    let mut phone = Phone::allowed(&studio, "iPhone");
+    let (terminal, _) = phone.open(&studio);
+    phone.typed(&terminal, 1, "kill -KILL $$\n");
+    let ended = phone.closed(&terminal);
+    assert_eq!(ended, (TerminalEndReason::Exited, Some(128 + 9)));
+}
+
+#[test]
 fn a_tick_alone_ends_a_terminal_away_too_long() {
     let studio = studio();
     let mut phone = Phone::allowed(&studio, "iPhone");
@@ -1515,6 +1569,30 @@ fn a_command_from_before_remote_access_went_off_does_not_run_once_it_is_on_again
         .map(|session| session.terminal_id)
         .collect();
     assert_eq!(opened, [terminal]);
+}
+
+#[test]
+fn a_turn_off_already_read_runs_though_its_connection_has_closed_since() {
+    let studio = studio();
+    let phone = Phone::allowed(&studio, "iPhone");
+    let mut mac = Phone::pair(&studio, "MacBook");
+    let store = studio.data.path().join("workspace.sqlite3");
+    let db = rusqlite::Connection::open(store).unwrap();
+    db.execute_batch("BEGIN IMMEDIATE").unwrap();
+    let note = json!({"type": "terminal_dismiss_note", "note_id": "none"});
+    let waiting = studio.service.request(command(note)).unwrap();
+    mac.line.send(command(json!({
+        "type": "terminal_turn_off", "device_id": phone.device.id(), "terminal_id": null,
+    })));
+    // Its request is read, and then its connection goes, while the host waits for the store.
+    std::thread::sleep(Duration::from_millis(250));
+    drop(mac);
+    std::thread::sleep(Duration::from_millis(250));
+    assert!(waiting.is_empty(), "the host waits");
+    db.execute_batch("COMMIT").unwrap();
+    until("the turn-off", || {
+        !access(&studio).devices.iter().any(|device| device.enabled)
+    });
 }
 
 #[test]

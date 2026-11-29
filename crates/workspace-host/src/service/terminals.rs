@@ -35,7 +35,14 @@ impl Actor {
         self.expire_terminals();
         // It was on its way when remote access went off, which may be on again by now, or when
         // its connection closed otherwise: nothing would ever detach what it attached.
-        if self.remote.port().is_none() || connection.is_closed() {
+        // One that only takes access away runs all the same.
+        let takes_away = matches!(
+            command,
+            Command::TerminalTurnOff { .. }
+                | Command::TerminalForget
+                | Command::TerminalClose { .. }
+        );
+        if !takes_away && (self.remote.port().is_none() || connection.is_closed()) {
             let _ = reply.try_send(Err("The connection closed".into()));
             return;
         }

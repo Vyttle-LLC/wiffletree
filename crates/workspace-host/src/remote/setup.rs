@@ -64,6 +64,9 @@ impl Setups {
         self.of.insert(device.into(), setup);
         Ok(secret)
     }
+    pub(crate) fn is_empty(&self) -> bool {
+        self.of.is_empty()
+    }
     pub(crate) fn get(&self, device: &str) -> Option<&Setup> {
         self.of.get(device)
     }

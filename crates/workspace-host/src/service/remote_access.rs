@@ -101,6 +101,7 @@ impl Actor {
             }
             ToActor::TerminalTick => {
                 self.expire_terminals();
+                self.terminals.rest();
                 None
             }
             ToActor::Authenticate {

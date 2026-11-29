@@ -17,7 +17,10 @@ use std::{
     collections::HashMap,
     ffi::OsStr,
     path::PathBuf,
-    sync::Arc,
+    sync::{
+        Arc,
+        atomic::{AtomicBool, Ordering},
+    },
     thread::JoinHandle,
     time::{Duration, Instant},
 };
@@ -36,7 +39,7 @@ pub(crate) const ENDING_LIFE: Duration = Duration::from_secs(10 * 60);
 pub(crate) const MAX_PER_DEVICE: usize = 2;
 pub(crate) const MAX_PER_HOST: usize = 4;
 /// How often deadlines are looked at while no command comes.
-const TICK: Duration = Duration::from_secs(1);
+const TICK: Duration = Duration::from_millis(if cfg!(test) { 50 } else { 1000 });
 /// How long a stopping host waits for a device to be told its terminal ended.
 const LAST_WORDS: Duration = Duration::from_secs(1);
 
@@ -103,7 +106,8 @@ pub(crate) struct Terminals {
     tokens: HashMap<String, Token>,
     /// The threads that start and end shells.
     work: Vec<JoinHandle<()>>,
-    ticking: bool,
+    /// Set to stop the thread that ticks, while one does.
+    ticking: Option<Arc<AtomicBool>>,
     /// The terminals or who may use them changed, which clients at the host are told.
     pub(crate) changed: bool,
 }
@@ -119,27 +123,49 @@ impl Terminals {
             going_out: vec![],
             tokens: HashMap::new(),
             work: vec![],
-            ticking: false,
+            ticking: None,
             changed: false,
         }
     }
     pub(crate) fn now(&self) -> Duration {
         (self.options.uptime)()
     }
-    /// Has the actor look at deadlines now and then, once there are any.
+    /// Has the actor look at deadlines now and then, until `rest` finds none. Called for a code
+    /// shown and a terminal started, which everything else with a deadline comes from.
     pub(crate) fn tick(&mut self) {
-        if std::mem::replace(&mut self.ticking, true) {
+        if self.ticking.is_some() {
             return;
         }
+        let stop = Arc::new(AtomicBool::new(false));
+        self.ticking = Some(stop.clone());
         let requests = self.requests.clone();
         std::thread::spawn(move || {
             loop {
                 std::thread::sleep(TICK);
+                if stop.load(Ordering::SeqCst) {
+                    return;
+                }
                 if requests.tell_first(ToActor::TerminalTick).is_err() {
                     return;
                 }
             }
         });
+    }
+    #[cfg(test)]
+    pub(crate) fn is_ticking(&self) -> bool {
+        self.ticking.is_some()
+    }
+    /// Stops the tick once nothing is left that can expire.
+    pub(crate) fn rest(&mut self) {
+        let idle = self.setups.is_empty()
+            && self.starting.is_empty()
+            && self.open.is_empty()
+            && self.endings.is_empty()
+            && self.going_out.is_empty()
+            && self.tokens.is_empty();
+        if idle && let Some(stop) = self.ticking.take() {
+            stop.store(true, Ordering::SeqCst);
+        }
     }
     /// Starts a shell off the actor's thread, which then gets `TerminalStarted`.
     pub(crate) fn start(&mut self, id: &str, size: TerminalSize, starting: Starting) {

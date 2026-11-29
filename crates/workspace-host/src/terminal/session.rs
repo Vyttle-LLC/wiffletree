@@ -640,7 +640,7 @@ mod tests {
     #[test]
     fn nothing_typed_reaches_the_program_once_the_session_has_ended() {
         let home = tempfile::tempdir().unwrap();
-        let script = "trap '' HUP; stty raw -echo; : >ready
+        let script = "stty raw -echo; : >ready
             until [ -e go ]; do sleep 0.02; done; cat >got";
         std::fs::write(home.path().join(".profile"), script).unwrap();
         let size = TerminalSize {

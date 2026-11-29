@@ -10008,6 +10008,32 @@ echo '{"type":"result","subtype":"success","is_error":false,"result":"SECRET REP
                 .is_err()
         );
         assert!(actor.terminals.open["t"].away_until.is_some());
+        let terminal_id = || "t".to_owned();
+        for command in [
+            Command::TerminalEnroll {
+                public_key: String::new(),
+                proof: String::new(),
+            },
+            Command::TerminalNonce,
+            Command::TerminalInput {
+                terminal_id: terminal_id(),
+                seq: 1,
+                bytes: "YQ==".into(),
+            },
+            Command::TerminalResize {
+                terminal_id: terminal_id(),
+                cols: 80,
+                rows: 24,
+            },
+            Command::TerminalAck {
+                terminal_id: terminal_id(),
+                offset: 0,
+            },
+        ] {
+            let answer = terminal_command(&mut actor, &gone, command.clone());
+            let closed = Some(Err("The connection closed".into()));
+            assert_eq!(answer, closed, "{command:?}");
+        }
         assert_eq!(
             terminal_command(&mut actor, &connection, attach),
             None,
@@ -10042,6 +10068,198 @@ echo '{"type":"result","subtype":"success","is_error":false,"result":"SECRET REP
         actor.remote.apply(false);
         assert!(open(&mut actor).unwrap().is_err());
         assert!(actor.terminals.starting.is_empty() && actor.terminals.open.is_empty());
+    }
+
+    #[test]
+    fn what_only_takes_a_terminal_away_runs_though_its_connection_closed() {
+        let by = pairing::KeyPair::generate().unwrap();
+        let connection = remote::DeviceConnection::for_tests(1, &by.id());
+        connection.close();
+        let commands = [
+            Command::TerminalTurnOff {
+                device_id: by.id(),
+                terminal_id: None,
+            },
+            Command::TerminalTurnOff {
+                device_id: by.id(),
+                terminal_id: Some("t".into()),
+            },
+            Command::TerminalForget,
+            Command::TerminalClose {
+                terminal_id: "t".into(),
+            },
+        ];
+        for command in commands {
+            let home = tempfile::tempdir().unwrap();
+            let (mut actor, ..) = idle_actor(Host::open_set_up(home.path()).unwrap());
+            actor
+                .host
+                .add_device(&by.public_key(), "iPhone", 1)
+                .unwrap();
+            actor.host.set_terminal_key(&by.id(), b"key").unwrap();
+            actor.host.set_terminal_network("127.0.0.1", true).unwrap();
+            let shell = workspace_core::login_shell::LoginShell::new("/bin/dash", home.path(), "t");
+            let size = workspace_core::login_shell::TerminalSize {
+                rows: 24,
+                columns: 80,
+            };
+            let session = (actor.terminals).run("t", shell.start(home.path(), size).unwrap());
+            let open = terminal::Open {
+                device: by.id(),
+                opened_at: 1,
+                session,
+                away_until: Some(actor.terminals.now() + terminal::AWAY_LIFE),
+            };
+            actor.terminals.open.insert("t".into(), open);
+            let answer = terminal_command(&mut actor, &connection, command.clone());
+            assert_eq!(answer, Some(Ok(json!({}))), "{command:?}");
+            assert!(actor.terminals.open.is_empty(), "{command:?}");
+        }
+    }
+
+    #[test]
+    fn a_terminal_starting_open_or_still_going_out_keeps_the_tick_on_its_own() {
+        let home = tempfile::tempdir().unwrap();
+        let (mut actor, ..) = idle_actor(Host::open_set_up(home.path()).unwrap());
+        let terminals = &mut actor.terminals;
+        let rests = |terminals: &mut terminal::Terminals| {
+            terminals.tick();
+            terminals.rest();
+            !terminals.is_ticking()
+        };
+        assert!(rests(terminals));
+        let starting = terminal::Starting {
+            connection: remote::DeviceConnection::for_tests(1, "d"),
+            reply: async_channel::bounded(1).0,
+            sent: async_channel::bounded(1).1,
+            signed_at: terminals.now(),
+        };
+        terminals.starting.insert("t".into(), starting);
+        assert!(!rests(terminals), "starting");
+        terminals.starting.clear();
+        assert!(rests(terminals));
+
+        let shell = workspace_core::login_shell::LoginShell::new("/bin/dash", home.path(), "t");
+        let size = workspace_core::login_shell::TerminalSize {
+            rows: 24,
+            columns: 80,
+        };
+        let session = terminals.run("t", shell.start(home.path(), size).unwrap());
+        // With no token left: that of an attached one expires before it does.
+        let open = terminal::Open {
+            device: "d".into(),
+            opened_at: 1,
+            session,
+            away_until: None,
+        };
+        terminals.open.insert("t".into(), open);
+        assert!(!rests(terminals), "open");
+        let mut session = terminals.open.remove("t").unwrap().session;
+        assert!(rests(terminals));
+
+        // Its answer has not gone out, so neither has the rest.
+        let (answering, sent) = async_channel::bounded::<()>(1);
+        let connection = remote::DeviceConnection::for_tests(1, "d");
+        session.attach(&connection, 0, None, |_, _| terminal::session::Answer {
+            send: Box::new(|| {}),
+            sent,
+        });
+        let ended = session.end(TerminalEndReason::Closed, None);
+        terminals.let_go_out("d".into(), session);
+        terminals.expire(terminals.now());
+        assert!(!rests(terminals), "going out");
+        drop(answering);
+        ended.join().unwrap();
+        let deadline = Instant::now() + Duration::from_secs(20);
+        while !rests(terminals) {
+            assert!(Instant::now() < deadline);
+            std::thread::sleep(Duration::from_millis(5));
+            terminals.expire(terminals.now());
+        }
+    }
+
+    #[test]
+    fn the_tick_stops_with_the_last_deadline_and_starts_with_the_next() {
+        let home = tempfile::tempdir().unwrap();
+        let (mut actor, ..) = idle_actor(Host::open_set_up(home.path()).unwrap());
+        let (commands, received) = async_channel::unbounded();
+        let requests = Requests {
+            sender: commands.clone(),
+            commands,
+            events: EventLog::default(),
+            host_id: String::new(),
+            working: Arc::default(),
+        };
+        let time = Arc::new(std::sync::atomic::AtomicU64::new(1000));
+        let options = terminal::Options {
+            uptime: Arc::new({
+                let time = time.clone();
+                move || Duration::from_secs(time.load(Ordering::SeqCst))
+            }),
+            shell: Arc::new(|| bail!("No shell in this test")),
+        };
+        actor.terminals = terminal::Terminals::new(options, requests);
+        // Takes in what comes within the time, and says how often it ticked.
+        let ticks = |actor: &mut Actor, time: Duration| {
+            let (deadline, mut ticks) = (Instant::now() + time, 0);
+            while Instant::now() < deadline {
+                match received.try_recv() {
+                    Ok(Event::Remote(message)) => {
+                        ticks += usize::from(matches!(message, remote::ToActor::TerminalTick));
+                        actor.remote_message(message);
+                    }
+                    _ => std::thread::sleep(Duration::from_millis(5)),
+                }
+            }
+            ticks
+        };
+        let settle = Duration::from_millis(500);
+        assert_eq!(ticks(&mut actor, settle), 0, "nothing yet");
+        for what in ["a code", "a code again", "a start", "a token", "an ending"] {
+            let now = actor.terminals.now();
+            match what {
+                "a code" | "a code again" => {
+                    actor.terminals.setups.open("d", now).unwrap();
+                    actor.terminals.tick();
+                }
+                "a token" | "an ending" => {
+                    // Each comes from a terminal, which ticks from its start.
+                    actor.terminals.tick();
+                    if what == "a token" {
+                        actor.terminals.new_token("t", "d", now).unwrap();
+                    } else {
+                        let ending = terminal::Ending {
+                            device: "d".into(),
+                            reason: TerminalEndReason::Exited,
+                            exit_status: None,
+                            until: now + terminal::ENDING_LIFE,
+                        };
+                        actor.terminals.endings.insert("t".into(), ending);
+                    }
+                }
+                _ => {
+                    let starting = terminal::Starting {
+                        connection: remote::DeviceConnection::for_tests(1, "d"),
+                        reply: async_channel::bounded(1).0,
+                        sent: async_channel::bounded(1).1,
+                        signed_at: now,
+                    };
+                    let size = workspace_core::login_shell::TerminalSize {
+                        rows: 24,
+                        columns: 80,
+                    };
+                    actor.terminals.start("t", size, starting);
+                }
+            }
+            let alive = ticks(&mut actor, settle);
+            assert!(alive >= 1, "{what} ticks");
+            if what != "a start" {
+                assert!(alive >= 2, "{what} goes on ticking");
+            }
+            time.fetch_add(60 * 60, Ordering::SeqCst);
+            ticks(&mut actor, settle);
+            assert_eq!(ticks(&mut actor, settle), 0, "nothing is left after {what}");
+        }
     }
 
     #[test]
