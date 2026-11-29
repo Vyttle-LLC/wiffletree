@@ -316,12 +316,13 @@ impl Connection {
     }
     /// Whether the host has closed the connection.
     pub fn closed(&mut self) -> bool {
-        self.socket
-            .socket
-            .get_mut()
-            .sock
-            .set_read_timeout(Some(Duration::from_secs(5)))
-            .unwrap();
+        let stream = &self.socket.socket.get_mut().sock;
+        match stream.set_read_timeout(Some(Duration::from_secs(5))) {
+            Ok(()) => {}
+            // What macOS answers for a socket its peer has shut down.
+            Err(e) if e.kind() == std::io::ErrorKind::InvalidInput => return true,
+            Err(e) => panic!("{e}"),
+        }
         loop {
             match self.socket.socket.read() {
                 Ok(tungstenite::Message::Close(_)) => return true,
