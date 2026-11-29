@@ -50,6 +50,8 @@ fn named(field: &str, ids: &Ids) -> Vec<Value> {
         "ruling" => vec![json!({"ruling": "uphold_existing"})],
         "issue" => vec![json!({"title": "t"}), issue],
         "space" => vec![space],
+        // Room for a whole file, so a reply that should not carry one can.
+        "max_bytes" => vec![json!(1 << 20)],
         "key" => vec![json!("k")],
         "kind" => vec![json!("cli"), json!("mcp")],
         "permission" => vec![json!("off")],
