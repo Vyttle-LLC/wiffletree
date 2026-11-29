@@ -19,8 +19,12 @@ const READY: &str = "ready\n";
 /// Starts an executable script as the shell. It runs in dash, because macOS's sh makes a terminal
 /// its controlling terminal by itself.
 fn start_script(home: &TempDir, body: &str) -> ShellSession {
+    start_file(home, &format!("#!/bin/dash\n{body}\n"))
+}
+
+fn start_file(home: &TempDir, contents: &str) -> ShellSession {
     let shell = home.path().join("shell");
-    std::fs::write(&shell, format!("#!/bin/dash\n{body}\n")).unwrap();
+    std::fs::write(&shell, contents).unwrap();
     std::fs::set_permissions(&shell, std::fs::Permissions::from_mode(0o755)).unwrap();
     let shell = LoginShell::new(shell, home.path(), "tester");
     loop {
@@ -44,16 +48,22 @@ fn home() -> TempDir {
 
 /// Reads until the output contains `text`, and returns it without carriage returns.
 fn read_until(session: &ShellSession, text: &str) -> String {
+    read_until_all(session, &[text])
+}
+
+/// Reads until the output contains each of the texts, in any order.
+fn read_until_all(session: &ShellSession, texts: &[&str]) -> String {
     let mut output = String::new();
     let mut buffer = [0; 4096];
-    while !output.contains(text) {
+    while !texts.iter().all(|text| output.contains(text)) {
         let read = (&mut &*session).read(&mut buffer).unwrap();
-        assert!(read > 0, "the terminal closed before {text:?}: {output:?}");
+        assert!(read > 0, "the terminal closed before {texts:?}: {output:?}");
         output += &String::from_utf8_lossy(&buffer[..read]).replace('\r', "");
     }
     output
 }
 
+/// Not for output that matters: macOS can drop the last of it when a shell exits.
 fn read_to_end(session: &ShellSession) -> String {
     let mut output = String::new();
     (&mut &*session).read_to_string(&mut output).unwrap();
@@ -105,8 +115,9 @@ fn only_the_listed_variables_reach_the_shell() {
         return;
     }
     let home = home();
-    let session = start_script(&home, "exec /usr/bin/env");
-    let output = read_to_end(&session);
+    let session = start_script(&home, "/usr/bin/env; echo ready; exec sleep 600");
+    let output = read_until(&session, READY);
+    let output = output.strip_suffix(READY).unwrap();
     let mut variables: BTreeMap<_, _> = output
         .lines()
         .map(|line| line.split_once('=').unwrap())
@@ -146,10 +157,10 @@ fn an_inheritable_descriptor_of_the_parent_is_not_open_in_the_shell() {
         .unwrap();
     assert_eq!(other.stdout, b"open\n");
 
-    let session = start_script(&home, &open);
-    let output = read_to_end(&session);
+    let session = start_script(&home, &format!("{open}; echo ready; exec sleep 600"));
+    let output = read_until(&session, READY);
     unsafe { libc::close(inheritable) };
-    assert_eq!(output, "closed\n");
+    assert_eq!(output, "closed\nready\n");
 }
 
 #[test]
@@ -188,6 +199,35 @@ fn the_shell_leads_a_session_in_the_terminals_foreground() {
     read_to_end(&session);
     assert_eq!(session.wait().unwrap().signal(), Some(libc::SIGINT));
     session.hang_up().unwrap();
+}
+
+#[test]
+fn a_signal_blocked_where_the_shell_is_started_is_not_blocked_in_it() {
+    let home = home();
+    // Perl, because many shells clear what they inherit.
+    let script = r#"#!/usr/bin/perl
+use POSIX;
+my $mask = POSIX::SigSet->new;
+sigprocmask(SIG_BLOCK, POSIX::SigSet->new, $mask);
+print "blocked: ", join(" ", grep { $mask->ismember($_) } 1 .. 31), "\n";
+$| = 1;
+print "ready\n";
+sleep 600;
+"#;
+    let session = std::thread::scope(|scope| {
+        let start = scope.spawn(|| {
+            unsafe {
+                let mut all: libc::sigset_t = std::mem::zeroed();
+                libc::sigfillset(&raw mut all);
+                libc::pthread_sigmask(libc::SIG_BLOCK, &raw const all, std::ptr::null_mut());
+            }
+            start_file(&home, script)
+        });
+        start.join().unwrap()
+    });
+    // Perl may first warn that the machine lacks the locale.
+    let output = read_until(&session, READY);
+    assert!(output.ends_with("blocked: \nready\n"), "{output}");
 }
 
 #[test]
@@ -243,15 +283,14 @@ fn hang_up_ends_a_child_that_ignores_sighup_and_a_background_job() {
     // shell, which with job control would exit itself on losing the terminal.
     let script = r#"set -m
 trap '' HUP
-sh -c 'echo stubborn=$$; exec sleep 600' &
-sh -c 'trap - HUP; echo job=$$; exec sleep 600' &
-sh -c 'trap "" HUP; echo stopped=$$; kill -STOP $$; exec sleep 600' &
-sleep 0.5
+sh -c 'echo stubborn=$$; echo one; exec sleep 600' &
+sh -c 'trap - HUP; echo job=$$; echo two; exec sleep 600' &
+sh -c 'trap "" HUP; echo stopped=$$; echo three; kill -STOP $$; exec sleep 600' &
 echo pid=$$
 echo ready
 exec sleep 600"#;
     let session = start_script(&home, script);
-    let output = read_until(&session, READY);
+    let output = read_until_all(&session, &["one\n", "two\n", "three\n", READY]);
     let [leader, stubborn, job, stopped] =
         ["pid", "stubborn", "job", "stopped"].map(|name| number(&output, name));
     assert_ne!(unsafe { libc::getpgid(stubborn) }, leader);

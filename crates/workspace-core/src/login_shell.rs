@@ -158,8 +158,16 @@ fn lead_session() -> io::Result<()> {
         // SAFETY: async-signal-safe. SIGKILL and SIGSTOP refuse, which changes nothing.
         unsafe { libc::signal(signal, libc::SIG_DFL) };
     }
-    // SAFETY: both are single system calls.
+    // SAFETY: all are async-signal-safe, and `sigemptyset` fills the set `sigprocmask` reads.
     unsafe {
+        // So does a blocked one, and every thread of a dispatch queue blocks most of them.
+        let mut none: libc::sigset_t = std::mem::zeroed();
+        libc::sigemptyset(&raw mut none);
+        check(libc::sigprocmask(
+            libc::SIG_SETMASK,
+            &raw const none,
+            std::ptr::null_mut(),
+        ))?;
         check(libc::setsid())?;
         check(libc::ioctl(0, libc::TIOCSCTTY as _, 0))
     }
