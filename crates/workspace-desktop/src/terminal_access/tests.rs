@@ -729,6 +729,62 @@ fn the_keyboard_reaches_stop_and_the_list(cx: &mut TestAppContext) {
 }
 
 #[gpui::test]
+fn escape_closes_settings_after_a_click_on_stop(cx: &mut TestAppContext) {
+    let (mac, home) = (Mac::start(), tempfile::tempdir().unwrap());
+    let mut phone = mac.phone("iPhone");
+    let (_, cx) = main_window(&mac, home.path(), cx);
+    phone.open(&mac);
+    await_mark(Some("Terminal open on iPhone"), cx);
+    cx.update(|_, cx| crate::settings::Settings::open(cx));
+    cx.run_until_parked();
+    draw(cx);
+    click("stop-terminals", cx);
+    await_mark(None, cx);
+    assert!(cx.update(|window, cx| window.has_active_dialog(cx)));
+    cx.simulate_keystrokes("escape");
+    cx.run_until_parked();
+    assert!(!cx.update(|window, cx| window.has_active_dialog(cx)));
+}
+
+#[gpui::test]
+fn the_focus_goes_back_to_what_had_it_when_the_list_closes(cx: &mut TestAppContext) {
+    let (mac, home) = (Mac::start(), tempfile::tempdir().unwrap());
+    let mut phone = mac.phone("iPhone");
+    let (shell, cx) = main_window(&mac, home.path(), cx);
+    let terminals = [phone.open(&mac), phone.open(&mac)];
+    await_mark(Some("2 terminals open on iPhone"), cx);
+    // Tab leaves it on something of the page's.
+    cx.simulate_keystrokes("tab");
+    let page = cx.update(|window, cx| window.focused(cx));
+    assert!(page.is_some());
+    for had in [page, None] {
+        for opens in ["terminal-mark", "stop-terminals"] {
+            for closes in ["escape", "the words", "the app"] {
+                cx.update(|window, cx| match &had {
+                    Some(had) => window.focus(had, cx),
+                    None => window.blur(cx),
+                });
+                click(opens, cx);
+                assert!(drawn("terminal-list", cx), "{opens}");
+                match closes {
+                    "escape" => cx.simulate_keystrokes("escape"),
+                    "the words" => click("terminal-mark", cx),
+                    _ => {
+                        let mark = shell.read_with(cx, |shell, _| shell.terminal_mark.clone());
+                        cx.update(|window, cx| mark.update(cx, |m, cx| m.close(window, cx)));
+                    }
+                }
+                assert!(!drawn("terminal-list", cx));
+                let now = cx.update(|window, cx| window.focused(cx));
+                assert_eq!(now, had, "{opens}, {closes}");
+            }
+        }
+    }
+    terminals.iter().for_each(|terminal| phone.close(terminal));
+    await_mark(None, cx);
+}
+
+#[gpui::test]
 fn remote_access_in_the_list_shows_that_section_whether_or_not_settings_is_open(
     cx: &mut TestAppContext,
 ) {

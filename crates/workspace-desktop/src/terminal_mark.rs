@@ -75,11 +75,14 @@ impl TerminalMark {
         window.focus(&self.focus, cx);
         cx.notify();
     }
-    fn close(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+    pub(crate) fn close(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         self.listing = false;
         let before = self.before.take();
-        if let Some(before) = before.filter(|_| self.focus.contains_focused(window, cx)) {
-            window.focus(&before, cx);
+        if self.focus.contains_focused(window, cx) {
+            match before {
+                Some(before) => window.focus(&before, cx),
+                None => window.blur(cx),
+            }
         }
         cx.notify();
     }
@@ -141,6 +144,7 @@ impl TerminalMark {
                 div()
                     .id("list-terminals")
                     .track_focus(&self.mark_focus)
+                    .on_mouse_down(MouseButton::Left, |_, window, _| window.prevent_default())
                     .role(accesskit::Role::Button)
                     .aria_label(list_label(&mark))
                     .aria_expanded(self.listing)
@@ -163,6 +167,9 @@ impl TerminalMark {
                     .id("stop-terminals")
                     .debug_selector(|| "stop-terminals".into())
                     .track_focus(&self.stop_focus)
+                    // A click leaves the focus where it is, as gpui-component's buttons do:
+                    // Escape closes the dialog that has it. Here and on the words.
+                    .on_mouse_down(MouseButton::Left, |_, window, _| window.prevent_default())
                     .role(accesskit::Role::Button)
                     .aria_label(stop_label(open))
                     .focus_visible(|d| d.underline())
