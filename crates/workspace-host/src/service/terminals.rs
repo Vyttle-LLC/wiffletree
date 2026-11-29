@@ -1,0 +1,833 @@
+//! The actor's side of terminals: a device's commands, each checked against the store, and the
+//! host's own commands about who may use one.
+use super::{Actor, Reply};
+use crate::remote::{DeviceConnection, devices::Device, setup::Offered};
+use crate::terminal::{
+    AWAY_LIFE, ENDING_LIFE, Ending, GONE, LastWords, MAX_PER_DEVICE, MAX_PER_HOST, Open, Starting,
+    session::{self, Answer, Typed},
+    store::{Ended, PairedName},
+};
+use crate::*;
+use base64::{Engine as _, engine::general_purpose::STANDARD as BASE64};
+use std::{net::Ipv4Addr, sync::Arc, time::Duration};
+use workspace_core::{
+    face_id,
+    login_shell::{ShellSession, TerminalSize},
+};
+
+/// How a device answers for opening or attaching.
+enum Given<'a> {
+    Signature { nonce: &'a str, signature: &'a str },
+    Token(&'a str),
+}
+
+impl Actor {
+    /// Runs a device's terminal command. Its level is Control, checked already.
+    pub(super) fn terminal_command(
+        &mut self,
+        connection: &Arc<DeviceConnection>,
+        device: Device,
+        command: Command,
+        reply: Reply,
+        sent: async_channel::Receiver<()>,
+    ) {
+        // A timer that slept may not have: what is past its time ends before anything is done.
+        self.expire_terminals();
+        // Turned off with this command on its way: the device's connection is closing.
+        if self.remote.port().is_none() {
+            let _ = reply.try_send(Err("Remote access is off".into()));
+            return;
+        }
+        let outcome = match command {
+            Command::TerminalOpen {
+                nonce,
+                signature,
+                cols,
+                rows,
+            } => {
+                let signed = (nonce.as_str(), signature.as_str());
+                let size = size(cols, rows);
+                self.open_terminal(connection, &device, signed, size, &reply, sent)
+            }
+            Command::TerminalAttach {
+                terminal_id,
+                from,
+                cols,
+                rows,
+                nonce,
+                signature,
+                resume_token,
+            } => {
+                let given = match (&nonce, &signature, &resume_token) {
+                    (Some(nonce), Some(signature), None) => {
+                        Ok(Given::Signature { nonce, signature })
+                    }
+                    (None, None, Some(token)) => Ok(Given::Token(token)),
+                    _ => {
+                        // Any attempt spends the nonce.
+                        if nonce.is_some() {
+                            connection.nonce.spend(&[], self.terminals.now());
+                        }
+                        Err(anyhow::anyhow!(
+                            "Attach with a signed nonce or a resume token"
+                        ))
+                    }
+                };
+                given.and_then(|given| {
+                    let attach = Attach {
+                        terminal: &terminal_id,
+                        from,
+                        size: size(cols, rows),
+                    };
+                    self.attach_terminal(connection, &device, given, attach, &reply, sent)
+                })
+            }
+            command => self
+                .simple_terminal_command(connection, device, command)
+                .map(Some),
+        };
+        match outcome {
+            Ok(Some(value)) => drop(reply.try_send(Ok(value))),
+            Ok(None) => {}
+            Err(error) => drop(reply.try_send(Err(format!("{error:#}")))),
+        }
+    }
+
+    /// The commands that are answered at once.
+    fn simple_terminal_command(
+        &mut self,
+        connection: &Arc<DeviceConnection>,
+        device: Device,
+        command: Command,
+    ) -> Result<Value> {
+        match command {
+            Command::TerminalStatus => {
+                let key = self.host.terminal_key(&device.id)?;
+                let setup = self.terminals.setups.get(&device.id);
+                let request = setup.and_then(|setup| setup.request.as_ref());
+                Ok(serde_json::to_value(TerminalStatus {
+                    enabled: key.is_some(),
+                    pending_key_id: request.map(|request| pairing::key_id(&request.public_key)),
+                    key_id: key.map(|key| pairing::key_id(&key)),
+                    network_allowed: self.terminal_network_allowed(connection.address)?,
+                    sessions: self.terminal_summaries(&device.id),
+                })?)
+            }
+            Command::TerminalEnroll { public_key, proof } => {
+                let decode = |text: &str| BASE64.decode(text).unwrap_or_default();
+                let offered = self.terminals.setups.offer(
+                    &self.remote.host_id(),
+                    &device.id,
+                    &decode(&public_key),
+                    &decode(&proof),
+                    connection.address,
+                    (self.terminals.options.uptime)(),
+                );
+                self.terminals.changed |= offered != Offered::Wrong;
+                let enrolled = match offered {
+                    Offered::Asked | Offered::Waiting => TerminalEnrolled::Waiting {},
+                    Offered::AlreadyUsed => TerminalEnrolled::AlreadyUsed {},
+                    Offered::Wrong => bail!(
+                        "That code no longer works. Show a new one on {}",
+                        self.remote.name()
+                    ),
+                };
+                Ok(serde_json::to_value(enrolled)?)
+            }
+            Command::TerminalForget => {
+                let device = PairedName::from(device);
+                self.turn_terminal_off(&device, Some(&device))?;
+                Ok(json!({}))
+            }
+            Command::TerminalNonce => {
+                self.terminal_allowed(connection, &device)?;
+                let nonce = connection.nonce.issue(self.terminals.now())?;
+                Ok(serde_json::to_value(TerminalNonce {
+                    nonce: BASE64.encode(nonce),
+                })?)
+            }
+            Command::TerminalInput {
+                terminal_id,
+                seq,
+                bytes,
+            } => {
+                self.terminal_allowed(connection, &device)?;
+                let open = self.attached_terminal(connection, &terminal_id)?;
+                let bytes = BASE64.decode(bytes).unwrap_or_default();
+                ensure!(
+                    (1..=TERMINAL_PIECE_BYTES).contains(&bytes.len()),
+                    "Send 1 to {TERMINAL_PIECE_BYTES} bytes of input at once, as base64"
+                );
+                match open.session.type_in(seq, &bytes) {
+                    Typed::Taken { next_input, full } => {
+                        Ok(serde_json::to_value(TerminalInputTaken {
+                            next_input,
+                            full,
+                        })?)
+                    }
+                    Typed::Missing => bail!("Input before that is missing"),
+                }
+            }
+            Command::TerminalResize {
+                terminal_id,
+                cols,
+                rows,
+            } => {
+                self.terminal_allowed(connection, &device)?;
+                let open = self.attached_terminal(connection, &terminal_id)?;
+                open.session.set_size(size(cols, rows)?);
+                Ok(json!({}))
+            }
+            Command::TerminalAck {
+                terminal_id,
+                offset,
+            } => {
+                self.terminal_allowed(connection, &device)?;
+                let open = self.attached_terminal(connection, &terminal_id)?;
+                ensure!(open.session.ack(offset), "That much output was never sent");
+                Ok(json!({}))
+            }
+            Command::TerminalClose { terminal_id } => {
+                self.terminal_allowed(connection, &device)?;
+                self.terminals.of_device(&terminal_id, &device.id)?;
+                self.end_terminal(&terminal_id, TerminalEndReason::Closed, None);
+                Ok(json!({}))
+            }
+            Command::TerminalDevices => {
+                let devices = self.host.devices()?.into_iter();
+                let devices = devices
+                    .filter(|device| device.level == AccessLevel::Control)
+                    .map(|device| {
+                        Ok(TerminalDevice {
+                            enabled: self.host.terminal_key(&device.id)?.is_some(),
+                            sessions: self.terminal_summaries(&device.id),
+                            device_id: device.id,
+                            name: device.name,
+                        })
+                    })
+                    .collect::<Result<_>>()?;
+                Ok(serde_json::to_value(TerminalDevices { devices })?)
+            }
+            Command::TerminalTurnOff {
+                device_id,
+                terminal_id,
+            } => {
+                let by = PairedName::from(device);
+                let device = self.paired(&device_id)?;
+                let changed = match terminal_id {
+                    Some(id) => self.stop_terminal(&id, &device, Some(&by)).map(|()| true)?,
+                    None => self.turn_terminal_off(&device, Some(&by))?,
+                };
+                if changed {
+                    let at = self.remote.now();
+                    self.host.note_terminal_turned_off(&device, &by, at)?;
+                    self.state_changed();
+                }
+                Ok(json!({}))
+            }
+            _ => bail!("Not a terminal command"),
+        }
+    }
+
+    /// Refuses a device whose Terminal is off, or that is on a network terminals do not work
+    /// from.
+    fn terminal_allowed(&self, connection: &DeviceConnection, device: &Device) -> Result<Vec<u8>> {
+        let name = self.remote.name();
+        let key = (self.host.terminal_key(&device.id)?)
+            .with_context(|| format!("Terminal is off for this device. Allow it on {name}"))?;
+        ensure!(
+            self.terminal_network_allowed(connection.address)?,
+            "Connect to your VPN to use Terminal on {name}"
+        );
+        Ok(key)
+    }
+
+    fn terminal_network_allowed(&self, address: Ipv4Addr) -> Result<bool> {
+        let networks = self.host.terminal_networks()?;
+        Ok(networks.iter().any(|network| network.holds(address)))
+    }
+
+    fn attached_terminal(
+        &mut self,
+        connection: &DeviceConnection,
+        terminal: &str,
+    ) -> Result<&mut Open> {
+        let open = self.terminals.of_device(terminal, &connection.device)?;
+        ensure!(open.session.is_attached_to(connection.id), GONE);
+        Ok(open)
+    }
+
+    /// Spends the connection's nonce and checks the signature over it, made for this action,
+    /// host, device and terminal.
+    fn face_id_signed(
+        &self,
+        connection: &DeviceConnection,
+        key: Result<&Vec<u8>, &anyhow::Error>,
+        action: &str,
+        terminal: &str,
+        (nonce, signature): (&str, &str),
+        now: Duration,
+    ) -> bool {
+        let decode = |text: &str| BASE64.decode(text).unwrap_or_default();
+        let nonce = decode(nonce);
+        let alive = connection.nonce.spend(&nonce, now);
+        let message = face_id::signed_message(
+            TERMINAL_SIGNATURE_LABEL,
+            action,
+            &nonce,
+            &self.remote.host_id(),
+            &connection.device,
+            terminal,
+        );
+        match (alive, key, message) {
+            (true, Ok(key), Ok(message)) => pairing::verify(key, &message, &decode(signature)),
+            _ => false,
+        }
+    }
+
+    /// Answers for itself once the shell has started.
+    fn open_terminal(
+        &mut self,
+        connection: &Arc<DeviceConnection>,
+        device: &Device,
+        signed: (&str, &str),
+        size: Result<TerminalSize>,
+        reply: &Reply,
+        sent: async_channel::Receiver<()>,
+    ) -> Result<Option<Value>> {
+        let now = self.terminals.now();
+        let key = self.terminal_allowed(connection, device);
+        let signed = self.face_id_signed(connection, key.as_ref(), TERMINAL_OPEN, "", signed, now);
+        key?;
+        if !signed {
+            let refused = TerminalOpened::FaceIdNeeded {};
+            return Ok(Some(serde_json::to_value(refused)?));
+        }
+        let size = size?;
+        let (of_device, all) = self.terminals.count(&device.id);
+        ensure!(
+            of_device < MAX_PER_DEVICE && all < MAX_PER_HOST,
+            "Close another terminal first"
+        );
+        let starting = Starting {
+            connection: connection.clone(),
+            reply: reply.clone(),
+            sent,
+            signed_at: now,
+        };
+        self.terminals.start(&new_id(), size, starting);
+        Ok(None)
+    }
+
+    /// A shell started, or did not. A terminal revoked meanwhile is no longer starting, and its
+    /// shell is ended unseen.
+    pub(super) fn terminal_started(&mut self, terminal: &str, shell: Result<ShellSession>) {
+        let Some(starting) = self.terminals.starting.remove(terminal) else {
+            if let Ok(shell) = shell {
+                self.terminals.discard(shell);
+            }
+            return;
+        };
+        let reply = starting.reply.clone();
+        if let Err(error) = self.run_terminal(terminal, starting, shell) {
+            let _ = reply.try_send(Err(format!("{error:#}")));
+        }
+    }
+
+    fn run_terminal(
+        &mut self,
+        id: &str,
+        starting: Starting,
+        shell: Result<ShellSession>,
+    ) -> Result<()> {
+        let shell = shell.context("The terminal did not start")?;
+        let connection = starting.connection;
+        let opened_at = self.remote.now();
+        let recorded = self
+            .paired(&connection.device)
+            .and_then(|device| self.host.terminal_opened(id, &device, opened_at));
+        let token = recorded.and_then(|()| {
+            self.terminals
+                .new_token(id, &connection.device, starting.signed_at)
+        });
+        let token = match token {
+            Ok(token) => token,
+            Err(error) => {
+                self.terminals.discard(shell);
+                return Err(error);
+            }
+        };
+        let mut session = self.terminals.run(id, shell);
+        let opened = serde_json::to_value(TerminalOpened::Opened {
+            terminal_id: id.into(),
+            resume_token: BASE64.encode(token),
+        })?;
+        let (reply, sent) = (starting.reply, starting.sent);
+        session.attach(&connection, 0, None, |_, _| Answer {
+            send: Box::new(move || drop(reply.try_send(Ok(opened)))),
+            sent,
+        });
+        let open = Open {
+            device: connection.device.clone(),
+            opened_at,
+            session,
+            away_until: None,
+        };
+        self.terminals.open.insert(id.into(), open);
+        self.terminals.changed = true;
+        // It shows in the Inbox.
+        self.state_changed();
+        if connection.is_closed() {
+            self.connection_closed(connection.id);
+        }
+        Ok(())
+    }
+
+    /// Answers for itself when it attaches, so the answer goes out before any output.
+    fn attach_terminal(
+        &mut self,
+        connection: &Arc<DeviceConnection>,
+        device: &Device,
+        given: Given,
+        attach: Attach,
+        reply: &Reply,
+        sent: async_channel::Receiver<()>,
+    ) -> Result<Option<Value>> {
+        let now = self.terminals.now();
+        let Attach {
+            terminal,
+            from,
+            size,
+        } = attach;
+        let key = self.terminal_allowed(connection, device);
+        let (holds, resumed) = match given {
+            Given::Signature { nonce, signature } => {
+                let key = key.as_ref();
+                let given = (nonce, signature);
+                let signed =
+                    self.face_id_signed(connection, key, TERMINAL_ATTACH, terminal, given, now);
+                (signed, None)
+            }
+            Given::Token(token) => {
+                let token = BASE64.decode(token).unwrap_or_default();
+                let holds = self
+                    .terminals
+                    .token_holds(terminal, &device.id, &token, now);
+                (holds, Some(token))
+            }
+        };
+        key?;
+        if !holds {
+            let refused = TerminalAttached::FaceIdNeeded {};
+            return Ok(Some(serde_json::to_value(refused)?));
+        }
+        let ending = self.terminals.endings.get(terminal);
+        if let Some(ending) = ending.filter(|ending| ending.device == device.id) {
+            let ended = TerminalAttached::Ended {
+                reason: ending.reason,
+                exit_status: ending.exit_status,
+            };
+            return Ok(Some(serde_json::to_value(ended)?));
+        }
+        let size = size?;
+        let (_, end) = (self.terminals.of_device(terminal, &device.id)?)
+            .session
+            .counts();
+        ensure!(from <= end, "The terminal has not printed that much");
+        // Gone meanwhile: nothing would ever detach it.
+        ensure!(!connection.is_closed(), "The connection closed");
+        let token = match resumed {
+            Some(token) => token,
+            None => self.terminals.new_token(terminal, &device.id, now)?,
+        };
+        let reply = reply.clone();
+        let open = self.terminals.of_device(terminal, &device.id)?;
+        open.session
+            .attach(connection, from, Some(size), |from, next_input| {
+                let attached = serde_json::to_value(TerminalAttached::Attached {
+                    from,
+                    next_input,
+                    resume_token: BASE64.encode(token),
+                });
+                let send = move || {
+                    let _ = reply.try_send(attached.map_err(|e| e.to_string()));
+                };
+                Answer {
+                    send: Box::new(send),
+                    sent,
+                }
+            })
+            .context("The terminal has not printed that much")?;
+        open.away_until = None;
+        self.terminals.changed = true;
+        Ok(None)
+    }
+
+    pub(super) fn terminal_exited(&mut self, terminal: &str, exit_status: Option<i32>) {
+        self.end_terminal(terminal, TerminalEndReason::Exited, exit_status);
+    }
+
+    /// Detaches the terminals the connection had.
+    pub(super) fn connection_closed(&mut self, connection: u64) {
+        let until = self.terminals.now() + AWAY_LIFE;
+        for open in self.terminals.open.values_mut() {
+            if open.session.detach(connection) {
+                open.away_until = Some(until);
+                self.terminals.changed = true;
+            }
+        }
+    }
+
+    /// Ends what is past its time: terminals away too long, requests no one answered, tokens and
+    /// remembered endings.
+    pub(super) fn expire_terminals(&mut self) {
+        let now = self.terminals.now();
+        let away = |open: &Open| open.away_until.is_some_and(|until| now >= until);
+        self.end_terminals(TerminalEndReason::AwayTooLong, away);
+        for device in self.terminals.setups.expire(now) {
+            self.terminals.changed = true;
+            let recorded = self.paired(&device).and_then(|device| {
+                self.record_terminal_change(TerminalChangeKind::Expired, &device, None)
+            });
+            log(recorded);
+        }
+        self.terminals.expire(now);
+    }
+
+    /// Ends the open terminals `which` picks.
+    fn end_terminals(&mut self, reason: TerminalEndReason, which: impl Fn(&Open) -> bool) {
+        let ending = (self.terminals.open.iter())
+            .filter(|(_, open)| which(open))
+            .map(|(id, _)| id.clone())
+            .collect::<Vec<_>>();
+        for id in ending {
+            self.end_terminal(&id, reason, None);
+        }
+    }
+
+    /// Ends a terminal, and returns what its connection has still to be sent.
+    fn end_terminal(
+        &mut self,
+        id: &str,
+        reason: TerminalEndReason,
+        exit_status: Option<i32>,
+    ) -> Option<LastWords> {
+        let Open {
+            device, session, ..
+        } = self.terminals.open.remove(id)?;
+        let connection = session.attached();
+        let work = session.end(reason, exit_status);
+        self.terminals.add_work(work);
+        let (bytes_in, bytes_out) = session.counts();
+        let ended = Ended {
+            reason,
+            exit_status,
+            bytes_in,
+            bytes_out,
+        };
+        log(self.host.terminal_closed(id, &ended, self.remote.now()));
+        self.terminals.changed = true;
+        let senders = session.senders();
+        self.terminals.let_go_out(device.clone(), session);
+        let Some(connection) = connection else {
+            let ending = Ending {
+                device,
+                reason,
+                exit_status,
+                until: self.terminals.now() + ENDING_LIFE,
+            };
+            self.terminals.endings.insert(id.into(), ending);
+            return None;
+        };
+        Some(LastWords {
+            connection,
+            senders,
+        })
+    }
+
+    /// Ends the device's terminals, those starting included.
+    fn end_device_terminals(&mut self, device: &str) {
+        let of_device = |open: &Open| open.device == device;
+        self.end_terminals(TerminalEndReason::Revoked, of_device);
+        self.terminals.drop_output(|owner, _| owner == device);
+        self.terminals.starting.retain(|_, starting| {
+            let keep = starting.connection.device != device;
+            if !keep {
+                let _ = starting.reply.try_send(Err(GONE.into()));
+            }
+            keep
+        });
+    }
+
+    /// Ends every terminal and voids those starting, as remote access turned off does.
+    pub(super) fn end_all_terminals(&mut self) {
+        self.end_terminals(TerminalEndReason::Revoked, |_| true);
+        self.terminals.drop_output(|_, _| true);
+        self.terminals.starting.clear();
+    }
+
+    /// Ends every terminal as the host stops, and waits for their shells.
+    pub(super) fn quit_terminals(&mut self) {
+        let open: Vec<_> = self.terminals.open.keys().cloned().collect();
+        let ended = open
+            .iter()
+            .filter_map(|id| self.end_terminal(id, TerminalEndReason::HostQuit, None));
+        let ended = ended.collect();
+        self.terminals.starting.clear();
+        self.terminals.finish(ended);
+    }
+
+    /// Forgets the device's key and request, and ends its terminals. Says whether there was
+    /// anything to turn off.
+    pub(super) fn turn_terminal_off(
+        &mut self,
+        device: &PairedName,
+        by: Option<&PairedName>,
+    ) -> Result<bool> {
+        let (of_device, _) = self.terminals.count(&device.id);
+        // The store can fail, and these end all the same.
+        self.end_device_terminals(&device.id);
+        self.terminals.forget_tokens(&device.id);
+        let asked = self.terminals.setups.forget(&device.id);
+        self.terminals.changed = true;
+        let was_on = self.host.forget_terminal_key(&device.id)?;
+        let changed = was_on || asked || of_device > 0;
+        if changed {
+            self.record_terminal_change(TerminalChangeKind::TurnedOff, device, by)?;
+        }
+        Ok(changed)
+    }
+
+    fn stop_terminal(
+        &mut self,
+        id: &str,
+        device: &PairedName,
+        by: Option<&PairedName>,
+    ) -> Result<()> {
+        self.terminals.of_device(id, &device.id)?;
+        self.end_terminal(id, TerminalEndReason::Stopped, None);
+        self.record_terminal_change(TerminalChangeKind::Stopped, device, by)
+    }
+
+    fn record_terminal_change(
+        &self,
+        kind: TerminalChangeKind,
+        device: &PairedName,
+        by: Option<&PairedName>,
+    ) -> Result<()> {
+        let at = self.remote.now();
+        self.host.record_terminal_change(kind, device, by, at)
+    }
+
+    fn paired(&self, device: &str) -> Result<PairedName> {
+        let device = self.host.device(device)?;
+        Ok(device.context("No paired device has that id")?.into())
+    }
+
+    /// A moment on the uptime clock in Unix milliseconds.
+    fn wall_time(&self, at: Duration) -> i64 {
+        let now = self.terminals.now();
+        self.remote.now() + at.as_millis() as i64 - now.as_millis() as i64
+    }
+
+    fn terminal_summary(&self, id: &str, open: &Open) -> TerminalSummary {
+        TerminalSummary {
+            terminal_id: id.into(),
+            opened_at: open.opened_at,
+            attached: open.away_until.is_none(),
+            ends_at: open.away_until.map(|until| self.wall_time(until)),
+        }
+    }
+
+    fn open_of(&self, device: &str) -> Vec<(&String, &Open)> {
+        let mut open: Vec<_> = (self.terminals.open.iter())
+            .filter(|(_, open)| open.device == device)
+            .collect();
+        open.sort_by_key(|(id, open)| (open.opened_at, (*id).clone()));
+        open
+    }
+
+    fn terminal_summaries(&self, device: &str) -> Vec<TerminalSummary> {
+        (self.open_of(device).into_iter())
+            .map(|(id, open)| self.terminal_summary(id, open))
+            .collect()
+    }
+
+    /// Runs one of the host's own commands about terminals.
+    pub(super) fn terminal_access_command(&mut self, command: &Command) -> Result<Value> {
+        self.expire_terminals();
+        match command {
+            Command::TerminalAccess => {}
+            Command::TerminalHistory => {
+                return Ok(serde_json::to_value(self.host.terminal_history()?)?);
+            }
+            Command::TerminalEnrollOpen { device_id } => {
+                let device = self.host.device(device_id)?;
+                let device = device.context("No paired device has that id")?;
+                ensure!(
+                    device.level == AccessLevel::Control,
+                    "{} needs Control to use a terminal",
+                    device.name
+                );
+                let host_id = self.remote.host_id();
+                ensure!(!host_id.is_empty(), "Turn on remote access first");
+                self.withdraw_request(&device.into())?;
+                let now = self.terminals.now();
+                let secret = self.terminals.setups.open(device_id, now)?;
+                self.terminals.tick();
+                self.terminals.changed = true;
+                let expires_at = self.wall_time(now + crate::remote::setup::CODE_LIFE);
+                return Ok(serde_json::to_value(TerminalQr {
+                    payload: TerminalQrPayload {
+                        terminal_secret: BASE64.encode(secret),
+                        host_id,
+                        device_id: device_id.clone(),
+                    },
+                    expires_at,
+                })?);
+            }
+            Command::TerminalEnrollClose { device_id } => {
+                let device = self.paired(device_id)?;
+                self.withdraw_request(&device)?;
+            }
+            Command::TerminalAllow { device_id, key_id } => {
+                let device = self.host.device(device_id)?;
+                let device = device.context("No paired device has that id")?;
+                ensure!(
+                    device.level == AccessLevel::Control,
+                    "{} needs Control to use a terminal",
+                    device.name
+                );
+                let now = self.terminals.now();
+                let key = self.terminals.setups.take(device_id, key_id, now)?;
+                let at = self.remote.now();
+                // What the old key opened goes with it: a new face may be a new person.
+                self.end_device_terminals(device_id);
+                self.terminals.forget_tokens(device_id);
+                self.host.set_terminal_key(device_id, &key, at)?;
+                self.record_terminal_change(TerminalChangeKind::Allowed, &device.into(), None)?;
+                self.terminals.changed = true;
+            }
+            Command::TerminalDecline { device_id, key_id } => {
+                let device = self.paired(device_id)?;
+                let now = self.terminals.now();
+                self.terminals.setups.take(device_id, key_id, now)?;
+                self.record_terminal_change(TerminalChangeKind::Declined, &device, None)?;
+                self.terminals.changed = true;
+            }
+            Command::TerminalDisable { device_id } => {
+                let device = self.paired(device_id)?;
+                self.turn_terminal_off(&device, None)?;
+            }
+            Command::TerminalStop { terminal_id } => {
+                let open = self.terminals.open.get(terminal_id).context(GONE)?;
+                let device = open.device.clone();
+                let device = self.paired(&device)?;
+                self.stop_terminal(terminal_id, &device, None)?;
+            }
+            Command::TerminalSetNetwork { network, allowed } => {
+                self.host.set_terminal_network(network, *allowed)?;
+                self.end_terminals_outside_networks()?;
+                self.terminals.changed = true;
+            }
+            Command::TerminalDismissNote { note_id } => {
+                self.host.dismiss_terminal_note(note_id)?;
+                self.state_changed();
+            }
+            _ => bail!("Not a command about terminals"),
+        }
+        Ok(serde_json::to_value(self.terminal_access()?)?)
+    }
+
+    /// Forgets the device's setup code, and records it when a request goes with it.
+    fn withdraw_request(&mut self, device: &PairedName) -> Result<()> {
+        self.terminals.changed = true;
+        if self.terminals.setups.forget(&device.id) {
+            self.record_terminal_change(TerminalChangeKind::Withdrawn, device, None)?;
+        }
+        Ok(())
+    }
+
+    /// Ends the terminals attached, or being opened, from a network that is no longer allowed.
+    fn end_terminals_outside_networks(&mut self) -> Result<()> {
+        let networks = self.host.terminal_networks()?;
+        let outside = |address: Ipv4Addr| !networks.iter().any(|network| network.holds(address));
+        let attached_outside = |session: &session::Session| {
+            (session.attached()).is_some_and(|connection| outside(connection.address))
+        };
+        self.end_terminals(TerminalEndReason::Revoked, |open| {
+            attached_outside(&open.session)
+        });
+        self.terminals
+            .drop_output(|_, session| attached_outside(session));
+        self.terminals.starting.retain(|_, starting| {
+            let keep = !outside(starting.connection.address);
+            if !keep {
+                let _ = starting.reply.try_send(Err(GONE.into()));
+            }
+            keep
+        });
+        Ok(())
+    }
+
+    fn terminal_access(&self) -> Result<TerminalAccess> {
+        let devices = self.host.devices()?.into_iter().map(|device| {
+            let key = self.host.terminal_key(&device.id)?;
+            let setup = self.terminals.setups.get(&device.id).map(|setup| {
+                let request = setup.request.as_ref();
+                TerminalSetup {
+                    shown_at: self.wall_time(setup.shown_at),
+                    expires_at: self.wall_time(setup.expires_at()),
+                    request: request.map(|request| TerminalRequest {
+                        key_id: pairing::key_id(&request.public_key),
+                        address: request.address.to_string(),
+                        asked_at: self.wall_time(request.asked_at),
+                        another_key: request.another_key,
+                    }),
+                }
+            });
+            let open = self.open_of(&device.id).into_iter();
+            let sessions = open.map(|(id, open)| OpenTerminal {
+                summary: self.terminal_summary(id, open),
+                address: (open.session.attached()).map(|from| from.address.to_string()),
+            });
+            Ok(TerminalAccessDevice {
+                sessions: sessions.collect(),
+                device_id: device.id,
+                name: device.name,
+                level: device.level,
+                enabled: key.is_some(),
+                key_id: key.map(|key| pairing::key_id(&key)),
+                setup,
+            })
+        });
+        let networks = self.host.terminal_networks()?;
+        Ok(TerminalAccess {
+            devices: devices.collect::<Result<_>>()?,
+            networks: networks.iter().map(ToString::to_string).collect(),
+        })
+    }
+}
+
+/// What to attach to, and how.
+struct Attach<'a> {
+    terminal: &'a str,
+    from: u64,
+    size: Result<TerminalSize>,
+}
+
+fn size(columns: u16, rows: u16) -> Result<TerminalSize> {
+    let side = 1..=MAX_TERMINAL_SIDE;
+    ensure!(
+        side.contains(&columns) && side.contains(&rows),
+        "A terminal has 1 to {MAX_TERMINAL_SIDE} columns and rows"
+    );
+    Ok(TerminalSize { rows, columns })
+}
+
+/// Reports a record that could not be kept; what it is about has happened all the same.
+fn log(recorded: Result<()>) {
+    if let Err(error) = recorded {
+        eprintln!("Recording a terminal: {error:#}");
+    }
+}

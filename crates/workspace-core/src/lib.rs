@@ -13,6 +13,7 @@ pub mod data_dir;
 #[cfg(target_os = "macos")]
 pub mod device_key;
 mod evaluation;
+pub mod face_id;
 mod files;
 mod host;
 pub mod host_copy;
@@ -40,6 +41,7 @@ mod space;
 mod steps;
 mod suggestion;
 mod tags;
+mod terminal;
 mod usage;
 use anyhow::{Context, Result, bail, ensure};
 pub use brain::*;
@@ -72,6 +74,7 @@ use std::{
 pub use steps::*;
 pub use suggestion::*;
 pub use tags::*;
+pub use terminal::*;
 pub use usage::*;
 
 pub const MAX_PAGE: usize = 100;
@@ -1316,7 +1319,8 @@ impl Snapshot {
             | WorkspaceNote::Alert(_)
             | WorkspaceNote::ScanStopped(_)
             | WorkspaceNote::Conflict(_)
-            | WorkspaceNote::DevicePaired(_) => None,
+            | WorkspaceNote::DevicePaired(_)
+            | WorkspaceNote::Terminal(_) => None,
         })
     }
 
@@ -1524,6 +1528,9 @@ pub enum WorkspaceNote {
     /// A device paired by QR code, until the human dismisses the note or removes the device:
     /// a photographed QR code pairs a stranger's phone too.
     DevicePaired(PairedNotice),
+    /// A terminal was opened from a device, or one was turned off from another, until the human
+    /// dismisses the note.
+    Terminal(TerminalNote),
 }
 /// A device that paired by QR code.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -4784,6 +4791,109 @@ pub enum Command {
         offset: u64,
         bytes: String,
     },
+    /// Whether the device's Terminal is set up and allowed, and its open terminals; answered
+    /// with `TerminalStatus`. This and the terminal commands up to `TerminalTurnOff` are only a
+    /// paired Control device's.
+    TerminalStatus,
+    /// Offers the device's Face ID key, with the proof of having scanned the host's code;
+    /// answered with `TerminalEnrolled`.
+    TerminalEnroll {
+        public_key: String,
+        #[serde(default)]
+        proof: String,
+    },
+    /// Forgets the device's key and request and ends its terminals.
+    TerminalForget,
+    /// A nonce for one signature on this connection; answered with `TerminalNonce`.
+    TerminalNonce,
+    /// Opens a terminal; answered with `TerminalOpened`.
+    TerminalOpen {
+        nonce: String,
+        signature: String,
+        cols: u16,
+        rows: u16,
+    },
+    /// Attaches this connection to a terminal, with a signed nonce or a resume token; answered
+    /// with `TerminalAttached`, and then the output from `from`.
+    TerminalAttach {
+        terminal_id: String,
+        from: u64,
+        cols: u16,
+        rows: u16,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        nonce: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        signature: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        resume_token: Option<String>,
+    },
+    /// Types into the attached terminal; answered with `TerminalInputTaken`.
+    TerminalInput {
+        terminal_id: String,
+        seq: u64,
+        bytes: String,
+    },
+    TerminalResize {
+        terminal_id: String,
+        cols: u16,
+        rows: u16,
+    },
+    /// Says how much output the device has drawn.
+    TerminalAck {
+        terminal_id: String,
+        offset: u64,
+    },
+    /// Ends one of the device's terminals.
+    TerminalClose {
+        terminal_id: String,
+    },
+    /// Every Control device and its terminals; answered with `TerminalDevices`.
+    TerminalDevices,
+    /// Ends another device's terminal or, with none named, forgets its key and request and ends
+    /// its terminals.
+    TerminalTurnOff {
+        device_id: String,
+        terminal_id: Option<String>,
+    },
+    /// Who may use a terminal, what waits for the human, and what is open; answered with
+    /// `TerminalAccess`. This and the commands after it are only the host's own.
+    TerminalAccess,
+    /// Every terminal opened and every change; answered with `TerminalHistory`.
+    TerminalHistory,
+    /// Shows a new setup code for a device, voiding the last with any request made with it;
+    /// answered with `TerminalQr`.
+    TerminalEnrollOpen {
+        device_id: String,
+    },
+    /// Closes a device's setup code and forgets any request made with it.
+    TerminalEnrollClose {
+        device_id: String,
+    },
+    /// Allows the key the human saw: refused when the request is for another one.
+    TerminalAllow {
+        device_id: String,
+        key_id: String,
+    },
+    TerminalDecline {
+        device_id: String,
+        key_id: String,
+    },
+    /// Forgets a device's key and request and ends its terminals.
+    TerminalDisable {
+        device_id: String,
+    },
+    TerminalStop {
+        terminal_id: String,
+    },
+    /// Adds or removes a network terminals work from. Removing one ends the terminals attached
+    /// from it.
+    TerminalSetNetwork {
+        network: String,
+        allowed: bool,
+    },
+    TerminalDismissNote {
+        note_id: String,
+    },
 }
 impl Command {
     /// Reads change nothing in the store, so the host signals no change for them and clients
@@ -4858,7 +4968,11 @@ impl Command {
             | Self::BoardVersionFolder { .. }
             | Self::HeldEntryText { .. }
             | Self::RemoteAccess
-            | Self::PairingQr => true,
+            | Self::PairingQr
+            | Self::TerminalStatus
+            | Self::TerminalDevices
+            | Self::TerminalAccess
+            | Self::TerminalHistory => true,
             Self::ImportRepositories { .. }
             | Self::RefreshRepositories
             | Self::RemoveRepositoryRoot { .. }
@@ -4994,7 +5108,25 @@ impl Command {
             | Self::DismissPairedNotice { .. }
             | Self::SetDeviceLevel { .. }
             | Self::RemoveDevice { .. }
-            | Self::UploadAttachment { .. } => false,
+            | Self::UploadAttachment { .. }
+            | Self::TerminalEnroll { .. }
+            | Self::TerminalForget
+            | Self::TerminalNonce
+            | Self::TerminalOpen { .. }
+            | Self::TerminalAttach { .. }
+            | Self::TerminalInput { .. }
+            | Self::TerminalResize { .. }
+            | Self::TerminalAck { .. }
+            | Self::TerminalClose { .. }
+            | Self::TerminalTurnOff { .. }
+            | Self::TerminalEnrollOpen { .. }
+            | Self::TerminalEnrollClose { .. }
+            | Self::TerminalAllow { .. }
+            | Self::TerminalDecline { .. }
+            | Self::TerminalDisable { .. }
+            | Self::TerminalStop { .. }
+            | Self::TerminalSetNetwork { .. }
+            | Self::TerminalDismissNote { .. } => false,
         }
     }
     /// Commands only the human should give: on the host socket they need the app's client
@@ -5011,7 +5143,8 @@ impl Command {
     /// reading, editing, marking or discarding one a scan held, and bringing a brain in.
     /// Every write to a tracker is the human's, settling a paused issue file, following an issue
     /// and every step of a Linear import too; reading issues is not. Remote access is the human's
-    /// too: its state carries the pairing code, and its QR code the secret. The assistant is the
+    /// too: its state carries the pairing code, and its QR code the secret. So is who may use a
+    /// terminal, and stopping one at the host. The assistant is the
     /// human's: its threads, their text and its name. So are jobs: only the user saves, pauses,
     /// runs or deletes one. So are Boards, the outputs threads and jobs saved, and only the user
     /// shares one into a Space.
@@ -5123,6 +5256,16 @@ impl Command {
                 | Self::DismissPairedNotice { .. }
                 | Self::SetDeviceLevel { .. }
                 | Self::RemoveDevice { .. }
+                | Self::TerminalAccess
+                | Self::TerminalHistory
+                | Self::TerminalEnrollOpen { .. }
+                | Self::TerminalEnrollClose { .. }
+                | Self::TerminalAllow { .. }
+                | Self::TerminalDecline { .. }
+                | Self::TerminalDisable { .. }
+                | Self::TerminalStop { .. }
+                | Self::TerminalSetNetwork { .. }
+                | Self::TerminalDismissNote { .. }
         ) || matches!(
             self,
             // Settling a paused issue file writes to its tracker, whichever repository names it:
@@ -5142,6 +5285,34 @@ impl Command {
                 | Self::DismissPairedNotice { .. }
                 | Self::SetDeviceLevel { .. }
                 | Self::RemoveDevice { .. }
+                | Self::TerminalAccess
+                | Self::TerminalHistory
+                | Self::TerminalEnrollOpen { .. }
+                | Self::TerminalEnrollClose { .. }
+                | Self::TerminalAllow { .. }
+                | Self::TerminalDecline { .. }
+                | Self::TerminalDisable { .. }
+                | Self::TerminalStop { .. }
+                | Self::TerminalSetNetwork { .. }
+                | Self::TerminalDismissNote { .. }
+        )
+    }
+    /// The terminal commands a paired device gives, refused on the host's own socket.
+    pub fn is_device_terminal(&self) -> bool {
+        matches!(
+            self,
+            Self::TerminalStatus
+                | Self::TerminalDevices
+                | Self::TerminalEnroll { .. }
+                | Self::TerminalForget
+                | Self::TerminalNonce
+                | Self::TerminalOpen { .. }
+                | Self::TerminalAttach { .. }
+                | Self::TerminalInput { .. }
+                | Self::TerminalResize { .. }
+                | Self::TerminalAck { .. }
+                | Self::TerminalClose { .. }
+                | Self::TerminalTurnOff { .. }
         )
     }
     /// The capability a host lists when it answers this command.
@@ -5158,6 +5329,7 @@ impl Command {
                 discard_uncommitted: Some(_),
                 ..
             } => Some(capability::DISCARD_UNCOMMITTED),
+            command if command.is_device_terminal() => Some(capability::TERMINAL),
             _ => None,
         }
     }

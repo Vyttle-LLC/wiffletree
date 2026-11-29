@@ -86,6 +86,7 @@ mod storage_move;
 mod stream;
 mod sync;
 mod telemetry;
+pub mod terminal;
 #[cfg(test)]
 mod test_support;
 mod tracker;
@@ -436,6 +437,7 @@ impl Host {
         remote::devices::migrate(&db)?;
         spaces::migrate(&db)?;
         repositories::migrate_to_added(&db)?;
+        terminal::store::migrate(&db)?;
         let mut host = Self {
             db,
             _lock: lock,
@@ -2747,9 +2749,33 @@ impl Host {
             | Command::PairingQr
             | Command::DismissPairedNotice { .. }
             | Command::SetDeviceLevel { .. }
-            | Command::RemoveDevice { .. } => {
+            | Command::RemoveDevice { .. }
+            | Command::TerminalAccess
+            | Command::TerminalHistory
+            | Command::TerminalEnrollOpen { .. }
+            | Command::TerminalEnrollClose { .. }
+            | Command::TerminalAllow { .. }
+            | Command::TerminalDecline { .. }
+            | Command::TerminalDisable { .. }
+            | Command::TerminalStop { .. }
+            | Command::TerminalSetNetwork { .. }
+            | Command::TerminalDismissNote { .. } => {
                 bail!("Remote access runs only in the host's service")
             }
+            // A device's connection gives these straight to the service; here they came from
+            // anything else, such as the host's own socket or its standard input.
+            Command::TerminalStatus
+            | Command::TerminalEnroll { .. }
+            | Command::TerminalForget
+            | Command::TerminalNonce
+            | Command::TerminalOpen { .. }
+            | Command::TerminalAttach { .. }
+            | Command::TerminalInput { .. }
+            | Command::TerminalResize { .. }
+            | Command::TerminalAck { .. }
+            | Command::TerminalClose { .. }
+            | Command::TerminalDevices
+            | Command::TerminalTurnOff { .. } => bail!(socket::ONLY_FROM_A_DEVICE),
         })
     }
 }

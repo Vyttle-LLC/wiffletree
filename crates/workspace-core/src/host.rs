@@ -41,6 +41,9 @@ pub mod capability {
     pub const RESUBSCRIBE: &str = "resubscribe";
     /// `SetArchived`'s `discard_uncommitted` and its `ArchiveOutcome` reply.
     pub const DISCARD_UNCOMMITTED: &str = "discard-uncommitted";
+    /// The terminal commands, listed only for a Control device. In a client's `Hello` it asks
+    /// for the `terminal` event.
+    pub const TERMINAL: &str = "terminal";
 }
 
 /// The newest protocol both ranges, each `[oldest, newest]`, include.
@@ -125,6 +128,9 @@ pub enum EventKind {
     /// How many things need the human on this host: its attention items and workspace notes,
     /// as the Inbox counts them. Sent when the count changes.
     Attention { count: usize },
+    /// Fetch `TerminalAccess`. Sent only to a connection with the app's credential whose
+    /// `Hello` lists the `terminal` capability.
+    Terminal,
     /// Events were lost: take a fresh snapshot, then continue from this event's cursor.
     Resync,
 }
@@ -137,6 +143,7 @@ impl EventKind {
             Self::Progress => Some(EventKindName::Progress),
             Self::Usage => Some(EventKindName::Usage),
             Self::Attention { .. } => Some(EventKindName::Attention),
+            Self::Terminal => Some(EventKindName::Terminal),
             Self::Resync => None,
         }
     }
@@ -150,6 +157,7 @@ pub enum EventKindName {
     Progress,
     Usage,
     Attention,
+    Terminal,
 }
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Event {

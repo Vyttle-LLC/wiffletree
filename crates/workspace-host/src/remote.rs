@@ -7,12 +7,17 @@ pub mod bonjour;
 pub(crate) mod devices;
 mod held;
 mod listener;
+pub(crate) mod nonce;
 mod pairing;
+pub(crate) mod setup;
 mod slots;
 pub(crate) mod uploads;
+pub mod uptime;
 mod websocket;
 
 use crate::service::Requests;
+use crate::socket::Outbox;
+use crate::terminal;
 use anyhow::{Context, Result};
 use base64::{Engine as _, engine::general_purpose::STANDARD as BASE64};
 use std::{
@@ -28,7 +33,7 @@ use std::{
 };
 use workspace_core::{
     AccessLevel, Command, PAIRING_MS, Pairing, PairingQr, QR_SECRET_BYTES, QrPayload,
-    pairing::KeyPair,
+    login_shell::ShellSession, pairing::KeyPair,
 };
 
 type Reply = async_channel::Sender<std::result::Result<serde_json::Value, String>>;
@@ -80,6 +85,7 @@ pub struct Options {
     /// What `Welcome` names as the host's binary.
     pub binary: PathBuf,
     pub limits: Limits,
+    pub terminal: terminal::Options,
 }
 /// How long the host waits for a peer, and makes one wait.
 #[derive(Clone, Copy, Debug)]
@@ -114,6 +120,7 @@ impl Default for Options {
             clock: Arc::new(crate::now),
             binary: PathBuf::new(),
             limits: Limits::default(),
+            terminal: terminal::Options::default(),
         }
     }
 }
@@ -126,14 +133,72 @@ impl Advertiser for NoAdvertiser {
     fn withdraw(&mut self) {}
 }
 
+/// The connection of a device that signed the challenge on it.
+pub(crate) struct DeviceConnection {
+    pub(crate) id: u64,
+    pub(crate) device: String,
+    /// Where the connection comes from, as TCP has it.
+    pub(crate) address: Ipv4Addr,
+    pub(crate) outbox: Arc<dyn Outbox>,
+    pub(crate) nonce: nonce::NonceSlot,
+    closed: AtomicBool,
+}
+impl DeviceConnection {
+    pub(crate) fn new(id: u64, device: String, address: Ipv4Addr, outbox: Arc<dyn Outbox>) -> Self {
+        Self {
+            id,
+            device,
+            address,
+            outbox,
+            nonce: nonce::NonceSlot::default(),
+            closed: AtomicBool::new(false),
+        }
+    }
+    /// One whose messages go nowhere.
+    #[cfg(test)]
+    pub(crate) fn for_tests(id: u64, device: &str) -> Arc<Self> {
+        struct Nowhere;
+        impl Outbox for Nowhere {
+            fn send(&self, _: Vec<u8>) -> Result<()> {
+                Ok(())
+            }
+        }
+        let outbox = Arc::new(Nowhere);
+        Arc::new(Self::new(id, device.into(), Ipv4Addr::LOCALHOST, outbox))
+    }
+    pub(crate) fn is_closed(&self) -> bool {
+        self.closed.load(Ordering::SeqCst)
+    }
+    /// Called before the actor is told, so a command of it still waiting there attaches nothing.
+    pub(crate) fn close(&self) {
+        self.closed.store(true, Ordering::SeqCst);
+    }
+}
+
 /// What the listener's threads tell the actor, which owns the store.
 pub(crate) enum ToActor {
     /// A command from a paired device, run if its access level allows it.
     Command {
-        device: String,
+        connection: Arc<DeviceConnection>,
         command: Command,
         reply: Reply,
+        /// Closes once the reply has been sent.
+        sent: async_channel::Receiver<()>,
     },
+    /// The connection of a device closed.
+    Closed { connection: u64 },
+    /// A terminal's shell started, or did not.
+    TerminalStarted {
+        terminal: String,
+        shell: Result<ShellSession>,
+    },
+    /// A terminal's shell ended by itself.
+    TerminalExited {
+        terminal: String,
+        exit_status: Option<i32>,
+    },
+    /// Time passed while there were terminals.
+    TerminalTick,
     /// A device answered the challenge: the actor checks the signature against the stored key
     /// and answers with the device's level, or `None` when the device is unknown or removed.
     Authenticate {
@@ -451,7 +516,7 @@ fn new_code() -> Result<String> {
     }
 }
 
-fn random_bytes(count: usize) -> Result<Vec<u8>> {
+pub(crate) fn random_bytes(count: usize) -> Result<Vec<u8>> {
     let mut bytes = vec![0u8; count];
     std::fs::File::open("/dev/urandom")?.read_exact(&mut bytes)?;
     Ok(bytes)

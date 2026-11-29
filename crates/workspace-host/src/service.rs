@@ -1,6 +1,7 @@
 //! Event-driven host actor: all SQLite access stays on one thread; provider I/O never blocks it.
 mod remote_access;
 mod scheduling;
+mod terminals;
 
 use crate::agent_processes::StopReason;
 use crate::compaction::CompactionRecord;
@@ -22,7 +23,7 @@ use std::{
     time::{Duration, Instant},
 };
 
-type Reply = Sender<std::result::Result<Value, String>>;
+pub(crate) type Reply = Sender<std::result::Result<Value, String>>;
 /// How long a turn runs before it checks in with its parent, and how often after that.
 const CHECK_IN_MS: i64 = 30 * 60_000;
 /// How long an idle parent waits after a child's first progress report, so a burst of
@@ -880,18 +881,20 @@ impl Requests {
             .map_err(|_| "The host has stopped".to_string())?;
         Ok(receive)
     }
-    /// A command from the paired device `device`, which the host checks against the device's
-    /// access level first.
-    pub fn request_from(
+    /// A command from a paired device's connection, which the host checks against the device's
+    /// access level first. `sent` closes once its reply has been sent.
+    pub(crate) fn request_from(
         &self,
-        device: &str,
+        connection: &Arc<remote::DeviceConnection>,
         command: Command,
+        sent: Receiver<()>,
     ) -> std::result::Result<Receiver<std::result::Result<Value, String>>, String> {
         let (reply, receive) = async_channel::bounded(1);
         let request = remote::ToActor::Command {
-            device: device.into(),
+            connection: connection.clone(),
             command,
             reply,
+            sent,
         };
         self.commands
             .try_send(Event::Remote(request))
@@ -1108,6 +1111,7 @@ struct Actor {
     brain_paces: std::collections::BTreeMap<String, repos::Pace>,
     /// The listener for paired devices, open while remote access is on.
     remote: remote::Remote,
+    terminals: terminal::Terminals,
     /// The count of things that need the human, as last sent.
     attention: Option<usize>,
 }
@@ -1280,6 +1284,7 @@ impl Service {
                     storage_paces: Default::default(),
                     pull_scans: Default::default(),
                     brain_paces: Default::default(),
+                    terminals: terminal::Terminals::new(remote.terminal.clone(), requests.clone()),
                     remote: remote::Remote::new(remote, requests),
                     attention: None,
                 };
@@ -4225,6 +4230,7 @@ impl Actor {
     /// that could not be stopped stays recorded, so the next start stops both.
     fn stop(&mut self, events: &Receiver<Event>) {
         self.stopping = true;
+        self.quit_terminals();
         let turns = self.active.values().map(|a| &a.cancel);
         for cancel in turns.chain(self.compacting.values().map(|c| &c.cancel)) {
             cancel.store(true, Ordering::Relaxed);
@@ -4286,6 +4292,7 @@ impl Actor {
     fn signal(&mut self, state_changed: bool) {
         let mut changes = std::mem::take(&mut self.changes);
         changes.state |= state_changed;
+        changes.terminal = std::mem::take(&mut self.terminals.changed);
         if changes.state || self.attention.is_none() {
             match (self.host.attention_count(), self.attention) {
                 // The first count is only known, for subscribers to start from.
@@ -5662,6 +5669,7 @@ impl Actor {
 mod tests {
     use super::*;
     use crate::test_support::git;
+    use base64::{Engine as _, engine::general_purpose::STANDARD as BASE64};
 
     #[test]
     fn slow_keeper_ancestry_does_not_block_reads_and_polling_coalesces() {
@@ -6377,6 +6385,7 @@ echo '{"type":"result","subtype":"success","is_error":false,"result":"SECRET REP
             storage_paces: Default::default(),
             pull_scans: Default::default(),
             brain_paces: Default::default(),
+            terminals: terminal::Terminals::new(Default::default(), requests.clone()),
             remote: remote::Remote::new(remote::Options::default(), requests),
             attention: None,
         };
@@ -9717,6 +9726,250 @@ echo '{"type":"result","subtype":"success","is_error":false,"result":"SECRET REP
         ));
     }
 
+    /// A slow device's connection: output waits at `gate`, and is then written unless dropped.
+    struct SlowDevice {
+        gate: Receiver<()>,
+        written: Sender<String>,
+    }
+    impl crate::socket::Outbox for SlowDevice {
+        fn send(&self, message: Vec<u8>) -> Result<()> {
+            Ok(self.written.send_blocking(String::from_utf8(message)?)?)
+        }
+        fn send_unless(&self, message: Vec<u8>, dropped: &Arc<AtomicBool>) -> Result<()> {
+            let _ = self.gate.recv_blocking();
+            match dropped.load(Ordering::SeqCst) {
+                true => Ok(()),
+                false => self.send(message),
+            }
+        }
+    }
+
+    /// What a slow device is sent of a terminal that printed 200,000 bytes, once `ended` has
+    /// ended it: how many bytes, and the reason.
+    fn sent_after(ended: impl FnOnce(&mut Actor, &terminal::store::PairedName)) -> (usize, String) {
+        let home = tempfile::tempdir().unwrap();
+        let (mut actor, ..) = idle_actor(Host::open_set_up(home.path()).unwrap());
+        let key = pairing::KeyPair::generate().unwrap();
+        let device = (actor.host)
+            .add_device(&key.public_key(), "iPhone", 1)
+            .unwrap();
+        actor.host.set_terminal_network("127.0.0.1", true).unwrap();
+        std::fs::write(
+            home.path().join(".profile"),
+            "printf %200000s x; : >printed; read line",
+        )
+        .unwrap();
+        let shell = workspace_core::login_shell::LoginShell::new("/bin/dash", home.path(), "t");
+        let size = workspace_core::login_shell::TerminalSize {
+            rows: 24,
+            columns: 80,
+        };
+        let shell = shell.start(home.path(), size).unwrap();
+        let mut session = actor.terminals.run("t", shell);
+        let deadline = Instant::now() + Duration::from_secs(20);
+        while session.counts().1 < 200_000 {
+            assert!(Instant::now() < deadline);
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        let (opening, gate) = async_channel::bounded(1);
+        let (written, messages) = async_channel::unbounded();
+        let connection = Arc::new(remote::DeviceConnection::new(
+            1,
+            device.id.clone(),
+            std::net::Ipv4Addr::LOCALHOST,
+            Arc::new(SlowDevice { gate, written }),
+        ));
+        session.attach(&connection, 0, None, |_, _| terminal::session::Answer {
+            send: Box::new(|| {}),
+            sent: async_channel::bounded(1).1,
+        });
+        let open = terminal::Open {
+            device: device.id.clone(),
+            opened_at: 1,
+            session,
+            away_until: None,
+        };
+        actor.terminals.open.insert("t".into(), open);
+        // Its first piece is on its way.
+        std::thread::sleep(Duration::from_millis(100));
+        ended(&mut actor, &device.into());
+        drop(opening);
+        let mut bytes = 0;
+        loop {
+            let message = messages.recv_blocking().unwrap();
+            match serde_json::from_str(&message).unwrap() {
+                TerminalMessage::TerminalOutput { bytes: sent, .. } => {
+                    bytes += BASE64.decode(sent).unwrap().len();
+                }
+                TerminalMessage::TerminalClosed { reason, .. } => {
+                    return (bytes, tag(&reason).unwrap());
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn a_revoked_or_stopped_device_is_sent_no_more_output() {
+        let all = 200_000;
+        let exit = |actor: &mut Actor| actor.terminal_exited("t", Some(0));
+        assert_eq!(sent_after(|actor, _| exit(actor)), (all, "exited".into()));
+        let revoked = |actor: &mut Actor, device: &terminal::store::PairedName| {
+            actor.turn_terminal_off(device, None).map(drop).unwrap()
+        };
+        assert_eq!(sent_after(revoked), (0, "revoked".into()));
+        let stopped = |actor: &mut Actor, _: &_| {
+            let stop = Command::TerminalStop {
+                terminal_id: "t".into(),
+            };
+            actor.terminal_access_command(&stop).map(drop).unwrap()
+        };
+        assert_eq!(sent_after(stopped), (0, "stopped".into()));
+        let network_gone = |actor: &mut Actor, _: &_| {
+            let remove = Command::TerminalSetNetwork {
+                network: "127.0.0.1".into(),
+                allowed: false,
+            };
+            actor.terminal_access_command(&remove).map(drop).unwrap()
+        };
+        assert_eq!(sent_after(network_gone), (0, "revoked".into()));
+        let quit = |actor: &mut Actor, _: &_| actor.quit_terminals();
+        assert_eq!(sent_after(quit), (0, "host_quit".into()));
+        // A revoke also reaches what one that had exited was still being sent.
+        for (after, revoke) in [
+            (
+                "turned off",
+                &revoked as &dyn Fn(&mut Actor, &terminal::store::PairedName),
+            ),
+            ("off its network", &network_gone),
+            ("remote access off", &|actor, _| actor.end_all_terminals()),
+        ] {
+            let sent = sent_after(|actor, device| {
+                exit(actor);
+                actor.expire_terminals();
+                revoke(actor, device);
+            });
+            assert_eq!(sent, (0, "exited".into()), "exited, then {after}");
+        }
+    }
+
+    /// A device's terminal command as the actor gets it, and its answer if it has one at once.
+    fn terminal_command(
+        actor: &mut Actor,
+        connection: &Arc<remote::DeviceConnection>,
+        command: Command,
+    ) -> Option<std::result::Result<Value, String>> {
+        let (reply, answer) = async_channel::bounded(1);
+        let sent = async_channel::bounded(1).1;
+        actor.remote_message(remote::ToActor::Command {
+            connection: connection.clone(),
+            command,
+            reply,
+            sent,
+        });
+        answer.try_recv().ok()
+    }
+
+    #[test]
+    fn a_terminal_command_on_its_way_when_remote_access_or_its_connection_ends_does_nothing() {
+        let home = tempfile::tempdir().unwrap();
+        let host = Host::open_set_up(home.path()).unwrap();
+        let (mut actor, ..) = idle_actor(host);
+        let key = pairing::KeyPair::generate().unwrap();
+        let options = remote::Options {
+            port: 0,
+            key: Box::new({
+                let key = key.clone();
+                move || Ok(key.clone())
+            }),
+            name: Some("Studio Mac".into()),
+            ..Default::default()
+        };
+        actor.remote = remote::Remote::new(options, Requests::stopped());
+        actor.remote.apply(true);
+        let (device, face) = (
+            pairing::KeyPair::generate().unwrap(),
+            pairing::KeyPair::generate().unwrap(),
+        );
+        actor
+            .host
+            .add_device(&device.public_key(), "iPhone", 1)
+            .unwrap();
+        (actor.host)
+            .set_terminal_key(&device.id(), &face.public_key(), 1)
+            .unwrap();
+        actor.host.set_terminal_network("127.0.0.1", true).unwrap();
+        let connection = remote::DeviceConnection::for_tests(1, &device.id());
+
+        // A connection that closed before its attach came here attaches nothing.
+        let shell = workspace_core::login_shell::LoginShell::new("/bin/dash", home.path(), "t");
+        let size = workspace_core::login_shell::TerminalSize {
+            rows: 24,
+            columns: 80,
+        };
+        let shell = shell.start(home.path(), size).unwrap();
+        let session = actor.terminals.run("t", shell);
+        let open = terminal::Open {
+            device: device.id(),
+            opened_at: 1,
+            session,
+            away_until: Some(actor.terminals.now() + terminal::AWAY_LIFE),
+        };
+        actor.terminals.open.insert("t".into(), open);
+        let now = actor.terminals.now();
+        let token = actor.terminals.new_token("t", &device.id(), now).unwrap();
+        let attach = Command::TerminalAttach {
+            terminal_id: "t".into(),
+            from: 0,
+            cols: 80,
+            rows: 24,
+            nonce: None,
+            signature: None,
+            resume_token: Some(BASE64.encode(token)),
+        };
+        let gone = remote::DeviceConnection::for_tests(2, &device.id());
+        gone.close();
+        assert!(
+            terminal_command(&mut actor, &gone, attach.clone())
+                .unwrap()
+                .is_err()
+        );
+        assert!(actor.terminals.open["t"].away_until.is_some());
+        assert_eq!(
+            terminal_command(&mut actor, &connection, attach),
+            None,
+            "its sender answers"
+        );
+        assert!(actor.terminals.open["t"].away_until.is_none());
+
+        // Its shell never reports back, so a terminal that starts stays one that is starting.
+        actor.terminals.options.shell = Arc::new(|| bail!("No shell in this test"));
+        let open = |actor: &mut Actor| {
+            let nonce = connection.nonce.issue(actor.terminals.now()).unwrap();
+            let message = face_id::signed_message(
+                TERMINAL_SIGNATURE_LABEL,
+                TERMINAL_OPEN,
+                &nonce,
+                &key.id(),
+                &device.id(),
+                "",
+            );
+            let signature = face.sign(&message.unwrap());
+            let open = Command::TerminalOpen {
+                nonce: BASE64.encode(nonce),
+                signature: BASE64.encode(signature),
+                cols: 80,
+                rows: 24,
+            };
+            terminal_command(actor, &connection, open)
+        };
+        assert_eq!(open(&mut actor), None, "it is starting");
+        assert_eq!(actor.terminals.starting.len(), 1);
+        actor.end_all_terminals();
+        actor.remote.apply(false);
+        assert!(open(&mut actor).unwrap().is_err());
+        assert!(actor.terminals.starting.is_empty() && actor.terminals.open.is_empty());
+    }
+
     #[test]
     fn a_device_command_is_taken_before_a_full_queue_of_agent_output() {
         let (sender, events) = async_channel::bounded(256);
@@ -9733,7 +9986,11 @@ echo '{"type":"result","subtype":"success","is_error":false,"result":"SECRET REP
 
         let dismiss = Command::DismissAttention { id: "q".into() };
         let _reply = requests
-            .request_from("phone", dismiss)
+            .request_from(
+                &remote::DeviceConnection::for_tests(1, "phone"),
+                dismiss,
+                async_channel::bounded(1).1,
+            )
             .expect("a full queue refuses no command");
         assert!(matches!(
             inbound.next(),

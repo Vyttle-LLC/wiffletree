@@ -145,9 +145,15 @@ fn main() -> Result<()> {
                 let result = if request.version != STDIN_PROTOCOL {
                     Err("Unsupported protocol version".to_string())
                 } else {
-                    service
+                    let snapshot = matches!(request.command, Command::Snapshot);
+                    let mut result = service
                         .request(request.command)
-                        .and_then(|r| r.recv_blocking().map_err(|e| e.to_string())?)
+                        .and_then(|r| r.recv_blocking().map_err(|e| e.to_string())?);
+                    // With no `Hello`, a script cannot say that it knows them.
+                    if let (true, Ok(value)) = (snapshot, &mut result) {
+                        workspace_host::socket::leave_out_terminal_notes(value);
+                    }
+                    result
                 };
                 match result {
                     Ok(value) => Response {

@@ -1,6 +1,7 @@
 //! The host's client socket, `<data folder>/host.sock`: JSON lines, a `Hello` first on every
 //! connection, then requests answered in any order and, after `Subscribe`, events. `Session` is
 //! that protocol over any transport; remote devices speak it over a WebSocket.
+use crate::remote::DeviceConnection;
 use crate::service::{Requests, Service};
 use anyhow::{Context, Result, bail, ensure};
 use std::{
@@ -164,6 +165,8 @@ enum Stage {
     Welcomed {
         protocol: u32,
         human: bool,
+        /// It knows the `terminal` event and note, which an older client could not read.
+        knows_terminal: bool,
         subscribed: bool,
     },
 }
@@ -174,13 +177,43 @@ pub(crate) enum Peer {
     /// need `credential` in its `Hello`.
     Local { credential: String },
     /// A paired device over the network; the host checks its access level for each command.
-    Device { id: String },
+    /// `level` was its level when it connected, and a change closes the connection.
+    Device {
+        connection: Arc<DeviceConnection>,
+        level: AccessLevel,
+    },
+}
+impl Peer {
+    /// What `Welcome` lists.
+    fn capabilities(&self) -> Vec<String> {
+        let terminal = match self {
+            Self::Device {
+                level: AccessLevel::Control,
+                ..
+            } => Some(capability::TERMINAL),
+            _ => None,
+        };
+        (CAPABILITIES.into_iter().chain(terminal))
+            .map(String::from)
+            .collect()
+    }
 }
 
 /// Where a session's messages go, each one JSON message: a line on the socket, a text frame on
 /// a WebSocket.
 pub(crate) trait Outbox: Send + Sync {
     fn send(&self, message: Vec<u8>) -> Result<()>;
+    /// Sends a message unless `dropped` is set before it is written.
+    fn send_unless(&self, message: Vec<u8>, dropped: &Arc<AtomicBool>) -> Result<()> {
+        match dropped.load(Ordering::SeqCst) {
+            true => Ok(()),
+            false => self.send(message),
+        }
+    }
+    /// Whether messages wait to be written.
+    fn is_waiting(&self) -> bool {
+        false
+    }
     /// Sends a request's reply; `false`, sending nothing, when the client has left too much
     /// uncollected for it. `large` is what `begin_large` gave for it.
     fn reply(&self, message: Vec<u8>, _large: Option<Permit>) -> Result<bool> {
@@ -204,6 +237,15 @@ fn answers_large(command: &Command) -> bool {
     matches!(
         command,
         Command::ReadFile { .. } | Command::ResolvePaths { .. } | Command::ListFolder { .. }
+    )
+}
+
+/// Whether the reply, which is small, is sent however much waits: the connection is attached to
+/// a terminal by then, and a device told otherwise would not know its token or what it is sent.
+fn attaches(command: &Command) -> bool {
+    matches!(
+        command,
+        Command::TerminalOpen { .. } | Command::TerminalAttach { .. }
     )
 }
 
@@ -272,9 +314,11 @@ impl Session {
                         .is_some_and(|given| same_secret(given, credential)),
                     Peer::Device { .. } => false,
                 };
+                let knows_terminal = hello.capabilities.iter().any(|c| c == capability::TERMINAL);
                 self.stage = Stage::Welcomed {
                     protocol,
                     human,
+                    knows_terminal,
                     subscribed: false,
                 };
                 HelloAnswer::Welcome(Welcome {
@@ -282,7 +326,7 @@ impl Session {
                     host_id: self.requests.host_id().into(),
                     host_version: host_version().into(),
                     epoch: self.requests.epoch(),
-                    capabilities: CAPABILITIES.map(String::from).to_vec(),
+                    capabilities: self.peer.capabilities(),
                     binary: self.binary.clone(),
                 })
             }
@@ -303,7 +347,12 @@ impl Session {
             Ok(request) => request,
             Err(error) => {
                 let protocol = self.protocol();
-                return self.refuse(line, protocol, &format!("Invalid command: {error}"));
+                // The error can quote a field, and a terminal command's may be what was typed.
+                let invalid = match is_terminal(line) {
+                    true => "Invalid terminal command".into(),
+                    false => format!("Invalid command: {error}"),
+                };
+                return self.refuse(line, protocol, &invalid);
             }
         };
         let Request {
@@ -333,7 +382,12 @@ impl Session {
                 Err(format!("Use protocol {protocol} on this connection")),
             );
         }
+        // A device that may not is refused by its level, and the host's own socket here.
+        if local && command.is_device_terminal() {
+            return self.reply(version, id, Err(ONLY_FROM_A_DEVICE.into()));
+        }
         if let Some(needed) = command.capability()
+            && needed != capability::TERMINAL
             && !CAPABILITIES.contains(&needed)
         {
             return self.reply(
@@ -371,13 +425,25 @@ impl Session {
         // so are the assistant's threads and conversation, the user's jobs and UI evaluator
         // runs, whose reasons can quote what an evaluator said.
         let hides_space_locals = local && !human && matches!(command, Command::Snapshot);
-        let (requests, device) = match &self.peer {
-            Peer::Local { .. } => (self.requests.clone(), None),
-            Peer::Device { id } => (self.requests.clone(), Some(id.clone())),
+        let hides_terminal_notes = matches!(command, Command::Snapshot)
+            && !matches!(
+                self.stage,
+                Stage::Welcomed {
+                    knows_terminal: true,
+                    ..
+                }
+            );
+        // Closes once the reply has been sent, when its thread ends.
+        let (sending, reply_sent) = async_channel::bounded::<()>(1);
+        let attaches = attaches(&command);
+        let requests = self.requests.clone();
+        let connection = match &self.peer {
+            Peer::Local { .. } => None,
+            Peer::Device { connection, .. } => Some(connection.clone()),
         };
-        let ask = move || match &device {
+        let ask = move || match &connection {
             None => requests.request(command),
-            Some(device) => requests.request_from(device, command),
+            Some(connection) => requests.request_from(connection, command, reply_sent),
         };
         // A large one is asked only in its turn; every other at once, so they keep their order.
         let (asked, ask) = match large {
@@ -388,6 +454,7 @@ impl Session {
         let (replying, read_at) = (self.replying.clone(), self.read_at);
         replying.fetch_add(1, Ordering::Relaxed);
         std::thread::spawn(move || {
+            let _sending = sending;
             let (sent, permit) = match (asked, ask) {
                 (Some(asked), _) => (asked, None),
                 (None, Some(ask)) => match outbox.begin_large() {
@@ -411,17 +478,25 @@ impl Session {
                 fields.remove("evaluations");
                 fields.remove("evaluator_permissions");
             }
+            if hides_terminal_notes && let Ok(snapshot) = &mut result {
+                leave_out_terminal_notes(snapshot);
+            }
             // Dropped before it is sent, so only the message is held while the client collects.
             let message = |id, result| {
                 let mut answer = response(version, id, result);
                 answer.host_ms = Some(read_at.elapsed().as_millis() as u64);
                 serde_json::to_vec(&answer)
             };
-            if let Ok(reply) = message(id.clone(), result)
-                && matches!(outbox.reply(reply, permit), Ok(false))
-                && let Ok(refusal) = message(id, Err(TOO_MUCH_WAITING.into()))
-            {
-                let _ = outbox.send(refusal);
+            if let Ok(reply) = message(id.clone(), result) {
+                let sent = match attaches {
+                    true => outbox.send(reply).map(|()| true),
+                    false => outbox.reply(reply, permit),
+                };
+                if matches!(sent, Ok(false))
+                    && let Ok(refusal) = message(id, Err(TOO_MUCH_WAITING.into()))
+                {
+                    let _ = outbox.send(refusal);
+                }
             }
             in_flight.fetch_sub(1, Ordering::Relaxed);
             replying.fetch_sub(1, Ordering::Relaxed);
@@ -435,9 +510,16 @@ impl Session {
         after: Option<&Cursor>,
         kinds: Option<Vec<EventKindName>>,
     ) -> Result<()> {
-        let Stage::Welcomed { subscribed, .. } = &mut self.stage else {
+        let Stage::Welcomed {
+            subscribed,
+            human,
+            knows_terminal,
+            ..
+        } = &mut self.stage
+        else {
             unreachable!("only a welcomed session subscribes")
         };
+        let terminal_events = *human && *knows_terminal;
         if std::mem::replace(subscribed, true) {
             return self.subscribe_again(version, id, after, kinds);
         }
@@ -467,6 +549,9 @@ impl Session {
         )?;
         let outbox = self.outbox.clone();
         let wanted = move |event: &Event| {
+            if event.kind == EventKind::Terminal && !terminal_events {
+                return false;
+            }
             let kinds = wanted.lock().unwrap_or_else(|e| e.into_inner());
             match (kinds.as_ref(), event.kind.name()) {
                 (Some(kinds), Some(name)) => kinds.contains(&name),
@@ -603,14 +688,34 @@ fn response(
     }
 }
 
+/// The answer to a device's terminal command that no device's connection gave.
+pub(crate) const ONLY_FROM_A_DEVICE: &str = "A terminal can only be used from a paired device";
+
+/// Takes the notes about terminals out of a snapshot for a client that did not say it knows
+/// them: one from before them could read none of it.
+pub fn leave_out_terminal_notes(snapshot: &mut serde_json::Value) {
+    if let Some(notes) = snapshot["workspace_notes"].as_array_mut() {
+        notes.retain(|note| note["note"] != "terminal");
+    }
+}
+
+/// Whether a message that could not be read as a command names a terminal one.
+fn is_terminal(message: &[u8]) -> bool {
+    serde_json::from_slice::<serde_json::Value>(message)
+        .ok()
+        .and_then(|message| {
+            Some(
+                message["command"]["type"]
+                    .as_str()?
+                    .starts_with("terminal_"),
+            )
+        })
+        .unwrap_or_default()
+}
+
 /// Compares in time that does not depend on where the secrets differ.
 fn same_secret(given: &str, expected: &str) -> bool {
-    given.len() == expected.len()
-        && given
-            .bytes()
-            .zip(expected.bytes())
-            .fold(0, |difference, (a, b)| difference | (a ^ b))
-            == 0
+    face_id::same_bytes(given.as_bytes(), expected.as_bytes())
 }
 
 pub fn host_version() -> &'static str {

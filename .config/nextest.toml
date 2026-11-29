@@ -20,6 +20,8 @@ package(workspace-desktop)
 | package(workspace-evaluator)
 | binary_id(workspace-host::leftover_processes)
 | binary_id(workspace-core::login_shell)
+| binary_id(workspace-host::terminal)
+| (binary_id(workspace-host) & test(/^terminal::session::tests::/))
 | (binary_id(workspace-core) & test(/^login_shell::tests::/))
 | (binary_id(workspace-host) & (
     test(/^processes::tests::/)

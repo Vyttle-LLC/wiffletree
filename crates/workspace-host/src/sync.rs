@@ -1382,7 +1382,9 @@ impl Host {
             vec![]
         });
         let paired = self.paired_notices()?.into_iter();
+        let terminal = self.terminal_notes()?.into_iter();
         Ok((paired.map(WorkspaceNote::DevicePaired))
+            .chain(terminal.map(WorkspaceNote::Terminal))
             .chain(self.issue_notes()?)
             .chain(notes)
             .chain(self.held_notes()?)

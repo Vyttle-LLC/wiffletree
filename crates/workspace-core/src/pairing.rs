@@ -115,17 +115,15 @@ pub fn transcript(
     device_name: &str,
     host_name: &str,
 ) -> Vec<u8> {
-    let mut transcript = b"wiffletree-pair-v1".to_vec();
-    for field in [
-        host_key,
-        device_key,
-        device_name.as_bytes(),
-        host_name.as_bytes(),
-    ] {
-        transcript.extend((field.len() as u32).to_be_bytes());
-        transcript.extend(field);
-    }
-    transcript
+    crate::face_id::framed(
+        "wiffletree-pair-v1",
+        &[
+            host_key,
+            device_key,
+            device_name.as_bytes(),
+            host_name.as_bytes(),
+        ],
+    )
 }
 
 /// Which side computes a confirmation or proof.

@@ -2,8 +2,9 @@
 //! devices' connections send, checked against each device's level in the store.
 use super::{Actor, Event, Reply};
 use crate::host_files::{self, Reader};
-use crate::remote::{ToActor, access};
+use crate::remote::{DeviceConnection, ToActor, access};
 use crate::*;
+use std::sync::Arc;
 
 /// The most places one `ResolvePaths` of a device's looks in, each reference in each base: about
 /// a second's work, and more than the longest request the app sends.
@@ -18,6 +19,9 @@ impl Actor {
                 let mut settings = self.host.settings();
                 settings.remote_access = *enabled;
                 self.host.save_settings(&settings)?;
+                if !enabled {
+                    self.end_all_terminals();
+                }
                 self.remote.apply(*enabled);
             }
             Command::OpenPairing => self.remote.open_pairing()?,
@@ -27,14 +31,18 @@ impl Actor {
                 self.host.dismiss_paired_notice(device_id)?
             }
             Command::SetDeviceLevel { device_id, level } => {
+                if *level == AccessLevel::ViewOnly {
+                    self.turn_off_paired(device_id)?;
+                }
                 self.host.set_device_level(device_id, *level)?;
                 self.remote.close_device(device_id);
             }
             Command::RemoveDevice { device_id } => {
+                self.turn_off_paired(device_id)?;
                 self.host.remove_device(device_id)?;
                 self.remote.close_device(device_id);
             }
-            _ => bail!("Not a remote-access command"),
+            command => return self.terminal_access_command(command),
         }
         Ok(serde_json::to_value(self.remote_state()?)?)
     }
@@ -71,10 +79,30 @@ impl Actor {
     pub(super) fn remote_message(&mut self, message: ToActor) -> Option<Event> {
         match message {
             ToActor::Command {
-                device,
+                connection,
                 command,
                 reply,
-            } => self.device_command(&device, command, reply),
+                sent,
+            } => self.device_command(connection, command, reply, sent),
+            ToActor::Closed { connection } => {
+                self.connection_closed(connection);
+                None
+            }
+            ToActor::TerminalStarted { terminal, shell } => {
+                self.terminal_started(&terminal, shell);
+                None
+            }
+            ToActor::TerminalExited {
+                terminal,
+                exit_status,
+            } => {
+                self.terminal_exited(&terminal, exit_status);
+                None
+            }
+            ToActor::TerminalTick => {
+                self.expire_terminals();
+                None
+            }
             ToActor::Authenticate {
                 device,
                 signed,
@@ -103,7 +131,10 @@ impl Actor {
                 reply,
             } => {
                 // The exchange has taken its pairing mode already; one opened since stays open.
-                let stored = (self.host.add_device(&key, &name, now())).and_then(|device| {
+                // A device paired again starts anew, so what it had of terminals goes.
+                let stored = self.turn_off_paired(&pairing::key_id(&key));
+                let stored = stored.and_then(|()| self.host.add_device(&key, &name, now()));
+                let stored = stored.and_then(|device| {
                     if by_qr {
                         self.host.note_paired(&device.id)?;
                     }
@@ -124,9 +155,24 @@ impl Actor {
         }
     }
 
-    fn device_command(&mut self, device: &str, command: Command, reply: Reply) -> Option<Event> {
-        let level = match self.host.device(device) {
-            Ok(Some(stored)) => stored.level,
+    /// Turns the Terminal of a device off, if it is paired.
+    fn turn_off_paired(&mut self, device: &str) -> Result<()> {
+        if let Some(device) = self.host.device(device)? {
+            self.turn_terminal_off(&device.into(), None)?;
+        }
+        Ok(())
+    }
+
+    fn device_command(
+        &mut self,
+        connection: Arc<DeviceConnection>,
+        command: Command,
+        reply: Reply,
+        sent: async_channel::Receiver<()>,
+    ) -> Option<Event> {
+        let device = &connection.device;
+        let stored = match self.host.device(device) {
+            Ok(Some(stored)) => stored,
             Ok(None) => {
                 // Removed while connected: its connections close now if they have not.
                 self.remote.close_device(device);
@@ -138,8 +184,13 @@ impl Actor {
                 return None;
             }
         };
+        let level = stored.level;
         if let Err(refusal) = access::check(&command, level, self.remote.name()) {
             let _ = reply.try_send(Err(refusal));
+            return None;
+        }
+        if command.is_device_terminal() {
+            self.terminal_command(&connection, stored, command, reply, sent);
             return None;
         }
         let reader = Reader::Device(level);

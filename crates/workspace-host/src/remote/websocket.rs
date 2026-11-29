@@ -1,7 +1,7 @@
 //! A paired device's connection on `/v1`: the challenge, then the host protocol, one JSON
 //! message per text frame, until either side closes it.
 use super::{
-    Identity, Shared, ToActor,
+    DeviceConnection, Identity, Shared, ToActor,
     held::{IDLE_BYTES, Share},
     listener::{self, ServerSocket, Tracked},
     slots::Holder,
@@ -14,8 +14,12 @@ use std::{
     collections::VecDeque,
     fs::File,
     io::{ErrorKind, Read, Write},
+    net::IpAddr,
     os::fd::{AsRawFd, FromRawFd},
-    sync::{Arc, Mutex},
+    sync::{
+        Arc, Mutex,
+        atomic::{AtomicBool, Ordering},
+    },
     thread::ThreadId,
     time::{Duration, Instant},
 };
@@ -92,7 +96,7 @@ pub(super) fn serve(
     };
     tracked.advance(Holder::Device(answer.device_id.clone()))?;
     send(&mut socket, &ChallengeVerdict::Accepted { level })?;
-    let served = pump(socket, tracked.id, answer.device_id, shared);
+    let served = pump(socket, tracked, answer.device_id, level);
     let _ = shared.requests.tell(ToActor::Changed);
     served
 }
@@ -136,11 +140,23 @@ const READ_AT_ONCE: usize = 64;
 /// threads wait for room in `queue`; the I/O thread's own replies go to `own`, since it is the
 /// one that drains both and must never wait on itself.
 struct Frames {
-    queue: async_channel::Sender<Vec<u8>>,
+    queue: async_channel::Sender<Frame>,
     own: Mutex<VecDeque<Vec<u8>>>,
     io_thread: ThreadId,
     wake: File,
     held: Share,
+}
+/// A message for the device, its size counted as held until the network has it.
+struct Frame {
+    message: Vec<u8>,
+    /// It is not sent once this is set. Kept until the network has the message, as whoever may
+    /// set it counts those that keep it.
+    dropped: Option<Arc<AtomicBool>>,
+}
+impl Frame {
+    fn is_dropped(&self) -> bool {
+        (self.dropped.as_ref()).is_some_and(|dropped| dropped.load(Ordering::SeqCst))
+    }
 }
 impl Outbox for Frames {
     fn send(&self, message: Vec<u8>) -> Result<()> {
@@ -154,7 +170,14 @@ impl Outbox for Frames {
             return Ok(());
         }
         self.held.add(message.len());
-        self.queue(message)
+        self.queue(message, None)
+    }
+    fn send_unless(&self, message: Vec<u8>, dropped: &Arc<AtomicBool>) -> Result<()> {
+        self.held.add(message.len());
+        self.queue(message, Some(dropped.clone()))
+    }
+    fn is_waiting(&self) -> bool {
+        !self.queue.is_empty()
     }
     fn reply(&self, message: Vec<u8>, large: Option<Permit>) -> Result<bool> {
         let fits = self.held.reserve(message.len());
@@ -163,7 +186,7 @@ impl Outbox for Frames {
         if !fits {
             return Ok(false);
         }
-        self.queue(message).map(|()| true)
+        self.queue(message, None).map(|()| true)
     }
     fn begin_large(&self) -> Result<Permit, &'static str> {
         Ok(Box::new(self.held.begin_large()?))
@@ -171,28 +194,40 @@ impl Outbox for Frames {
 }
 impl Frames {
     /// Queues a message already counted as held.
-    fn queue(&self, message: Vec<u8>) -> Result<()> {
+    fn queue(&self, message: Vec<u8>, dropped: Option<Arc<AtomicBool>>) -> Result<()> {
         self.queue
-            .send_blocking(message)
+            .send_blocking(Frame { message, dropped })
             .map_err(|_| anyhow::anyhow!("The device's connection closed"))?;
         let _ = (&self.wake).write(&[1]);
         Ok(())
     }
     /// The next message to write: the I/O thread's own replies first.
-    fn next(&self, queued: &async_channel::Receiver<Vec<u8>>) -> Option<Vec<u8>> {
+    fn next(&self, queued: &async_channel::Receiver<Frame>) -> Option<Frame> {
         let own = self
             .own
             .lock()
             .unwrap_or_else(|e| e.into_inner())
             .pop_front();
-        own.or_else(|| queued.try_recv().ok())
+        if let Some(message) = own {
+            return Some(Frame {
+                message,
+                dropped: None,
+            });
+        }
+        loop {
+            let frame = queued.try_recv().ok()?;
+            if !frame.is_dropped() {
+                return Some(frame);
+            }
+            self.held.release(frame.message.len());
+        }
     }
 }
 
 /// The messages the I/O thread writes. However it ends, a panic included, what is still queued
 /// goes, and the connection's share is the device's again, though requests still hold `Frames`.
 struct Queued {
-    messages: async_channel::Receiver<Vec<u8>>,
+    messages: async_channel::Receiver<Frame>,
     outbox: Arc<Frames>,
 }
 impl Drop for Queued {
@@ -207,10 +242,15 @@ impl Drop for Queued {
 /// until the device or the host closes the connection.
 fn pump(
     mut socket: ServerSocket,
-    connection: u64,
+    tracked: &Tracked,
     device: String,
-    shared: &Arc<Shared>,
+    level: AccessLevel,
 ) -> Result<()> {
+    let shared = &tracked.shared;
+    let IpAddr::V4(address) = tracked.address else {
+        bail!("The listener accepts only IPv4 connections");
+    };
+    keep_alive(&socket.get_ref().sock)?;
     let (wake_read, wake_write) = pipe()?;
     let (queue, queued) = async_channel::bounded(64);
     let outbox = Arc::new(Frames {
@@ -218,15 +258,21 @@ fn pump(
         own: Mutex::default(),
         io_thread: std::thread::current().id(),
         wake: wake_write,
-        held: shared.held.open(&device, connection),
+        held: shared.held.open(&device, tracked.id),
     });
     let queued = Queued {
         messages: queued,
         outbox: outbox.clone(),
     };
+    let device = DeviceConnection::new(tracked.id, device, address, outbox.clone());
+    let device = Arc::new(device);
+    let _gone = Gone(&device, shared);
     let mut session = Session::new(
         shared.requests.clone(),
-        Peer::Device { id: device },
+        Peer::Device {
+            connection: device.clone(),
+            level,
+        },
         shared.binary.clone(),
         outbox.clone(),
         shared.replying.clone(),
@@ -237,6 +283,7 @@ fn pump(
         let hello_ends = Instant::now() + limits.hello;
         // The size of the message being written, held until the network has all of it.
         let mut writing = 0;
+        let mut _writing = None;
         // The WebSocket pings read since everything was last written.
         let mut pings = 0;
         let (mut collecting_since, mut collected) = (Instant::now(), 0);
@@ -255,7 +302,8 @@ fn pump(
                     Err(error) => return closed_or_failed(error),
                 }
             }
-            // One message at a time, so what is held is known.
+            // One message at a time, so what is held is known, and the rest stays queued, where
+            // it can still be dropped.
             let blocked = loop {
                 match socket.flush() {
                     Ok(()) => {}
@@ -265,11 +313,13 @@ fn pump(
                     Err(error) => return closed_or_failed(error),
                 }
                 outbox.held.release(std::mem::take(&mut writing));
+                _writing = None;
                 pings = 0;
-                let Some(message) = outbox.next(&queued.messages) else {
+                let Some(Frame { message, dropped }) = outbox.next(&queued.messages) else {
                     break false;
                 };
                 writing = message.len();
+                _writing = dropped;
                 match socket.write(text(message)) {
                     Ok(()) => {}
                     Err(tungstenite::Error::Io(error)) if error.kind() == ErrorKind::WouldBlock => {
@@ -306,6 +356,54 @@ fn pump(
     // What was held is gone before its room is the device's again.
     drop(socket);
     served
+}
+
+/// Tells the actor the connection closed however serving it ends, a panic included, so a
+/// terminal is never left attached to it.
+struct Gone<'a>(&'a DeviceConnection, &'a Shared);
+impl Drop for Gone<'_> {
+    fn drop(&mut self) {
+        self.0.close();
+        let _ = self.1.requests.tell(ToActor::Closed {
+            connection: self.0.id,
+        });
+    }
+}
+
+/// Has TCP notice within about a minute that a device has gone, such as a phone out of reach, so
+/// its terminals are no longer attached: by probes while the connection is quiet, and while it
+/// is not, which probes leave alone, by how long what was sent may go unacknowledged.
+fn keep_alive(stream: &impl AsRawFd) -> Result<()> {
+    #[cfg(target_os = "macos")]
+    const IDLE: libc::c_int = libc::TCP_KEEPALIVE;
+    #[cfg(not(target_os = "macos"))]
+    const IDLE: libc::c_int = libc::TCP_KEEPIDLE;
+    /// `TCP_RXT_CONNDROPTIME` in seconds, which `libc` does not name.
+    #[cfg(target_os = "macos")]
+    const UNACKNOWLEDGED: (libc::c_int, libc::c_int) = (0x80, 60);
+    #[cfg(not(target_os = "macos"))]
+    const UNACKNOWLEDGED: (libc::c_int, libc::c_int) = (libc::TCP_USER_TIMEOUT, 60_000);
+    for (level, option, value) in [
+        (libc::SOL_SOCKET, libc::SO_KEEPALIVE, 1),
+        (libc::IPPROTO_TCP, IDLE, 30),
+        (libc::IPPROTO_TCP, libc::TCP_KEEPINTVL, 10),
+        (libc::IPPROTO_TCP, libc::TCP_KEEPCNT, 3),
+        (libc::IPPROTO_TCP, UNACKNOWLEDGED.0, UNACKNOWLEDGED.1),
+    ] {
+        let value: libc::c_int = value;
+        // SAFETY: each option takes one `c_int`, whose size is given.
+        let set = unsafe {
+            libc::setsockopt(
+                stream.as_raw_fd(),
+                level,
+                option,
+                (&raw const value).cast(),
+                size_of::<libc::c_int>() as libc::socklen_t,
+            )
+        };
+        anyhow::ensure!(set == 0, std::io::Error::last_os_error());
+    }
+    Ok(())
 }
 
 /// `Ok` when `error` means the device has gone, so only real failures are logged.
@@ -385,7 +483,7 @@ mod tests {
 
     type TestReply = async_channel::Sender<std::result::Result<serde_json::Value, String>>;
 
-    fn frames(io_thread: ThreadId) -> (Arc<Frames>, async_channel::Receiver<Vec<u8>>) {
+    fn frames(io_thread: ThreadId) -> (Arc<Frames>, async_channel::Receiver<Frame>) {
         let (queue, queued) = async_channel::bounded(64);
         let frames = Frames {
             queue,
@@ -397,7 +495,7 @@ mod tests {
         (Arc::new(frames), queued)
     }
     /// Frames another thread than this one writes.
-    fn queued_frames() -> (Arc<Frames>, async_channel::Receiver<Vec<u8>>) {
+    fn queued_frames() -> (Arc<Frames>, async_channel::Receiver<Frame>) {
         let other = std::thread::spawn(|| std::thread::current().id());
         frames(other.join().unwrap())
     }
@@ -421,7 +519,7 @@ mod tests {
     struct Connected {
         session: Session,
         frames: Arc<Frames>,
-        queued: async_channel::Receiver<Vec<u8>>,
+        queued: async_channel::Receiver<Frame>,
     }
     impl Connected {
         fn new(turn: Duration, answer: impl FnMut(Command, TestReply) + Send + 'static) -> Self {
@@ -430,7 +528,10 @@ mod tests {
             let mut connected = Self {
                 session: Session::new(
                     Requests::scripted(answer),
-                    Peer::Device { id: "a".into() },
+                    Peer::Device {
+                        connection: DeviceConnection::for_tests(1, "a"),
+                        level: AccessLevel::Control,
+                    },
                     Default::default(),
                     frames.clone(),
                     Arc::default(),
@@ -457,7 +558,7 @@ mod tests {
         fn next(&self) -> serde_json::Value {
             let deadline = Instant::now() + DEADLINE;
             loop {
-                if let Ok(message) = self.queued.try_recv() {
+                if let Ok(Frame { message, .. }) = self.queued.try_recv() {
                     self.frames.held.release(message.len());
                     return serde_json::from_slice(&message).unwrap();
                 }
@@ -574,6 +675,26 @@ mod tests {
         let (frames, _queued) = frames(std::thread::current().id());
         frames.send(vec![b' '; REPLY_BYTES]).unwrap();
         assert!(frames.send(vec![b' ']).is_err());
+    }
+
+    #[test]
+    fn what_is_dropped_while_it_waits_is_not_written_and_the_rest_is() {
+        let (frames, queued) = queued_frames();
+        let (gone, kept) = (Arc::new(AtomicBool::new(false)), Arc::default());
+        for (message, dropped) in [("1", Some(&gone)), ("2", None), ("3", Some(&gone))] {
+            match dropped {
+                Some(dropped) => frames.send_unless(message.into(), dropped).unwrap(),
+                None => frames.send(message.into()).unwrap(),
+            }
+        }
+        frames.send_unless("4".into(), &kept).unwrap();
+        gone.store(true, Ordering::SeqCst);
+        assert_eq!(frames.held.bytes(), 4, "each counts as held");
+        let written: Vec<_> = std::iter::from_fn(|| frames.next(&queued))
+            .map(|frame| frame.message)
+            .collect();
+        assert_eq!(written, [b"2", b"4"]);
+        assert_eq!(frames.held.bytes(), 2, "what is dropped is held no more");
     }
 
     #[test]

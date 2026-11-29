@@ -163,6 +163,8 @@ The level is read from the store for every command, so a change at the host appl
 | Every other workspace command, settings and `upload_attachment` included | yes | yes | refused |
 | Remote access, pairing, devices and levels | yes | refused | refused |
 | `stop_agents_and_quit`, `restart_host` | yes | refused | refused |
+| Using a terminal, and cutting one off (see [Terminal](#terminal)) | refused | yes, once allowed | refused |
+| Who may use a terminal, and stopping one at the host | yes | refused | refused |
 
 `docs/host-protocol.md` lists the roots. Every path is resolved, symlinks and `..` included, before it is checked. A `resolve_paths` whose references times bases pass 250,000 is refused with "Ask for fewer paths at once". A refused command runs nothing and answers with one of these errors:
 
@@ -182,6 +184,96 @@ A device attaches a file by uploading it, since the host cannot read the device'
 3. Name the finished upload in `send`'s `uploads`, in place of `attachments`. Sent again with the same message `id`, the message is stored once, with its uploads.
 
 The 50 MB attachment limit applies. An upload no `send` names is deleted after an hour. Two upload ids may not differ only in what the host's file system ignores, such as case; use random ones. The host holds a bounded number of uploads and bytes at once and refuses more with a sentence for a person.
+
+## Terminal
+
+A Control device can use a shell on the host, as the user the host runs as, once the human has allowed it. Each use needs a signature from a key of its own, which the iPhone keeps in the Secure Enclave behind Face ID. The commands are in `docs/host-protocol.md`'s table and the types in `workspace-core`'s `terminal.rs` and `face_id.rs`.
+
+### What it does not protect from
+
+- **Programs running as the same user, agents included, can read a session.** Wiffletree gives them no command for it and never stores the stream, but any of them can open the session's pseudo-terminal and read what is typed, write to its screen, or change the shell's startup files. The shell keeps its own history as usual. A secret typed here is no safer from them than in Terminal.app.
+- **The host cannot verify that an enrolled key is in a Secure Enclave or behind Face ID.** It sees a public key. Setup proves that the device that scanned the code offered the key, not how the device keeps it: a modified app can enrol an ordinary key.
+- **An allowed network does not identify anyone.** It stops callers on other networks before a terminal command is looked at. Any device on an allowed network passes it, and still needs a paired Control device and its key.
+- **A process under another user, such as `sudo`, or one that left the session can outlive it.** Nothing more can be typed to it or read from it through Wiffletree.
+
+### General
+
+- The capability `terminal` is in `welcome` only for a device with Control. Level, key and network are checked for every command. A device's Terminal switch is on while it has an allowed key.
+- Every command is refused on the host's own socket, with or without the app's credential: "A terminal can only be used from a paired device".
+- Every command gets a reply. `cols` and `rows` are 1 to 1000. Offsets and sequence numbers are below 2^53.
+- Unasked messages are top-level objects beside `event`, `{"terminal_output": {…}}` and `{"terminal_closed": {…}}`, and go only to the attached connection, subscribed or not.
+- Deadlines are on a clock that counts time asleep and that setting the wall clock does not move: `CLOCK_MONOTONIC_RAW` on macOS, `CLOCK_BOOTTIME` on Linux. They are checked when a command comes, and once a second besides.
+- A device is the one that signed the challenge on its connection. Being shown as connected decides nothing: that mark is set before the signature is checked.
+
+### Setting up
+
+1. At the host, the human asks to set up Terminal for a Control device. `terminal_enroll_open` makes a 16-byte secret for that device, valid for 2 minutes and one use, shown only as a QR code holding `{"terminal_secret": "<base64>", "host_id": "<hex>", "device_id": "<hex>"}`. Opening another, or closing the code, voids the last and forgets any request made with it.
+2. The device scans it, checks that both ids are this host's and its own, and sends `terminal_enroll {public_key, proof}`. `proof` is HMAC-SHA256 under the secret over `wiffletree-terminal-enroll-v1` and, each behind its length as 4 bytes big-endian, the public key (65 bytes), the host's id and the device's id (32 raw bytes each).
+3. A missing, wrong, expired or voided one changes nothing and answers "That code no longer works. Show a new one on Studio Mac". The first right proof spends the secret and makes the request. The same key again answers `{"waiting": {}}`; another key with a right proof answers `{"already_used": {}}`, and the host warns of it. Wrong proofs are not limited: 128 bits cannot be guessed, and a limit would let anyone lock setup out.
+4. The human allows only on what the device says for `waiting`. `terminal_allow` names the full key id and is refused if the request is no longer for it. An older key stays in force until then, and allowing another ends the device's sessions (`revoked`) with it, since a new face may mean a new person. After `waiting`, the device vouches only while a fresh `terminal_status` gives its own full key id as `pending_key_id`: a second code, proven with another key, would otherwise have it vouch for that one. Declining, or 10 minutes, forgets the request and the secret. They are only in the host's memory, so a restart forgets them too.
+
+### Commands
+
+| Command | Fields | Reply |
+| --- | --- | --- |
+| `terminal_status` | none | `{enabled, pending_key_id, key_id, network_allowed, sessions: [{terminal_id, opened_at, attached, ends_at}]}`, this device's only. `pending_key_id` is the full id of the key its request asks to use, `null` when no request waits. `key_id` is the key in force, `null` when there is none. Times are Unix milliseconds |
+| `terminal_enroll` | `public_key`, `proof` | `{waiting: {}}` or `{already_used: {}}` |
+| `terminal_forget` | none | `{}`; forgets this device's key and request and ends its sessions |
+| `terminal_nonce` | none | `{nonce}` |
+| `terminal_open` | `nonce`, `signature`, `cols`, `rows` | `{opened: {terminal_id, resume_token}}` or `{face_id_needed: {}}` |
+| `terminal_attach` | `terminal_id`, `from`, `cols`, `rows`, and either `nonce` and `signature` or `resume_token` | `{attached: {from, next_input, resume_token}}`, `{ended: {reason, exit_status}}` or `{face_id_needed: {}}` |
+| `terminal_input` | `terminal_id`, `seq`, `bytes` | `{next_input, full}` |
+| `terminal_resize` | `terminal_id`, `cols`, `rows` | `{}` |
+| `terminal_ack` | `terminal_id`, `offset` | `{}` |
+| `terminal_close` | `terminal_id` | `{}` |
+| `terminal_devices` | none | `{devices: [{device_id, name, enabled, sessions}]}`, every Control device |
+| `terminal_turn_off` | `device_id`, `terminal_id` or `null` | `{}`; ends that session or, with `null`, forgets the device's key and request and ends its sessions |
+
+`terminal_status`, `terminal_enroll`, `terminal_forget`, `terminal_devices` and `terminal_turn_off` need Control, from any network. The rest also need the device allowed ("Terminal is off for this device. Allow it on Studio Mac") and an allowed network ("Connect to your VPN to use Terminal on Studio Mac"). `terminal_input`, `terminal_resize` and `terminal_ack` work only on the attached connection, and `terminal_close` on any of the device's. A session of another device is answered as one that does not exist: "That terminal has ended".
+
+No device can open, allow or turn on anything for another. A stop or turn-off from a device is recorded with the device that sent it, and raises the Inbox note "MacBook turned off Terminal for iPhone". `terminal_forget` is recorded with its device and raises none. These notes are in the snapshot only of a client whose `Hello` lists the `terminal` capability: one from before them could not read a snapshot that holds one. The `attention` count includes them all the same. Each open raises "Terminal opened from iPhone at 09:38", in place of that device's last.
+
+### The Face ID signature
+
+- The key is P-256 and signs like the others on this page. Its id is all 64 characters; a screen may show the first 8 to name it, and nothing is decided by them.
+- The message is the bytes `wiffletree-terminal-v1`, then five fields, each behind its length as 4 bytes big-endian: the action (`open` or `attach`), the nonce (32 raw bytes), the host's id and the device's id (32 raw bytes each), and the terminal's id in UTF-8, empty for `open`.
+- A nonce belongs to the connection that asked, lives 60 seconds, is one at a time, and is spent by any attempt, a failed one included.
+- A wrong, spent or expired signature, nonce or token is answered `face_id_needed`, the same for each, before the session is looked up.
+- The resume token is 32 random bytes for one session and device, only in memory. It works until 5 minutes after the last signature, and using it adds none. A signed attach replaces it. It goes with the enrolment or the switch. After its session ends it still tells how that ended, until its own 5 minutes are up.
+
+### Output
+
+- `terminal_output` is `{terminal_id, offset, bytes}`: at most 64 KiB, at `offset` counted from the session's start.
+- `terminal_ack` says how many bytes the device has drawn. An older offset is ignored, and one beyond what was ever sent is refused. While a connection is attached, the host stops reading the shell at 256 KiB not acked, so a program that floods is held back. While none is, it keeps reading, and keeps the last 1 MiB.
+- The reply to an attach goes out before any output from it, and everything kept is sent from its `from`, which is later than asked when output was lost. A `from` beyond the end is refused. Every attach sets the acked offset to its `from`.
+- An attach from another connection takes the session over: the old one gets `terminal_closed` with `taken_over` and nothing more. One on the attached connection itself starts replay again from its `from`.
+
+### Input
+
+- `seq` starts at 1 and rises by 1. Below `next_input` it was applied already, changes nothing and answers `next_input`, so input sent again after a drop is typed once. Above it, it is refused.
+- Input goes whole into a queue of 256 KiB that is written to the shell in order and outlives a drop or a takeover. Without room for all of it the reply is `full: true` and nothing is applied: try the same `seq` again after 100 ms, then at growing intervals up to a second. The reply never waits for the program.
+- A command carries 1 byte to 64 KiB.
+
+### Ending
+
+- `terminal_closed` is `{terminal_id, reason, exit_status}`. The reasons are `exited`, `closed`, `stopped`, `revoked`, `away_too_long`, `host_quit` and `taken_over`. `exit_status` is `null` unless the reason is `exited`: the shell's code, or 128 and the signal that ended it.
+- A session whose connection drops ends 10 minutes later unless one attaches. TCP is asked to notice a device that vanished within about a minute: by keepalive after 30 quiet seconds, three probes 10 seconds apart, and by giving up on what it does not acknowledge for 60 seconds.
+- Ending cuts input and output at once, then sends SIGHUP to the session's process groups and, after 5 seconds, SIGKILL. For `exited` and `closed`, what was read before is sent, then `terminal_closed`. For every other reason no more output is sent to anyone, what waits in a connection's queue included, only `terminal_closed`; a revoke also stops what one that had exited or been closed was still sending. What was already handed to the network cannot be called back. The last output of a shell that exits may not arrive.
+- A session that ended with no connection attached is remembered for 10 minutes, and an attach that passes its check is answered `ended`. One attached when it ended is told by `terminal_closed` and not remembered.
+- Turning a device off, allowing it another key, View only, Remove, pairing it again, removing the network it is attached from, and turning remote access off end its sessions with `revoked`; a session being opened meanwhile is never opened. The host stopping ends all with `host_quit`.
+- A device has at most 2 sessions and a host 4: "Close another terminal first".
+
+### Allowed networks
+
+Terminals work only from the IPv4 networks listed at the host, in CIDR form; with none listed, from nowhere. The check is on the peer address of the TCP connection. Only private networks (`10.0.0.0/8`, `172.16.0.0/12`, `192.168.0.0/16`), `100.64.0.0/10`, which Tailscale uses, link-local (`169.254.0.0/16`) and loopback ones (`127.0.0.0/8`) are accepted, since every other may hold public addresses. Loopback is for a VPN that ends in a program on the Mac, such as Tailscale's userspace networking, whose callers arrive from `127.0.0.1`. Listing it lets in whatever any program there forwards, so leave it out otherwise.
+
+### What the host keeps
+
+Each device's public key, the networks, and for each session its device, when it opened and closed, how it ended and how many bytes went each way. The history stays when a device is removed. Never what was typed or shown, and never a nonce, token, secret or signature: these are in no event, snapshot, log or error.
+
+### Terminal test vectors
+
+`crates/workspace-core/tests/fixtures/terminal_vectors.json` has the setup message, its proof and the QR code's text, and the messages and signatures of an open and an attach, with the keys' secrets. The device and host keys are pairing's, and the terminal key's secret is the SHA-256 of `wiffletree terminal key`. A Rust test regenerates them and fails if they change. `swift scripts/check_terminal_vectors.swift crates/workspace-core/tests/fixtures/terminal_vectors.json` puts each message together and checks it with CryptoKit; all hold.
 
 ## Errors
 
