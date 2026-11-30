@@ -17,9 +17,11 @@ pub mod compaction;
 mod compile;
 pub mod context;
 pub mod control;
+mod convening;
 mod conversation;
 mod conversation_actions;
 mod conversation_loops;
+pub(crate) mod councils;
 pub mod desktop_driver;
 pub mod detection;
 mod diffs;
@@ -587,6 +589,20 @@ impl Host {
         let sessions = self.sessions()?;
         let tx = self.db.transaction()?;
         for mut session in sessions {
+            // A council member is read-only, so its turn simply runs again: its council keeps
+            // the replies it has and resumes the others.
+            if session.status == Status::Working && session.role == Role::CouncilMember {
+                session.status = Status::Ready;
+                tx.execute(
+                    "UPDATE sessions SET data=?2 WHERE id=?1",
+                    params![session.id, encode(&session)?],
+                )?;
+                tx.execute(
+                    "UPDATE messages SET receipt='queued' WHERE recipient=?1 AND receipt='delivered'",
+                    [&session.id],
+                )?;
+                continue;
+            }
             if session.status == Status::Working {
                 session.status = Status::Disconnected;
                 tx.execute(
@@ -695,7 +711,7 @@ impl Host {
         let me_facts = self.me_facts(&projects)?;
         let reads = self.pull_request_reads()?;
         let answers = self.pull_request_answers(&reads)?;
-        Ok(Snapshot { project_tags, me_facts, projects, spaces, space_locals, issue_trackers: self.issue_trackers()?, last_filed_space: self.last_filed_space()?, linear_import: self.linear.status.clone(), repositories: self.repositories()?, open_ticket_repositories: repositories::open_ticket_repositories(&self.db)?, sessions: self.live_sessions()?, attention: self.list_data(&format!("SELECT data FROM attention WHERE {WITH_THE_HUMAN} ORDER BY rowid"), [])?, questions_with_parent: self.questions_with_parents()?, tickets: self.list_data::<Ticket, _>(&format!("SELECT data FROM tickets WHERE {} OR id IN (SELECT json_extract(data,'$.ticket_id') FROM runtimes WHERE session_id IN ({in_turn})) ORDER BY rowid", tickets_listed(true)), [&turning])?.into_iter().map(|t| self.shown_ticket(t)).collect(), runtimes: self.list_data(&format!("SELECT data FROM runtimes WHERE session_id IN (SELECT id FROM sessions WHERE {}) OR session_id IN ({in_turn}) ORDER BY rowid", sessions_where(true)), [&turning])?, archive_stamp: self.archive_stamp()?, message_revisions: self.message_revisions()?, archived_sessions: self.db.query_row(&format!("SELECT count(*) FROM sessions WHERE {ARCHIVED_FLAG}=1"), [], |r| r.get(0))?, tickets_owned: (self.db.prepare("SELECT coordinator_id,count(*) FROM tickets GROUP BY coordinator_id")?).query_map([], |r| Ok((r.get(0)?, r.get(1)?)))?.collect::<rusqlite::Result<_>>()?, live_projects: self.live_projects()?, repository_roots: self.repository_roots()?, missing_repositories: self.missing_repositories()?, schedules: self.active_schedules(None)?, model_selection: self.model_selection()?, guide_saved: self.shared().guide().is_some(), undelivered: self.undelivered()?, branch_warnings: self.open_branch_warnings()?, pull_request_checks: self.pull_request_checks.values().cloned().collect(), pull_requests_watched: Some(reads.watched), pull_request_reads: Some(reads.reads), pull_requests_another_open: Some(reads.another_open), pull_requests_unwatched: Some(reads.unwatched), pull_request_answers: Some(answers), questions_waiting: self.questions_waiting()?, allowed_owners: self.settings().allowed_owners, github_error: self.github_error.clone(), keeper_parts: self.keeper_parts(), keeper: self.settings().keeper, running_processes: self.running_process_counts()?, workspace_notes: self.workspace_notes(&skills)?, skills, core_instructions: provider::core_instructions(), brain_procedures: vec![workspace_core::skills::CoreInstructions::new("brain compiles", compile::PROCEDURE)], installed_skills: self.installed_skills(), still_needs: self.still_needs()?, settings_sync: self.sync_status()?, keeper_held: self.keeper_held(), assistant_name: self.assistant_name(), threads: self.thread_tabs(now())?, jobs: self.job_states()?, conversation: self.conversation_state()?, evaluations: self.listed_evaluations()?, evaluator_permissions: self.evaluator_permissions()? })
+        Ok(Snapshot { project_tags, me_facts, projects, spaces, space_locals, issue_trackers: self.issue_trackers()?, last_filed_space: self.last_filed_space()?, linear_import: self.linear.status.clone(), repositories: self.repositories()?, open_ticket_repositories: repositories::open_ticket_repositories(&self.db)?, sessions: self.live_sessions()?, attention: self.list_data(&format!("SELECT data FROM attention WHERE {WITH_THE_HUMAN} ORDER BY rowid"), [])?, questions_with_parent: self.questions_with_parents()?, tickets: self.list_data::<Ticket, _>(&format!("SELECT data FROM tickets WHERE {} OR id IN (SELECT json_extract(data,'$.ticket_id') FROM runtimes WHERE session_id IN ({in_turn})) ORDER BY rowid", tickets_listed(true)), [&turning])?.into_iter().map(|t| self.shown_ticket(t)).collect(), runtimes: self.list_data(&format!("SELECT data FROM runtimes WHERE session_id IN (SELECT id FROM sessions WHERE {}) OR session_id IN ({in_turn}) ORDER BY rowid", sessions_where(true)), [&turning])?, archive_stamp: self.archive_stamp()?, message_revisions: self.message_revisions()?, archived_sessions: self.db.query_row(&format!("SELECT count(*) FROM sessions WHERE {ARCHIVED_FLAG}=1"), [], |r| r.get(0))?, tickets_owned: (self.db.prepare("SELECT coordinator_id,count(*) FROM tickets GROUP BY coordinator_id")?).query_map([], |r| Ok((r.get(0)?, r.get(1)?)))?.collect::<rusqlite::Result<_>>()?, live_projects: self.live_projects()?, repository_roots: self.repository_roots()?, missing_repositories: self.missing_repositories()?, schedules: self.active_schedules(None)?, model_selection: self.model_selection()?, guide_saved: self.shared().guide().is_some(), undelivered: self.undelivered()?, branch_warnings: self.open_branch_warnings()?, pull_request_checks: self.pull_request_checks.values().cloned().collect(), pull_requests_watched: Some(reads.watched), pull_request_reads: Some(reads.reads), pull_requests_another_open: Some(reads.another_open), pull_requests_unwatched: Some(reads.unwatched), pull_request_answers: Some(answers), questions_waiting: self.questions_waiting()?, allowed_owners: self.settings().allowed_owners, github_error: self.github_error.clone(), keeper_parts: self.keeper_parts(), keeper: self.settings().keeper, running_processes: self.running_process_counts()?, workspace_notes: self.workspace_notes(&skills)?, skills, councils: self.councils(), core_instructions: provider::core_instructions(), brain_procedures: vec![workspace_core::skills::CoreInstructions::new("brain compiles", compile::PROCEDURE)], installed_skills: self.installed_skills(), still_needs: self.still_needs()?, settings_sync: self.sync_status()?, keeper_held: self.keeper_held(), assistant_name: self.assistant_name(), threads: self.thread_tabs(now())?, jobs: self.job_states()?, conversation: self.conversation_state()?, evaluations: self.listed_evaluations()?, evaluator_permissions: self.evaluator_permissions()? })
     }
     /// The snapshot's sessions: the live ones, then archived ones still in a turn, which show as
     /// working until it ends.
@@ -2439,6 +2455,26 @@ impl Host {
                 self.skills().restore(skill, &entry)?;
                 self.changed_skill(skill)?
             }
+            Command::SaveCouncil { slug, text } => {
+                let slug = self.skills().save_council(slug.as_deref(), &text)?;
+                serde_json::to_value(self.council_state(&slug))?
+            }
+            Command::SaveCouncilRules { slug, rules } => {
+                self.skills().save_council_rules(&slug, &rules)?;
+                serde_json::to_value(self.council_state(&slug))?
+            }
+            Command::ResetCouncil { slug } => {
+                self.skills().reset_council(&slug)?;
+                serde_json::to_value(self.council_state(&slug))?
+            }
+            Command::RestoreCouncil { slug, entry } => {
+                self.skills().restore_council(&slug, &entry)?;
+                serde_json::to_value(self.council_state(&slug))?
+            }
+            Command::DeleteCouncil { slug } => {
+                self.skills().delete_council(&slug)?;
+                Value::Null
+            }
             Command::CheckSettingsRepository { repository } => serde_json::to_value(sync::check(
                 &self.home,
                 &repository,
@@ -2633,6 +2669,9 @@ impl Host {
                 serde_json::to_value(self.compare_paused(repository.as_deref(), &path)?)?
             }
             Command::SkillHistory { skill } => serde_json::to_value(self.skills().listing(skill))?,
+            Command::CouncilHistory { slug } => {
+                serde_json::to_value(self.skills().council_history(&slug))?
+            }
             Command::BehaviorCatalog => serde_json::to_value(behaviors::catalog())?,
             Command::LayerValues { scope } => serde_json::to_value(self.layer_values(&scope)?)?,
             Command::SpaceModels { space_id } => {

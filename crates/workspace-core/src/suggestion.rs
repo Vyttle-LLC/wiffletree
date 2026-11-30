@@ -89,6 +89,8 @@ pub enum Seed {
     /// Any other reviewer, such as a style pass.
     Reviewer,
     Keeper,
+    /// One choice on each provider, for council members.
+    Council,
     Assistant,
 }
 /// Each provider's model and effort for a line, and which provider comes first.
@@ -109,7 +111,7 @@ impl Seed {
         };
         let claude_first = Provider::Claude;
         match self {
-            Self::Coordinator => (pair(OPUS_HIGH, SOL_HIGH, claude_first), None),
+            Self::Coordinator | Self::Council => (pair(OPUS_HIGH, SOL_HIGH, claude_first), None),
             Self::Implementer => (
                 pair(("opus", "medium"), SOL_HIGH, claude_first),
                 Some(pair(("sonnet", "high"), SOL_MEDIUM, claude_first)),
@@ -222,10 +224,12 @@ pub fn closest(
     }
 }
 
-/// The seeded rows for every job, the verifiers' with their lens.
+/// The seeded rows for every job, the verifiers' with their lens, with a PR keeper row when
+/// `keeper` and a Council row when `council`.
 pub fn seed_jobs(
     verifiers: &[(VerifierConfig, Option<Provider>)],
     keeper: bool,
+    council: bool,
     usable: &[Provider],
     available: &[ModelOption],
 ) -> Vec<JobRow> {
@@ -241,10 +245,15 @@ pub fn seed_jobs(
         (job, Seed::of_verifier(verifier, *lens))
     });
     let keeper = keeper.then_some((Job::Keeper, Seed::Keeper));
-    (fixed.into_iter().chain(verifiers).chain(keeper))
-        .chain([(Job::Assistant, Seed::Assistant)])
-        .filter_map(|(job, seed)| seed_row(job, seed, usable, available))
-        .collect()
+    let council = council.then_some((Job::Council, Seed::Council));
+    (fixed
+        .into_iter()
+        .chain(verifiers)
+        .chain(keeper)
+        .chain(council))
+    .chain([(Job::Assistant, Seed::Assistant)])
+    .filter_map(|(job, seed)| seed_row(job, seed, usable, available))
+    .collect()
 }
 
 /// A setup that uses only the providers found installed and signed in, with the mockup's rows
@@ -268,7 +277,7 @@ pub fn suggest(detection: &Detection, catalog: &[ModelOption]) -> Setup {
     let jobs = if usable.is_empty() {
         vec![]
     } else {
-        seed_jobs(&verifiers, true, &usable, catalog)
+        seed_jobs(&verifiers, true, true, &usable, catalog)
     };
     Setup {
         selection: ModelSelection {

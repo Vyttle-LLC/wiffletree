@@ -477,6 +477,7 @@ impl Host {
             // Before its caller is archived, so the caller still gets the request's one message.
             host.withdraw_request(&mut ticket, &format!("the ticket was {state}"))?;
             host.withdraw_merge(&mut ticket, &format!("the ticket was {state}"))?;
+            host.abandon_councils(&mut ticket, &format!("the ticket was {state}"))?;
             for agent in host.ticket_agents(&ticket.id)? {
                 host.set_archived(&agent.id, true)?;
             }
@@ -562,6 +563,7 @@ impl Host {
         if session.role == Role::ProjectOrchestrator {
             context["model_selection"] = self.model_context(&session.project_id)?;
             context["behaviors"] = self.behaviors_context(&session.project_id)?;
+            context["councils"] = self.councils_context();
             context["project"]["tags"] = json!(self.tags_of(&session.project_id)?);
             let created = self.created_projects(&session)?;
             if !created.is_empty() {
@@ -679,6 +681,12 @@ impl Host {
             agents.push(json!({"id":s.id,"name":s.name,"role":s.role,"focus":runtime.focus,"status":s.status,"archived":s.archived}));
         }
         let mut entry = serde_json::to_value(ticket)?;
+        // A council's instructions are its members'; the coordinator reads the result.
+        for council in entry["councils"].as_array_mut().into_iter().flatten() {
+            if let Some(council) = council.as_object_mut() {
+                council.remove("instructions");
+            }
+        }
         entry["repository"] = json!(Self::repository_name(repositories, ticket));
         entry["agents"] = json!(agents);
         if let Some(warnings) = warnings.iter().find(|w| w.ticket_id == ticket.id) {
@@ -1051,6 +1059,8 @@ impl Host {
                     self.verify_ticket(&ticket.id, level, small)?,
                 )?)
             }
+            "convene_council" => self.convene_council(&session, &args),
+            "reply_to_council" => self.reply_to_council(&session, &args),
             "triage_findings" => {
                 let ticket = self.owned_ticket(id, string("ticket_id")?)?;
                 let decisions: Vec<verification::Triage> =

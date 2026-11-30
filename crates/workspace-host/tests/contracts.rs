@@ -89,6 +89,8 @@ fn the_tool_list_offers_ticket_tools_and_no_repository_coordinator_tools() {
             "request_repository",
             "assign_ticket",
             "verify_ticket",
+            "convene_council",
+            "reply_to_council",
             "send_message",
             "report",
             "set_plan",

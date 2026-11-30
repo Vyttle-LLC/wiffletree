@@ -6,6 +6,7 @@
 //! what these pages change.
 use super::*;
 mod behaviors;
+mod councils;
 mod installed;
 use chrono::{DateTime, Local, NaiveDateTime};
 use gpui_component::{Disableable, Selectable, button::ButtonVariants};
@@ -18,7 +19,7 @@ use workspace_core::skills::{
 };
 
 /// What the Skills page shows: its list, the fixed core at one of its parts, one skill, its
-/// history or a review of its merge.
+/// history or a review of its merge, or the open council's page or history.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(super) enum SkillView {
     List,
@@ -26,6 +27,8 @@ pub(super) enum SkillView {
     Skill(Skill),
     History(Skill),
     Review(Skill),
+    Council,
+    CouncilHistory,
 }
 
 /// The page draws again for another workspace or catalog: merge notes and questions name their
@@ -709,6 +712,7 @@ fn entry_title(entry: &Entry) -> String {
         Change::SavedRewrite => "Saved your rewrite".into(),
         Change::MarkedUpToDate => "Marked up to date".into(),
         Change::ResetToStock => "Reset to stock".into(),
+        Change::Deleted => "Deleted".into(),
         Change::Restored { entry } => format!("Restored the version of {}", entry_time(entry)),
         Change::NewStockVersion { previous } => {
             format!("New stock version {previous} → {}", entry.stock_version)
@@ -830,6 +834,7 @@ fn core_tab(part: &CoreInstructions) -> String {
         "the Assistant" => "Assistant contract",
         "the Assistant and issue threads" => "Assistant",
         "job runs" => "Job run",
+        "council members" => "Council member",
         _ => &part.name,
     };
     format!("{label} {}", part.version)
@@ -870,6 +875,8 @@ pub(super) struct BehaviorsPage {
     verifiers: Entity<verifiers::VerifierEditor>,
     /// The running host's core instructions with their texts, read when the core page opens.
     core: Vec<CoreText>,
+    /// The open council as the human edits it.
+    council_draft: Option<councils::CouncilDraft>,
 }
 impl EventEmitter<Intent> for BehaviorsPage {}
 impl BehaviorsPage {
@@ -908,6 +915,7 @@ impl BehaviorsPage {
             skill_wordings: Default::default(),
             verifiers,
             core: vec![],
+            council_draft: None,
         }
     }
     /// An editor without unsaved edits follows the saved rules or rewrite in each snapshot, and
@@ -1154,13 +1162,18 @@ impl BehaviorsPage {
             },
             SkillView::History(skill) => self.history_page(skill, p, cx),
             SkillView::Review(skill) => self.review_page(skill, p, cx),
+            SkillView::Council => self.council_page(p, cx),
+            SkillView::CouncilHistory => self.council_history_page(p, cx),
             SkillView::List => self.skills_list(p, cx),
         };
         let shown = match self.skill_view {
             SkillView::Skill(skill) | SkillView::History(skill) | SkillView::Review(skill) => {
                 self.skill_state(skill)
             }
-            SkillView::Core(_) | SkillView::List => None,
+            SkillView::Core(_)
+            | SkillView::List
+            | SkillView::Council
+            | SkillView::CouncilHistory => None,
         };
         let (Some(confirm), Some(state)) = (self.confirming.clone(), shown) else {
             return page;
@@ -1177,6 +1190,7 @@ impl BehaviorsPage {
             .flex_col()
             .gap_2()
             .child(eyebrow("WIFFLETREE", p))
+            .child(self.councils_list(p, cx))
             .child(self.ways_of_working(p, cx))
             .child(self.brain_procedures(p))
             .child(eyebrow("THIS MAC", p).pt_4())
@@ -2349,6 +2363,17 @@ impl Requests for BehaviorsPage {
                 Ok(state) => self.skill_saved(state, cx),
                 Err(error) => eprintln!("Dismissed skill merge: {error}"),
             },
+            Command::SaveCouncil { .. }
+            | Command::SaveCouncilRules { .. }
+            | Command::ResetCouncil { .. }
+            | Command::RestoreCouncil { .. } => match serde_json::from_value(value) {
+                Ok(saved) => self.council_saved(saved, window, cx),
+                Err(error) => eprintln!("Saved council: {error}"),
+            },
+            Command::DeleteCouncil { .. } => {
+                toast("Deleted the council; its history is kept", window, cx);
+                self.open_skill(SkillView::List, window, cx);
+            }
             _ => {}
         }
     }
@@ -2556,7 +2581,8 @@ mod tests {
                 "Thread contract v3",
                 "Assistant contract v2",
                 "Assistant v6",
-                "Job run v3"
+                "Job run v3",
+                "Council member v1"
             ]
         );
     }

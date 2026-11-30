@@ -109,13 +109,21 @@ pub(crate) fn check_text(what: &str, text: &str) -> Result<()> {
     );
     Ok(())
 }
-/// The text the human edits in a skill's folder of the shared folder: rules or a rewrite.
+/// The text the human edits in a skill's or a council's folder of the shared folder: rules or a
+/// rewrite.
 pub(crate) fn is_edited_text(path: &str) -> bool {
     let mut parts = path.split('/');
-    let parts = [(); 4].map(|()| parts.next());
+    let parts = [(); 5].map(|()| parts.next());
     matches!(
         parts,
-        [Some("skills"), Some(_), Some(RULES | REWRITE), None]
+        [Some("skills"), Some(_), Some(RULES | REWRITE), None, None]
+            | [
+                Some("skills"),
+                Some(councils::FOLDER),
+                Some(_),
+                Some(RULES | REWRITE),
+                None
+            ]
     )
 }
 /// The note of the "Merged" entry `name`, as this machine shows it.
@@ -136,8 +144,15 @@ pub(crate) fn line_diff(old: &str, new: &str) -> Vec<Line> {
     lines.collect()
 }
 pub struct SkillStore<'a> {
-    root: PathBuf,
-    recorder: Option<shared::Recorder<'a>>,
+    pub(crate) root: PathBuf,
+    pub(crate) recorder: Option<shared::Recorder<'a>>,
+}
+/// Where a skill's files are kept, the key sync's record marks while they change, and the stock
+/// version its history entries record: a role skill's, or a council's.
+pub(crate) struct Place {
+    pub(crate) folder: PathBuf,
+    pub(crate) key: String,
+    pub(crate) stock_version: String,
 }
 impl SkillStore<'_> {
     pub fn new(root: PathBuf) -> Self {
@@ -149,36 +164,19 @@ impl SkillStore<'_> {
     fn folder(&self, skill: Skill) -> PathBuf {
         self.root.join(skill.folder())
     }
-    /// A file that cannot be read counts as missing, and says why. In Rewrite mode the rules
-    /// are not read, since none are sent.
+    fn place(&self, skill: Skill) -> Place {
+        Place {
+            folder: self.folder(skill),
+            key: format!("skills/{}/", skill.folder()),
+            stock_version: stock_version(skill).into(),
+        }
+    }
     fn read(&self, skill: Skill) -> (Edits, Option<String>) {
-        let folder = self.folder(skill);
-        let mut unreadable = vec![];
-        let mut read = |file: &str| match fs::read_to_string(folder.join(file)) {
-            Ok(text) => Some(text),
-            Err(error) if error.kind() == ErrorKind::NotFound => None,
-            Err(error) => {
-                unreadable.push(format!("{file} could not be read: {error}"));
-                None
-            }
-        };
-        let rewrite = read(REWRITE).map(|text| Rewritten {
-            text,
-            base: read(BASE).unwrap_or_default(),
-        });
-        let rules = match rewrite {
-            Some(_) => String::new(),
-            None => read(RULES).unwrap_or_default(),
-        };
-        let unreadable = (!unreadable.is_empty()).then(|| unreadable.join("; "));
-        (Edits { rules, rewrite }, unreadable)
+        read_edits(&self.folder(skill))
     }
     /// What the human has written, refused while a file cannot be read, so no change drops it.
     fn readable(&self, skill: Skill) -> Result<Edits> {
-        match self.read(skill) {
-            (edits, None) => Ok(edits),
-            (_, Some(unreadable)) => bail!("{unreadable}"),
-        }
+        readable_edits(&self.folder(skill))
     }
     pub fn state(&self, skill: Skill) -> SkillState {
         let (Edits { rules, rewrite }, unreadable) = self.read(skill);
@@ -538,38 +536,19 @@ impl SkillStore<'_> {
         let machine = sync::machine_name();
         workspace_core::skills::History { entries, machine }
     }
-    /// Oldest first, an entry that cannot be read with why. A history that cannot be read
-    /// counts as none.
     fn entries(&self, skill: Skill) -> Vec<Recorded> {
-        let Ok(files) = fs::read_dir(self.folder(skill).join(HISTORY)) else {
-            return vec![];
-        };
-        let mut entries = files
-            .filter_map(|file| {
-                let path = file.ok()?.path();
-                let name = path
-                    .file_name()?
-                    .to_str()?
-                    .strip_suffix(".json")?
-                    .to_owned();
-                let entry = fs::read(&path)
-                    .map_err(|error| error.to_string())
-                    .and_then(|bytes| {
-                        serde_json::from_slice(&bytes).map_err(|error| error.to_string())
-                    });
-                Some(Recorded { name, entry })
-            })
-            .collect::<Vec<_>>();
-        entries.sort_by(|a, b| a.name.cmp(&b.name));
-        entries
+        history_entries(&self.folder(skill))
+    }
+    fn change(&self, skill: Skill, change: Change, edits: Edits) -> Result<()> {
+        self.change_at(&self.place(skill), change, edits)
     }
     /// Makes the files hold `edits` and records the change, all or nothing: the new files are
     /// staged first, then each file the change touches is moved aside and its new one renamed
     /// into place, and a failure at any step, the record's included, puts back what was moved.
     /// `rewrite.md` decides the mode, so it changes last. The other mode's file is ignored in
     /// this one, so it is removed afterwards when it can be.
-    fn change(&self, skill: Skill, change: Change, edits: Edits) -> Result<()> {
-        let _writing = self.writing(skill);
+    pub(crate) fn change_at(&self, place: &Place, change: Change, edits: Edits) -> Result<()> {
+        let _writing = self.writing_at(&place.key);
         let (files, leftover) = match &edits.rewrite {
             Some(Rewritten { text, base }) => (
                 [(BASE, Some(base.as_str())), (REWRITE, Some(text.as_str()))],
@@ -580,23 +559,23 @@ impl SkillStore<'_> {
                 ([(RULES, rules), (REWRITE, None)], BASE)
             }
         };
-        let folder = self.folder(skill);
-        fs::create_dir_all(&folder)?;
+        let folder = &place.folder;
+        fs::create_dir_all(folder)?;
         let staged = (files.into_iter())
             .map(|(file, text)| {
-                let staged = text.map(|text| stage(&folder, text)).transpose()?;
+                let staged = text.map(|text| stage(folder, text)).transpose()?;
                 Ok((folder.join(file), staged))
             })
             .collect::<Result<Vec<_>>>()?;
         let mut moved = vec![];
         let replace = || -> Result<(PathBuf, Vec<u8>)> {
             for (path, staged) in staged {
-                moved.push(Moved::aside(&folder, path.clone())?);
+                moved.push(Moved::aside(folder, path.clone())?);
                 if let Some(staged) = staged {
                     staged.persist(&path)?;
                 }
             }
-            self.record(skill, change, edits.clone())
+            self.record_at(place, change, edits.clone())
         };
         let entry = match replace() {
             Ok(entry) => entry,
@@ -624,27 +603,36 @@ impl SkillStore<'_> {
             _ => self.recorded(&folder.join(leftover), None),
         }
     }
-    fn recorded(&self, path: &Path, content: Option<&[u8]>) -> Result<()> {
+    pub(crate) fn recorded(&self, path: &Path, content: Option<&[u8]>) -> Result<()> {
         match &self.recorder {
             Some(recorder) => recorder.wrote(path, content),
             None => Ok(()),
         }
     }
-    /// Marks the skill's folder as being written, so no sync pass reads it mid-change.
     fn writing(&self, skill: Skill) -> Option<shared::Writing> {
-        let key = format!("skills/{}/", skill.folder());
-        self.recorder
-            .as_ref()
-            .map(|recorder| recorder.writing(&key))
+        self.writing_at(&self.place(skill).key)
+    }
+    /// Marks a skill's folder, by its key, as being written, so no sync pass reads it
+    /// mid-change.
+    pub(crate) fn writing_at(&self, key: &str) -> Option<shared::Writing> {
+        self.recorder.as_ref().map(|recorder| recorder.writing(key))
+    }
+    fn record(&self, skill: Skill, change: Change, edits: Edits) -> Result<(PathBuf, Vec<u8>)> {
+        self.record_at(&self.place(skill), change, edits)
     }
     /// One file per entry, named by its time, never replacing another; answers with the entry's
     /// path and content.
-    fn record(&self, skill: Skill, change: Change, edits: Edits) -> Result<(PathBuf, Vec<u8>)> {
-        let folder = self.folder(skill).join(HISTORY);
+    pub(crate) fn record_at(
+        &self,
+        place: &Place,
+        change: Change,
+        edits: Edits,
+    ) -> Result<(PathBuf, Vec<u8>)> {
+        let folder = place.folder.join(HISTORY);
         fs::create_dir_all(&folder)?;
         let entry = Entry {
             change,
-            stock_version: stock_version(skill).into(),
+            stock_version: place.stock_version.clone(),
             edits,
         };
         let bytes = serde_json::to_vec_pretty(&entry)?;
@@ -663,6 +651,62 @@ impl SkillStore<'_> {
             }
         }
     }
+}
+/// The rules or rewrite in a skill's `folder`. A file that cannot be read counts as missing,
+/// and says why. In Rewrite mode the rules are not read, since none are sent.
+pub(crate) fn read_edits(folder: &Path) -> (Edits, Option<String>) {
+    let mut unreadable = vec![];
+    let mut read = |file: &str| match fs::read_to_string(folder.join(file)) {
+        Ok(text) => Some(text),
+        Err(error) if error.kind() == ErrorKind::NotFound => None,
+        Err(error) => {
+            unreadable.push(format!("{file} could not be read: {error}"));
+            None
+        }
+    };
+    let rewrite = read(REWRITE).map(|text| Rewritten {
+        text,
+        base: read(BASE).unwrap_or_default(),
+    });
+    let rules = match rewrite {
+        Some(_) => String::new(),
+        None => read(RULES).unwrap_or_default(),
+    };
+    let unreadable = (!unreadable.is_empty()).then(|| unreadable.join("; "));
+    (Edits { rules, rewrite }, unreadable)
+}
+/// What the human has written in `folder`, refused while a file cannot be read, so no change
+/// drops it.
+pub(crate) fn readable_edits(folder: &Path) -> Result<Edits> {
+    match read_edits(folder) {
+        (edits, None) => Ok(edits),
+        (_, Some(unreadable)) => bail!("{unreadable}"),
+    }
+}
+/// Oldest first, the history entries in a skill's `folder`, one that cannot be read with why. A
+/// history that cannot be read counts as none.
+pub(crate) fn history_entries(folder: &Path) -> Vec<Recorded> {
+    let Ok(files) = fs::read_dir(folder.join(HISTORY)) else {
+        return vec![];
+    };
+    let mut entries = files
+        .filter_map(|file| {
+            let path = file.ok()?.path();
+            let name = path
+                .file_name()?
+                .to_str()?
+                .strip_suffix(".json")?
+                .to_owned();
+            let entry = fs::read(&path)
+                .map_err(|error| error.to_string())
+                .and_then(|bytes| {
+                    serde_json::from_slice(&bytes).map_err(|error| error.to_string())
+                });
+            Some(Recorded { name, entry })
+        })
+        .collect::<Vec<_>>();
+    entries.sort_by(|a, b| a.name.cmp(&b.name));
+    entries
 }
 /// A file's new text, written beside it to be renamed into place.
 fn stage(folder: &Path, text: &str) -> Result<tempfile::NamedTempFile> {

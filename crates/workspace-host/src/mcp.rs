@@ -64,6 +64,18 @@ pub fn tools() -> Value {
             vec!["ticket_id", "level"]
         ),
         tool(
+            "convene_council",
+            "Project coordinator only: ask one of the human's councils which version of a ticket's work is better and what to improve, by its name, as workspace_context's councils lists them with each one's use_it line. mode compare takes subject.commits as two commits of the ticket, the best so far then the candidate; mode rank takes two or three, lettered A, B and C in the order given. rubric is one to eight criteria of one line each, written from the brief, the acceptance criteria and any approved mockup: what better means this time. Each member starts at once, read-only, in worktrees Wiffletree makes at the subject commits, on the Council row of Who runs what on its own provider, never the other; other is the provider the ticket's implementer did not use. A member whose provider is spent waits for the reset or is left out, as the council says; one not signed in is left out. It refuses, starting nothing, a council or commit it does not know, commits that do not fit the mode, a rubric it cannot take, a ticket that is accepted or closed or already has a council running, no Council row or no choice on a member's provider, a member whose text names what its provider's CLI does not have installed on this Mac, and no member left to start. Returns each member's provider and model, or why it was left out. Finish your turn: when every member has replied, Wiffletree messages you once with the result per criterion, the dissent and what to improve next. A council's result never accepts, verifies or publishes a ticket; review does.",
+            json!({"ticket_id":string,"council":string,"mode":{"type":"string","enum":["compare","rank"]},"subject":{"type":"object","properties":{"commits":{"type":"array","items":string,"minItems":2,"maxItems":3}},"required":["commits"],"additionalProperties":false},"rubric":{"type":"array","items":string,"minItems":1,"maxItems":8}}),
+            vec!["ticket_id", "council", "mode", "subject", "rubric"]
+        ),
+        tool(
+            "reply_to_council",
+            "Council member only: give your reply in the fixed format, once. criteria has one entry per rubric criterion, in order, each with its id, such as R1, and why, one line; in compare, verdict, better, same or worse, for the candidate B against the best so far A; in rank, order, every commit's letter once, best first. In compare, also give overall. next is one line: the change that would help most. A reply that misses or repeats a criterion, names a commit twice or leaves one out, or has an empty why or next is refused, saying what is wrong: fix it and reply again. A reply after any council worktree changed is discarded.",
+            json!({"criteria":{"type":"array","items":{"type":"object","properties":{"id":string,"verdict":{"type":"string","enum":["better","same","worse"]},"order":{"type":"array","items":string},"why":string},"required":["id","why"],"additionalProperties":false}},"overall":{"type":"string","enum":["better","same","worse"]},"next":string}),
+            vec!["criteria", "next"]
+        ),
+        tool(
             "send_message",
             "Immediately queue a message to your parent or direct child; a project coordinator may also message its parent project's coordinator and its child projects' coordinators. Reuse message_id only when retrying identical content. Do not wait or poll for replies.",
             json!({"recipient":string,"message_id":string,"body":string}),
@@ -240,13 +252,18 @@ pub fn tools() -> Value {
         )
     ])
 }
-/// The tools listed for a session in `role`: every tool, except `log_work` for the roles that do
-/// not log, `query_brain` for those that do not read the brain, and `mark_ticket` for all but the
-/// project's coordinator. The host still refuses a call
-/// its caller may not make.
+/// The tools listed for a session in `role`: for a council member only `reply_to_council`;
+/// otherwise every tool but that one, except `log_work` for the roles that do not log,
+/// `query_brain` for those that do not read the brain, and `mark_ticket` and `convene_council`
+/// for all but the project's coordinator. The host still refuses a call its caller may not make.
 pub fn tools_for(role: Option<Role>) -> Value {
     let mut tools = tools();
     let listed = tools.as_array_mut().expect("tools are a list");
+    if role == Some(Role::CouncilMember) {
+        listed.retain(|tool| tool["name"] == "reply_to_council");
+        return tools;
+    }
+    listed.retain(|tool| tool["name"] != "reply_to_council");
     if !role.is_some_and(memory::logs_work) {
         listed.retain(|tool| tool["name"] != "log_work");
     }
@@ -254,7 +271,12 @@ pub fn tools_for(role: Option<Role>) -> Value {
         listed.retain(|tool| tool["name"] != "query_brain");
     }
     if role != Some(Role::ProjectOrchestrator) {
-        listed.retain(|tool| tool["name"] != "mark_ticket");
+        listed.retain(|tool| {
+            !matches!(
+                tool["name"].as_str(),
+                Some("mark_ticket" | "convene_council")
+            )
+        });
     }
     tools
 }

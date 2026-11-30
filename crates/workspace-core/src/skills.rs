@@ -71,6 +71,8 @@ pub enum Change {
     SavedRewrite,
     MarkedUpToDate,
     ResetToStock,
+    /// A council of the human's own was deleted; its history is kept.
+    Deleted,
     /// `entry` names the entry whose state was restored.
     Restored {
         entry: String,

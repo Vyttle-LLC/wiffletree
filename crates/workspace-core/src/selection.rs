@@ -70,6 +70,9 @@ pub enum Job {
         focus: String,
     },
     Keeper,
+    /// Council members, each on the row's choice on its own provider. The row is optional,
+    /// with no small-work line, and its order means nothing.
+    Council,
     /// The Assistant's conversation, issue threads and, without a Job row, loop runs.
     Assistant,
     /// A Router row an earlier release saved (migration, `assistant-does-the-work`). This Mac's
@@ -91,6 +94,7 @@ impl Job {
             Self::Tester => "Tester".into(),
             Self::Verifier { focus } => focus.clone(),
             Self::Keeper => "PR keeper".into(),
+            Self::Council => "Council".into(),
             Self::Assistant => "Assistant".into(),
             Self::RetiredRouter => "Router".into(),
             Self::Job => "Job".into(),
@@ -130,6 +134,7 @@ impl Job {
             Role::Tester => Some(Job::Tester),
             Role::Reviewer => Some(first_reviewer(verification).unwrap_or(Job::Tester)),
             Role::Keeper => Some(Job::Keeper),
+            Role::CouncilMember => Some(Job::Council),
             Role::Assistant | Role::Conversation => Some(Job::Assistant),
             Role::JobRun => Some(Job::Job),
             Role::Compiler => Some(Job::Compiler),
@@ -294,6 +299,18 @@ impl ModelSelection {
             });
         }
     }
+    /// Sets the Council row's main line, or with `None` removes the row, so that no council can
+    /// be convened.
+    pub fn set_council_row(&mut self, main: Option<Line>) {
+        self.jobs.retain(|row| row.job != Job::Council);
+        if let Some(main) = main {
+            self.jobs.push(JobRow {
+                job: Job::Council,
+                main,
+                small: None,
+            });
+        }
+    }
     /// Sets the Job row's main line, or with `None` removes the row, so that job runs follow
     /// the Assistant row.
     pub fn set_job_row(&mut self, main: Option<Line>) {
@@ -385,6 +402,7 @@ impl ModelSelection {
             }
         }
         fitted.extend(take(&mut rest, &Job::Keeper));
+        fitted.extend(take(&mut rest, &Job::Council));
         fitted.extend(take(&mut rest, &Job::Assistant));
         fitted.extend(take(&mut rest, &Job::Job));
         fitted.extend(take(&mut rest, &Job::Compiler));
@@ -402,6 +420,7 @@ impl ModelSelection {
         }
         for (job, two) in [
             (Job::Keeper, "The PR keeper has two rows"),
+            (Job::Council, "The Council has two rows"),
             (Job::Job, "Jobs have two rows"),
             (Job::Compiler, "The Brain compiler has two rows"),
         ] {
@@ -451,11 +470,15 @@ impl ModelSelection {
 
 /// The rules every row keeps, in this Mac's table and in a Space's overrides: one row a
 /// verifier, valid models and efforts, a then on the other subscription, only reviews skipping
-/// and no small-work line for the Brain compiler.
+/// and no small-work line for the Brain compiler or the Council.
 fn validate_rows(rows: &[JobRow]) -> Result<()> {
     ensure!(
         (rows.iter()).all(|row| row.job != Job::Compiler || row.small.is_none()),
         "The Brain compiler has no small-work line"
+    );
+    ensure!(
+        (rows.iter()).all(|row| row.job != Job::Council || row.small.is_none()),
+        "The Council row has no small-work line"
     );
     let mut focuses = BTreeSet::new();
     for row in rows {
@@ -760,6 +783,82 @@ impl SpaceTable {
             reason,
         })
     }
+}
+
+impl SpaceTable {
+    /// What `council`'s member on `provider` starts on: only the Council row's choice on that
+    /// provider, never the other one. It refuses with no Council row or no choice on the
+    /// provider. A provider not signed in leaves the member out, and so does a spent one when
+    /// the council skips if spent; otherwise the member waits for the reset.
+    pub fn resolve_member(
+        &self,
+        council: &str,
+        provider: Provider,
+        if_spent: IfSpent,
+        limits: &Limits,
+        when: &dyn Fn(i64) -> String,
+    ) -> Result<MemberPick> {
+        let label = provider.label();
+        let row = self.selection.row(&Job::Council).with_context(|| {
+            format!("There is no Council row in Who runs what, so {council} cannot be convened. Choose one on the Models page.")
+        })?;
+        let Some(choice) = row.main.on(provider).cloned() else {
+            bail!(
+                "The Council row has no {label} choice for {council}'s {label} member. Choose one on the Models page."
+            );
+        };
+        if !limits.usable(provider) {
+            return Ok(MemberPick::LeftOut(format!(
+                "{label} is not signed in on this Mac"
+            )));
+        }
+        let whose = match &self.space {
+            Some(space) if self.is_spaces_row(&self.selection, &Job::Council) => {
+                format!("{space}'s Council row")
+            }
+            _ => "Council row".to_owned(),
+        };
+        let mut reason = format!(
+            "{council}'s {label} member: the {whose}'s {label} choice, {}.",
+            choice.short()
+        );
+        let spent = limits.spent(provider);
+        if let Some(spent) = &spent {
+            if if_spent == IfSpent::Skip {
+                return Ok(MemberPick::LeftOut(format!(
+                    "{} (moves on at {}%); the council skips a member whose provider is spent",
+                    spent.said("is", false),
+                    limits.switch_at
+                )));
+            }
+            reason = format!("{reason} {}", spent.waiting(false, limits.switch_at, when));
+        }
+        Ok(MemberPick::Starts(Pick {
+            profile: choice,
+            waits: spent.is_some(),
+            skip: None,
+            until: spent.and_then(|spent| spent.until),
+            reason,
+        }))
+    }
+}
+
+/// What a council member resolves to: a pick, or why it is left out of the council.
+#[derive(Clone, Debug, PartialEq)]
+pub enum MemberPick {
+    Starts(Pick),
+    LeftOut(String),
+}
+
+/// What a council does with a member whose provider is spent.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum IfSpent {
+    /// Pins the member and holds it until the reset.
+    #[default]
+    Wait,
+    /// Leaves the member out, with its reason.
+    Skip,
 }
 
 /// A provider the coordinator asked for on `assign_ticket`, with its one-line reason.

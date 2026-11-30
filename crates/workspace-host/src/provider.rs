@@ -160,8 +160,8 @@ pub fn executable(provider: Provider) -> Result<PathBuf> {
 }
 /// The fixed core's parts, each with who gets it: the contract, then each role's core, then the
 /// contract's thread version, the Assistant conversation's contract, the Assistant core, which
-/// the conversation and issue threads share, and a job run's core.
-pub const CORE: [(&str, &str); 9] = [
+/// the conversation and issue threads share, a job run's core and a council member's.
+pub const CORE: [(&str, &str); 10] = [
     (
         "every agent",
         include_str!("../skills/core/communication.md"),
@@ -192,6 +192,10 @@ pub const CORE: [(&str, &str); 9] = [
         include_str!("../skills/core/assistant.md"),
     ),
     ("job runs", include_str!("../skills/core/job-run.md")),
+    (
+        "council members",
+        include_str!("../skills/core/council-member.md"),
+    ),
 ];
 /// The core's parts with their names and versions, for clients.
 pub fn core_instructions() -> Vec<workspace_core::skills::CoreInstructions> {
@@ -217,6 +221,7 @@ fn core(role: Role) -> &'static str {
         Role::Keeper => 4,
         Role::Assistant | Role::Conversation => 7,
         Role::JobRun => 8,
+        Role::CouncilMember => 9,
         Role::Compiler => return compile::PROCEDURE,
         // An evaluator is blind: Wiffletree gives it no instructions at all.
         Role::Evaluator => return "",
@@ -237,7 +242,7 @@ pub(crate) const RULES_SENTENCE: &str = "These are the human's own rules for thi
 /// Behaviors.
 pub fn skill(role: Role) -> String {
     let Some(skill) = Skill::for_role(role) else {
-        return core(role).into();
+        return without_skill(role);
     };
     let behaviors = behaviors::stock_sentences(skill);
     instructions(role, skills::stock(skill), &behaviors, "")
@@ -260,7 +265,7 @@ pub fn rules_heading(skill: Skill) -> String {
 /// bundled procedure alone.
 pub fn instructions(role: Role, skill_text: &str, behaviors: &str, rules: &str) -> String {
     let Some(skill) = Skill::for_role(role) else {
-        return core(role).into();
+        return without_skill(role);
     };
     let mut text = format!("{}\n{}\n{skill_text}", contract(role), core(role));
     if !behaviors.is_empty() {
@@ -271,6 +276,36 @@ pub fn instructions(role: Role, skill_text: &str, behaviors: &str, rules: &str) 
         text.push_str(&format!("\n{heading}\n{RULES_SENTENCE}\n{rules}"));
     }
     text
+}
+/// A council's instructions as every member gets them: its body, then the human's rules for it,
+/// if any, under Wiffletree's heading.
+pub fn council_instructions(council: &str, body: &str, rules: &str) -> String {
+    let mut text = body.trim_end().to_owned();
+    if !rules.trim().is_empty() {
+        text.push_str(&format!(
+            "\n\n## Your own rules for {council}\n{RULES_SENTENCE}\n{}",
+            rules.trim_end()
+        ));
+    }
+    text
+}
+/// A council member's instructions: the contract, the council member core, its council's
+/// `instructions`, then `briefing`: its duty, the rubric and the subject. It gets no role skill,
+/// method or Space additions.
+pub fn council_member_instructions(instructions: &str, briefing: &str) -> String {
+    format!(
+        "{}\n{instructions}\n\n{briefing}",
+        without_skill(Role::CouncilMember)
+    )
+}
+/// The fixed instructions of a role that gets no role skill: a council member's contract and
+/// core, which its council's text follows; otherwise its core alone, such as a brain compile's
+/// procedure.
+fn without_skill(role: Role) -> String {
+    match role {
+        Role::CouncilMember => format!("{}\n{}", contract(role), core(role)),
+        _ => core(role).into(),
+    }
 }
 /// Lists every attachment's absolute path, to follow the message body in the prompt.
 pub fn attachment_list(attachments: &[Attachment]) -> String {

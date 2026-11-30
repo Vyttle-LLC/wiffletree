@@ -2097,6 +2097,7 @@ impl Actor {
                     name.as_str(),
                     "assign_ticket"
                         | "verify_ticket"
+                        | "convene_council"
                         | "accept_ticket"
                         | "close_ticket"
                         | "publish_ticket"
@@ -3402,6 +3403,13 @@ impl Actor {
                     if session.role == Role::Conversation {
                         return self.conversation_tool(&session, &name, &args, &reply);
                     }
+                    if session.role == Role::CouncilMember {
+                        ensure!(
+                            name == "reply_to_council",
+                            "A council member's only tool is reply_to_council"
+                        );
+                        return self.host.reply_to_council(&session, &args).map(Some);
+                    }
                     if session.role.is_thread() {
                         // Repository reads run git, so they answer from off the host thread.
                         if name == "search_repositories" || name == "read_repository_file" {
@@ -4144,6 +4152,15 @@ impl Actor {
                     let stopped = stop_reason.as_deref();
                     self.host
                         .evaluation_turn_ended(id, stopped, error.as_deref(), waits)?;
+                }
+                // A council member that finished a turn without its reply is told once, then
+                // left out; a failed or stopped turn is not counted.
+                if session.role == Role::CouncilMember
+                    && error.is_none()
+                    && stop_reason.is_none()
+                    && !start_again
+                {
+                    self.host.council_turn_ended(&session)?;
                 }
                 self.settle_check_ins(&session)?;
                 if start_again {
