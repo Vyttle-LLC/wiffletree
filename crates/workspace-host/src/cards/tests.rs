@@ -874,18 +874,93 @@ fn the_note_is_the_humans_and_keeps_its_card() {
 fn a_request_an_older_host_saved_has_no_card() {
     let mut f = fixture();
     publish(&mut f);
-    f.host
-        .db
-        .execute(
-            "UPDATE tickets SET data=json_remove(data,'$.publishing.ask','$.publishing.approved','$.publishing.counts','$.publishing.same_as_ended') WHERE id=?1",
-            [&f.ticket],
-        )
-        .unwrap();
+    saved_by_v0_27_0(&mut f);
     let mut f = restart(f);
     assert_eq!(item(&f).card, None);
     let id = item(&f).id;
     resolve(&mut f, "approved", None).unwrap();
     assert!(f.host.answer_publish(&id, true).unwrap().is_some());
+}
+
+/// Drops what v0.27.0 does not know, as its saves of the ticket and of an item do.
+fn saved_by_v0_27_0(f: &mut Fixture) {
+    let new = ["ask", "approved", "counts", "same_as_ended", "unreviewed"];
+    let paths: Vec<String> = (new.iter())
+        .map(|field| format!("'$.publishing.{field}'"))
+        .chain(["'$.retargeting.ask'".into()])
+        .collect();
+    let drop = |table: &str, paths: &str| {
+        let sql = format!("UPDATE {table} SET data=json_remove(data,{paths})");
+        f.host.db.execute(&sql, []).unwrap();
+    };
+    drop("tickets", &paths.join(","));
+    drop("attention", "'$.card'");
+}
+
+/// Whatever v0.27.0 dropped in between, before the answer or after it, what the answer lets run
+/// next is what would run under the rules of that release.
+#[test]
+fn an_answer_after_v0_27_0_saved_the_request_covers_no_more_than_there() {
+    let rules = |f: &mut Fixture, rules: usize| {
+        let allowed = rules & 1 != 0;
+        f.host.set_owner_allowed("allowed-org", allowed).unwrap();
+        always_ask(f, rules & 2 != 0);
+    };
+    let asks = |f: &Fixture| {
+        let repository = f.host.ticket_repository(&f.ticket()).unwrap();
+        let allowed = f.host.settings().allowed_owners;
+        publish_ask(&f.ticket(), &request(f), &repository, &allowed)
+    };
+    for case in 0..64 {
+        let (blocked, before, now, dropped_first) =
+            (case & 1 != 0, case >> 1 & 3, case >> 3 & 3, case & 32 != 0);
+        let mut f = fixture();
+        if blocked {
+            f.review(VerificationOutcome::Blocked);
+        }
+        rules(&mut f, before);
+        publish(&mut f);
+        if request(&f).waiting.is_none() {
+            continue;
+        }
+        rules(&mut f, now);
+        if dropped_first {
+            saved_by_v0_27_0(&mut f);
+        }
+        // v0.27.0: the answer covers the later steps when it asks for the blocked review now.
+        let covers = asks(&f) == Some(PublishAsk::BlockedReview);
+        let id = item(&f).id;
+        resolve(&mut f, "approved", None).unwrap();
+        f.host.answer_publish(&id, true).unwrap().unwrap();
+        let case = format!("blocked {blocked}, {before} then {now}, first {dropped_first}");
+        assert!(covers || !request(&f).blocked_review_approved, "{case}");
+        match dropped_first {
+            // A request from before is answered exactly as before.
+            true => assert_eq!(request(&f).blocked_review_approved, covers, "{case}"),
+            false => saved_by_v0_27_0(&mut f),
+        }
+        let next = pushed(&mut f);
+        // v0.27.0: the next step runs when nothing asks for it.
+        assert!(next.is_none() || asks(&f).is_none(), "{case}");
+    }
+}
+
+#[test]
+fn a_note_stays_dismissable_without_its_card() {
+    let mut f = fixture();
+    publish(&mut f);
+    approve(&mut f).unwrap();
+    ended(&mut f, StepResult::Failed("hook".into()));
+    saved_by_v0_27_0(&mut f);
+    let mut f = restart(f);
+    let note = notes(&f).remove(0);
+    assert_eq!(note.card, None);
+    assert!(
+        note.prompt
+            .contains("You approved it, but Git or GitHub refused it.")
+    );
+    (f.host.execute(Command::DismissAttention { id: note.id })).unwrap();
+    assert!(notes(&f).is_empty());
 }
 
 /// The bytes a snapshot's cards add, and that a 64 KB description adds none.
