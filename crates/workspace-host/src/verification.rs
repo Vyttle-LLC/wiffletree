@@ -435,7 +435,8 @@ impl Host {
     /// to. An existing one is reused only at the same profile; otherwise it is archived and a
     /// fresh one starts, so no pinned model ever changes.
     pub fn verify_ticket(&mut self, ticket_id: &str, level: &str, small: bool) -> Result<Ticket> {
-        let ticket = self.ticket(ticket_id)?;
+        let mut ticket = self.ticket(ticket_id)?;
+        attempts::ensure_one_attempt(&ticket, "verifying it")?;
         if let Some(cycle) = ticket.running_cycle() {
             bail!("Verification cycle {} is already running", cycle.cycle);
         }
@@ -464,6 +465,10 @@ impl Host {
             bail!(
                 "{level} is a re-check, and this ticket's Review depth Behavior is “Full review for every ticket”. Verify it at a full review level."
             );
+        }
+        // Review starts on the commit the method chose, so its run is done.
+        if let Some(run) = ticket.method_runs.iter_mut().find(|r| r.is_running()) {
+            run.end("review started");
         }
         self.start_cycle(ticket, level, Starter::Coordinator { small })
     }
@@ -1083,6 +1088,7 @@ impl Host {
                         let prior = host.shown_ticket(ticket.clone()).state;
                         let reported = TicketState::named(kind).context("Unknown report kind")?;
                         ticket.state = reported;
+                        attempts::record_attempt_report(&mut ticket, &session.id, reported);
                         host.save_ticket(&ticket)?;
                         if host.in_turn.contains(&session.id) {
                             host.mid_turn_reports.insert(

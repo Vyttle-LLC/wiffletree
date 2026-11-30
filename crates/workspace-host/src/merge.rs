@@ -544,6 +544,7 @@ impl Host {
             coordinates,
             "Only the project coordinator that owns the ticket can merge it; nothing was merged"
         );
+        attempts::ensure_one_attempt(&ticket, "merging it; nothing was merged")?;
         if let Some(request) = &ticket.merging {
             bail!(
                 "A merge of PR #{} for this ticket {}; its result will arrive as a message from Wiffletree",

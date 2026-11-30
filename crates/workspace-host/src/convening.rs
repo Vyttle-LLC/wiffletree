@@ -9,6 +9,7 @@ use workspace_core::council::{
     self, CouncilResult, CouncilSkill, CouncilState, CouncilText, MemberRecord, MemberState, Mode,
     Reply, Seat, letter, member_names,
 };
+use workspace_core::method::{self, MethodRun};
 
 /// Why a member's reply is not used when a worktree changed.
 const CHANGED: &str = "worktree changed during the council";
@@ -49,23 +50,44 @@ impl Host {
                 running.council
             );
         }
-        let skill = self.council_to_convene(string("council")?)?;
+        let run = ticket.running_method().cloned();
+        // While a run is going its council and rubric are used, so they may be left out.
+        let council_name = match (args["council"].as_str(), &run) {
+            (Some(name), _) => name.to_owned(),
+            (None, Some(run)) => run.council.clone(),
+            (None, None) => bail!("Missing council"),
+        };
+        let skill = self.council_to_convene(&council_name)?;
         let text = skill.parsed()?;
         let mode: Mode =
             serde_json::from_value(args["mode"].clone()).context("mode is compare or rank")?;
         let named: Vec<String> = serde_json::from_value(args["subject"]["commits"].clone())
             .context("subject is {\"commits\": [...]}")?;
         council::check_subject(mode, &named)?;
-        let criteria: Vec<String> = serde_json::from_value(args["rubric"].clone())
-            .context("rubric is a list of criteria")?;
-        let rubric = council::rubric(&criteria)?;
+        let rubric = match (args.get("rubric").filter(|r| !r.is_null()), &run) {
+            (Some(rubric), _) => {
+                let criteria: Vec<String> = serde_json::from_value(rubric.clone())
+                    .context("rubric is a list of criteria")?;
+                council::rubric(&criteria)?
+            }
+            (None, Some(run)) => run.rubric.clone(),
+            (None, None) => bail!("Missing rubric"),
+        };
         let repository = PathBuf::from(&self.ticket_repository(&ticket)?.path);
         let subject = (named.iter())
             .map(|commit| resolve_commit(&repository, commit))
             .collect::<Result<Vec<_>>>()?;
         council::check_subject(mode, &subject)?;
+        check_run(
+            &ticket,
+            run.as_ref(),
+            &skill.name(),
+            mode,
+            &rubric,
+            &subject,
+        )?;
         let base = self.ticket_commits(&ticket, &repository, &subject)?;
-        let seated = self.seat_members(&ticket, &skill, &text)?;
+        let seated = self.seat_members(&ticket, &skill, &text, &repository, &subject)?;
         let number = ticket.councils.len() as u32 + 1;
         let folder = council_folder(&ticket, number);
         let starting: Vec<bool> = seated.iter().map(|s| s.pick.is_some()).collect();
@@ -126,13 +148,14 @@ impl Host {
             let result = CouncilResult {
                 id: format!("{}:{number}", ticket.id),
                 number,
-                run: None,
+                run: run.as_ref().map(|run| run.number),
                 council: text.header.name.clone(),
                 council_version: skill.version.clone(),
                 mode,
                 working: text.header.mode,
                 rubric: rubric.clone(),
                 subject: subject.clone(),
+                attempts: subject_attempts(&ticket, &repository, &subject),
                 base: base.clone(),
                 instructions: provider::council_instructions(
                     &text.header.name,
@@ -165,6 +188,9 @@ impl Host {
                 &format!("{}; {}", ticket.id, result.council),
             )?;
             ticket.councils.push(result.clone());
+            if let Some(run) = ticket.method_runs.iter_mut().find(|r| r.is_running()) {
+                run.councils.push(number);
+            }
             host.save_ticket(&ticket)?;
             Ok(result)
         });
@@ -196,7 +222,7 @@ impl Host {
         }))
     }
     /// The council named `name`, readable, to convene.
-    fn council_to_convene(&self, name: &str) -> Result<CouncilSkill> {
+    pub(crate) fn council_to_convene(&self, name: &str) -> Result<CouncilSkill> {
         let Some(council) = self.skills().council_named(name) else {
             let names: Vec<String> = self.skills().councils().iter().map(|c| c.name()).collect();
             bail!(
@@ -218,6 +244,8 @@ impl Host {
         ticket: &Ticket,
         skill: &CouncilSkill,
         text: &CouncilText,
+        repository: &Path,
+        subject: &[String],
     ) -> Result<Vec<Seated>> {
         let space = self.ticket_space(ticket)?;
         let name = &text.header.name;
@@ -225,7 +253,7 @@ impl Host {
         for member in &text.header.members {
             let provider = match member.provider.provider() {
                 Some(provider) => provider,
-                None => self.other_provider(ticket, name)?,
+                None => self.other_provider(ticket, name, repository, subject)?,
             };
             let resolved = self.resolve_member(&space, name, provider, text.header.if_spent)?;
             let (pick, left_out) = match resolved {
@@ -257,12 +285,31 @@ impl Host {
         }
         Ok(seated)
     }
-    /// The provider the ticket's implementer did not use, for a member on `other`.
-    fn other_provider(&self, ticket: &Ticket, council: &str) -> Result<Provider> {
-        let mut used: Vec<Provider> = (self.ticket_agents(&ticket.id)?.into_iter())
-            .filter(|agent| agent.role == Role::Implementer)
-            .map(|agent| agent.provider)
-            .collect();
+    /// The provider the subject's authors did not use, for a member on `other`: the
+    /// implementers of the attempts whose branches hold a subject commit, or on a ticket with
+    /// one attempt, its implementers.
+    fn other_provider(
+        &self,
+        ticket: &Ticket,
+        council: &str,
+        repository: &Path,
+        subject: &[String],
+    ) -> Result<Provider> {
+        let mut used: Vec<Provider> = match ticket.attempts.is_empty() {
+            true => (self.ticket_agents(&ticket.id)?.into_iter())
+                .filter(|agent| agent.role == Role::Implementer)
+                .map(|agent| agent.provider)
+                .collect(),
+            false => (ticket.attempts.iter())
+                .filter(|attempt| {
+                    let tip = format!("refs/heads/{}", attempt.branch);
+                    subject
+                        .iter()
+                        .any(|commit| reaches(repository, &tip, commit))
+                })
+                .filter_map(|attempt| attempt.provider)
+                .collect(),
+        };
         used.sort_by_key(|p| p.id());
         used.dedup();
         match used.as_slice() {
@@ -290,18 +337,22 @@ impl Host {
         let measured = base.measured();
         let tip = format!("refs/heads/{}", ticket.branch);
         let left = worktrees::merge_base(repository, measured, &tip)?;
-        let ancestor = |older: &str, newer: &str| {
-            runtime::git_output(repository, &["merge-base", "--is-ancestor", older, newer]).is_ok()
-        };
+        // An open attempt's commits are the ticket's too; every attempt left the base there.
+        let mut tips = vec![tip];
+        tips.extend(
+            ticket
+                .open_attempts()
+                .map(|a| format!("refs/heads/{}", a.branch)),
+        );
         for commit in subject {
             let short = council::short(commit);
             ensure!(
-                ancestor(commit, &tip),
-                "{short} is not on the ticket's branch {}",
+                tips.iter().any(|tip| reaches(repository, tip, commit)),
+                "{short} is not on the ticket's branch {} or an open attempt's",
                 ticket.branch
             );
             ensure!(
-                *commit != left && ancestor(&left, commit),
+                *commit != left && reaches(repository, commit, &left),
                 "{short} is not past the ticket's base, {measured}: name the ticket's own commits"
             );
         }
@@ -483,6 +534,11 @@ impl Host {
         result.combined = combined;
         result.finished_at = Some(now());
         let result = result.clone();
+        if let Some(run) =
+            (ticket.method_runs.iter_mut()).find(|r| r.is_running() && Some(r.number) == result.run)
+        {
+            run.council_ended(&result, &ticket.councils);
+        }
         remove_worktrees(
             repository,
             &all_worktrees(&result),
@@ -613,6 +669,71 @@ fn council_worktrees(
         added.push(own);
     }
     Ok(added)
+}
+/// On a ticket with attempts, the attempt each subject commit is from: the first whose branch
+/// reaches it. Empty on a ticket with one attempt.
+fn subject_attempts(ticket: &Ticket, repository: &Path, subject: &[String]) -> Vec<String> {
+    if ticket.attempts.is_empty() {
+        return vec![];
+    }
+    (subject.iter())
+        .map(|commit| {
+            (ticket.attempts.iter())
+                .find(|a| reaches(repository, &format!("refs/heads/{}", a.branch), commit))
+                .map_or_else(String::new, |a| a.letter.clone())
+        })
+        .collect()
+}
+/// Whether `tip` reaches `commit`: `commit` is `tip` or one of its ancestors.
+fn reaches(repository: &Path, tip: &str, commit: &str) -> bool {
+    runtime::git_output(repository, &["merge-base", "--is-ancestor", commit, tip]).is_ok()
+}
+/// Refuses a council a method run does not allow: while a run is going, another council or
+/// rubric, a compare council past its round cap or one not measured against its best commit;
+/// after a run ended at its round cap, another round of it, the same council and rubric in
+/// compare.
+fn check_run(
+    ticket: &Ticket,
+    run: Option<&MethodRun>,
+    council: &str,
+    mode: Mode,
+    rubric: &[council::Criterion],
+    subject: &[String],
+) -> Result<()> {
+    let Some(run) = run else {
+        let capped = (ticket.method_runs.last())
+            .filter(|last| last.ended.as_deref() == Some(method::ROUNDS_USED));
+        if let Some(last) = capped {
+            ensure!(
+                !(mode == Mode::Compare && last.council == council && last.same_rubric(rubric)),
+                "Run {}'s {} rounds are used, so it ended; another round of it is refused. A council with another rubric, or start_method, starts afresh.",
+                last.number,
+                last.round_cap
+            );
+        }
+        return Ok(());
+    };
+    ensure!(
+        run.council == council && run.same_rubric(rubric),
+        "Run {} of {} is going with {} and its frozen rubric; changing the council or rubric starts a new run with start_method",
+        run.number,
+        run.method.name(),
+        run.council
+    );
+    if mode == Mode::Compare {
+        ensure!(
+            !run.rounds_used(&ticket.councils),
+            "Run {}'s {} rounds are used; no more rounds are convened",
+            run.number,
+            run.round_cap
+        );
+        ensure!(
+            subject[0] == run.best_commit,
+            "In a run, compare measures the candidate against the run's best commit, {}: name it first",
+            council::short(&run.best_commit)
+        );
+    }
+    Ok(())
 }
 /// The full id of `commit` in the repository, refusing one it does not have.
 fn resolve_commit(repository: &Path, commit: &str) -> Result<String> {

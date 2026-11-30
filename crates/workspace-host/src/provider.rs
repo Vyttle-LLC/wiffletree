@@ -245,7 +245,11 @@ pub fn skill(role: Role) -> String {
         return without_skill(role);
     };
     let behaviors = behaviors::stock_sentences(skill);
-    instructions(role, skills::stock(skill), &behaviors, "")
+    let mut text = instructions(role, skills::stock(skill), &behaviors, "");
+    if role == Role::ProjectOrchestrator {
+        text.push_str(&methods(Skill::METHODS.map(|m| (m, skills::stock(m), ""))));
+    }
+    text
 }
 /// What a role's turns are sent, with its skill as the human left it and its Behaviors as they
 /// resolve: a rewrite in place of the stock text, or the stock text and the human's rules.
@@ -254,6 +258,36 @@ pub fn role_instructions(role: Role, skill: &SkillState, behaviors: &str) -> Str
         Some(rewrite) => instructions(role, &rewrite.text, behaviors, ""),
         None => instructions(role, &skill.stock, behaviors, &skill.rules),
     }
+}
+/// The method skills as the project coordinator's instructions carry them after its own skill:
+/// each under a heading naming it, with its "Use it" line and its text, stock or the human's
+/// rewrite, then the human's rules for it, if any.
+pub fn methods<'a>(methods: impl IntoIterator<Item = (Skill, &'a str, &'a str)>) -> String {
+    let mut text = String::from(
+        "\n## Methods\nA method is how you run one ticket. Pick one per ticket by its \"Use it\" line, or the one the human asks for in chat; Standard is the default. Every method ends with the ordinary verify_ticket review.",
+    );
+    for (skill, body, rules) in methods {
+        text.push_str(&format!(
+            "\n### Method: {}\nUse it: {}\n{}",
+            skill.name(),
+            skill.purpose(),
+            body.trim_end()
+        ));
+        if !rules.trim().is_empty() {
+            let heading = rules_heading(skill);
+            let rules = rules.trim_end();
+            text.push_str(&format!("\n#{heading}\n{RULES_SENTENCE}\n{rules}"));
+        }
+    }
+    text
+}
+/// The methods as the project coordinator's instructions carry them, as the human left them: a
+/// rewrite in place of the stock text, or the stock text and the human's rules.
+pub fn method_instructions(states: &[SkillState]) -> String {
+    methods(states.iter().map(|state| match &state.rewrite {
+        Some(rewrite) => (state.skill, rewrite.text.as_str(), ""),
+        None => (state.skill, state.stock.as_str(), state.rules.as_str()),
+    }))
 }
 /// The heading the human's own rules follow, as "## Your own rules for Implementing".
 pub fn rules_heading(skill: Skill) -> String {

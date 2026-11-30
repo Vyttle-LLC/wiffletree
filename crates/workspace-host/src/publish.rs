@@ -458,10 +458,14 @@ impl Host {
         };
         let ticket = self.ticket(ticket)?;
         let repository = self.ticket_repository(&ticket)?;
+        // An attempt's implementer pushes its attempt's branch.
+        let branch = (ticket.open_attempts())
+            .find(|a| a.implementer.as_deref() == Some(&session.id))
+            .map_or(ticket.branch.clone(), |a| a.branch.clone());
         let may_push = ticket.open_pull_request().is_none()
             && is_allowed(&repository, &self.settings().allowed_owners)
-            && !ProtectedBranches::of(&repository).protects(&ticket.branch);
-        Ok(may_push.then_some(ticket.branch))
+            && !ProtectedBranches::of(&repository).protects(&branch);
+        Ok(may_push.then_some(branch))
     }
     fn check_publish(
         &self,
@@ -543,6 +547,7 @@ impl Host {
         waived: Option<&str>,
     ) -> Result<(Value, Option<Job>)> {
         let mut ticket = self.publish_inputs(caller, ticket_id, title, body, waived.is_some())?;
+        attempts::ensure_one_attempt(&ticket, "publishing it; nothing was pushed")?;
         ensure!(
             ticket.retargeting.is_none(),
             "A change of this ticket's base runs or waits for the human; publish it once that ends. Nothing was pushed."
@@ -1645,6 +1650,41 @@ pub(crate) mod tests {
         assert!(error.contains(reason), "{error}");
         assert!(fixture.ticket().publishing.is_none());
         assert!(fixture.open_items().is_empty());
+    }
+
+    #[test]
+    fn publishing_and_merging_wait_until_one_attempt_is_kept() {
+        use workspace_core::attempt::{Attempt, AttemptState};
+        let mut f = fixture();
+        f.allow("allowed-org");
+        let mut ticket = f.ticket();
+        for letter in ["A", "B"] {
+            ticket.attempts.push(Attempt {
+                letter: letter.into(),
+                branch: ticket.branch.clone(),
+                worktree: ticket.worktree.clone(),
+                start_commit: String::new(),
+                implementer: None,
+                provider: None,
+                last_report: None,
+                state: AttemptState::Open,
+                closed_at: None,
+            });
+        }
+        f.host.save_ticket(&ticket).unwrap();
+        let coordinator = f.coordinator.id.clone();
+        let result = f.publish(&coordinator);
+        refused(
+            &mut f,
+            result,
+            "has open attempts A and B; keep one with keep_attempt",
+        );
+        let Err(merged) = f.host.merge_ticket(&coordinator, &f.ticket.clone(), None) else {
+            panic!("merging was not refused");
+        };
+        let merged = format!("{merged:#}");
+        assert!(merged.contains("keep one with keep_attempt"), "{merged}");
+        assert!(f.ticket().merging.is_none());
     }
 
     #[test]

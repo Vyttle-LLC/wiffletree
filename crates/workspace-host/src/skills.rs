@@ -27,6 +27,9 @@ pub fn stock(skill: Skill) -> &'static str {
         Skill::Reviewing => include_str!("../skills/stock/reviewing.md"),
         Skill::KeepingAPr => include_str!("../skills/stock/keeping-a-pr.md"),
         Skill::Assisting => include_str!("../skills/stock/assisting.md"),
+        Skill::Standard => include_str!("../skills/methods/standard.md"),
+        Skill::BakeOff => include_str!("../skills/methods/bake-off.md"),
+        Skill::HillClimb => include_str!("../skills/methods/hill-climb.md"),
     }
 }
 pub fn stock_version(skill: Skill) -> &'static str {
@@ -518,10 +521,16 @@ impl SkillStore<'_> {
     /// the sentences of its resolved Behaviors; a brain compile's is its bundled procedure,
     /// which no skill changes.
     pub fn instructions(&self, role: Role, behaviors: &str) -> String {
-        match Skill::for_role(role) {
+        let mut text = match Skill::for_role(role) {
             Some(skill) => provider::role_instructions(role, &self.state(skill), behaviors),
             None => provider::skill(role),
+        };
+        if role == Role::ProjectOrchestrator {
+            text.push_str(&provider::method_instructions(
+                &Skill::METHODS.map(|m| self.state(m)),
+            ));
         }
+        text
     }
     /// Oldest first, the entries that can be read, each with its name, the time it was written.
     pub fn history(&self, skill: Skill) -> Vec<(String, Entry)> {
@@ -1469,6 +1478,8 @@ mod tests {
     fn before_behaviors(host: &Host) -> String {
         let behaviors = format!("\n{}", behaviors::stock_sentences(Skill::Coordinating));
         let sent = host.instructions(Role::ProjectOrchestrator);
+        // The methods follow the coordinator's own skill.
+        let (sent, _) = sent.split_once("\n## Methods\n").unwrap();
         sent.strip_suffix(&behaviors)
             .expect("the stock Behaviors last")
             .to_owned()
@@ -1517,6 +1528,7 @@ mod tests {
         })
         .unwrap();
         let instructions = host.instructions(Role::ProjectOrchestrator);
+        let stock_methods = provider::methods(Skill::METHODS.map(|m| (m, super::stock(m), "")));
         assert_eq!(
             instructions,
             provider::instructions(
@@ -1524,7 +1536,7 @@ mod tests {
                 text,
                 &behaviors::stock_sentences(Skill::Coordinating),
                 ""
-            )
+            ) + &stock_methods
         );
         assert!(!instructions.contains(provider::RULES_SENTENCE));
         assert_eq!(

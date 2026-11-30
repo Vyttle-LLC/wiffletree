@@ -281,6 +281,8 @@ fn role(skill: Skill) -> (&'static str, &'static str) {
         Skill::Reviewing => ("Reviewers", "every tester and reviewer"),
         Skill::KeepingAPr => ("PR keeper", "the PR keeper"),
         Skill::Assisting => ("Assistant", "every assistant thread"),
+        // Methods are the coordinator's, and have no Behaviors.
+        Skill::Standard | Skill::BakeOff | Skill::HillClimb => ("Coordinator", "every coordinator"),
     }
 }
 
@@ -502,7 +504,7 @@ impl BehaviorsPage {
         let scope = &self.behaviors.scope;
         let catalog = &self.behaviors.catalog;
         let found = match scope {
-            Scope::Workspace => (Skill::ALL.into_iter())
+            Scope::Workspace => (Skill::ROLES.into_iter())
                 .filter_map(|skill| {
                     let state = self.skill_state(skill).filter(|s| s.rewrite.is_none())?;
                     let own = catalog.iter().filter(move |b| b.skill == skill);
@@ -637,7 +639,7 @@ impl BehaviorsPage {
         };
         let offer = self.additions_offer_banner(p, cx);
         let rows = rows(&self.behaviors.catalog, scope.layer(), &chain);
-        let skills = Skill::ALL.into_iter().filter(|skill| {
+        let skills = Skill::ROLES.into_iter().filter(|skill| {
             shows_skill_rules(&scope) || rows.iter().any(|row| row.behavior.skill == *skill)
         });
         let sections = skills.map(|skill| {
