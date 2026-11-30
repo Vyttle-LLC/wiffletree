@@ -50,7 +50,7 @@ pub(crate) fn migrate(db: &Connection) -> Result<()> {
     Ok(())
 }
 
-/// How the switch's table is made, which its row also is when the switch changes.
+/// The switch's table, as it is made at the start and again whenever the switch changes.
 const SWITCH_TABLE: &str = "(
     id INTEGER PRIMARY KEY,
     state TEXT NOT NULL,

@@ -13,7 +13,7 @@ use crate::waiting::{Kept, Unsaved};
 use crate::*;
 use base64::{Engine as _, engine::general_purpose::STANDARD as BASE64};
 use std::time::Duration;
-use workspace_core::face_id;
+use workspace_core::{face_id, pairing::KeyPair};
 
 /// The most of what this host did not allow that is listed.
 const MAX_NOT_ALLOWED: usize = 50;
@@ -199,13 +199,15 @@ impl Actor {
             }
             Command::ControlResume { resume_token } => {
                 let token = BASE64.decode(resume_token).unwrap_or_default();
-                let denied = self.terminals.denies_control(&device.id);
+                let has_key = self.control_in_force(device)?.key.is_some();
                 let checks = &mut self.remote.control.checks;
-                let left = match denied {
-                    true => None,
-                    false => checks.resume(connection.id, &device.id, &token, now),
+                let left = match has_key {
+                    true => checks.resume(connection.id, &device.id, &token, now),
+                    false => None,
                 };
-                self.state_changed();
+                if left.is_some() {
+                    self.state_changed();
+                }
                 Ok(value(match left {
                     Some(left) => checked_for(&token, left),
                     None => ControlChecked::FaceIdNeeded {},
@@ -246,7 +248,7 @@ impl Actor {
         let (code, public_key) = (decode(code), decode(public_key));
         let terminal = self.allowed_key(device)?;
         let terminal = terminal.as_deref();
-        let host = self.remote.read_key()?.clone();
+        let host = self.read_host_key()?;
         (self.host).recoverable_control(&host, &device.id, &code, &public_key, terminal)?;
         self.remote.control.checks.end(&device.id);
         self.state_changed();
@@ -321,10 +323,10 @@ impl Actor {
     /// Reads the host's key, and with it, once, the switch's row. Run before the host listens, so
     /// no device's command is decided before the switch is known. Without the key no row can be
     /// checked, so a host that has anything of Control's is on until it can.
-    pub(super) fn read_host_key(&mut self) -> Result<()> {
+    pub(super) fn read_host_key(&mut self) -> Result<KeyPair> {
         let read = self.remote.read_key().cloned();
         if self.remote.control.switch.settled {
-            return read.map(drop);
+            return read;
         }
         match &read {
             Ok(host) => {
@@ -344,7 +346,7 @@ impl Actor {
             Err(_) => {}
         }
         self.state_changed();
-        read.map(drop)
+        read
     }
 
     /// Reads the key for a host that has anything of Control's, and says whether it has: remote
@@ -353,7 +355,7 @@ impl Actor {
     pub(super) fn read_key_for_control(&mut self) -> bool {
         let uses = self.host.uses_control();
         if uses {
-            log(self.read_host_key());
+            log(self.read_host_key().map(drop));
         }
         uses
     }
@@ -496,8 +498,7 @@ impl Actor {
                 let device = self.control_device(device_id)?;
                 ensure!(self.remote.port().is_some(), "Turn on remote access first");
                 self.refuse_denied_control(&device)?;
-                self.read_host_key()?;
-                let host = self.remote.read_key()?.clone();
+                let host = self.read_host_key()?;
                 let now = self.terminals.now();
                 let key = (self.remote.control.setups).allow(device_id, key_id, now)?;
                 self.remote.control.checks.end(device_id);
@@ -526,8 +527,7 @@ impl Actor {
             } => {
                 let device = self.control_device(device_id)?;
                 self.refuse_denied_control(&device)?;
-                self.read_host_key()?;
-                let host = self.remote.read_key()?.clone();
+                let host = self.read_host_key()?;
                 let row = self
                     .host
                     .allowed_control_row(Table::Exemptions, &host, &device)?;
@@ -552,8 +552,7 @@ impl Actor {
             Command::ControlMakeCode { device_id } => {
                 let device = self.control_device(device_id)?;
                 self.refuse_denied_control(&device)?;
-                self.read_host_key()?;
-                let host = self.remote.read_key()?.clone();
+                let host = self.read_host_key()?;
                 let key = (self.control_in_force(&device)?.key)
                     .with_context(|| {
                         format!(
@@ -664,19 +663,13 @@ impl Actor {
             ),
         };
         let taken = self.with_switch(|store, seal| store.take_control(table, device, seal));
-        let unsaved = taken.is_err() && !matches!(self.host.device(device), Ok(None));
-        if taken.is_ok() || unsaved {
-            self.saved(change, taken.is_ok());
-        }
-        let changed = unsaved || matches!(taken, Ok(true));
+        // Without the device's row too: what is still stored counts again once that is back.
+        self.saved(change, taken.is_ok());
+        let changed = !matches!(taken, Ok(false));
         if changed {
             self.record_control(kind, device, Place::History);
         }
-        let taken = match unsaved {
-            true => taken.context(NOT_SAVED),
-            false => taken,
-        };
-        (changed, taken.map(drop))
+        (changed, taken.context(NOT_SAVED).map(drop))
     }
 
     /// Ends every check and voids every setup code and request, as remote access turned off does.

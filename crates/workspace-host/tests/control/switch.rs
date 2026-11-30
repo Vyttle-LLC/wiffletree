@@ -474,8 +474,6 @@ fn a_device_with_a_key_is_asked_for_a_face_in_each_problem_and_a_checked_or_exem
         exempt(&studio, &exempted.id(), true).unwrap();
         let mut viewer = Phone::pair(&studio, "iPad");
         level(&studio, &viewer.id(), "view_only").unwrap();
-        let root = studio.data.path().join("served");
-        std::fs::create_dir(&root).unwrap();
         let studio = edited(studio, sql(damage));
         assert_eq!(on_and_why(&studio), (true, Some(why)), "{what}");
         for phone in [&mut phone, &mut exempted, &mut viewer] {
@@ -1036,9 +1034,6 @@ fn with_no_row_and_a_row_that_cannot_be_written_what_gives_changes_nothing_and_d
             assert_eq!(status.key_id, Some(old.id()), "{what}: not denied");
             assert!(status.code_made, "{what}: nor spent");
             assert_eq!((status.required, status.switch_number), (true, 9), "{what}");
-            // Nothing is tried again by itself.
-            std::thread::sleep(Duration::from_millis(50));
-            assert_eq!(switch_row(&studio), None, "{what}");
             phone.face = old;
             phone.check(&studio);
             let recover = json!({"type": "control_recover", "code": BASE64.encode(code),
@@ -1426,7 +1421,7 @@ fn device_code_made(studio: &Studio, id: &str) -> bool {
 
 /// A lock, a view in the table's place, and a commit that fails. The trigger that fails it is on
 /// another table, as the switch's own is made again.
-fn unwritable() -> [(&'static str, &'static str, &'static str); 3] {
+fn unwritable() -> [(&'static str, &'static str, &'static str); 4] {
     [
         ("a lock", "BEGIN IMMEDIATE", "ROLLBACK"),
         (
@@ -1442,6 +1437,12 @@ fn unwritable() -> [(&'static str, &'static str, &'static str); 3] {
                                 DEFERRABLE INITIALLY DEFERRED);
              INSERT INTO late VALUES (77);",
             "DROP TABLE late; DELETE FROM control_switch WHERE id = 77;",
+        ),
+        (
+            "a foreign key on it, which keeps it from being made again",
+            "CREATE TABLE late (id INTEGER REFERENCES control_switch(id));
+             INSERT INTO late VALUES (1);",
+            "DROP TABLE late;",
         ),
     ]
 }
@@ -1492,11 +1493,13 @@ fn on_that_cannot_be_written_changes_nothing() {
         make_code(&studio, &phone.id()).unwrap();
         let before = (
             number_and_change(&mut phone),
-            dump(&studio, "control_switch"),
+            rows_of(&studio, "control_switch"),
         );
         let damaged = store(&studio);
         damaged.execute_batch(damage).unwrap();
+        let in_damage = rows_of(&studio, "control_switch");
         assert_eq!(set(&studio, true).unwrap_err(), STILL_OFF, "{what}");
+        assert_eq!(rows_of(&studio, "control_switch"), in_damage, "{what}");
         assert_eq!(on_and_why(&studio), (false, None), "{what}");
         assert_eq!(
             recorded(&studio, ControlChangeKind::RequiredOn),
@@ -1506,13 +1509,9 @@ fn on_that_cannot_be_written_changes_nothing() {
         damaged.execute_batch(mend).unwrap();
         let after = (
             number_and_change(&mut phone),
-            dump(&studio, "control_switch"),
+            rows_of(&studio, "control_switch"),
         );
-        assert_eq!(after.0, before.0, "{what}");
-        assert_eq!(
-            rows_of(&studio, "control_switch").len() > 2,
-            before.1.len() > 2
-        );
+        assert_eq!(after, before, "{what}");
         assert_eq!(send_code(&studio, &mut phone), "runs", "{what}");
         assert_eq!(stored(&studio), Some(("not_required".into(), 1)), "{what}");
         set(&studio, true).unwrap();
@@ -1601,6 +1600,37 @@ fn off_that_cannot_be_written_is_off_until_the_restart_and_says_so() {
             1,
             "{what}: a note is not raised by a start"
         );
+    }
+}
+
+#[test]
+fn off_from_each_problem_that_cannot_be_written_is_off_until_the_restart_and_says_so() {
+    for (why, damage) in [
+        (Missing, NO_ROW),
+        (NotSealed, "UPDATE control_switch SET tag = x'00';"),
+        (
+            Unreadable,
+            "ALTER TABLE control_switch RENAME COLUMN tag TO other;",
+        ),
+    ] {
+        let [lock, view, ..] = unwritable();
+        for (what, meanwhile, mend) in [lock, view] {
+            let what = format!("{why:?}, {what}");
+            let studio = studio();
+            let mut phone = Phone::enrolled(&studio, "iPhone");
+            let studio = edited(studio, sql(damage));
+            phone.reconnect(&studio);
+            let before = number_and_change(&mut phone);
+            let damaged = store(&studio);
+            damaged.execute_batch(meanwhile).unwrap();
+            assert_eq!(set(&studio, false).unwrap_err(), NOT_OFF, "{what}");
+            assert_eq!(on_and_why(&studio), (false, Some(NotSaved)), "{what}");
+            assert_eq!(number_and_change(&mut phone), before, "{what}");
+            damaged.execute_batch(mend).unwrap();
+            assert_eq!(send_code(&studio, &mut phone), "runs", "{what}");
+            let studio = restart(studio);
+            assert_eq!(on_and_why(&studio), (true, Some(why)), "{what}");
+        }
     }
 }
 

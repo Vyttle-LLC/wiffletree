@@ -910,9 +910,22 @@ impl Actor {
     }
 
     /// A removed device's keys, exemption and level went with it, whatever became of them before.
+    /// What is of Control's is looked for: the row may be gone without it, and come back to it.
     pub(super) fn saved_with_row(&mut self, device: &str) {
-        self.saved(Unsaved::ControlKey(device.into()), true);
-        self.saved(Unsaved::Exemption(device.into()), true);
+        for (table, change) in [
+            (
+                control::store::Table::Keys,
+                Unsaved::ControlKey(device.into()),
+            ),
+            (
+                control::store::Table::Exemptions,
+                Unsaved::Exemption(device.into()),
+            ),
+        ] {
+            if matches!(self.host.control_row(table, device), Ok(None)) {
+                self.saved(change, true);
+            }
+        }
         self.saved(Unsaved::Key(device.into()), true);
         self.saved(Unsaved::Level(device.into()), true);
     }
@@ -1196,7 +1209,7 @@ impl Actor {
                 | Command::TerminalSetNetwork { allowed: false, .. }
         );
         if or_default(rows()) {
-            log(self.read_host_key());
+            log(self.read_host_key().map(drop));
             if !takes_away {
                 log(self.note_not_allowed());
             }

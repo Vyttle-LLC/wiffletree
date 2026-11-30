@@ -4,8 +4,11 @@
 mod held_back;
 mod listening;
 mod queued;
+mod resume;
+mod second_phase;
 mod sign_in;
 mod table;
+mod unsaved;
 
 use super::super::tests::idle_actor;
 use super::*;

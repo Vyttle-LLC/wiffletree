@@ -103,7 +103,7 @@ impl Actor {
     pub(super) fn apply_remote_access(&mut self, enabled: bool) {
         match enabled.then(|| self.read_host_key()) {
             Some(Err(error)) => self.remote.cannot_listen(&error),
-            Some(Ok(())) | None => self.remote.apply(enabled),
+            Some(Ok(_)) | None => self.remote.apply(enabled),
         }
     }
 

@@ -494,7 +494,7 @@ fn what_is_not_a_command_is_refused_without_quoting_it() {
     assert_eq!(answer["error"], "Invalid terminal command");
 }
 
-// The gate, and what no build has yet.
+// The gate, and what every build has.
 
 #[test]
 fn a_host_that_does_not_set_it_up_refuses_what_gives_and_runs_the_rest() {
