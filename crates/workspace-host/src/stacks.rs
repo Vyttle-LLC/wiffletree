@@ -910,7 +910,14 @@ mod tests {
     fn assert_counts_only_its_own_change(f: &mut Fixture, child: &Ticket) {
         let coordinator = f.coordinator.id.clone();
         (f.host)
-            .publish_ticket(&coordinator, &child.id, Some("Child"), Some("Why"), None)
+            .publish_ticket(
+                &coordinator,
+                &child.id,
+                Some("Child"),
+                Some("Why"),
+                None,
+                None,
+            )
             .unwrap();
         let mut publishing = f.host.ticket(&child.id).unwrap();
         assert_eq!(

@@ -1,6 +1,9 @@
 //! A publish step's card.
+use super::signoff::{SignOff, why_you};
 use super::*;
-use crate::{PrState, PublishRequest, PublishStep, PullRequest, publish_ask};
+use crate::{
+    DownCauses, NOT_SIGNED_OFF_NOTE, PrState, PublishRequest, PublishStep, PullRequest, publish_ask,
+};
 
 /// What a publish card is made of: stored facts, and the rules as they stand now.
 pub struct PublishFacts<'a> {
@@ -15,6 +18,8 @@ pub struct PublishFacts<'a> {
     pub by: By,
     /// The answer's own check found other changes at the worktree's head.
     pub branch_changed: bool,
+    /// Why each verifier that never reported did not, as its session and runtime say now.
+    pub down: &'a DownCauses,
 }
 
 /// The card for the step that waits. `None` for a request whose reason was not stored when it
@@ -45,6 +50,7 @@ struct Step<'a> {
     ended: Option<&'a PullRequest>,
     /// The ticket's latest cycle is not the one the request was decided on.
     newer_review: bool,
+    sign_off: SignOff,
 }
 impl<'a> Step<'a> {
     fn of(facts: &'a PublishFacts<'a>) -> Option<Self> {
@@ -58,6 +64,7 @@ impl<'a> Step<'a> {
             open: ticket.open_pull_request(),
             ended: ticket.ended_pull_request(),
             newer_review: ticket.verification.as_ref().map(|v| v.cycle) != Some(request.cycle),
+            sign_off: SignOff::of(ticket, facts.down),
         })
     }
     /// One answer covers the push and what follows it.
@@ -96,14 +103,27 @@ impl<'a> Step<'a> {
             .map(|pr| shown(&pr.base))
     }
 
+    /// What the request's own review lacks, where no waiver covers it.
+    fn missing(&self) -> Option<&str> {
+        let unwaived = !self.newer_review && self.request.waived.is_none();
+        self.sign_off.missing.as_deref().filter(|_| unwaived)
+    }
     fn ask(&self) -> String {
+        match (self.missing(), self.covers_all()) {
+            (Some(missing), _) => unlisted::ask_without(&self.step_ask(), missing),
+            (None, true) => format!(
+                "{} although the review ended blocked?",
+                self.step_ask().trim_end_matches('?')
+            ),
+            (None, false) => self.step_ask(),
+        }
+    }
+    fn step_ask(&self) -> String {
         let (repository, base) = (&self.repository, &self.base);
         if self.covers_all() {
             return match self.updated() {
-                Some(number) => {
-                    format!("Update #{number} in {repository} although the review ended blocked?")
-                }
-                None => format!("Publish to {repository} although the review ended blocked?"),
+                Some(number) => format!("Update #{number} in {repository}?"),
+                None => format!("Publish to {repository}?"),
             };
         }
         match self.request.step {
@@ -144,7 +164,14 @@ impl<'a> Step<'a> {
             .then(|| "You approved the push; opening is a separate step.".into());
         let another = (self.ask == PublishAsk::EndedPullRequest)
             .then(|| "Wiffletree asks before it opens another for the same ticket.".into());
-        let why: Vec<String> = [reason, separate, another].into_iter().flatten().collect();
+        // Only where that is why it asks, and what the coordinator would have to waive.
+        let not_signed_off =
+            self.covers_all() && self.missing().is_some() && self.sign_off.lacks_verifier();
+        let not_signed_off = not_signed_off.then(|| NOT_SIGNED_OFF_NOTE.into());
+        let why: Vec<String> = [reason, not_signed_off, separate, another]
+            .into_iter()
+            .flatten()
+            .collect();
         (!why.is_empty()).then(|| why.join(" "))
     }
     /// What became of the ticket's earlier pull request.
@@ -238,9 +265,13 @@ impl<'a> Step<'a> {
         if blocked || !ticket.open_findings().is_empty() {
             let ended = blocked && !self.covers_all();
             let mut sentences = vec![ended.then(|| "The review ended blocked.".to_owned())];
-            sentences.extend(open_problems(ticket));
+            sentences.push(Some(open_problems(ticket)));
             sentences.push(unreviewed(commits).filter(|_| blocked));
             card.fact(Tone::Danger, &sentences);
+            self.sign_off.body(card);
+            if let Some(reason) = self.request.reason.as_ref().filter(|_| blocked) {
+                why_you(card, reason.by, &reason.text);
+            }
             findings(card, ticket);
         }
         if let Some(waived) = &self.request.waived {

@@ -188,6 +188,7 @@ impl Host {
                 always_asks_now: self.always_asks_before_publishing(ticket).ok()?,
                 by: self.writer(&request.caller),
                 branch_changed: seen.is_some_and(|seen| seen.changed),
+                down: &self.down_causes(ticket),
             });
         }
         if item.is_merge() {
@@ -204,6 +205,7 @@ impl Host {
                 request: ticket.merging.as_ref()?,
                 repository: &repository(ticket)?,
                 children: &children,
+                down: &self.down_causes(ticket),
             });
         }
         if item.is_retarget() {

@@ -14,6 +14,7 @@ mod ended;
 mod merge;
 mod publish;
 mod retarget;
+mod signoff;
 pub use ended::{EndedStep, HowItEnded, ended_card};
 pub use merge::{MergeFacts, merge_approval};
 pub use publish::{PublishFacts, publish_approval};
@@ -178,6 +179,38 @@ mod unlisted {
     /// An edit that only moves a base nobody stored.
     pub fn change_the_base(number: u64, repository: &str) -> String {
         format!("Change the base of #{number} in {repository}?")
+    }
+    /// An ask that names what a blocked review lacks: the design's frame and the review cards'
+    /// phrase.
+    pub fn ask_without(ask: &str, missing: &str) -> String {
+        format!("{} {missing}?", ask.trim_end_matches('?'))
+    }
+    /// The verifiers the ask has no room for, such as "2 more".
+    pub fn more(count: usize) -> String {
+        format!("{count} more")
+    }
+    pub fn more_verifiers(count: usize) -> String {
+        match count {
+            1 => "1 more verifier didn’t sign off.".to_owned(),
+            count => format!("{count} more verifiers didn’t sign off."),
+        }
+    }
+    /// The review cards' "Held back", "Didn't run" and "Why you" rows, each as one line.
+    pub fn held_back(focus: &str) -> String {
+        format!("Held back · {focus}, in its own words")
+    }
+    pub fn did_not_run(focus: &str, cause: Option<&str>) -> String {
+        match cause {
+            Some(cause) => format!("Didn’t run: {focus} never reported · {cause}."),
+            None => format!("Didn’t run: {focus} never reported."),
+        }
+    }
+    pub fn why_you(who: &str) -> String {
+        format!("Why you · {who}, in its own words")
+    }
+    /// The cause of a verifier that didn't run, where it is not the host's own sentence.
+    pub fn cause(focus: &str) -> String {
+        format!("Why {focus} didn’t run, as its provider, Git or the host said")
     }
     /// The ask of the note about a step that was stopped before it said how it ended.
     pub fn not_known_whether(done: &str, repository: &str) -> String {
@@ -430,13 +463,7 @@ const NAME_END: usize = 40;
 /// those sentences, so anything else than visible ASCII is drawn as its code. A long name is its
 /// start and end around a hash of all of it, so that two names are never drawn alike.
 pub fn shown(name: &str) -> String {
-    let drawn: Vec<String> = (name.chars())
-        .map(|c| match c {
-            '\\' | '"' | '\'' => format!("\\u{{{:x}}}", c as u32),
-            c if c.is_ascii_graphic() => c.to_string(),
-            c => format!("\\u{{{:x}}}", c as u32),
-        })
-        .collect();
+    let drawn: Vec<String> = name.chars().map(escaped_char).collect();
     let lengths: Vec<usize> = drawn.iter().map(|c| escaped(c)).collect();
     if lengths.iter().sum::<usize>() <= MOST_NAME {
         return drawn.concat();
@@ -456,6 +483,13 @@ pub fn shown(name: &str) -> String {
     let (start, end) = (&drawn[..start], &drawn[drawn.len() - end..]);
     let hash = hex(&Sha256::digest(name)[..16]);
     format!("{}{CUT}{hash}{CUT}{}", start.concat(), end.concat())
+}
+fn escaped_char(c: char) -> String {
+    match c {
+        '\\' | '"' | '\'' => format!("\\u{{{:x}}}", c as u32),
+        c if c.is_ascii_graphic() => c.to_string(),
+        c => format!("\\u{{{:x}}}", c as u32),
+    }
 }
 fn hex(bytes: &[u8]) -> String {
     bytes.iter().map(|byte| format!("{byte:02x}")).collect()
@@ -478,13 +512,6 @@ fn counted(count: usize, one: &str, many: &str) -> String {
     match count {
         1 => format!("1 {one}"),
         count => format!("{count} {many}"),
-    }
-}
-fn named(names: &[String]) -> String {
-    match names.split_last() {
-        Some((last, [])) => last.clone(),
-        Some((last, rest)) => format!("{} and {last}", rest.join(", ")),
-        None => String::new(),
     }
 }
 
@@ -532,20 +559,12 @@ fn protects(repository: &Repository, base: &str, number: u64) -> Option<String> 
         )
     })
 }
-/// What the review left open: how many findings, and which verifiers did not check.
-fn open_problems(ticket: &Ticket) -> Vec<Option<String>> {
-    let open = match ticket.open_findings().len() {
+/// How many findings the review left open.
+fn open_problems(ticket: &Ticket) -> String {
+    match ticket.open_findings().len() {
         0 => "No problem is listed.".to_owned(),
         count => format!("{} still open.", counted(count, "problem", "problems")),
-    };
-    let unchecked: Vec<String> = (ticket.verification.iter())
-        .flat_map(|review| review.unchecked())
-        .map(one_line)
-        .collect();
-    vec![
-        Some(open),
-        (!unchecked.is_empty()).then(|| format!("{} didn’t check it.", named(&unchecked))),
-    ]
+    }
 }
 const FINDING: &str = "’s finding, ";
 fn is_finding_label(label: &str) -> bool {
