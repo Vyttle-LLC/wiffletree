@@ -2810,6 +2810,7 @@ mod tests {
             answer: None,
             repository_request: None,
             route,
+            card: None,
         };
         let sent_on = asked(
             "sent-on",
@@ -2868,6 +2869,7 @@ mod tests {
             answer: None,
             repository_request: None,
             route: Default::default(),
+            card: None,
         };
         let note = WorkspaceNote::Paused(workspace_core::PausedSetting {
             path: "skills/implementing/".into(),

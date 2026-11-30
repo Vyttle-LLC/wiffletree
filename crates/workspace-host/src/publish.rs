@@ -4,6 +4,7 @@
 //! off it. Nothing here approves, merges, closes or comments on a pull request.
 use crate::*;
 use std::sync::Arc;
+use workspace_core::{EndedStep, HowItEnded};
 
 /// A command run in a folder with an argument list, never through a shell.
 pub(crate) type Tool<Answer> = Arc<dyn Fn(&Path, &[&str]) -> Result<Answer> + Send + Sync>;
@@ -92,7 +93,7 @@ pub(crate) struct Job {
 /// What a publish of the ticket would send now, read from its worktree and its repository.
 #[derive(Clone)]
 pub(crate) struct Checked {
-    size: Option<String>,
+    size: Option<(String, CommitCounts)>,
     repository: Repository,
     /// What the commit was built on, which its size is measured against.
     built_on: String,
@@ -119,9 +120,16 @@ pub(crate) fn is_ancestor(worktree: &Path, older: &str, commit: &str) -> bool {
 
 /// The commit's size against the older commit GitHub already has from the host, or else against
 /// `base`, what it was built on: such as "2 commits · 3 files changed, 41 insertions(+), 7 deletions(-)".
-fn commit_size(worktree: &Path, base: &str, pushed: Option<&str>, commit: &str) -> Result<String> {
+/// Its numbers come beside the text, so that nothing reads them out of it.
+fn commit_size(
+    worktree: &Path,
+    base: &str,
+    pushed: Option<&str>,
+    commit: &str,
+) -> Result<(String, CommitCounts)> {
     let earlier = |pushed: &&str| *pushed != commit && is_ancestor(worktree, pushed, commit);
-    let from = match pushed.filter(earlier) {
+    let earlier = pushed.filter(earlier);
+    let from = match earlier {
         Some(pushed) => pushed.to_owned(),
         None => worktrees::merge_base(worktree, base, commit)?,
     };
@@ -133,10 +141,25 @@ fn commit_size(worktree: &Path, base: &str, pushed: Option<&str>, commit: &str) 
         "1" => "1 commit".to_owned(),
         count => format!("{count} commits"),
     };
-    Ok(format!(
+    let size = format!(
         "{commits} · {}",
         worktrees::shortstat(worktree, &from, commit)?
-    ))
+    );
+    // Each line is "added<TAB>removed<TAB>path"; a binary file has "-" for both.
+    let files = runtime::git_output(worktree, &["diff", "--numstat", &from, commit])?;
+    let lines = |column: usize| {
+        (files.lines())
+            .filter_map(|line| line.split('\t').nth(column)?.parse::<usize>().ok())
+            .sum()
+    };
+    let counts = CommitCounts {
+        commits: count.trim().parse()?,
+        files: files.lines().count(),
+        insertions: lines(0),
+        deletions: lines(1),
+        since_push: earlier.is_some(),
+    };
+    Ok((size, counts))
 }
 
 /// Git rewrites a URL given on the command line through `url.*.insteadOf` and
@@ -629,7 +652,7 @@ impl Host {
         let edits = open
             .filter(|_| title.is_some() || body.is_some() || retargets)
             .map(|pr| pr.number);
-        let size = match checked.size.clone() {
+        let (size, counts) = match checked.size.clone() {
             Some(size) => size,
             None => commit_size(
                 worktree,
@@ -662,17 +685,22 @@ impl Host {
             // The keeper's pushes keep its own rules; the Behavior covers `publish_ticket`.
             always_ask: !keeper && self.always_asks_before_publishing(ticket)?,
             reason: checked.reason,
+            ask: None,
+            approved: None,
+            counts: Some(counts),
+            same_as_ended: false,
         });
         self.save_ticket(ticket)?;
         self.start_step(ticket, &checked.repository)
     }
 
     /// Returns the request's next step to run, or raises its Inbox item and returns nothing when
-    /// the human must approve it first.
+    /// the human must approve it first. Why it asks is frozen in the request with its item.
     fn start_step(&mut self, ticket: &mut Ticket, repository: &Repository) -> Result<Option<Job>> {
-        let request = ticket.publishing.clone().context("No publish request")?;
+        let mut request = ticket.publishing.clone().context("No publish request")?;
         let allowed = self.settings().allowed_owners;
-        let Some(ask) = publish_ask(ticket, &request, repository, &allowed) else {
+        let now = publish_ask(ticket, &request, repository, &allowed);
+        let Some(ask) = now.or_else(|| promised_ask(&request)) else {
             return Ok(Some(self.job(ticket, request, repository)));
         };
         if request.keeper {
@@ -685,6 +713,10 @@ impl Host {
             PublishStep::OpenPullRequest => "pull_request",
             PublishStep::EditPullRequest => "pull_request_edit",
         };
+        request.ask = Some(ask);
+        request.same_as_ended = is_same_as_ended(ticket, &request);
+        // The text states the rules as they stand now, as the card it is drawn from does.
+        let ask = now.unwrap_or(PublishAsk::EndedPullRequest);
         let item = self.request_attention(
             &request.caller,
             "local",
@@ -739,7 +771,8 @@ impl Host {
             return status;
         }
         let allowed = self.settings().allowed_owners;
-        let reason = match publish_ask(ticket, request, repository, &allowed) {
+        let ask = publish_ask(ticket, request, repository, &allowed).or(request.ask);
+        let reason = match ask {
             Some(PublishAsk::BlockedReview) => "the review ended blocked".to_owned(),
             Some(PublishAsk::EndedPullRequest) => {
                 ended_pull_request_notice(ticket).unwrap_or_default()
@@ -885,6 +918,39 @@ fn waive_blocked_review(
     Ok(())
 }
 
+/// The reason a later step asks with although nothing asks any more: the card of the step
+/// before it, which the human approved, promised that they are asked again.
+fn promised_ask(request: &PublishRequest) -> Option<PublishAsk> {
+    let earlier = request.approved.is_some_and(|step| step != request.step);
+    (request.ask)
+        .filter(|ask| earlier && matches!(ask, PublishAsk::NotAllowed | PublishAsk::AlwaysAsk))
+}
+
+/// Whether opening a pull request would open the change the ticket's earlier one merged. The
+/// publish's own check, made when it was asked, already found that the commit is the verified
+/// one or has its patch.
+fn is_same_as_ended(ticket: &Ticket, request: &PublishRequest) -> bool {
+    let verified = ticket.verification.as_ref();
+    let verified = verified.and_then(Verification::verified_commit);
+    request.step == PublishStep::OpenPullRequest
+        && (request.waived.as_ref()).is_none_or(|waived| waived.commits.is_empty())
+        && (ticket.ended_pull_request())
+            .is_some_and(|pr| pr.state == PrState::Merged && Some(pr.head.as_str()) == verified)
+}
+
+/// Whether the answer's check would end the request because the branch has other changes.
+pub(crate) fn branch_changed(
+    ticket: &Ticket,
+    repository: Repository,
+    base: &stacks::Base,
+    waived: Option<&str>,
+    request: &PublishRequest,
+) -> bool {
+    let checked = check(ticket, repository, base, waived)
+        .and_then(|checked| recheck_checked(checked, request));
+    checked.is_err_and(|error| error.is::<live::BranchChanged>())
+}
+
 /// The repository, when the ticket still passes its checks and would send what the request
 /// froze; otherwise what changed. The request's commit needs no comparison of its own: within
 /// one review, the checked HEAD and the frozen commit both carry the reviewed changes.
@@ -914,7 +980,9 @@ fn recheck_checked(now: Checked, request: &PublishRequest) -> Result<Repository>
     ensure!(
         waived_commits(&request.waived).unwrap_or_default()
             == waived_commits(&now.waived).unwrap_or_default(),
-        "The commits no review checked changed since the waiver named them"
+        live::BranchChanged(
+            "The commits no review checked changed since the waiver named them".into()
+        )
     );
     // GitHub reports a repository in its own letter case, whatever case `origin` uses.
     ensure!(
@@ -979,6 +1047,7 @@ impl Host {
             short_sha(&request.commit),
             request.repository
         );
+        let how = how_it_ended(&request, &outcome.result);
         let result = match outcome.result {
             StepResult::Pushed { already } => {
                 ticket.pushed = Some(request.commit.clone());
@@ -1051,27 +1120,11 @@ impl Host {
                 )
             }
             StepResult::Changed(changed) => changed_notice(&request, &changed),
-            StepResult::Unfinished => {
-                let stopped = match request.step {
-                    PublishStep::Push => format!(
-                        "Pushing {} to {} did not finish within 10 minutes",
-                        request.branch, request.repository
-                    ),
-                    PublishStep::OpenPullRequest => format!(
-                        "Opening the pull request for {} in {} did not finish within 30 seconds",
-                        request.branch, request.repository
-                    ),
-                    PublishStep::EditPullRequest => format!(
-                        "Editing PR #{} in {} did not finish within 30 seconds",
-                        request.edits.unwrap_or_default(),
-                        request.repository
-                    ),
-                };
-                format!(
-                    "{stopped} and was stopped. {} Call publish_ticket again; repeating it is safe.",
-                    possibly_sent(&request)
-                )
-            }
+            StepResult::Unfinished => format!(
+                "{}. {} Call publish_ticket again; repeating it is safe.",
+                stopped(&request),
+                possibly_sent(&request)
+            ),
             StepResult::Moved(moved) => format!(
                 "{moved}. {} Call publish_ticket again: it will be decided on where the repository is now.",
                 nothing_sent(&request)
@@ -1087,7 +1140,7 @@ impl Host {
             self.keeper_published(&mut ticket, pushed)?;
             return Ok(None);
         }
-        self.end_request(&mut ticket, &result)?;
+        self.end_request(&mut ticket, &result, how)?;
         Ok(None)
     }
 
@@ -1122,7 +1175,7 @@ impl Host {
                     nothing_sent(&request)
                 ),
             };
-            self.end_request(&mut ticket, &denied)?;
+            self.end_request(&mut ticket, &denied, None)?;
             return Ok(None);
         }
         let rechecked = self
@@ -1131,16 +1184,21 @@ impl Host {
         let repository = match rechecked {
             Ok(repository) => repository,
             Err(changed) => {
-                let notice = changed_notice(&request, &format!("{changed:#}"));
-                self.end_request(&mut ticket, &notice)?;
+                let changed = format!("{changed:#}");
+                let notice = changed_notice(&request, &changed);
+                self.end_request(&mut ticket, &notice, Some((HowItEnded::Changed, changed)))?;
                 return Ok(None);
             }
         };
         // After a blocked review in an allowed owner's repository, the one item covers the
-        // commit's steps.
+        // commit's steps: only when it was raised for that and still asks for that, as an app
+        // without the host's card draws the rules of now. So a change of either covers less,
+        // never more. A request raised before reasons were stored is decided by the rules now.
         let allowed = self.settings().allowed_owners;
-        request.blocked_review_approved |= publish_ask(&ticket, &request, &repository, &allowed)
-            == Some(PublishAsk::BlockedReview);
+        let now = publish_ask(&ticket, &request, &repository, &allowed);
+        request.blocked_review_approved |= now == Some(PublishAsk::BlockedReview)
+            && request.ask.is_none_or(|ask| Some(ask) == now);
+        request.approved = Some(request.step);
         request.waiting = None;
         request.approvals += 1;
         ticket.publishing = Some(request.clone());
@@ -1158,8 +1216,9 @@ impl Host {
         match rechecked {
             Ok(repository) => self.start_step(ticket, &repository),
             Err(changed) => {
-                let notice = changed_notice(&request, &format!("{changed:#}"));
-                self.end_request(ticket, &notice)?;
+                let changed = format!("{changed:#}");
+                let notice = changed_notice(&request, &changed);
+                self.end_request(ticket, &notice, Some((HowItEnded::Changed, changed)))?;
                 Ok(None)
             }
         }
@@ -1178,16 +1237,36 @@ impl Host {
             waiting.repository,
             nothing_sent(&waiting)
         );
-        self.end_request(ticket, &withdrawn)
+        let how = (HowItEnded::Changed, because.to_owned());
+        self.end_request(ticket, &withdrawn, Some(how))
     }
 
     /// Ends the ticket's request: sends its caller the request's one message and withdraws its
     /// Inbox item if one still waits. A request whose message cannot be queued is kept; the
     /// next start ends it and tells its caller.
-    fn end_request(&mut self, ticket: &mut Ticket, result: &str) -> Result<()> {
+    /// `how` it ended also reaches the human, when they approved the step it ended at.
+    fn end_request(&mut self, ticket: &mut Ticket, result: &str, how: cards::How) -> Result<()> {
         let Some(request) = ticket.publishing.clone() else {
             return Ok(());
         };
+        if let Some((how, cause)) = how
+            && self.step_was_approved(&request)?
+        {
+            let words = request.title.is_some() || request.body.is_some();
+            let ended = cards::Ended {
+                request: &request.id,
+                repository: &request.repository,
+                step: match request.step {
+                    PublishStep::Push => EndedStep::Push,
+                    PublishStep::OpenPullRequest => EndedStep::Open,
+                    PublishStep::EditPullRequest if words => EndedStep::Change,
+                    PublishStep::EditPullRequest => EndedStep::Move,
+                },
+                how,
+                cause: &cause,
+            };
+            self.tell_human_it_ended(ticket, &ended);
+        }
         // Sent before the request is cleared: after a crash in between, the next start ends the
         // request again and the repeated id sends nothing more.
         let id = format!("{PUBLISH_PREFIX}{}", request.id);
@@ -1210,6 +1289,15 @@ impl Host {
             self.resolve_attention(item, "Withdrawn: this publish request ended")?;
         }
         self.save_ticket(ticket)
+    }
+
+    /// Whether an answer of the human's covered the request's step: its own, or the one after a
+    /// blocked review.
+    fn step_was_approved(&self, request: &PublishRequest) -> Result<bool> {
+        match &request.waiting {
+            Some(item) => self.is_approved(item),
+            None => Ok(request.approved == Some(request.step) || request.blocked_review_approved),
+        }
     }
 
     pub(crate) fn is_unanswered(&self, attention: &str) -> Result<bool> {
@@ -1248,10 +1336,43 @@ impl Host {
                 request.repository,
                 possibly_sent(request)
             );
-            self.end_request(&mut ticket, &notice)?;
+            let how = (HowItEnded::Stopped, cards::HOST_STOPPED.into());
+            self.end_request(&mut ticket, &notice, Some(how))?;
         }
         Ok(())
     }
+}
+
+/// How a step that did not do what it should ended.
+fn how_it_ended(request: &PublishRequest, result: &StepResult) -> cards::How {
+    match result {
+        StepResult::Pushed { .. } | StepResult::Opened(_) | StepResult::Edited => None,
+        StepResult::Changed(why) | StepResult::Moved(why) => {
+            Some((HowItEnded::Changed, why.clone()))
+        }
+        StepResult::Failed(why) => Some((HowItEnded::Refused, why.clone())),
+        StepResult::Unfinished => Some((HowItEnded::Stopped, stopped(request))),
+    }
+}
+
+/// What a step that gave no answer by its deadline was doing.
+fn stopped(request: &PublishRequest) -> String {
+    let step = match request.step {
+        PublishStep::Push => format!(
+            "Pushing {} to {} did not finish within 10 minutes",
+            request.branch, request.repository
+        ),
+        PublishStep::OpenPullRequest => format!(
+            "Opening the pull request for {} in {} did not finish within 30 seconds",
+            request.branch, request.repository
+        ),
+        PublishStep::EditPullRequest => format!(
+            "Editing PR #{} in {} did not finish within 30 seconds",
+            request.edits.unwrap_or_default(),
+            request.repository
+        ),
+    };
+    format!("{step} and was stopped")
 }
 
 /// What a request that sends nothing more has sent so far.
@@ -2951,7 +3072,7 @@ pub(crate) mod tests {
         assert!(step.is_some());
         // A message without text is refused whatever the queue holds.
         let mut ticket = f.ticket();
-        let kept = f.host.end_request(&mut ticket, " ").unwrap_err();
+        let kept = f.host.end_request(&mut ticket, " ", None).unwrap_err();
         assert!(
             format!("{kept:#}").contains("so the request is kept"),
             "{kept:#}"
@@ -3414,8 +3535,11 @@ pub(crate) mod tests {
         let step = f.host.answer_publish(&item, answer == "approved").unwrap();
         drive(f, remote, step);
     }
+    /// The one approval that waits, beside any note.
     fn waiting_item(f: &Fixture) -> Attention {
-        let items = f.open_items();
+        let items: Vec<Attention> = (f.open_items().into_iter())
+            .filter(Attention::is_permission)
+            .collect();
         assert_eq!(items.len(), 1, "{items:?}");
         assert_eq!(
             f.ticket().publishing.unwrap().waiting,
@@ -3536,20 +3660,25 @@ pub(crate) mod tests {
     }
 
     #[test]
-    fn an_owner_allowed_while_the_push_waits_opens_the_pull_request_without_a_second_item() {
+    fn an_owner_allowed_while_the_push_waits_still_asks_before_the_pull_request_opens() {
         let mut f = fixture();
         let remote = remote(&f);
         let caller = f.implementer.id.clone();
         f.publish(&caller).unwrap();
         f.allow("allowed-org");
         answer(&mut f, &remote, "approved");
-        // One approval is not both steps, so the result does not say so.
+        // The push's card promised it.
+        assert!(results(&f.host).is_empty());
+        assert!(remote.github.lock().unwrap().created.is_empty());
+        let item = waiting_item(&f);
+        assert!(item.prompt.contains("allowed-org is an allowed owner"));
+        answer(&mut f, &remote, "approved");
         assert_eq!(
             results(&f.host),
             [(
                 caller,
                 format!(
-                    "Pushed {BRANCH} at {} to allowed-org/app and opened PR #45: https://github.com/allowed-org/app/pull/45",
+                    "The human approved both steps. Pushed {BRANCH} at {} to allowed-org/app and opened PR #45: https://github.com/allowed-org/app/pull/45",
                     short_sha(&f.head())
                 )
             )]
@@ -3785,7 +3914,8 @@ pub(crate) mod tests {
         f.host.add_repository(&path, "origin/release").unwrap();
         answer(&mut f, &remote, "approved");
         assert!(remote.github.lock().unwrap().created.is_empty());
-        assert!(f.open_items().is_empty() && f.ticket().publishing.is_none());
+        assert!(f.open_items().iter().all(|item| !item.is_permission()));
+        assert!(f.ticket().publishing.is_none());
         assert_eq!(
             results(&f.host).pop().unwrap().1,
             format!(

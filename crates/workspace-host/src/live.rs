@@ -1262,10 +1262,10 @@ pub(crate) fn verified_head(
 ) -> Result<Vec<String>> {
     // Whatever their patch id: `git patch-id` ignores whitespace, which can change behaviour.
     if let Some(unreviewed) = ticket.unreviewed() {
-        bail!(
+        bail!(BranchChanged(format!(
             "The branch has commits no review has checked: the PR keeper took GitHub's branch at {} into it. Start a review with verify_ticket; nothing is pushed or accepted until one ends.",
             unreviewed.head
-        );
+        )));
     }
     let head = verification::head(ticket)?;
     if head == verified {
@@ -1278,21 +1278,32 @@ pub(crate) fn verified_head(
     {
         return Ok(ticket.waived_commits.clone());
     }
-    let differs = match same_patch(verified) {
+    let (compared, differs) = match same_patch(verified) {
         Ok(true) => return Ok(vec![]),
-        Ok(false) => format!(
-            "The worktree's changes differ from the verified commit: verified {verified}, current {head}"
+        Ok(false) => (
+            true,
+            format!(
+                "The worktree's changes differ from the verified commit: verified {verified}, current {head}"
+            ),
         ),
-        Err(error) => format!(
-            "The worktree moved past the verified commit: verified {verified}, current {head}, and their patches could not be compared ({error:#})"
+        Err(error) => (
+            false,
+            format!(
+                "The worktree moved past the verified commit: verified {verified}, current {head}, and their patches could not be compared ({error:#})"
+            ),
         ),
+    };
+    // Patches that could not be compared are not known to differ.
+    let changed = |why: String| match compared {
+        true => anyhow::Error::new(BranchChanged(why)),
+        false => anyhow::Error::msg(why),
     };
     let unreviewed = match waived {
         Some(_) => unreviewed_commits(worktree, verified, &head)?,
         None => vec![],
     };
     let (Some(waiver), false) = (waived, unreviewed.is_empty()) else {
-        bail!("{differs}; verify again");
+        return Err(changed(format!("{differs}; verify again")));
     };
     let named: Vec<String> = (waiver.split(|c: char| !c.is_ascii_hexdigit()))
         .filter(|word| word.len() >= 7)
@@ -1302,13 +1313,24 @@ pub(crate) fn verified_head(
         .filter(|commit| !named.iter().any(|name| commit.starts_with(name.as_str())))
         .map(|commit| short_sha(commit))
         .collect();
-    ensure!(
-        missing.is_empty(),
-        "The waiver does not name every commit no review checked. Read {}, then name each by its short SHA of at least 7 characters",
-        missing.join(", ")
-    );
+    if !missing.is_empty() {
+        return Err(changed(format!(
+            "The waiver does not name every commit no review checked. Read {}, then name each by its short SHA of at least 7 characters",
+            missing.join(", ")
+        )));
+    }
     Ok(unreviewed)
 }
+
+/// The branch carries other changes than the ones decided on, and how.
+#[derive(Debug)]
+pub(crate) struct BranchChanged(pub String);
+impl std::fmt::Display for BranchChanged {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(&self.0)
+    }
+}
+impl std::error::Error for BranchChanged {}
 
 /// The commits on HEAD past the verified one, oldest first.
 fn unreviewed_commits(worktree: &Path, verified: &str, head: &str) -> Result<Vec<String>> {

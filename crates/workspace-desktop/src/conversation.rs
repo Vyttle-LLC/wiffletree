@@ -1237,6 +1237,7 @@ mod tests {
             answer: None,
             repository_request: None,
             route: Default::default(),
+            card: None,
         }
     }
 

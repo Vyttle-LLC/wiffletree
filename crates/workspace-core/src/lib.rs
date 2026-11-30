@@ -5,6 +5,7 @@ pub mod backoff;
 pub mod board;
 mod brain;
 mod brain_browser;
+mod card;
 pub mod cascade;
 mod client;
 mod compile;
@@ -48,6 +49,7 @@ mod usage;
 use anyhow::{Context, Result, bail, ensure};
 pub use brain::*;
 pub use brain_browser::*;
+pub use card::*;
 pub use client::*;
 pub use compile::*;
 pub use context::*;
@@ -791,6 +793,10 @@ pub struct Attention {
     /// Where the item waits. An item from a store older than parent projects is the human's.
     #[serde(default, skip_serializing_if = "QuestionRoute::is_direct")]
     pub route: QuestionRoute,
+    /// What the item asks, why, and what each answer does. An approval's is made again for each
+    /// snapshot and never stored; a note's is stored as it was raised.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub card: Option<Box<Card>>,
 }
 /// Where a question waits: a child project's `ask_user` goes to its parent project first.
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
@@ -2620,6 +2626,31 @@ pub struct PublishRequest {
     /// Why the human decides, in the caller's words, after a blocked review without a waiver.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub reason: Option<CallerReason>,
+    /// Why the latest Inbox item was raised, frozen then. It decides what an answer covers,
+    /// whatever the rules have become since.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub ask: Option<PublishAsk>,
+    /// The step the human last approved.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub approved: Option<PublishStep>,
+    /// The numbers of `size`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub counts: Option<CommitCounts>,
+    /// The commit carries the change the ticket's earlier pull request merged, worked out when
+    /// the item that opens another was raised.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub same_as_ended: bool,
+}
+/// How much a publish request's push sends.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct CommitCounts {
+    pub commits: usize,
+    pub files: usize,
+    pub insertions: usize,
+    pub deletions: usize,
+    /// Counted from the commit the host last pushed, rather than from the ticket's base.
+    #[serde(default)]
+    pub since_push: bool,
 }
 /// One line an agent wrote for the human, with the role of the agent that wrote it.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -2646,9 +2677,20 @@ pub struct RetargetRequest {
     /// Why the human approves it first, such as that `base` is protected.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub asks: Option<String>,
+    /// The kind of reason `asks` gives.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub ask: Option<RetargetAsk>,
     /// The Inbox item it waits on; none while it runs.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub waiting: Option<String>,
+}
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum RetargetAsk {
+    /// The new base is protected.
+    Protected,
+    NotAllowed,
+    AlwaysAsk,
 }
 /// One accepted `merge_ticket` call: the pull request and head the host merges, decided on one
 /// review. Only the host changes it.
@@ -4037,6 +4079,10 @@ pub enum Command {
     ResolveAttention {
         id: String,
         answer: String,
+        /// The `revision` of the card that was read. An approval of another one is refused and
+        /// resolves nothing; a denial never is. An app that drew no card leaves it out.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        revision: Option<String>,
     },
     /// Clears a question from the inbox without answering or waking its asker.
     DismissAttention {

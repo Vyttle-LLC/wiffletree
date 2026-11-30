@@ -189,6 +189,7 @@ fn card(
         answer: None,
         repository_request: None,
         route: QuestionRoute::Human,
+        card: None,
     };
     db.execute(
         "INSERT INTO attention VALUES (?1,?2,?3,?4,?5)",

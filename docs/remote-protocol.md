@@ -148,6 +148,8 @@ The device authenticates inside the WebSocket rather than with a TLS client cert
 
 An accepted connection carries the host protocol of `docs/host-protocol.md`, one message per text frame: `Hello` with no `credential`, then requests, responses and events. The desktop client subscribes to every event for the host the window shows, and only to `attention` for the others. It changes that on the live connection with a second `subscribe` where the host lists `resubscribe`.
 
+An approval's `card` (see `docs/host-protocol.md`) reaches every device that reads the snapshot, as its prompt does, and no device can change it. A view-only device draws it without its buttons, as the host takes no answer from one. Answering with the card's `revision` gives a device no more than answering did; it only refuses an approval of a card that changed. Nothing of a card is in an event or a notification.
+
 Each reply carries `host_ms`, the time from the host reading the request to writing the reply. A client measures each request's round trip; the network's delay is the round trip less `host_ms`. For example, a 240 ms round trip with `host_ms` 12 is 12 ms on the host and 228 ms of network delay.
 
 ## What a device may do

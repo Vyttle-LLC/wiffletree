@@ -6,6 +6,7 @@
 //! thread; GitHub is read, and merged, off it.
 use crate::*;
 use publish::Tools;
+use workspace_core::{EndedStep, HowItEnded};
 
 /// One decision about a merge request, with everything it needs off the host thread.
 pub(crate) struct Job {
@@ -39,9 +40,14 @@ pub(crate) struct Outcome {
 pub(crate) enum Decided {
     /// Why nothing was merged: a check failed.
     Refused(String),
-    /// GitHub's answer is not known, because it could not be read or the job stopped, and this
-    /// decision merged nothing.
+    /// GitHub's answer is not known, because it could not be read, and this decision merged
+    /// nothing.
     Unread(String),
+    /// GitHub's refusal of `gh pr merge`: nothing was merged.
+    RefusedByGitHub(String),
+    /// The job stopped, or a merge cut short could not be read back: whether it merged is not
+    /// known.
+    Stopped(String),
     /// GitHub reports another head than the request's.
     HeadMoved(String),
     /// Every check holds, but the checks are running or GitHub has not worked out whether the
@@ -115,7 +121,7 @@ pub(crate) fn stopped(job: &Job) -> Outcome {
         ticket_id: job.ticket_id.clone(),
         request_id: job.request.id.clone(),
         stage: job.request.stage.clone(),
-        result: Decided::Unread("the merge job stopped unexpectedly".into()),
+        result: Decided::Stopped("the merge job stopped unexpectedly".into()),
         children: vec![],
     }
 }
@@ -423,7 +429,7 @@ fn merge(job: &Job, tools: &Tools, method: MergeMethod) -> Decided {
             method: Some(method),
             commit: merge_commit(job, tools),
         },
-        Ok(answer) => Decided::Refused(format!(
+        Ok(answer) => Decided::RefusedByGitHub(format!(
             "GitHub refused the merge: {}. Nothing was merged",
             answer.error
         )),
@@ -464,7 +470,7 @@ fn recover(job: &Job, tools: &Tools) -> Decided {
             commit: pr.merge_commit,
         },
         Ok(pr) if pr.state == PrState::Open => Decided::Unfinished,
-        Ok(pr) => Decided::Refused(format!(
+        Ok(pr) => Decided::Stopped(format!(
             "PR #{number} is {} at {} on GitHub, so Wiffletree merged nothing",
             match pr.state {
                 PrState::Merged => "merged",
@@ -472,7 +478,7 @@ fn recover(job: &Job, tools: &Tools) -> Decided {
             },
             short_sha(&pr.head)
         )),
-        Err(error) => Decided::Refused(format!(
+        Err(error) => Decided::Stopped(format!(
             "Whether PR #{number} merged could not be read ({error:#}). The PR watcher reports a merge when it reads one"
         )),
     }
@@ -668,7 +674,7 @@ impl Host {
     fn merge_job(&self, ticket: &Ticket, repository: &Repository) -> Result<Job> {
         let request = ticket.merging.clone().context("No merge request")?;
         let children = match request.stage {
-            MergeStage::Merging => self.stacked_children(ticket)?,
+            MergeStage::Merging => stacked_children(&self.tickets()?, ticket),
             _ => vec![],
         };
         Ok(Job {
@@ -679,21 +685,6 @@ impl Host {
             children,
             recover: false,
         })
-    }
-
-    /// The open tickets stacked on `ticket` whose pull request is open into its branch.
-    fn stacked_children(&self, ticket: &Ticket) -> Result<Vec<Child>> {
-        Ok((self.tickets()?.into_iter())
-            .filter(|child| child.is_open() && child.stacked_on.as_ref() == Some(&ticket.id))
-            .filter_map(|child| {
-                let pr = child.open_pull_request()?;
-                (pr.base == ticket.branch).then(|| Child {
-                    number: pr.number,
-                    ticket_id: child.id.clone(),
-                    title: child.title.clone(),
-                })
-            })
-            .collect())
     }
 
     /// Records a job's decision, and returns the job that sends the merge when a request that
@@ -765,10 +756,17 @@ impl Host {
                     self.save_ticket(&ticket)?;
                     return Ok(json!({"status": "unchanged"}));
                 }
-                Decided::Unread(_) => return Ok(json!({"status": "unchanged"})),
+                Decided::Unread(_) | Decided::Stopped(_) => {
+                    return Ok(json!({"status": "unchanged"}));
+                }
                 _ => {}
             }
         }
+        let how = match &outcome.result {
+            Decided::Unread(_) | Decided::RefusedByGitHub(_) => HowItEnded::Refused,
+            Decided::Stopped(_) | Decided::Unfinished => HowItEnded::Stopped,
+            _ => HowItEnded::Changed,
+        };
         let ended = match outcome.result {
             Decided::Merged { method, commit } => {
                 return self.merged(ticket, request, method, commit, outcome.children, answering);
@@ -793,7 +791,10 @@ impl Host {
             Decided::Waiting(..) | Decided::Ready(..) => {
                 return self.wait_for_checks(&mut ticket, request);
             }
-            Decided::Refused(why) | Decided::Unread(why) => why,
+            Decided::Refused(why)
+            | Decided::RefusedByGitHub(why)
+            | Decided::Unread(why)
+            | Decided::Stopped(why) => why,
             // A re-decision cut short by a restart sent no merge: the next pass decides it anew.
             Decided::Unfinished if request.stage == MergeStage::Rechecking => {
                 return self.wait_for_checks(&mut ticket, request);
@@ -803,12 +804,12 @@ impl Host {
                 request.number
             ),
         };
-        let ended = format!("{} was not merged: {ended}.", named(&ticket, &request));
+        let notice = format!("{} was not merged: {ended}.", named(&ticket, &request));
         if answering {
             self.drop_merge(&mut ticket)?;
-            bail!("{ended}");
+            bail!("{notice}");
         }
-        self.end_merge(&mut ticket, &ended)?;
+        self.end_merge(&mut ticket, &notice, Some((how, ended)))?;
         Ok(json!({"status": "ended"}))
     }
 
@@ -1002,7 +1003,7 @@ impl Host {
         let mut ticket = self.ticket(&ticket.id)?;
         match (answering, commit.is_some()) {
             (true, true) => self.drop_merge(&mut ticket)?,
-            (false, true) => self.end_merge(&mut ticket, &result)?,
+            (false, true) => self.end_merge(&mut ticket, &result, None)?,
             // Kept, as `Merging`, for the next start's read of the merge commit.
             (true, false) => {}
             (false, false) => {
@@ -1084,7 +1085,7 @@ impl Host {
             let denied = format!(
                 "The human denied merging {named}. Nothing was merged. Do not merge it another way."
             );
-            self.end_merge(&mut ticket, &denied)?;
+            self.end_merge(&mut ticket, &denied, None)?;
             return Ok(None);
         }
         let repository = match self.recheck_merge(&ticket, &request) {
@@ -1093,7 +1094,11 @@ impl Host {
                 let notice = format!(
                     "{named} was not merged although the human approved it: {changed:#}. Verify it and call merge_ticket again."
                 );
-                self.end_merge(&mut ticket, &notice)?;
+                self.end_merge(
+                    &mut ticket,
+                    &notice,
+                    changed_before(&format!("{changed:#}")),
+                )?;
                 return Ok(None);
             }
         };
@@ -1133,12 +1138,13 @@ impl Host {
                 .cloned();
             let Some(pr) = pr else {
                 let ended = format!("{named} was not merged: it is no longer open.");
-                self.end_merge(&mut ticket, &ended)?;
+                self.end_merge(&mut ticket, &ended, changed_before("it is no longer open"))?;
                 continue;
             };
             if pr.head != request.head {
                 if let Err(why) = self.follow_head(&ticket, &request, &pr.head) {
-                    self.end_merge(&mut ticket, &format!("{named} was not merged: {why}."))?;
+                    let ended = format!("{named} was not merged: {why}.");
+                    self.end_merge(&mut ticket, &ended, changed_before(&why))?;
                     continue;
                 }
                 request.head = pr.head.clone();
@@ -1147,7 +1153,7 @@ impl Host {
                 Ok(repository) => repository,
                 Err(why) => {
                     let ended = format!("{named} was not merged: {why:#}.");
-                    self.end_merge(&mut ticket, &ended)?;
+                    self.end_merge(&mut ticket, &ended, changed_before(&format!("{why:#}")))?;
                     continue;
                 }
             };
@@ -1160,7 +1166,8 @@ impl Host {
                     _ => None,
                 };
                 if let Some(why) = refused {
-                    self.end_merge(&mut ticket, &format!("{named} was not merged: {why}."))?;
+                    let ended = format!("{named} was not merged: {why}.");
+                    self.end_merge(&mut ticket, &ended, changed_before(why))?;
                 } else if read_waiting_for_human {
                     jobs.push(self.merge_job(&ticket, &repository)?);
                 }
@@ -1192,15 +1199,30 @@ impl Host {
             "The merge of {} was withdrawn, because {because}. Nothing was merged.",
             named(ticket, &request)
         );
-        self.end_merge(ticket, &withdrawn)
+        self.end_merge(ticket, &withdrawn, changed_before(because))
     }
 
     /// Ends the ticket's request: sends its caller the request's one message and withdraws its
     /// Inbox item if one still waits. A request whose message cannot be queued is kept.
-    fn end_merge(&mut self, ticket: &mut Ticket, result: &str) -> Result<()> {
+    /// `how` it ended also reaches the human, when they approved it.
+    fn end_merge(&mut self, ticket: &mut Ticket, result: &str, how: cards::How) -> Result<()> {
         let Some(request) = ticket.merging.clone() else {
             return Ok(());
         };
+        let approved = match &request.stage {
+            MergeStage::WaitingForHuman { item } => self.is_approved(item)?,
+            _ => request.approved,
+        };
+        if let Some((how, cause)) = how.filter(|_| approved) {
+            let ended = cards::Ended {
+                request: &request.id,
+                repository: &request.repository,
+                step: EndedStep::Merge,
+                how,
+                cause: &cause,
+            };
+            self.tell_human_it_ended(ticket, &ended);
+        }
         // Sent before the request is cleared: after a crash in between, the repeated id sends
         // nothing more.
         let id = format!("{MERGE_PREFIX}{}", request.id);
@@ -1251,7 +1273,8 @@ impl Host {
                     "Deciding the merge of {} was interrupted when Wiffletree stopped. Nothing was merged. Call merge_ticket again.",
                     named(&ticket, &request)
                 );
-                self.end_merge(&mut ticket, &notice)?;
+                let how = (HowItEnded::Stopped, cards::HOST_STOPPED.into());
+                self.end_merge(&mut ticket, &notice, Some(how))?;
             }
         }
         Ok(())
@@ -1273,6 +1296,26 @@ impl Host {
         }
         Ok(jobs)
     }
+}
+
+/// How a request ended that a check refused.
+fn changed_before(why: &str) -> cards::How {
+    Some((HowItEnded::Changed, why.to_owned()))
+}
+
+/// The open tickets stacked on `ticket` whose pull request is open into its branch.
+pub(crate) fn stacked_children(tickets: &[Ticket], ticket: &Ticket) -> Vec<Child> {
+    (tickets.iter())
+        .filter(|child| child.is_open() && child.stacked_on.as_ref() == Some(&ticket.id))
+        .filter_map(|child| {
+            let pr = child.open_pull_request()?;
+            (pr.base == ticket.branch).then(|| Child {
+                number: pr.number,
+                ticket_id: child.id.clone(),
+                title: child.title.clone(),
+            })
+        })
+        .collect()
 }
 
 /// The Inbox item's text, written by the host from the stored request; the desktop draws the
@@ -2142,6 +2185,239 @@ mod tests {
             told[0].starts_with("The human denied merging PR #180"),
             "{told:?}"
         );
+    }
+
+    /// Asks for a merge after a blocked review, and returns its item with the card it has.
+    fn asked(f: &mut Fixture, fake: &Fake) -> Attention {
+        f.review(VerificationOutcome::Blocked);
+        merge(f, fake, None).unwrap();
+        f.host.snapshot().unwrap().attention.remove(0)
+    }
+    /// The notes that an approved merge did not happen, as their ask and why.
+    fn notes(f: &Fixture) -> Vec<(String, String)> {
+        (f.open_items().into_iter())
+            .filter(|item| item.operation_id.starts_with(APPROVAL_ENDED))
+            .filter_map(|item| Some((item.card.as_ref()?.ask.clone(), item.card?.why?)))
+            .collect()
+    }
+
+    #[test]
+    fn each_end_of_an_approved_merge_tells_the_human_what_happened() {
+        type Change = fn(&mut Fixture, &Fake);
+        let nothing: Change = |_, _| {};
+        // What changes before the answer is acted on; what ends it then, in place of its job.
+        let cases: [(&str, Change, Option<Change>, &str, &str); 9] = [
+            (
+                "the head moved",
+                |f, _| _ = f.commit("c.txt", "later\n"),
+                None,
+                "Nothing was",
+                "it changed before",
+            ),
+            (
+                "protected now",
+                |_, fake| fake.github.lock().unwrap().protected.push(BASE.into()),
+                None,
+                "Nothing was",
+                "it changed before",
+            ),
+            (
+                "checks failed",
+                |_, fake| {
+                    fake.github.lock().unwrap().prs.get_mut(&180).unwrap()["statusCheckRollup"] =
+                        json!([{"status": "COMPLETED", "conclusion": "FAILURE"}]);
+                },
+                None,
+                "Nothing was",
+                "it changed before",
+            ),
+            (
+                "GitHub refused",
+                |_, fake| fake.github.lock().unwrap().merge_error = Some("refused".into()),
+                None,
+                "Nothing was",
+                "Git or GitHub refused it",
+            ),
+            (
+                "deadline, still open",
+                |_, fake| fake.github.lock().unwrap().times_out = true,
+                None,
+                "It isn’t known whether anything was",
+                "it was stopped",
+            ),
+            (
+                "GitHub unread",
+                |_, fake| fake.github.lock().unwrap().unreadable = true,
+                None,
+                "Nothing was",
+                "Git or GitHub refused it",
+            ),
+            (
+                "withdrawn after the answer",
+                nothing,
+                Some(|f, _| {
+                    let mut ticket = f.ticket();
+                    let waiting = MergeStage::WaitingForChecks;
+                    ticket.merging.as_mut().unwrap().stage = waiting;
+                    f.host.withdraw_merge(&mut ticket, "a test").unwrap();
+                }),
+                "Nothing was",
+                "it changed before",
+            ),
+            (
+                "no longer open",
+                nothing,
+                Some(|f, fake| {
+                    let mut ticket = f.ticket();
+                    ticket.merging.as_mut().unwrap().stage = MergeStage::WaitingForChecks;
+                    ticket.pull_request.as_mut().unwrap().state = PrState::Closed;
+                    f.host.save_ticket(&ticket).unwrap();
+                    pass(f, fake);
+                }),
+                "Nothing was",
+                "it changed before",
+            ),
+            (
+                "the job stopped",
+                nothing,
+                Some(|f, _| {
+                    let request = f.ticket().merging.unwrap();
+                    let outcome = Outcome {
+                        ticket_id: f.ticket.clone(),
+                        request_id: request.id,
+                        stage: request.stage,
+                        result: Decided::Stopped("the merge job stopped unexpectedly".into()),
+                        children: vec![],
+                    };
+                    f.host.record_merge(outcome, false).unwrap();
+                }),
+                "It isn’t known whether anything was",
+                "it was stopped",
+            ),
+        ];
+        for (name, before, after, ask, why) in cases {
+            let (mut f, fake) = ready();
+            let item = asked(&mut f, &fake);
+            assert!(item.card.unwrap().can_approve(), "{name}");
+            f.host.resolve_attention(&item.id, "approved").unwrap();
+            before(&mut f, &fake);
+            if let Some(job) = f.host.answer_merge(&item.id, true).unwrap() {
+                match after {
+                    None => _ = settle(&mut f, &fake, &job, false).unwrap(),
+                    Some(after) => after(&mut f, &fake),
+                }
+            }
+            let notes = notes(&f);
+            assert_eq!(notes.len(), 1, "{name}: {notes:?}");
+            assert_eq!(
+                notes[0].0,
+                format!("{ask} merged in allowed-org/app"),
+                "{name}"
+            );
+            assert!(notes[0].1.contains(why), "{name}: {notes:?}");
+            assert!(f.ticket().merging.is_none(), "{name}");
+        }
+    }
+
+    #[test]
+    fn a_merge_that_happened_was_denied_or_never_approved_leaves_no_note() {
+        for answer in ["approved", "denied"] {
+            let (mut f, fake) = ready();
+            let item = asked(&mut f, &fake);
+            f.host.resolve_attention(&item.id, answer).unwrap();
+            if let Some(job) = f.host.answer_merge(&item.id, answer == "approved").unwrap() {
+                settle(&mut f, &fake, &job, false).unwrap();
+            }
+            assert!(notes(&f).is_empty(), "{answer}");
+        }
+        let (mut f, fake) = ready();
+        asked(&mut f, &fake);
+        let mut ticket = f.ticket();
+        f.host.withdraw_merge(&mut ticket, "a test").unwrap();
+        assert!(notes(&f).is_empty());
+        // The host stopped once it was answered, or while the approved merge was decided.
+        for (answer, acted, told) in [
+            ("approved", false, 1),
+            ("denied", false, 0),
+            ("approved", true, 1),
+        ] {
+            let (mut f, fake) = ready();
+            let item = asked(&mut f, &fake);
+            f.host.resolve_attention(&item.id, answer).unwrap();
+            if acted {
+                f.host.answer_merge(&item.id, true).unwrap().unwrap();
+            }
+            let f = publish::tests::restart(f);
+            assert_eq!(notes(&f).len(), told, "{answer}, acted: {acted}");
+            assert!(
+                notes(&f)
+                    .iter()
+                    .all(|note| note.1.contains("it was stopped"))
+            );
+        }
+    }
+
+    #[test]
+    fn a_merges_card_follows_what_changes_while_it_waits() {
+        let (mut f, fake) = ready();
+        let item = asked(&mut f, &fake);
+        let card = |f: &Fixture| *f.host.snapshot().unwrap().attention.remove(0).card.unwrap();
+        let read = item.card.unwrap().revision;
+        assert_eq!(card(&f).revision, read);
+        let approve = |f: &mut Fixture, revision: &str| {
+            f.host.execute(Command::ResolveAttention {
+                id: item.id.clone(),
+                answer: "approved".into(),
+                revision: Some(revision.into()),
+            })
+        };
+        // GitHub's checks read again.
+        fake.github.lock().unwrap().prs.get_mut(&180).unwrap()["mergeable"] = json!("UNKNOWN");
+        pass(&mut f, &fake);
+        assert_ne!(card(&f).revision, read);
+        assert!(approve(&mut f, &read).is_err());
+        // A stacked child, and a finding.
+        let before = card(&f).revision;
+        let coordinator = coordinator(&f);
+        let repository = f.ticket().repository_id;
+        let mut child = (f.host)
+            .create_stacked_ticket(&coordinator, &repository, "Child", "Do", Some(&f.ticket))
+            .unwrap();
+        let mut pr = watch_open_pr(&mut f, 181);
+        pr.base = child.branch.clone();
+        child.pull_request = Some(PullRequest {
+            base: f.ticket().branch,
+            ..pr
+        });
+        f.host.save_ticket(&child).unwrap();
+        watch(&mut f, 180, BASE);
+        assert!(
+            card(&f).choices[1]
+                .does
+                .contains("Then moves #181, stacked on it, to feature/spaces.")
+        );
+        assert_ne!(card(&f).revision, before);
+        let mut ticket = f.ticket();
+        ticket.ledger.push(finding("F4", EntryStatus::Open));
+        f.host.save_ticket(&ticket).unwrap();
+        let before = card(&f).revision;
+        // Its base became protected: no Merge, with or without the revision.
+        (f.host)
+            .set_protected_branch(&repository, "feature/*", true)
+            .unwrap();
+        let protected = card(&f);
+        assert_eq!(protected.ask, "Only you can merge #180 now");
+        assert_ne!(protected.revision, before);
+        assert!(approve(&mut f, &before).is_err());
+        assert!(approve(&mut f, &protected.revision).is_err());
+        assert_eq!(
+            f.host
+                .open_attention(&f.coordinator.project_id)
+                .unwrap()
+                .len(),
+            1
+        );
+        assert!(fake.merges().is_empty());
     }
 
     #[test]
