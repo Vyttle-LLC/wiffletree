@@ -2709,6 +2709,7 @@ impl Actor {
                                 args["title"].as_str(),
                                 args["body"].as_str(),
                                 args["waived"].as_str(),
+                                args["reason"].as_str(),
                             )
                         });
                         let result = result.map(|(status, step)| {
@@ -3441,11 +3442,18 @@ impl Actor {
                             return Ok(None);
                         }
                         "merge_ticket" => {
-                            only_arguments("merge_ticket", &args, &["ticket_id", "waived"])?;
+                            only_arguments(
+                                "merge_ticket",
+                                &args,
+                                &["ticket_id", "waived", "reason"],
+                            )?;
                             let ticket = args["ticket_id"].as_str().context("Missing ticket_id")?;
-                            let job =
-                                self.host
-                                    .merge_ticket(&id, ticket, args["waived"].as_str())?;
+                            let job = self.host.merge_ticket(
+                                &id,
+                                ticket,
+                                args["waived"].as_str(),
+                                args["reason"].as_str(),
+                            )?;
                             self.run_merge_job(job, Some(reply.clone()));
                             return Ok(None);
                         }
@@ -3490,7 +3498,7 @@ impl Actor {
                             only_arguments(
                                 "publish_ticket",
                                 &args,
-                                &["ticket_id", "title", "body", "waived"],
+                                &["ticket_id", "title", "body", "waived", "reason"],
                             )?;
                             let ticket = args["ticket_id"].as_str().context("Missing ticket_id")?;
                             self.inspect_publication(
@@ -4158,6 +4166,13 @@ impl Actor {
                 // reaches the coordinator only as the keeper's own message.
                 if session.role == Role::Keeper && !active.sort {
                     self.try_ended(&session, error.as_deref());
+                }
+                if matches!(session.role, Role::Tester | Role::Reviewer)
+                    && error.is_none()
+                    && stop_reason.is_none()
+                    && !active.reported
+                {
+                    self.host.note_turn_without_report(&session)?;
                 }
                 if let Some(parent) = &session.parent_id
                     && session.role != Role::Keeper
@@ -5449,10 +5464,13 @@ impl Actor {
             }
             return Ok(());
         }
-        self.host.agent_tool(
-            &session.id,
-            "report",
-            json!({"message_id": format!("turn-held:{}", first.sequence), "kind": "blocked", "body": reason}),
+        self.host.report(
+            session,
+            "blocked",
+            reason,
+            &format!("turn-held:{}", first.sequence),
+            &[],
+            verification::BlockedOn::Held(reason),
         )?;
         Ok(())
     }
@@ -7057,7 +7075,7 @@ echo '{"type":"result","subtype":"success","is_error":false,"result":"SECRET REP
         let (ticket, caller) = (f.ticket(), f.coordinator.id.clone());
         let (_, push) =
             (f.host
-                .publish_ticket(&caller, &ticket.id, Some("Fix it"), Some("Why"), None))
+                .publish_ticket(&caller, &ticket.id, Some("Fix it"), Some("Why"), None, None))
             .unwrap();
         let mut idle = f.ticket();
         idle.publishing = None;
@@ -7086,6 +7104,7 @@ echo '{"type":"result","subtype":"success","is_error":false,"result":"SECRET REP
                 head: "h".into(),
                 cycle: 1,
                 waived: None,
+                reason: None,
                 needs_approval: false,
                 approved: false,
                 method: None,
@@ -7207,6 +7226,7 @@ echo '{"type":"result","subtype":"success","is_error":false,"result":"SECRET REP
             head: "h".into(),
             cycle: 1,
             waived: None,
+            reason: None,
             needs_approval: false,
             approved: false,
             method: None,
@@ -7829,7 +7849,7 @@ echo '{"type":"result","subtype":"success","is_error":false,"result":"SECRET REP
         );
         assert_eq!(
             aimed.unwrap_err(),
-            "publish_ticket takes ticket_id, title, body, waived, not branch"
+            "publish_ticket takes ticket_id, title, body, waived, reason, not branch"
         );
         let status = call_tool(
             &mut actor,
@@ -15091,6 +15111,7 @@ echo '{"type":"result","subtype":"success","is_error":false,"result":"SECRET REP
                     result: VerifierResult::Failed,
                     report_id: None,
                     reason: None,
+                    blocked_on: None,
                 }],
             }],
         });
@@ -15671,6 +15692,16 @@ echo '{"type":"result","subtype":"success","is_error":false,"result":"SECRET REP
             assert_eq!(held.status, Status::Blocked);
             assert_eq!(turn_held_reports(&actor.host, &held), 1);
         }
+        // The pin shows each as down while the round still runs, never as holding back.
+        let record = actor.host.ticket(&ticket.id).unwrap();
+        let down = actor.host.down_causes(&record);
+        let not_signed_off = record.verification.unwrap().not_signed_off(&down);
+        assert_eq!(not_signed_off.len(), 2);
+        assert!(
+            (not_signed_off.iter())
+                .all(|v| matches!(v, NotSignedOff::DidNotRun { cause: Some(_), .. })),
+            "{not_signed_off:?}"
+        );
         assert_eq!(queued(&actor, &ticket), 2);
         let request = actor
             .host
@@ -15678,6 +15709,42 @@ echo '{"type":"result","subtype":"success","is_error":false,"result":"SECRET REP
             .unwrap()
             .compaction;
         assert_eq!(request.map(|c| c.state), Some(CompactionState::Queued));
+    }
+
+    #[test]
+    fn a_verifier_turn_that_took_its_round_and_ended_without_a_report_shows_as_down() {
+        let (_home, mut actor, ticket, verifiers) = waiting_round(1);
+        let verifier = actor.host.session(&verifiers[0]).unwrap();
+        // Before it took its round input, nothing is marked.
+        actor.host.note_turn_without_report(&verifier).unwrap();
+        let record = actor.host.ticket(&ticket.id).unwrap();
+        assert!(
+            record
+                .verification
+                .unwrap()
+                .not_signed_off(&DownCauses::new())
+                .is_empty()
+        );
+        for message in actor.host.messages(&verifier.id, None, 10).unwrap() {
+            if message.receipt == Receipt::Queued {
+                actor
+                    .host
+                    .advance_receipt(&message.id, Receipt::Delivered)
+                    .unwrap();
+            }
+        }
+        actor.host.note_turn_without_report(&verifier).unwrap();
+        let cycle = actor.host.ticket(&ticket.id).unwrap().verification.unwrap();
+        let focus = &cycle.rounds[0].verifiers[0].focus;
+        let lines: Vec<String> = (cycle.not_signed_off(&DownCauses::new()).iter())
+            .map(NotSignedOff::pin_line)
+            .collect();
+        assert_eq!(
+            lines,
+            [format!(
+                "{focus} didn't run: its turn ended without a report"
+            )]
+        );
     }
 
     #[test]

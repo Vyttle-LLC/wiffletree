@@ -166,6 +166,33 @@ fn level_may_start(
     Ok(())
 }
 
+/// What a blocked report says the verifier needs before it can sign off.
+#[derive(Clone, Copy)]
+pub(crate) enum BlockedOn<'a> {
+    /// The reporter's own `blocked_on` line, which a verifier's blocked report needs.
+    Said(Option<&'a str>),
+    /// The host's reason the agent's turn was held, reported for it: a verifier held so never
+    /// ran.
+    Held(&'a str),
+}
+
+/// Why a verifier's pending run says it didn't run once its turn ended without a report.
+const TURN_WITHOUT_REPORT: &str = "its turn ended without a report";
+
+/// The longest `blocked_on` a verifier may give, in characters.
+const BLOCKED_ON_CHARS: usize = 200;
+
+/// `text` trimmed, when it is one non-empty line of at most `limit` characters; otherwise an
+/// error naming the argument.
+pub(crate) fn one_line<'a>(text: &'a str, limit: usize, name: &str) -> Result<&'a str> {
+    let text = text.trim();
+    ensure!(
+        !text.is_empty() && !text.chars().any(char::is_control) && text.chars().count() <= limit,
+        "{name} must be one line of at most {limit} characters"
+    );
+    Ok(text)
+}
+
 fn verifier_label(run: &VerifierRun) -> String {
     run.role.agent_label(Some(&run.focus))
 }
@@ -622,6 +649,7 @@ impl Host {
                     result: VerifierResult::Pending,
                     report_id: None,
                     reason: None,
+                    blocked_on: None,
                 });
             }
             ticket.previous_cycles.extend(ticket.verification.take());
@@ -974,7 +1002,8 @@ impl Host {
     }
     /// Stores a report to the reporter's parent and applies it to the ticket. During a running
     /// verification cycle only the cycle moves the ticket, and verdicts and the implementer's
-    /// readiness ride along with the coordinator's next turn instead of waking it.
+    /// readiness ride along with the coordinator's next turn instead of waking it. A verifier's
+    /// own blocked report needs `blocked_on`; every other report ignores it.
     pub(crate) fn report(
         &mut self,
         session: &Session,
@@ -982,6 +1011,7 @@ impl Host {
         body: &str,
         message_id: &str,
         findings: &[ReportedFinding],
+        blocked_on: BlockedOn,
     ) -> Result<Value> {
         let kind = ReportKind::named(kind).context("Unknown report kind")?;
         // Wiffletree judges what a PR keeper agent leaves behind, never what it reports.
@@ -992,6 +1022,17 @@ impl Host {
         let content = report_body(kind, &session.name, body);
         let kind = kind.name();
         check_findings(findings)?;
+        let verifier = matches!(session.role, Role::Tester | Role::Reviewer);
+        let blocked_on = match (verifier && kind == "blocked", blocked_on) {
+            (false, _) => BlockedOn::Said(None),
+            (true, BlockedOn::Said(None)) => bail!(
+                "A verifier's blocked report needs blocked_on: one line of at most {BLOCKED_ON_CHARS} characters, in your own words, saying what you need before you can sign off, such as the evidence you are waiting for. Nothing was reported."
+            ),
+            (true, BlockedOn::Said(Some(line))) => {
+                BlockedOn::Said(Some(one_line(line, BLOCKED_ON_CHARS, "blocked_on")?))
+            }
+            (true, held) => held,
+        };
         ensure!(
             kind != "passed" || matches!(session.role, Role::Tester | Role::Reviewer),
             "Only verification agents report passed"
@@ -1090,9 +1131,14 @@ impl Host {
                         }
                     }
                     Routing::Plain | Routing::Unrouted | Routing::Late => {}
-                    Routing::Verdict => {
-                        host.record_verdict(ticket, &session.id, kind, &report_id, findings)?
-                    }
+                    Routing::Verdict => host.record_verdict(
+                        ticket,
+                        &session.id,
+                        kind,
+                        &report_id,
+                        findings,
+                        blocked_on,
+                    )?,
                     Routing::Ready => host.next_round(ticket)?,
                     Routing::Ends if ticket.verification.as_ref().is_some_and(|v| v.keeper) => {
                         host.withdraw_keeper_review(ticket)?
@@ -1148,6 +1194,7 @@ impl Host {
         kind: &str,
         report_id: &str,
         findings: &[ReportedFinding],
+        blocked_on: BlockedOn,
     ) -> Result<()> {
         let commit = ticket
             .verification
@@ -1177,6 +1224,11 @@ impl Host {
             _ => VerifierResult::Passed,
         };
         let passed = run.result == VerifierResult::Passed;
+        let blocked = run.result == VerifierResult::Blocked;
+        run.blocked_on = match blocked_on {
+            BlockedOn::Said(said) => said.filter(|_| blocked).map(Into::into),
+            BlockedOn::Held(_) => None,
+        };
         run.reason = match (kind, run.result) {
             (_, VerifierResult::Blocked) => None,
             _ if !untouched => Some(WORKTREE_CHANGED),
@@ -1192,6 +1244,9 @@ impl Host {
             _ => None,
         }
         .map(Into::into);
+        if let (true, BlockedOn::Held(why)) = (blocked, blocked_on) {
+            run.reason = Some(format!("its turn was held: {}", first_line(why, 160)));
+        }
         let focus = run.focus.clone();
         let ended = round
             .verifiers
@@ -1295,7 +1350,7 @@ impl Host {
             .collect::<String>();
         let (outcome, summary) = if blocked || !failed.is_empty() {
             let why = if blocked {
-                "a verifier could not verify".to_owned()
+                "a verifier held back".to_owned()
             } else if below_cap {
                 "the ticket has no implementer to fix it".to_owned()
             } else {
@@ -1469,6 +1524,7 @@ impl Host {
                 result: VerifierResult::Pending,
                 report_id: None,
                 reason: None,
+                blocked_on: None,
                 ..run.clone()
             })
             .collect();
@@ -1497,7 +1553,77 @@ impl Host {
             .optional()?;
         Ok(latest.or_else(|| implementers.into_iter().next()))
     }
-    /// The reports of verifiers that could not verify, for the coordinator.
+    /// Why each verifier of the ticket's latest cycle yet to report has not, as its session and
+    /// runtime record it.
+    pub(crate) fn down_causes(&self, ticket: &Ticket) -> DownCauses {
+        ticket
+            .verification
+            .as_ref()
+            .map(|cycle| {
+                cycle
+                    .down_causes(|id| Some((self.session(id).ok()?, self.session_runtime(id).ok())))
+            })
+            .unwrap_or_default()
+    }
+    /// Marks the verifier's pending run in its ticket's running round when a turn that took the
+    /// round's input ended without a report, so its card and pin say it didn't run.
+    pub(crate) fn note_turn_without_report(&mut self, session: &Session) -> Result<()> {
+        let Some(ticket) = self.session_runtime(&session.id)?.ticket_id else {
+            return Ok(());
+        };
+        let mut ticket = self.ticket(&ticket)?;
+        let answered = self.answered_round(&ticket, &session.id)?;
+        let run = (ticket.verification.as_mut())
+            .filter(|cycle| cycle.outcome == VerificationOutcome::Running)
+            .and_then(|cycle| cycle.rounds.last_mut())
+            .and_then(|round| {
+                round.verifiers.iter_mut().find(|run| {
+                    run.session_id == session.id
+                        && run.result == VerifierResult::Pending
+                        && answered.as_deref() == Some(run.message_id.as_str())
+                })
+            });
+        let Some(run) = run else {
+            return Ok(());
+        };
+        run.reason = Some(TURN_WITHOUT_REPORT.into());
+        self.save_ticket(&ticket)
+    }
+    /// Gives each blocked run recorded before `blocked_on` existed the first line of its
+    /// report's body, so its card and pin show what it said.
+    pub(crate) fn backfill_blocked_on(&mut self) -> Result<()> {
+        let tickets: Vec<Ticket> = self.list_data(
+            "SELECT data FROM tickets WHERE json_extract(data,'$.verification.outcome') IS NOT NULL AND data LIKE '%\"result\":\"blocked\"%'",
+            [],
+        )?;
+        for mut ticket in tickets {
+            let Some(cycle) = ticket.verification.as_mut() else {
+                continue;
+            };
+            let mut changed = false;
+            for run in cycle.rounds.iter_mut().flat_map(|r| &mut r.verifiers) {
+                if run.result != VerifierResult::Blocked
+                    || run.blocked_on.is_some()
+                    || run.was_held()
+                {
+                    continue;
+                }
+                let Some(report) = run.report_id.as_ref().and_then(|id| self.message(id).ok())
+                else {
+                    continue;
+                };
+                // A report's first line is its kind and the verifier's name.
+                let said = report.body.lines().nth(1).map(|line| first_line(line, 200));
+                run.blocked_on = said.filter(|line| !line.trim().is_empty());
+                changed |= run.blocked_on.is_some();
+            }
+            if changed {
+                self.save_ticket(&ticket)?;
+            }
+        }
+        Ok(())
+    }
+    /// The reports of verifiers that held back, for the coordinator, each led by what it needs.
     fn findings(&self, runs: &[&VerifierRun]) -> Result<String> {
         let mut findings = vec![];
         for run in runs {
@@ -1513,8 +1639,10 @@ impl Host {
                 .reason
                 .as_ref()
                 .map_or(String::new(), |r| format!(" ({r})"));
+            let blocked_on = (run.blocked_on.as_ref())
+                .map_or(":".into(), |line| format!(" held back on: {line}"));
             findings.push(format!(
-                "{} [{}{reason}]:\n{report}",
+                "{} [{}{reason}]{blocked_on}\n{report}",
                 verifier_label(run),
                 run.result.label()
             ));

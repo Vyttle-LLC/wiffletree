@@ -366,6 +366,7 @@ fn merging(stage: MergeStage) -> MergeRequest {
         head: OTHER.into(),
         cycle: 1,
         waived: None,
+        reason: None,
         needs_approval: false,
         approved: false,
         method: None,
@@ -557,7 +558,7 @@ fn a_push_records_the_review_it_was_checked_against_and_a_keepers_too() {
         f.allow("allowed-org");
         let caller = f.coordinator.id.clone();
         let (_, step) = (f.host)
-            .publish_ticket(&caller, &f.ticket.clone(), None, None, None)
+            .publish_ticket(&caller, &f.ticket.clone(), None, None, None, None)
             .unwrap();
         change(&mut f, |t| {
             t.publishing.as_mut().unwrap().keeper = keeper;
@@ -1477,7 +1478,7 @@ fn the_reason_is_in_no_event_message_log_or_notification() {
     pr(&mut f, |pr| pr.base = "release".into());
     sweep(&mut f);
     let ticket = f.ticket.clone();
-    let _ = f.host.merge_ticket(&coordinator, &ticket, None);
+    let _ = f.host.merge_ticket(&coordinator, &ticket, None, None);
     // Every row of the store but the ticket's own, whatever table it is in.
     let tables: Vec<String> = f
         .host

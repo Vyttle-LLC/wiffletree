@@ -2346,7 +2346,7 @@ pub(crate) enum Move<'a> {
 }
 
 /// What a withdrawn review found: each blocking finding's verifier, location and summary, and
-/// each verifier that did not check.
+/// each verifier that did not sign off.
 fn withdrawn_findings(withdrawn: &Withdrawn) -> String {
     let findings = withdrawn
         .entries
@@ -2372,7 +2372,11 @@ fn withdrawn_findings(withdrawn: &Withdrawn) -> String {
         .map(|run| match (&run.reason, run.result) {
             (Some(reason), _) => format!("- {}: {reason}", run.focus),
             (None, VerifierResult::Pending) => format!("- {} never reported", run.focus),
-            (None, _) => format!("- {} could not check", run.focus),
+            (None, _) => format!(
+                "- {} held back: {}",
+                run.focus,
+                run.blocked_on.as_deref().unwrap_or(NO_REASON_GIVEN)
+            ),
         });
     findings.chain(unchecked).collect::<Vec<_>>().join("\n")
 }
@@ -2431,7 +2435,7 @@ pub(crate) mod tests {
         let (caller, ticket) = (f.coordinator.id.clone(), f.ticket.clone());
         let (_, step) = f
             .host
-            .publish_ticket(&caller, &ticket, None, None, None)
+            .publish_ticket(&caller, &ticket, None, None, None, None)
             .unwrap();
         drive(&mut f, &r, step);
         assert_eq!(r.branch(BRANCH), Some(f.head()));
@@ -3351,7 +3355,7 @@ pub(crate) mod tests {
         let caller = f.coordinator.id.clone();
         refused(
             f.host
-                .publish_ticket(&caller, &f.ticket.clone(), None, None, None),
+                .publish_ticket(&caller, &f.ticket.clone(), None, None, None, None),
         );
         assert_eq!(r.branch(BRANCH), Some(theirs));
         // The adopted head is the PR's head: nothing more is fetched, and nothing is told again.
@@ -3378,7 +3382,7 @@ pub(crate) mod tests {
         let caller = f.coordinator.id.clone();
         refused(
             f.host
-                .publish_ticket(&caller, &f.ticket.clone(), None, None, None),
+                .publish_ticket(&caller, &f.ticket.clone(), None, None, None, None),
         );
         refused(f.host.accept_ticket(&f.ticket.clone(), None));
         assert_eq!(f.ticket().verification, cycle);
@@ -3401,7 +3405,7 @@ pub(crate) mod tests {
         let caller = f.coordinator.id.clone();
         let (_, step) = f
             .host
-            .publish_ticket(&caller, &f.ticket.clone(), None, None, None)
+            .publish_ticket(&caller, &f.ticket.clone(), None, None, None, None)
             .unwrap();
         drive(&mut f, &r, step);
         assert_eq!(r.branch(BRANCH), Some(theirs.clone()));
@@ -4498,6 +4502,7 @@ pub(crate) mod tests {
                     result: VerifierResult::Passed,
                     report_id: None,
                     reason: None,
+                    blocked_on: None,
                 }
             })
             .to_vec();
@@ -4567,7 +4572,8 @@ pub(crate) mod tests {
         f.host.agent_tool(
             session,
             "report",
-            json!({"message_id":id,"kind":kind,"body":"evidence","findings":findings}),
+            json!({"message_id":id,"kind":kind,"body":"evidence","findings":findings,
+                "blocked_on":"needs the CI plan"}),
         )
     }
     pub(crate) fn verdict(f: &mut Fixture, focus: &str, kind: &str, findings: Value) {
@@ -4972,7 +4978,7 @@ pub(crate) mod tests {
     }
 
     #[test]
-    fn a_verifier_that_cannot_check_or_an_implementers_report_withdraws_the_review_too() {
+    fn a_verifier_that_holds_back_or_an_implementers_report_withdraws_the_review_too() {
         let (mut f, r) = reviewing("true");
         under_review(&mut f, &r);
         verdict(&mut f, "Correctness", "blocked", json!([]));
@@ -4981,7 +4987,7 @@ pub(crate) mod tests {
         assert!(
             notices(&f.host)[0]
                 .2
-                .contains("- Correctness could not check")
+                .contains("- Correctness held back: needs the CI plan")
         );
 
         let (mut f, r) = reviewing("true");
@@ -5024,7 +5030,7 @@ pub(crate) mod tests {
             let (caller, id) = (f.coordinator.id.clone(), f.ticket.clone());
             let refused = f
                 .host
-                .publish_ticket(&caller, &id, None, None, None)
+                .publish_ticket(&caller, &id, None, None, None, None)
                 .unwrap_err();
             assert!(
                 format!("{refused:#}").contains("commits no review has checked"),

@@ -149,6 +149,7 @@ fn run(session: &str, result: VerifierResult) -> VerifierRun {
         result,
         report_id: None,
         reason: None,
+        blocked_on: None,
     }
 }
 

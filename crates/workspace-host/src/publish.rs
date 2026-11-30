@@ -107,6 +107,8 @@ pub(crate) struct Checked {
     outcome: VerificationOutcome,
     /// The waiver and the commits past the verified one it names, when there are any.
     waived: Option<CommitWaiver>,
+    /// Why the human decides, in the caller's words, after a blocked review without a waiver.
+    reason: Option<CallerReason>,
 }
 
 /// Whether `commit` contains `older`. A commit this repository does not have is not contained.
@@ -541,6 +543,7 @@ impl Host {
         title: Option<&str>,
         body: Option<&str>,
         waived: Option<&str>,
+        reason: Option<&str>,
     ) -> Result<(Value, Option<Job>)> {
         let mut ticket = self.publish_inputs(caller, ticket_id, title, body, waived.is_some())?;
         ensure!(
@@ -554,6 +557,12 @@ impl Host {
             waived.is_none() || checked.waived.is_some(),
             "No commit past the reviewed one needs a waiver; publish without waived"
         );
+        let unwaived = checked.outcome == VerificationOutcome::Blocked && checked.waived.is_none();
+        let by = self.session(caller)?.role;
+        let reason = asking_reason(reason, unwaived, "publish")?.map(|text| CallerReason {
+            by,
+            text: text.into(),
+        });
         if let Some(waiting) = ticket.publishing.clone() {
             // The same call again changes nothing; a different one replaces the request.
             if waiting.commit == checked.commit
@@ -561,12 +570,13 @@ impl Host {
                 && waiting.title.as_deref() == title
                 && waiting.body.as_deref() == body
                 && waiting.waived == checked.waived
+                && waiting.reason == reason
             {
                 return Ok((self.publish_status(&ticket, &checked.repository), None));
             }
             self.withdraw_request(
                 &mut ticket,
-                "publish_ticket was called again with another commit, review, title, description or waiver",
+                "publish_ticket was called again with another commit, review, title, description, waiver or reason",
             )?;
         }
         // Recorded, so a later publish and the keeper's pushes of this review stand on it too.
@@ -575,6 +585,7 @@ impl Host {
             ticket.waived_commits = waiver.commits.clone();
         }
         let repository = checked.repository.clone();
+        checked.reason = reason;
         let job = self.start_request(&mut ticket, checked, caller, title, body, false)?;
         let status = self.publish_status(&ticket, &repository);
         let caller = self.session(caller)?;
@@ -650,6 +661,7 @@ impl Host {
             keeper,
             // The keeper's pushes keep its own rules; the Behavior covers `publish_ticket`.
             always_ask: !keeper && self.always_asks_before_publishing(ticket)?,
+            reason: checked.reason,
         });
         self.save_ticket(ticket)?;
         self.start_step(ticket, &checked.repository)
@@ -677,7 +689,7 @@ impl Host {
             &request.caller,
             "local",
             &format!("{PUBLISH_PREFIX}{}:{step}", request.id),
-            &approval_prompt(ticket, &request, repository, ask),
+            &approval_prompt(ticket, &request, repository, ask, &self.down_causes(ticket)),
             &[],
         )?;
         ticket.publishing = Some(PublishRequest {
@@ -820,8 +832,36 @@ pub(crate) fn check(
                 reason: reason.into(),
                 commits: waived_commits,
             }),
+        reason: None,
         repository,
     })
+}
+
+/// The longest reason a caller may give for asking the human, in characters.
+const ASKING_REASON_CHARS: usize = 300;
+
+/// The caller's one-line `reason` for a `step` that `waits` for the human because its review
+/// ended blocked without a waiver, where it is required; anywhere else no one would read it, so
+/// it is refused.
+pub(crate) fn asking_reason<'a>(
+    reason: Option<&'a str>,
+    waits: bool,
+    step: &str,
+) -> Result<Option<&'a str>> {
+    match (waits, reason) {
+        (true, None) => bail!(
+            "The review ended blocked and no waiver covers it, so the human decides whether to {step}. Give reason: one line of at most {ASKING_REASON_CHARS} characters, in your own words, saying why the human should decide, such as what a verifier that held back is waiting for. Nothing was sent."
+        ),
+        (false, Some(_)) => bail!(
+            "reason is only for a {step} the human decides after a blocked review without a waiver, and no one would read it here; leave it out. Nothing was sent."
+        ),
+        (true, Some(reason)) => Ok(Some(verification::one_line(
+            reason,
+            ASKING_REASON_CHARS,
+            "reason",
+        )?)),
+        (false, None) => Ok(None),
+    }
 }
 
 /// Carries the coordinator's waiver of a blocked review's open findings, once every verifier
@@ -895,16 +935,18 @@ fn recheck_checked(now: Checked, request: &PublishRequest) -> Result<Repository>
     Ok(now.repository)
 }
 
-/// The Inbox item's text, written by the host from the frozen request. The agent's only words
-/// in it are the pull request's title and description; the card shows both in full.
+/// The Inbox item's text, written by the host from the frozen request. The agent's words in it
+/// are the pull request's title and description, which the card shows in full, a waiver's or the
+/// caller's reason, and what a held-back verifier needs.
 fn approval_prompt(
     ticket: &Ticket,
     request: &PublishRequest,
     repository: &Repository,
     ask: PublishAsk,
+    down: &DownCauses,
 ) -> String {
     // The Inbox bounds an item's text; the card draws the full request.
-    let mut prompt = publish_card(ticket, request, repository, ask).text();
+    let mut prompt = publish_card(ticket, request, repository, ask, down).text();
     if prompt.len() > 4000 {
         let end = (0..=4000).rev().find(|&i| prompt.is_char_boundary(i));
         prompt.truncate(end.unwrap_or_default());
@@ -1316,6 +1358,7 @@ pub(crate) mod tests {
                         result,
                         report_id: None,
                         reason: None,
+                        blocked_on: None,
                     }],
                 }],
             });
@@ -1352,13 +1395,19 @@ pub(crate) mod tests {
         pub fn allow(&mut self, entry: &str) {
             self.host.set_owner_allowed(entry, true).unwrap();
         }
+        /// Publishes as `caller`, which gives its reason after a blocked review no waiver covers.
         pub fn publish(&mut self, caller: &str) -> Result<(Value, Option<Job>)> {
+            let ticket = self.ticket();
+            let blocked = (ticket.verification.as_ref())
+                .is_some_and(|v| v.outcome == VerificationOutcome::Blocked);
+            let reason = (blocked && ticket.waiver.is_none()).then_some(PUBLISH_REASON);
             self.host.publish_ticket(
                 caller,
                 &self.ticket.clone(),
                 Some("Fix it"),
                 Some("Why"),
                 None,
+                reason,
             )
         }
         pub fn open_items(&self) -> Vec<Attention> {
@@ -1594,6 +1643,7 @@ pub(crate) mod tests {
         }
     }
     pub(crate) const BRANCH: &str = "wiffletree/fix-contrast";
+    pub(crate) const PUBLISH_REASON: &str = "Codex wants the CI plan, which needs the PR open";
 
     pub(crate) fn fixture() -> Fixture {
         let home = tempfile::tempdir().unwrap();
@@ -1689,12 +1739,19 @@ pub(crate) mod tests {
         f.allow("allowed-org");
         let (ticket, caller) = (f.ticket.clone(), f.coordinator.id.clone());
         for (title, body) in [(None, None), (None, Some("Why")), (Some("Fix"), None)] {
-            let result = f.host.publish_ticket(&caller, &ticket, title, body, None);
+            let result = f
+                .host
+                .publish_ticket(&caller, &ticket, title, body, None, None);
             refused(&mut f, result, "give its title and body");
         }
-        let result = f
-            .host
-            .publish_ticket(&caller, &ticket, Some("Two\nlines"), Some("Why"), None);
+        let result = f.host.publish_ticket(
+            &caller,
+            &ticket,
+            Some("Two\nlines"),
+            Some("Why"),
+            None,
+            None,
+        );
         refused(&mut f, result, "one-line title");
     }
 
@@ -2023,8 +2080,14 @@ pub(crate) mod tests {
         let late = f.commit("late.txt", "after");
         let (caller, ticket) = (f.coordinator.id.clone(), f.ticket.clone());
         let publish = |f: &mut Fixture, waived: &str| {
-            f.host
-                .publish_ticket(&caller, &ticket, Some("Fix it"), Some("Why"), Some(waived))
+            f.host.publish_ticket(
+                &caller,
+                &ticket,
+                Some("Fix it"),
+                Some("Why"),
+                Some(waived),
+                None,
+            )
         };
         let refused = publish(&mut f, "Read nothing").unwrap_err().to_string();
         assert!(refused.contains(short_sha(&late)), "{refused}");
@@ -2051,7 +2114,14 @@ pub(crate) mod tests {
         let (caller, ticket) = (f.coordinator.id.clone(), f.ticket.clone());
         let (status, job) = f
             .host
-            .publish_ticket(&caller, &ticket, Some("Fix it"), Some("Why"), Some(&waiver))
+            .publish_ticket(
+                &caller,
+                &ticket,
+                Some("Fix it"),
+                Some("Why"),
+                Some(&waiver),
+                None,
+            )
             .unwrap();
         assert!(job.is_none());
         assert_eq!(status["reason"], "allowed-org is not an allowed owner");
@@ -2112,7 +2182,7 @@ pub(crate) mod tests {
         let (caller, ticket) = (f.implementer.id.clone(), f.ticket.clone());
         let (_, step) = f
             .host
-            .publish_ticket(&caller, &ticket, Some(title), Some(body), None)
+            .publish_ticket(&caller, &ticket, Some(title), Some(body), None, None)
             .unwrap();
         drive(&mut f, &remote, step);
         assert_eq!(remote.branch(BRANCH), Some(head.clone()));
@@ -2193,7 +2263,7 @@ pub(crate) mod tests {
         let (caller, ticket) = (f.coordinator.id.clone(), f.ticket.clone());
         let (_, step) = f
             .host
-            .publish_ticket(&caller, &ticket, None, None, None)
+            .publish_ticket(&caller, &ticket, None, None, None, None)
             .unwrap();
         drive(f, remote, step);
         results(&f.host).pop().unwrap().1
@@ -2207,7 +2277,7 @@ pub(crate) mod tests {
         f.review(VerificationOutcome::Passed);
         let (status, step) = f
             .host
-            .publish_ticket(&caller, &ticket, None, None, None)
+            .publish_ticket(&caller, &ticket, None, None, None, None)
             .unwrap();
         assert_eq!(status["steps"], json!(["push"]));
         drive(&mut f, &remote, step);
@@ -2252,7 +2322,7 @@ pub(crate) mod tests {
         let before = pushes(&remote);
         let (status, step) = f
             .host
-            .publish_ticket(&caller, &ticket, None, Some("New why"), None)
+            .publish_ticket(&caller, &ticket, None, Some("New why"), None, None)
             .unwrap();
         assert_eq!(status["steps"], json!(["push", "pull request edit"]));
         drive(&mut f, &remote, step);
@@ -2291,7 +2361,7 @@ pub(crate) mod tests {
         );
         let (_, step) = f
             .host
-            .publish_ticket(&caller, &ticket, None, Some("New why"), None)
+            .publish_ticket(&caller, &ticket, None, Some("New why"), None, None)
             .unwrap();
         drive(&mut f, &remote, step);
         assert_eq!(remote.branch(BRANCH), Some(head));
@@ -2306,7 +2376,7 @@ pub(crate) mod tests {
         f.review(VerificationOutcome::Passed);
         let (status, step) = f
             .host
-            .publish_ticket(&caller, &ticket, Some("Better title"), None, None)
+            .publish_ticket(&caller, &ticket, Some("Better title"), None, None, None)
             .unwrap();
         assert_eq!(status["steps"], json!(["push", "pull request edit"]));
         // The push runs alone; the edit is the step its result starts.
@@ -2340,7 +2410,7 @@ pub(crate) mod tests {
         remote.github.lock().unwrap().edit_error = Some("HTTP 403".into());
         let (_, step) = f
             .host
-            .publish_ticket(&caller, &ticket, Some("T"), Some("B"), None)
+            .publish_ticket(&caller, &ticket, Some("T"), Some("B"), None, None)
             .unwrap();
         drive(&mut f, &remote, step);
         assert_eq!(remote.branch(BRANCH), Some(head.clone()));
@@ -2361,7 +2431,7 @@ pub(crate) mod tests {
         for title in ["Two\nlines", " ", long.as_str()] {
             let result = f
                 .host
-                .publish_ticket(&caller, &ticket, Some(title), None, None);
+                .publish_ticket(&caller, &ticket, Some(title), None, None, None);
             refused(&mut f, result, "one-line title");
         }
         assert!(edits(&remote).is_empty());
@@ -2379,7 +2449,14 @@ pub(crate) mod tests {
         let ticket = f.ticket.clone();
         let (status, step) = f
             .host
-            .publish_ticket(&caller, &ticket, Some("New title"), Some("First"), None)
+            .publish_ticket(
+                &caller,
+                &ticket,
+                Some("New title"),
+                Some("First"),
+                None,
+                None,
+            )
             .unwrap();
         assert!(step.is_none());
         // GitHub already has the commit, so approving the push sends nothing; the edit is its
@@ -2407,15 +2484,30 @@ pub(crate) mod tests {
             &request,
             &f.host.ticket_repository(&f.ticket()).unwrap(),
             &[],
+            &DownCauses::new(),
         );
         assert_eq!(card.description.as_deref(), Some("First"));
         // The same call again waits on the same item; another description replaces it.
         f.host
-            .publish_ticket(&caller, &ticket, Some("New title"), Some("First"), None)
+            .publish_ticket(
+                &caller,
+                &ticket,
+                Some("New title"),
+                Some("First"),
+                None,
+                None,
+            )
             .unwrap();
         assert_eq!(waiting_item(&f).id, first.id);
         f.host
-            .publish_ticket(&caller, &ticket, Some("New title"), Some("Second"), None)
+            .publish_ticket(
+                &caller,
+                &ticket,
+                Some("New title"),
+                Some("Second"),
+                None,
+                None,
+            )
             .unwrap();
         assert_ne!(waiting_item(&f).id, first.id);
         let withdrawn = results(&f.host).pop().unwrap().1;
@@ -3422,7 +3514,7 @@ pub(crate) mod tests {
         let ticket = f.ticket.clone();
         let (status, step) = f
             .host
-            .publish_ticket(&caller, &ticket, None, None, None)
+            .publish_ticket(&caller, &ticket, None, None, None, None)
             .unwrap();
         assert!(step.is_none() && status["step"] == "push");
         let item = waiting_item(&f);
@@ -3534,7 +3626,14 @@ pub(crate) mod tests {
         let ticket = f.ticket.clone();
         let (status, _) = f
             .host
-            .publish_ticket(&caller, &ticket, Some("Fix it"), Some("Corrected"), None)
+            .publish_ticket(
+                &caller,
+                &ticket,
+                Some("Fix it"),
+                Some("Corrected"),
+                None,
+                None,
+            )
             .unwrap();
         assert_eq!(status["status"], "waiting_for_human");
         answer(&mut f, &remote, "approved");
@@ -3800,6 +3899,7 @@ pub(crate) mod tests {
                 Some("Fix it"),
                 Some("Other words"),
                 None,
+                None,
             )
             .unwrap();
         assert_ne!(waiting_item(&f).id, replaced.id);
@@ -3821,11 +3921,12 @@ pub(crate) mod tests {
         assert_eq!(
             waiting_item(&f).prompt,
             format!(
-                "Publish this ticket although its review ended blocked?\n\
+                "Publish with 2 blocking findings open?\n\
                  Repository: allowed-org/app · private · allowed-org is an allowed owner\n\
                  Branch: wiffletree/fix-contrast · not on GitHub yet\n\
                  Commit: {short} · 2 commits · 2 files changed, 2 insertions(+)\n\
-                 Review: Cycle 2 ended blocked at {short}, after 1 of 3 rounds · Correctness failed\n\
+                 Review: Cycle 2 at {short}, 1 of 3 rounds · Correctness failed\n\
+                 Why you: The coordinator, in its own words: “{PUBLISH_REASON}”\n\
                  Open findings:\n\
                  F4 · blocking · Correctness · src/f4.rs:412 · F4 is still wrong.\n\
                  F6 · blocking · Correctness · src/f6.rs:412 · F6 is still wrong. Not triaged yet.\n\
@@ -3849,7 +3950,7 @@ pub(crate) mod tests {
         let (caller, ticket) = (f.coordinator.id.clone(), f.ticket.clone());
         let (status, step) = f
             .host
-            .publish_ticket(&caller, &ticket, None, None, None)
+            .publish_ticket(&caller, &ticket, None, None, None, Some(PUBLISH_REASON))
             .unwrap();
         assert!(step.is_none() && status["reason"] == "the review ended blocked");
         let item = waiting_item(&f);
@@ -3869,12 +3970,13 @@ pub(crate) mod tests {
         let remote = remote(&f);
         block_review(&mut f);
         let mut ticket = f.ticket();
-        // One verifier reported that it could not verify.
+        // One verifier held back.
         let verification = ticket.verification.as_mut().unwrap();
         let mut tests = verification.rounds[0].verifiers[0].clone();
         tests.session_id = "tester".into();
         tests.focus = "Tests".into();
         tests.result = VerifierResult::Blocked;
+        tests.blocked_on = Some("needs the CI plan".into());
         verification.rounds[0].verifiers.push(tests);
         f.host.save_ticket(&ticket).unwrap();
         let (status, _) = f.publish(&f.implementer.id.clone()).unwrap();
@@ -3883,14 +3985,19 @@ pub(crate) mod tests {
             let prompt = waiting_item(&f).prompt;
             assert!(prompt.starts_with(step), "{prompt}");
             assert!(
-                prompt.contains("Review: Cycle 2 ended blocked at"),
+                prompt.contains("1 of 3 rounds · Correctness failed · Tests held back"),
                 "{prompt}"
             );
             assert!(
-                prompt.contains("Correctness failed, Tests could not check"),
+                prompt.contains("Held back: Tests, in its own words: “needs the CI plan”"),
                 "{prompt}"
             );
-            assert!(prompt.contains("Did not check: Tests"), "{prompt}");
+            assert!(
+                prompt.contains(&format!(
+                    "Why you: The implementer, in its own words: “{PUBLISH_REASON}”"
+                )),
+                "{prompt}"
+            );
             assert!(
                 prompt.contains("F4 · blocking") && prompt.contains("F6 · blocking"),
                 "{prompt}"
@@ -3903,6 +4010,90 @@ pub(crate) mod tests {
             answer(&mut f, &remote, "approved");
         }
         assert!(results(&f.host)[0].1.contains("opened PR #45"));
+    }
+
+    #[test]
+    fn a_reason_is_required_after_an_unwaived_blocked_review_and_refused_elsewhere() {
+        let mut f = fixture();
+        f.allow("allowed-org");
+        let (caller, ticket) = (f.coordinator.id.clone(), f.ticket.clone());
+        let result = (f.host).publish_ticket(
+            &caller,
+            &ticket,
+            Some("Fix it"),
+            Some("Why"),
+            None,
+            Some("x"),
+        );
+        refused(
+            &mut f,
+            result,
+            "reason is only for a publish the human decides",
+        );
+
+        block_review(&mut f);
+        let result =
+            (f.host).publish_ticket(&caller, &ticket, Some("Fix it"), Some("Why"), None, None);
+        refused(
+            &mut f,
+            result,
+            "so the human decides whether to publish. Give reason",
+        );
+        let result = (f.host).publish_ticket(
+            &caller,
+            &ticket,
+            Some("Fix it"),
+            Some("Why"),
+            None,
+            Some("Two\nlines"),
+        );
+        refused(
+            &mut f,
+            result,
+            "reason must be one line of at most 300 characters",
+        );
+        let (status, _) = f.publish(&caller).unwrap();
+        assert_eq!(status["status"], "waiting_for_human");
+        let request = f.ticket().publishing.unwrap();
+        assert_eq!(
+            request.reason,
+            Some(CallerReason {
+                by: Role::ProjectOrchestrator,
+                text: PUBLISH_REASON.into()
+            })
+        );
+    }
+
+    #[test]
+    fn a_blocked_run_recorded_before_blocked_on_shows_its_reports_first_line_after_a_restart() {
+        let mut f = fixture();
+        f.review(VerificationOutcome::Blocked);
+        let mut ticket = f.ticket();
+        let coordinator = f.coordinator.id.clone();
+        let report = (f.host)
+            .send(
+                "report:verifier:old",
+                None,
+                &coordinator,
+                "[blocked] Codex reviewer\nFound no defects; wants the CI plan.\nDetails follow.",
+            )
+            .unwrap();
+        let run = &mut ticket.verification.as_mut().unwrap().rounds[0].verifiers[0];
+        (run.result, run.report_id) = (VerifierResult::Blocked, Some(report.id));
+        // As a host from before blocked_on stored it.
+        let mut stored = serde_json::to_value(&ticket).unwrap();
+        let run = &mut stored["verification"]["rounds"][0]["verifiers"][0];
+        assert!(run.get("blocked_on").is_none());
+        f.host
+            .save_ticket(&serde_json::from_value(stored).unwrap())
+            .unwrap();
+
+        let f = restart(f);
+        let run = f.ticket().verification.unwrap().rounds[0].verifiers[0].clone();
+        assert_eq!(
+            run.blocked_on.as_deref(),
+            Some("Found no defects; wants the CI plan.")
+        );
     }
 
     /// Triages the blocked review's untriaged F6, so a waiver may cover it.
@@ -3923,8 +4114,14 @@ pub(crate) mod tests {
             _ => f.coordinator.id.clone(),
         };
         let ticket = f.ticket.clone();
-        f.host
-            .publish_ticket(&caller, &ticket, Some("Fix it"), Some("Why"), Some(waived))
+        f.host.publish_ticket(
+            &caller,
+            &ticket,
+            Some("Fix it"),
+            Some("Why"),
+            Some(waived),
+            None,
+        )
     }
 
     #[test]
@@ -3957,7 +4154,7 @@ pub(crate) mod tests {
         let (caller, ticket) = (f.implementer.id.clone(), f.ticket.clone());
         let (status, step) = f
             .host
-            .publish_ticket(&caller, &ticket, None, Some("Why, again"), None)
+            .publish_ticket(&caller, &ticket, None, Some("Why, again"), None, None)
             .unwrap();
         assert_eq!(status["status"], "publishing");
         assert!(step.is_some() && f.open_items().is_empty());
@@ -4106,7 +4303,8 @@ pub(crate) mod tests {
     /// Reports `kind` from within `session`'s turn.
     pub(crate) fn report(host: &mut Host, session: &str, kind: &str) {
         take_input(host, session);
-        let report = json!({"message_id": format!("{kind}-{session}"), "kind": kind, "body": kind});
+        let report = json!({"message_id": format!("{kind}-{session}"), "kind": kind, "body": kind,
+            "blocked_on": "needs the CI plan"});
         host.agent_tool(session, "report", report).unwrap();
     }
 
@@ -4177,10 +4375,11 @@ pub(crate) mod tests {
         let (status, step) = f.publish(&coordinator).unwrap();
         assert!(step.is_none());
         assert_eq!(status["reason"], "the review ended blocked");
+        let prompt = waiting_item(&f).prompt;
         assert!(
-            waiting_item(&f)
-                .prompt
-                .starts_with("Publish this ticket although its review ended blocked?")
+            prompt.starts_with("Publish without sign-off from ")
+                && prompt.contains("in its own words: “needs the CI plan”"),
+            "{prompt}"
         );
         assert!(remote.branch(BRANCH).is_none() && pushes(&remote) == 0);
     }
@@ -4430,7 +4629,7 @@ pub(crate) mod tests {
         let (caller, ticket) = (f.implementer.id.clone(), f.ticket.clone());
         let error = f
             .host
-            .publish_ticket(&caller, &ticket, None, None, None)
+            .publish_ticket(&caller, &ticket, None, None, None, None)
             .unwrap_err();
         assert!(format!("{error:#}").contains("A publish step for this ticket is running"));
         drive(&mut f, &remote, step);

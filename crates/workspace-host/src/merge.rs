@@ -536,6 +536,7 @@ impl Host {
         caller: &str,
         ticket_id: &str,
         waived: Option<&str>,
+        reason: Option<&str>,
     ) -> Result<Job> {
         let mut ticket = self.ticket(ticket_id)?;
         let coordinates = self.session(caller)?.role == Role::ProjectOrchestrator
@@ -561,6 +562,9 @@ impl Host {
         );
         merge_word::refuse_merge(&ticket)?;
         let waived = waived.map(one_line_reason).transpose()?;
+        let blocked = (ticket.verification.as_ref())
+            .is_some_and(|v| v.outcome == VerificationOutcome::Blocked);
+        let reason = publish::asking_reason(reason, blocked && waived.is_none(), "merge")?;
         let checked = self.merge_checks(&ticket, waived)?;
         ticket.merging = Some(MergeRequest {
             id: new_id(),
@@ -572,6 +576,7 @@ impl Host {
             head: checked.head,
             cycle: checked.cycle,
             waived: checked.waived,
+            reason: reason.map(Into::into),
             needs_approval: checked.needs_approval,
             approved: false,
             method: None,
@@ -868,7 +873,7 @@ impl Host {
             read: Some(read),
             ..request
         };
-        let prompt = approval_prompt(ticket, &request, &repository);
+        let prompt = approval_prompt(ticket, &request, &repository, &self.down_causes(ticket));
         let item = self.request_attention(
             &request.caller,
             "local",
@@ -1272,8 +1277,13 @@ impl Host {
 
 /// The Inbox item's text, written by the host from the stored request; the desktop draws the
 /// same card.
-fn approval_prompt(ticket: &Ticket, request: &MergeRequest, repository: &Repository) -> String {
-    let card = merge_card(ticket, request, repository);
+fn approval_prompt(
+    ticket: &Ticket,
+    request: &MergeRequest,
+    repository: &Repository,
+    down: &DownCauses,
+) -> String {
+    let card = merge_card(ticket, request, repository, down);
     let mut prompt = format!("{}\n{}", card.text(), card.note);
     if prompt.len() > 4000 {
         let end = (0..=4000).rev().find(|&i| prompt.is_char_boundary(i));
@@ -1497,13 +1507,27 @@ mod tests {
         f.coordinator.id.clone()
     }
     /// Calls `merge_ticket` as `caller` and records the first decision as the tool's answer.
-    fn merge_as(f: &mut Fixture, fake: &Fake, caller: &str, waived: Option<&str>) -> Result<Value> {
-        let job = f.host.merge_ticket(caller, &f.ticket.clone(), waived)?;
+    fn merge_as(
+        f: &mut Fixture,
+        fake: &Fake,
+        caller: &str,
+        waived: Option<&str>,
+        reason: Option<&str>,
+    ) -> Result<Value> {
+        let job = f
+            .host
+            .merge_ticket(caller, &f.ticket.clone(), waived, reason)?;
         settle(f, fake, &job, true)
     }
+    /// Merges as the coordinator, which gives its reason after a blocked review it did not
+    /// waive.
     fn merge(f: &mut Fixture, fake: &Fake, waived: Option<&str>) -> Result<Value> {
-        merge_as(f, fake, &coordinator(f), waived)
+        let blocked =
+            (f.ticket().verification).is_some_and(|v| v.outcome == VerificationOutcome::Blocked);
+        let reason = (blocked && waived.is_none()).then_some(MERGE_REASON);
+        merge_as(f, fake, &coordinator(f), waived, reason)
     }
+    const MERGE_REASON: &str = "CI is green and F4 is docs only";
     /// Runs `job` and records it, then each merge job that follows, as the service does.
     fn settle(f: &mut Fixture, fake: &Fake, job: &Job, answering: bool) -> Result<Value> {
         let (mut status, mut next) = f.host.record_merge(run(job, &fake.tools), answering)?;
@@ -1516,7 +1540,7 @@ mod tests {
     /// `Merging` with its method, and the returned job sends the merge.
     fn ready_to_send(f: &mut Fixture, fake: &Fake) -> Job {
         let job = (f.host)
-            .merge_ticket(&coordinator(f), &f.ticket.clone(), None)
+            .merge_ticket(&coordinator(f), &f.ticket.clone(), None, None)
             .unwrap();
         let (_, sending) = f.host.record_merge(run(&job, &fake.tools), true).unwrap();
         assert_eq!(f.ticket().merging.unwrap().stage, MergeStage::Merging);
@@ -1588,7 +1612,7 @@ mod tests {
             .assign_ticket(&ticket, Role::Reviewer, Provider::Claude, "Review", None)
             .unwrap();
         for caller in [f.implementer.id.clone(), reviewer.id] {
-            let result = merge_as(&mut f, &fake, &caller, None);
+            let result = merge_as(&mut f, &fake, &caller, None, None);
             refused(&f, &fake, result, "Only the project coordinator");
         }
     }
@@ -2019,6 +2043,24 @@ mod tests {
     fn a_blocked_review_without_a_waiver_reaches_the_humans_approval_and_merges_on_it() {
         let (mut f, fake) = ready();
         f.review(VerificationOutcome::Blocked);
+        let coordinator = coordinator(&f);
+        // The coordinator says why the human decides, and gives no reason beside a waiver.
+        for (waived, reason, refusal) in [
+            (
+                None,
+                None,
+                "so the human decides whether to merge. Give reason",
+            ),
+            (
+                Some("F4 is cosmetic"),
+                Some("Why"),
+                "reason is only for a merge",
+            ),
+        ] {
+            let error = merge_as(&mut f, &fake, &coordinator, waived, reason).unwrap_err();
+            assert!(format!("{error:#}").contains(refusal), "{error:#}");
+            assert!(f.ticket().merging.is_none() && f.open_items().is_empty());
+        }
         let waiting = merge(&mut f, &fake, None).unwrap();
         assert_eq!(waiting["status"], "waiting_for_human");
         assert!(fake.merges().is_empty());
@@ -2031,6 +2073,7 @@ mod tests {
             "allowed-org/app · private · allowed-org is an allowed owner",
             "wiffletree/fix-contrast → feature/spaces · not protected",
             "Method: Squash · head",
+            &format!("Why you: The coordinator, in its own words: “{MERGE_REASON}”"),
             "Waiver: None given",
             "Approving merges this head only.",
         ] {
@@ -2056,6 +2099,21 @@ mod tests {
             told[0].contains("The human approved the merge."),
             "{told:?}"
         );
+    }
+
+    #[test]
+    fn a_merge_after_a_blocked_review_without_a_waiver_or_a_reason_is_refused() {
+        let mut f = fixture();
+        f.review(VerificationOutcome::Blocked);
+        let Err(error) = (f.host).merge_ticket(&coordinator(&f), &f.ticket.clone(), None, None)
+        else {
+            panic!("merged without a reason");
+        };
+        assert!(
+            format!("{error:#}").contains("so the human decides whether to merge"),
+            "{error:#}"
+        );
+        assert!(f.ticket().merging.is_none());
     }
 
     #[test]
@@ -2162,7 +2220,7 @@ mod tests {
         let (mut f, fake) = ready();
         let job = f
             .host
-            .merge_ticket(&coordinator(&f), &f.ticket.clone(), None)
+            .merge_ticket(&coordinator(&f), &f.ticket.clone(), None, None)
             .unwrap();
         fs::write(f.worktree.join("stray.txt"), "untracked\n").unwrap();
         let merged = settle(&mut f, &fake, &job, true).unwrap();
@@ -2187,7 +2245,7 @@ mod tests {
             (f.host.link_issue(&issue, &project, Some(&ticket.id))).unwrap();
             let job = f
                 .host
-                .merge_ticket(&coordinator(&f), &f.ticket.clone(), None)
+                .merge_ticket(&coordinator(&f), &f.ticket.clone(), None, None)
                 .unwrap();
             if !accepted {
                 fs::write(f.worktree.join("stray.txt"), "untracked\n").unwrap();
@@ -2224,7 +2282,7 @@ mod tests {
             &format!("Your reason for holding it: {HELD}"),
         );
         let implementer = f.implementer.id.clone();
-        let error = merge_as(&mut f, &fake, &implementer, None).unwrap_err();
+        let error = merge_as(&mut f, &fake, &implementer, None, None).unwrap_err();
         assert!(!format!("{error:#}").contains(HELD));
         // Look again, whatever it was, is neither held nor free.
         let mut ticket = f.ticket();
@@ -2267,7 +2325,7 @@ mod tests {
                 fake.set(180, "mergeStateStatus", json!("UNKNOWN"));
             }
             let job = (f.host)
-                .merge_ticket(&coordinator(&f), &f.ticket.clone(), None)
+                .merge_ticket(&coordinator(&f), &f.ticket.clone(), None, None)
                 .unwrap();
             let outcome = run(&job, &fake.tools);
             assert_eq!(hold(&mut f).get("note"), None);
@@ -2407,7 +2465,7 @@ mod tests {
         assert_eq!(word.look_again[0].cause, Cause::Base(BASE.into()));
         let error = f
             .host
-            .merge_ticket(&coordinator(&f), &child.id, None)
+            .merge_ticket(&coordinator(&f), &child.id, None, None)
             .err()
             .unwrap();
         assert!(
@@ -2539,7 +2597,12 @@ mod tests {
         let (mut f, fake) = ready();
         f.review(VerificationOutcome::Blocked);
         f.host
-            .merge_ticket(&coordinator(&f), &f.ticket.clone(), None)
+            .merge_ticket(
+                &coordinator(&f),
+                &f.ticket.clone(),
+                None,
+                Some(MERGE_REASON),
+            )
             .unwrap();
         let f = restart(f);
         assert!(f.ticket().merging.is_none());
@@ -2665,9 +2728,16 @@ mod tests {
         let card = |f: &Fixture| {
             let ticket = f.ticket();
             let repository = f.host.ticket_repository(&ticket).unwrap();
-            merge_card(&ticket, ticket.merging.as_ref().unwrap(), &repository).rows[2]
+            let down = DownCauses::new();
+            merge_card(
+                &ticket,
+                ticket.merging.as_ref().unwrap(),
+                &repository,
+                &down,
+            )
+            .rows[2]
                 .1
-                .clone()
+                .text()
         };
         fake.set(180, "statusCheckRollup", json!([{"state": "SUCCESS"}]));
         fake.set(180, "mergeable", json!("UNKNOWN"));

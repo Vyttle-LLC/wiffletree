@@ -148,7 +148,8 @@ impl Fixture {
         self.host.agent_tool(
             session,
             "report",
-            json!({"message_id":id,"kind":kind,"body":format!("{kind} evidence from {session}")}),
+            json!({"message_id":id,"kind":kind,"body":format!("{kind} evidence from {session}"),
+                "blocked_on":"needs the CI plan"}),
         )
     }
     /// Reports `kind` with `findings` from within `session`'s turn.
@@ -163,7 +164,8 @@ impl Fixture {
         self.host.agent_tool(
             session,
             "report",
-            json!({"message_id":id,"kind":kind,"body":format!("{kind} evidence from {session}"),"findings":findings}),
+            json!({"message_id":id,"kind":kind,"body":format!("{kind} evidence from {session}"),"findings":findings,
+                "blocked_on":"needs the CI plan"}),
         )
     }
     /// Fails with one evidenced blocking finding, summarized as `id`.
@@ -2155,14 +2157,29 @@ fn the_last_cycle_blocked_offers_no_further_verification() {
 }
 
 #[test]
-fn a_verifier_that_cannot_verify_is_reported_without_offering_a_waiver() {
+fn a_verifier_that_holds_back_is_reported_without_offering_a_waiver() {
     let mut f = one_tester(2);
     f.coordinator_reads();
 
-    f.report(&f.verifier("Codex"), "cannot", "blocked").unwrap();
+    let codex = f.verifier("Codex");
+    let refused = f
+        .host
+        .agent_tool(
+            &codex,
+            "report",
+            json!({"message_id":"bare","kind":"blocked","body":"Cannot check yet"}),
+        )
+        .unwrap_err()
+        .to_string();
+    assert!(refused.contains("needs blocked_on"), "{refused}");
+    assert_eq!(f.current().state, TicketState::Verifying);
+    f.report(&codex, "cannot", "blocked").unwrap();
 
+    let run = f.current().verification.unwrap().rounds[0].verifiers[0].clone();
+    assert_eq!(run.blocked_on.as_deref(), Some("needs the CI plan"));
     let body = &f.waking(&f.coordinator.id)[0].body;
-    assert!(body.contains("a verifier could not verify"), "{body}");
+    assert!(body.contains("a verifier held back"), "{body}");
+    assert!(body.contains("held back on: needs the CI plan"), "{body}");
     assert!(body.contains("blocked evidence from"), "{body}");
     assert!(!body.contains("waived"), "{body}");
     assert!(body.contains("call verify_ticket again"), "{body}");

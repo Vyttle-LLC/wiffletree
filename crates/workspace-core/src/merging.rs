@@ -2,19 +2,21 @@
 //! human, and the desktop draws the same card from the stored request, so the two cannot
 //! disagree.
 use crate::{
-    ApprovalCard, CheckState, MergeRequest, Repository, Ticket, VerificationOutcome, capitalized,
-    owner_entry, short_sha,
+    ApprovalCard, CardValue, CheckState, DownCauses, MergeRequest, NOT_SIGNED_OFF_NOTE, Repository,
+    Ticket, VerificationOutcome, capitalized, missing, not_signed_off_rows, owner_entry, short_sha,
 };
 
 /// The acceptance waiver a merge after a blocked review records when the coordinator gave none.
 pub const APPROVED_WAIVER: &str = "Merged after a blocked review with the human's approval";
 
 /// The card for a merge request waiting for the human: the repository, the branches, the
-/// method and head, the review, the waiver and the findings still open.
+/// method and head, the review, the waiver and the findings still open. `down` holds why each
+/// verifier that never reported did not, as the host knows it.
 pub fn merge_card(
     ticket: &Ticket,
     request: &MergeRequest,
     repository: &Repository,
+    down: &DownCauses,
 ) -> ApprovalCard {
     let facts = repository.github.as_ref().and_then(|g| g.facts.as_ref());
     let visibility = match facts {
@@ -52,32 +54,44 @@ pub fn merge_card(
         };
         method.push(format!("GitHub last read: {checks}, {conflict}"));
     }
-    let mut rows = vec![
-        ("Repository", repository_row),
+    let mut rows: Vec<(&'static str, CardValue)> = vec![
+        ("Repository", repository_row.into()),
         (
             "Branches",
-            format!("{} → {} · not protected", request.branch, request.base),
+            format!("{} → {} · not protected", request.branch, request.base).into(),
         ),
-        ("Method", method.join(" · ")),
+        ("Method", method.join(" · ").into()),
     ];
     let blocked = verification.is_some_and(|v| v.outcome == VerificationOutcome::Blocked);
+    let mut not_signed_off = vec![];
     if let Some(verification) = verification {
-        rows.push(("Review", verification.review_line(&request.head)));
-        let unchecked = verification.unchecked();
-        if !unchecked.is_empty() {
-            rows.push(("Did not check", unchecked.join(", ")));
+        rows.push(("Review", verification.review_line(&request.head).into()));
+        if blocked {
+            not_signed_off = verification.not_signed_off(down);
+            rows.extend(not_signed_off_rows(&not_signed_off));
         }
+    }
+    if let Some(reason) = &request.reason {
+        rows.push((
+            "Why you",
+            CardValue::Said {
+                who: "The coordinator, in its own words".into(),
+                words: reason.clone(),
+            },
+        ));
     }
     let waiver = coordinator_waiver(request);
     rows.push((
         "Waiver",
-        waiver.map_or("None given".into(), |reason| {
-            format!("“{reason}” · the coordinator")
-        }),
+        waiver
+            .map_or("None given".into(), |reason| {
+                format!("“{reason}” · the coordinator")
+            })
+            .into(),
     ));
     if !request.unreviewed.is_empty() {
         let commits: Vec<&str> = request.unreviewed.iter().map(|c| short_sha(c)).collect();
-        rows.push(("Unreviewed commits", commits.join(", ")));
+        rows.push(("Unreviewed commits", commits.join(", ").into()));
     }
     let findings = ticket
         .open_findings()
@@ -86,11 +100,18 @@ pub fn merge_card(
         .collect();
     let (title, why) = match blocked {
         true => (
-            format!(
-                "Merge PR #{} into {} although its review ended blocked?",
-                request.number, request.base
-            ),
+            match missing(&not_signed_off, ticket) {
+                Some(missing) => format!(
+                    "Merge PR #{} into {} {missing}?",
+                    request.number, request.base
+                ),
+                None => format!(
+                    "Merge PR #{} into {} although its review ended blocked?",
+                    request.number, request.base
+                ),
+            },
             match waiver {
+                _ if !not_signed_off.is_empty() => NOT_SIGNED_OFF_NOTE,
                 Some(_) => {
                     "Wiffletree asks because the review did not pass, even though the coordinator waived it and the owner is allowed."
                 }

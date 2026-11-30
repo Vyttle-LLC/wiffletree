@@ -1111,6 +1111,7 @@ mod tests {
             result,
             report_id: None,
             reason: None,
+            blocked_on: None,
         };
         cycle.rounds[0].verifiers = vec![run(VerifierResult::Pending)];
         ticket.verification = Some(cycle.clone());
@@ -1505,6 +1506,7 @@ mod tests {
             head: "3daf610aa".into(),
             cycle: 1,
             waived: None,
+            reason: None,
             needs_approval: false,
             approved: false,
             method: None,
@@ -1960,6 +1962,7 @@ mod tests {
             result: VerifierResult::Failed,
             report_id: None,
             reason: None,
+            blocked_on: None,
         }];
         ticket.verification = Some(verification(1, VerificationOutcome::Passed, 1));
         let decided = entry(
