@@ -246,7 +246,7 @@ fn questions(index: &WorkspaceIndex, project: &Project) -> Option<String> {
         .collect();
     let asked = match items[..] {
         [] => return None,
-        [only] => only.prompt.lines().next().unwrap_or_default().to_owned(),
+        [only] => only.first_line(),
         _ => format!("{} questions", items.len()),
     };
     let escalated_by = items.iter().find_map(|item| match &item.route {
@@ -555,6 +555,25 @@ mod tests {
                 "  Recipes — Keep the old format?",
             ]
         );
+
+        // A hand check's prompt is escaped for Markdown, and a row is plain text.
+        let recipes = me.snapshot.attention.last_mut().unwrap();
+        recipes.hand_check = Some(HandCheck {
+            ticket_id: "t".into(),
+            number: 45,
+            head: "h".into(),
+            base: "main".into(),
+            text: "does v2.1 load?".into(),
+            unanswered: None,
+        });
+        recipes.prompt = "Try #45 by hand: does v2\\.1 load?\n\nHeld for this".into();
+        assert_eq!(
+            me.drawn()[2],
+            "  Recipes — Try #45 by hand: does v2.1 load?"
+        );
+        let recipes = me.snapshot.attention.last_mut().unwrap();
+        recipes.hand_check = None;
+        recipes.prompt = "Keep the old format?".into();
 
         // The child lists a question of its own.
         me.ask(

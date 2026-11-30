@@ -863,6 +863,14 @@ impl Attention {
     pub fn is_hand_check(&self) -> bool {
         self.operation_id.starts_with(HAND_CHECK_PREFIX)
     }
+    /// The prompt's first line, to draw as plain text. A hand check's prompt is escaped for
+    /// Markdown, so its line is made from the text it keeps as given.
+    pub fn first_line(&self) -> String {
+        match &self.hand_check {
+            Some(check) => format!("Try #{} by hand: {}", check.number, check.text),
+            None => self.prompt.lines().next().unwrap_or_default().to_owned(),
+        }
+    }
     /// A step of a ticket's publish request waiting for the human's approval.
     pub fn is_publish(&self) -> bool {
         self.operation_id.starts_with(PUBLISH_PREFIX)

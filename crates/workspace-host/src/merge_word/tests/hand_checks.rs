@@ -93,6 +93,7 @@ fn what_could_be_markdown_or_a_link_is_escaped_in_the_prompt_alone() {
         first,
         r"Try #45 by hand: \[x\](https\:\/\/e\.vil) \`a\` \*b\* \<i\> \~c\~ \/etc\/a a\@b\.c \| \& \$d\$ \\"
     );
+    assert_eq!(item.first_line(), format!("Try #45 by hand: {text}"));
     assert_eq!(item.hand_check.unwrap().text, text);
     pr(&mut f, |pr| pr.base = "a_b/[c]".into());
     asked(&mut f);

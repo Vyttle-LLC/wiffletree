@@ -763,7 +763,7 @@ impl Conversation {
                         .overflow_hidden()
                         .text_ellipsis()
                         .text_size(px(font::MESSAGE))
-                        .child(first_line(&item.prompt, 200)),
+                        .child(first_line(&item.first_line(), 200)),
                 )
                 .when(total > 1, |d| {
                     d.child(hint(format!("{} of {total}", position + 1), p).flex_none())
