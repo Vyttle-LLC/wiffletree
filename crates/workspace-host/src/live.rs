@@ -719,9 +719,7 @@ impl Host {
         Ok(self
             .open_attention(&session.project_id)?
             .into_iter()
-            .filter(|a| {
-                a.session_id == session.id && !a.is_permission() && !is_check_in(&a.operation_id)
-            })
+            .filter(|a| a.session_id == session.id && !a.is_permission() && !is_check_in(a))
             .collect())
     }
     /// The Who runs what table as the coordinator of `project_id` reads it, resolved for its
@@ -1132,7 +1130,7 @@ impl Host {
                     "Permission requests close when the human decides"
                 );
                 ensure!(
-                    !is_check_in(&attention.operation_id),
+                    !is_check_in(&attention),
                     "Check-ins close when the human steps in"
                 );
                 if attention.answer.is_some() {

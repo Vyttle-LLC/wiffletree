@@ -596,6 +596,336 @@ fn a_command_that_never_started_sent_nothing() {
     assert!(matches!(publish::unanswered(&late), StepResult::Unfinished));
 }
 
+/// What the agent is told when `git push`, `gh pr create` or `gh pr edit` could not start, word
+/// for word. No Git or GitHub runs.
+#[test]
+fn the_agent_is_told_that_a_command_that_never_started_sent_nothing() {
+    let cases = [
+        ("push", "Nothing was pushed."),
+        (
+            "create",
+            "The branch was pushed at {commit}; no pull request was opened.",
+        ),
+        (
+            "edit",
+            "GitHub's branch is at {commit}; PR #45's title and description were not changed.",
+        ),
+    ];
+    for (fails, sent) in cases {
+        let mut f = fixture();
+        f.allow("allowed-org");
+        if fails == "edit" {
+            with_pr(&mut f, PrState::Open, "main");
+        }
+        let never = |args: &[&str]| crate::runtime::gh_answer(Path::new("/nonexistent"), args);
+        let gh = move |_: &Path, args: &[&str]| match args[..2] {
+            ["api", "graphql"] => Ok(crate::runtime::GhAnswer {
+                status: crate::publish::tests::exit(0),
+                output: json!({"data": {"r0": {"nameWithOwner": "allowed-org/app",
+                    "isFork": false, "visibility": "PRIVATE", "parent": null,
+                    "owner": {"__typename": "Organization"}}}})
+                .to_string(),
+                error: String::new(),
+            }),
+            ["pr", what] if what == fails => never(args),
+            _ => panic!("no other gh command runs: {args:?}"),
+        };
+        let git = move |_: &Path, args: &[&str]| match args[0] {
+            "push" if fails == "push" => Err(never(args).err().unwrap()),
+            "push" | "ls-remote" => Ok(crate::runtime::GitAnswer {
+                status: crate::publish::tests::exit(0),
+                output: String::new(),
+                error: String::new(),
+            }),
+            _ => panic!("no other git command runs: {args:?}"),
+        };
+        let tools = publish::Tools {
+            gh: std::sync::Arc::new(gh),
+            git: std::sync::Arc::new(git),
+        };
+        let mut step = publish(&mut f);
+        let commit = request(&f).commit;
+        while let Some(job) = step {
+            step = (f.host.record_published(publish::run(&job, &tools))).unwrap();
+        }
+        let why = never(&["pr"]).err().unwrap();
+        assert_eq!(
+            publish::tests::results(&f.host).pop().unwrap().1,
+            format!(
+                "Publishing {} to allowed-org/app failed: {why:#}. {}",
+                f.ticket().branch,
+                sent.replace("{commit}", short_sha(&commit))
+            ),
+            "{fails}"
+        );
+    }
+}
+
+fn stored(f: &Fixture, table: &str, id: &str) -> Value {
+    let sql = format!("SELECT data FROM {table} WHERE id=?1");
+    let data: String = f.host.db.query_row(&sql, [id], |r| r.get(0)).unwrap();
+    serde_json::from_str(&data).unwrap()
+}
+fn store(f: &Fixture, table: &str, value: &Value) {
+    let sql = format!("UPDATE {table} SET data=?2 WHERE id=?1");
+    let id = value["id"].as_str().unwrap();
+    f.host
+        .db
+        .execute(&sql, params![id, value.to_string()])
+        .unwrap();
+}
+
+/// A reason only a newer release knows, in each place one is stored.
+#[test]
+fn a_reason_of_a_newer_release_leaves_the_ticket_readable_and_is_read_strictly() {
+    let made_up = [json!("later"), json!({"later": {"n": 1}}), json!(7)];
+    for reason in &made_up {
+        let mut f = fixture();
+        f.review(VerificationOutcome::Blocked);
+        f.allow("allowed-org");
+        publish(&mut f);
+        // The rules of now would let one answer cover every step, and so would the request.
+        let id = f.ticket.clone();
+        let mut newer = stored(&f, "tickets", &id);
+        newer["publishing"]["ask"] = reason.clone();
+        newer["publishing"]["blocked_review_approved"] = json!(true);
+        store(&f, "tickets", &newer);
+        let f = restart(f);
+        assert_eq!(request(&f).ask, Some(PublishAsk::Unknown));
+        assert_eq!(item(&f).card, None);
+        assert!(!item(&f).prompt.is_empty());
+        // Saved again, the reason is an unknown one and all else is as it was.
+        f.host.save_ticket(&f.ticket()).unwrap();
+        newer["publishing"]["ask"] = json!("unknown");
+        assert_eq!(stored(&f, "tickets", &id), newer);
+        assert_eq!(
+            restart(f).ticket().publishing.unwrap().ask,
+            Some(PublishAsk::Unknown)
+        );
+    }
+    // What its answer covers: the step, never the next one, whatever the rules are by then.
+    for blocked in [false, true] {
+        for now in 0..4 {
+            for set in [false, true] {
+                let mut f = fixture();
+                if blocked {
+                    f.review(VerificationOutcome::Blocked);
+                }
+                publish(&mut f);
+                let mut ticket = f.ticket();
+                let waiting = ticket.publishing.as_mut().unwrap();
+                waiting.ask = Some(PublishAsk::Unknown);
+                waiting.blocked_review_approved = set;
+                f.host.save_ticket(&ticket).unwrap();
+                f.host
+                    .set_owner_allowed("allowed-org", now & 1 != 0)
+                    .unwrap();
+                always_ask(&mut f, now & 2 != 0);
+                let id = item(&f).id;
+                assert!(resolve(&mut f, "approved", Some("any")).is_err());
+                resolve(&mut f, "approved", None).unwrap();
+                assert!(f.host.answer_publish(&id, true).unwrap().is_some());
+                assert_eq!(request(&f).blocked_review_approved, set);
+                assert!(pushed(&mut f).is_none(), "blocked {blocked}, {now}, {set}");
+                assert_eq!(request(&f).step, PublishStep::OpenPullRequest);
+                let again = item(&f).id;
+                resolve(&mut f, "approved", None).unwrap();
+                assert!(f.host.answer_publish(&again, true).unwrap().is_some());
+            }
+        }
+    }
+    // Asked again by the agent meanwhile, it waits and is not waived.
+    let mut f = fixture();
+    publish(&mut f);
+    f.allow("allowed-org");
+    let mut ticket = f.ticket();
+    ticket.publishing.as_mut().unwrap().ask = Some(PublishAsk::Unknown);
+    f.host.save_ticket(&ticket).unwrap();
+    let caller = f.implementer.id.clone();
+    let (status, step) = f.publish(&caller).unwrap();
+    assert!(step.is_none());
+    assert_eq!(status["status"], "waiting_for_human");
+    assert_eq!(status["reason"], "a newer Wiffletree asked the human first");
+}
+
+#[test]
+fn a_moves_reason_of_a_newer_release_leaves_its_ticket_readable() {
+    let mut f = fixture();
+    let id = crate::retarget::tests::asked_to_main(&mut f);
+    let ticket = f.ticket.clone();
+    let mut newer = stored(&f, "tickets", &ticket);
+    newer["retargeting"]["ask"] = json!("later");
+    store(&f, "tickets", &newer);
+    let mut f = restart(f);
+    assert_eq!(item(&f).card, None);
+    f.host.save_ticket(&f.ticket()).unwrap();
+    newer["retargeting"]["ask"] = json!("unknown");
+    assert_eq!(stored(&f, "tickets", &ticket), newer);
+    resolve(&mut f, "approved", None).unwrap();
+    assert!(f.host.answer_retarget(&id, true).unwrap().is_some());
+}
+
+#[test]
+fn a_notes_card_of_a_newer_release_is_still_the_hosts_note() {
+    let mut f = fixture();
+    publish(&mut f);
+    approve(&mut f).unwrap();
+    ended(&mut f, StepResult::Failed("hook".into()));
+    let note = notes(&f).remove(0);
+    let mut newer = stored(&f, "attention", &note.id);
+    newer["card"]["kind"] = json!("later");
+    newer["card"]["body"] = json!([{"tone": "later", "text": "T"},
+        {"by": "later", "label": "L", "text": "W"}, {"picture": "later"},
+        {"by": {"later": 1}, "label": "L", "text": "X"}]);
+    store(&f, "attention", &newer);
+    let mut f = restart(f);
+    let read = notes(&f).remove(0);
+    assert!(is_check_in(&read) && !is_question(&read));
+    let card = serde_json::to_value(read.card.as_ref().unwrap()).unwrap();
+    assert_eq!(card["kind"], "unknown");
+    assert_eq!(
+        card["body"],
+        json!([{"tone": "unknown", "text": "T"}, {"by": "agent", "label": "L", "text": "W"},
+            {"by": "agent", "label": "L", "text": "X"}])
+    );
+    // The snapshot too, as another machine's app reads it.
+    let sent = serde_json::to_value(f.host.snapshot().unwrap()).unwrap();
+    let shown: Snapshot = serde_json::from_value(sent).unwrap();
+    assert!(shown.attention.contains(&read));
+    f.host
+        .execute(Command::DismissAttention {
+            id: note.id.clone(),
+        })
+        .unwrap();
+    let saved = stored(&f, "attention", &note.id);
+    assert_eq!(saved["card"]["ask"], newer["card"]["ask"]);
+    assert_eq!(saved["prompt"], newer["prompt"]);
+}
+
+/// An item as v0.27.0 stores an `ask_user` whose id an agent chose under the note's prefix.
+fn asked_on_v0_27_0(f: &Fixture, request: &str) -> String {
+    let operation = format!("{APPROVAL_ENDED}{request}");
+    let item = json!({"id": "q-v0-27-0", "project_id": f.coordinator.project_id,
+        "session_id": f.coordinator.id, "host": "local", "operation_id": operation,
+        "prompt": "Nothing was pushed in allowed-org/app\nYou approved it.",
+        "options": ["OK"], "answer": null});
+    f.host
+        .db
+        .execute(
+            "INSERT INTO attention VALUES (?1,?2,?3,?4,?5)",
+            params![
+                "q-v0-27-0",
+                f.coordinator.project_id,
+                f.coordinator.id,
+                operation,
+                item.to_string()
+            ],
+        )
+        .unwrap();
+    operation
+}
+
+#[test]
+fn an_agents_question_under_the_notes_prefix_is_a_question() {
+    let asked = || {
+        let f = fixture();
+        let operation = asked_on_v0_27_0(&f, "x");
+        (restart(f), operation)
+    };
+    // Listed as the coordinator's own question.
+    let (f, operation) = asked();
+    let read = notes(&f).remove(0);
+    assert!(is_question(&read) && !is_check_in(&read));
+    assert_eq!(read.card, None);
+    let open = f.host.open_questions(&f.coordinator).unwrap();
+    assert_eq!(open.len(), 1);
+    let context = f.host.agent_context(&f.coordinator.id).unwrap();
+    assert_eq!(
+        context["open_questions"][0]["operation_id"],
+        operation.as_str()
+    );
+    // Answered, dismissed, and closed by its coordinator.
+    let (mut f, _) = asked();
+    let answer = Command::ResolveAttention {
+        id: read.id.clone(),
+        answer: "OK".into(),
+        revision: None,
+    };
+    f.host.execute(answer).unwrap();
+    assert!(notes(&f).is_empty());
+    let (mut f, _) = asked();
+    (f.host.execute(Command::DismissAttention {
+        id: read.id.clone(),
+    }))
+    .unwrap();
+    assert!(notes(&f).is_empty());
+    let (mut f, operation) = asked();
+    let coordinator = f.coordinator.id.clone();
+    let closing = json!({"request_id": operation, "resolution": "done"});
+    (f.host.agent_tool(&coordinator, "close_question", closing)).unwrap();
+    assert!(notes(&f).is_empty());
+}
+
+#[test]
+fn an_agents_question_does_not_stand_in_the_notes_place() {
+    let mut f = fixture();
+    publish(&mut f);
+    let id = request(&f).id;
+    asked_on_v0_27_0(&f, &id);
+    approve(&mut f).unwrap();
+    ended(&mut f, StepResult::Failed("hook".into()));
+    let notes = notes(&f);
+    assert_eq!(notes.len(), 2);
+    let hosts: Vec<_> = notes.iter().filter(|item| is_check_in(item)).collect();
+    assert_eq!(hosts.len(), 1);
+    assert!(
+        hosts[0]
+            .operation_id
+            .starts_with(&format!("{APPROVAL_ENDED}{id}:"))
+    );
+    assert!(hosts[0].card.is_some());
+}
+
+/// No tool an agent has stores a card, whatever arguments it gives.
+#[test]
+fn no_agent_can_store_a_card() {
+    let mut f = fixture();
+    publish(&mut f);
+    let card = serde_json::to_value(card(&f)).unwrap();
+    let coordinator = f.coordinator.id.clone();
+    let asked = json!({"request_id": "q1", "question": "Q?", "card": card,
+        "options": [serde_json::to_string(&card).unwrap().chars().take(150).collect::<String>()]});
+    (f.host.agent_tool(&coordinator, "ask_user", asked)).unwrap();
+    let reserved =
+        json!({"request_id": format!("{APPROVAL_ENDED}x"), "question": "Q?", "card": card});
+    assert!(
+        f.host
+            .agent_tool(&coordinator, "ask_user", reserved)
+            .is_err()
+    );
+    let folder = f.home.path().join("other");
+    fs::create_dir_all(&folder).unwrap();
+    git(&folder, &["init", "-q", "-b", "main"]);
+    git(&folder, &["commit", "-q", "--allow-empty", "-m", "start"]);
+    let mut wanted =
+        json!({"repository": fs::canonicalize(&folder).unwrap(), "reason": "R", "card": card});
+    let refused = (f.host).agent_tool(&coordinator, "request_repository", wanted.clone());
+    assert!(format!("{:#}", refused.unwrap_err()).contains("not card"));
+    wanted.as_object_mut().unwrap().remove("card");
+    (f.host
+        .agent_tool(&coordinator, "request_repository", wanted))
+    .unwrap();
+    let mut items = f.host.db.prepare("SELECT data FROM attention").unwrap();
+    let items: Vec<String> = (items.query_map([], |r| r.get(0)).unwrap())
+        .collect::<rusqlite::Result<_>>()
+        .unwrap();
+    assert_eq!(items.len(), 3);
+    for item in items {
+        let item: Value = serde_json::from_str(&item).unwrap();
+        assert!(item.get("card").is_none(), "{item}");
+    }
+}
+
 fn look_now(f: &mut Fixture, at: i64) -> bool {
     let checks = f.host.branches_due(at).unwrap();
     let looks = look(&checks);

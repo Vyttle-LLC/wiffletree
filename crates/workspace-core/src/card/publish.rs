@@ -52,7 +52,7 @@ impl<'a> Step<'a> {
         Some(Self {
             facts,
             request,
-            ask: request.ask?,
+            ask: request.ask.filter(|ask| *ask != PublishAsk::Unknown)?,
             repository: shown(&request.repository),
             base: shown(&request.base),
             open: ticket.open_pull_request(),
@@ -137,6 +137,7 @@ impl<'a> Step<'a> {
             PublishAsk::BlockedReview => (self.request.waived.is_none())
                 .then(|| "The review ended blocked and nothing waives it.".into()),
             PublishAsk::EndedPullRequest => self.earlier(),
+            PublishAsk::Unknown => None,
         };
         let separate = (self.request.step == PublishStep::OpenPullRequest
             && self.request.approvals >= 1)

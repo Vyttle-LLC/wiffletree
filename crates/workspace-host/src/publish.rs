@@ -778,7 +778,8 @@ impl Host {
                 ended_pull_request_notice(ticket).unwrap_or_default()
             }
             Some(PublishAsk::AlwaysAsk) => ALWAYS_ASK_REASON.to_owned(),
-            _ => not_allowed_reason(repository),
+            Some(PublishAsk::Unknown) => "a newer Wiffletree asked the human first".to_owned(),
+            Some(PublishAsk::NotAllowed) | None => not_allowed_reason(repository),
         };
         json!({"status": "waiting_for_human", "step": request.step.label(),
             "repository": request.repository, "reason": reason,
@@ -920,11 +921,15 @@ fn waive_blocked_review(
 }
 
 /// The reason a later step asks with although nothing asks any more: the card of the step
-/// before it, which the human approved, promised that they are asked again.
+/// before it, which the human approved, promised that they are asked again. What a card with a
+/// reason this release does not know promised is not known either, so it asks.
 fn promised_ask(request: &PublishRequest) -> Option<PublishAsk> {
     let earlier = request.approved.is_some_and(|step| step != request.step);
-    (request.ask)
-        .filter(|ask| earlier && matches!(ask, PublishAsk::NotAllowed | PublishAsk::AlwaysAsk))
+    (request.ask).filter(|ask| match ask {
+        PublishAsk::NotAllowed | PublishAsk::AlwaysAsk => earlier,
+        PublishAsk::BlockedReview | PublishAsk::EndedPullRequest => false,
+        PublishAsk::Unknown => true,
+    })
 }
 
 /// Whether opening a pull request would open the change the ticket's earlier one merged. The

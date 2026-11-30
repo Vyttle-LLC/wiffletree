@@ -49,6 +49,7 @@ mod usage;
 use anyhow::{Context, Result, bail, ensure};
 pub use brain::*;
 pub use brain_browser::*;
+use card::some_or_unknown;
 pub use card::*;
 pub use client::*;
 pub use compile::*;
@@ -2628,7 +2629,11 @@ pub struct PublishRequest {
     pub reason: Option<CallerReason>,
     /// Why the latest Inbox item was raised, frozen then. It decides what an answer covers,
     /// whatever the rules have become since.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[serde(
+        default,
+        deserialize_with = "some_or_unknown",
+        skip_serializing_if = "Option::is_none"
+    )]
     pub ask: Option<PublishAsk>,
     /// The step the human last approved.
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -2682,19 +2687,26 @@ pub struct RetargetRequest {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub asks: Option<String>,
     /// The kind of reason `asks` gives.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[serde(
+        default,
+        deserialize_with = "some_or_unknown",
+        skip_serializing_if = "Option::is_none"
+    )]
     pub ask: Option<RetargetAsk>,
     /// The Inbox item it waits on; none while it runs.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub waiting: Option<String>,
 }
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum RetargetAsk {
     /// The new base is protected.
     Protected,
     NotAllowed,
     AlwaysAsk,
+    /// A kind a newer release stored: the item has no card.
+    #[default]
+    Unknown,
 }
 /// One accepted `merge_ticket` call: the pull request and head the host merges, decided on one
 /// review. Only the host changes it.
