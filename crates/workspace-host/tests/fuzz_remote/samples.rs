@@ -97,6 +97,10 @@ pub fn sample(tag: &str, ids: &Ids) -> Result<Value, String> {
         ]
     };
     let mut command = json!({ "type": tag });
+    // A proof may be left out, so it is never missing. This one is wrong, as every other is.
+    if tag.ends_with("_enroll") {
+        command["proof"] = json!(crate::remote_support::base64(&[7; 32]));
+    }
     let mut error = match serde_json::from_value::<Command>(command.clone()) {
         Ok(_) => return Ok(command),
         Err(error) => error.to_string(),
