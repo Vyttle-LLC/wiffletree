@@ -263,13 +263,13 @@ A ready mark whose only cause not yet told is a new head waits: it looks again a
 - `review` is `none`, `running`, `passed`, `waived`, `approved_blocked` or `blocked`; `open_findings` comes with the last three.
 - `read_at` is this pull request's own. It ages without an event, so a client takes a new snapshot while it shows a row.
 
-A row is about 400 bytes ready, 420 not yet, 780 held and 860 looking again with a reason of 200 characters and two lifts. A hand check adds up to about 220, more when its text isn't ASCII. An older host leaves the list out, and an older client ignores it; `me_facts.merges` is unchanged.
+A row is about 400 bytes ready, 420 not yet, 780 held and 860 looking again with a reason of 200 characters and two lifts. A hand check adds up to about 220, more when its text isn't ASCII. A host before v0.27.0 leaves the list out, and a client before it ignores it; `me_facts.merges` is unchanged.
 
 **A mark costs the coordinator a turn**, and so does each wake: for 13 tickets each rebased twice in a day it is 26 wakes with ready marks, and up to 52 when their checks take over an hour or with holds, as a look is then told before the head meets the rules.
 
 The reason is the coordinator's own text. It is on the ticket and in this list, and in no event, message, notification or log. It is data wherever it is shown.
 
-**After a downgrade a hold is gone.** An older host doesn't know `merge_word`, `word_head` and `pushed_cycle`, and drops them when it next saves the ticket: a held pull request then has no mark, `merge_ticket` no longer refuses it, and a later upgrade asks for a word again. Without `pushed_cycle`, `published_cycle` stands in.
+**After a downgrade to v0.26.0 or earlier a hold is gone.** Such a host doesn't know `merge_word`, `word_head` and `pushed_cycle`, and drops them when it next saves the ticket: a held pull request then has no mark, `merge_ticket` no longer refuses it, and a later upgrade asks for a word again. Without `pushed_cycle`, `published_cycle` stands in.
 
 **v0.27.0 reads everything this stores and sends.** It is the first release with marks, and reads `Lift` and `Cause` strictly, so a hand check is in fields beside them that it ignores: `hand_check` and `hand_check_ended` (`answered`, `dismissed` or `withdrawn`) on the mark, `hand_check` on the row and on the Inbox item. The cause of its end is `{impossible: n}`, with n the number of `lifts`. A later version reads a lift or cause it doesn't know as it is, keeps it, and counts it as held or as look again, never as lifted; such a lift alone waits until the coordinator marks it again.
 

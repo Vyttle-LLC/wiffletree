@@ -2,6 +2,10 @@
 //! coordinator for another look; it approves nothing, and the host never reads what it says.
 use super::*;
 
+/// A coordinator's open hand checks whose ids are in a range.
+pub(super) const OPEN: &str = "SELECT data FROM attention WHERE session_id=?1 AND operation_id>=?2
+    AND operation_id<?3 AND json_extract(data,'$.answer') IS NULL
+    AND json_extract(data,'$.hand_check') IS NOT NULL";
 const OPTIONS: [&str; 2] = ["It works", "A problem"];
 
 /// The id of the question the ticket's word asks now, if it does.
@@ -59,11 +63,7 @@ pub(crate) fn withdraw(
     // The character after the colon both end with.
     let to = format!("{};", from.trim_end_matches(':'));
     let open: Vec<Attention> = db
-        .prepare(
-            "SELECT data FROM attention WHERE session_id=?1 AND operation_id>=?2
-               AND operation_id<?3 AND json_extract(data,'$.answer') IS NULL
-               AND json_extract(data,'$.hand_check') IS NOT NULL",
-        )?
+        .prepare(OPEN)?
         .query_map([coordinator, &from, &to], |r| decode(r, 0))?
         .collect::<rusqlite::Result<_>>()?;
     for item in open {
@@ -191,8 +191,8 @@ impl Host {
         )?;
         for item in open {
             let archived = self.session(&item.session_id)?.archived;
-            let ticket = (item.hand_check.iter())
-                .find_map(|check| self.ticket(&check.ticket_id).ok())
+            let ticket = (item.hand_check.as_ref())
+                .and_then(|check| self.ticket(&check.ticket_id).ok())
                 .filter(|ticket| !archived && ticket.coordinator_id == item.session_id);
             if ticket.and_then(|ticket| asked(&ticket)).as_ref() != Some(&item.operation_id) {
                 settle_withdrawn(&self.db, item)?;

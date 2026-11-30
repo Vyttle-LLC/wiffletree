@@ -49,8 +49,8 @@ pub struct MergeWord {
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub wake_when_met: bool,
     /// What the human is to try before a hold may be lifted, in the coordinator's own words. It
-    /// is asked only when there are no `lifts`. Beside them, as v0.27.0 can't read another kind
-    /// of lift and keeps a hold with none held.
+    /// is asked only when there are no `lifts`. It is no `Lift`: v0.27.0 can't read another kind,
+    /// and reads a hold without lifts as held.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub hand_check: Option<String>,
     /// What became of the hand check that was asked. Its cause is `Impossible` with the place
@@ -104,14 +104,15 @@ pub enum Cause {
     Moved,
     /// The lift at this place happened.
     Lifted(usize),
-    /// The lift at this place can no longer happen.
+    /// The lift at this place can no longer happen. At the place after the lifts, the hand check
+    /// ended; see `hand_check_ended`.
     Impossible(usize),
     /// One only a later version knows, kept as it is.
     #[serde(untagged)]
     Unknown(Value),
 }
 impl Cause {
-    /// The place of the lift it is about.
+    /// The place of the lift it is about, or the one after them for the hand check.
     pub fn lift(&self) -> Option<usize> {
         match self {
             Self::Lifted(at) | Self::Impossible(at) => Some(*at),

@@ -161,6 +161,7 @@ fn a_dismissal_wakes_once_as_dismissed_and_not_answered() {
     assert!(sent[0].contains("its hand check was dismissed, not answered. Until"));
     assert!(!sent[0].contains("Dismissed by the human"));
     assert_eq!(causes(&f), [Cause::Impossible(0)]);
+    assert_eq!(word(&f).hand_check_ended, Some(HandCheckEnd::Dismissed));
     assert_eq!(answer(&f).0, Answer::LookAgain);
     let mut f = restarted(f);
     assert!(sweep(&mut f).is_empty(), "once, over a restart");
@@ -172,7 +173,7 @@ fn a_dismissal_wakes_once_as_dismissed_and_not_answered() {
     let item = asked(&mut f);
     answers(&mut f, &item, "Dismissed by the human").unwrap();
     assert_eq!(sweep(&mut f).len(), 1);
-    assert_eq!(causes(&f), [Cause::Impossible(0)]);
+    assert_eq!(word(&f).hand_check_ended, Some(HandCheckEnd::Answered));
 }
 
 #[test]
@@ -476,11 +477,9 @@ fn a_save_that_fails_withdraws_nothing() {
 #[test]
 fn saving_a_ticket_finds_its_question_through_an_index() {
     let f = met();
-    let plan = "EXPLAIN QUERY PLAN SELECT data FROM attention WHERE session_id=?1
-                AND operation_id>=?2 AND operation_id<?3
-                AND json_extract(data,'$.answer') IS NULL";
+    let plan = format!("EXPLAIN QUERY PLAN {}", hand_check::OPEN);
     let detail: String = (f.host.db)
-        .query_row(plan, ["a", "b", "c"], |r| r.get(3))
+        .query_row(&plan, ["a", "b", "c"], |r| r.get(3))
         .unwrap();
     assert!(detail.contains("SEARCH attention USING INDEX"), "{detail}");
 }
