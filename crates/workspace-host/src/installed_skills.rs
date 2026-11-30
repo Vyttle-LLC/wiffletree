@@ -103,22 +103,32 @@ impl Found {
         }
     }
     /// Each folder under `root` holding a `SKILL.md`, down to `depth` levels, through links.
-    /// Its name is the `name` its front matter gives, else the folder's own.
+    /// Its name is the `name` its front matter gives, else the folder's own. Codex names a
+    /// skill whose real folder is in a plugin's checkout as that plugin's, through a link too.
     fn skill_folders(&mut self, root: &Path, namespace: &str, depth: usize) {
         for path in self.entries(root) {
             if !path.is_dir() {
                 continue;
             }
             let skill = path.join("SKILL.md");
-            if skill.is_file() {
-                let (name, description) = front_matter(&skill);
-                let folder = path.file_name().unwrap_or_default().to_string_lossy();
-                self.add(
-                    format!("{namespace}{}", name.unwrap_or_else(|| folder.into_owned())),
-                    description,
-                );
-            } else if depth > 1 {
-                self.skill_folders(&path, namespace, depth - 1);
+            match fs::metadata(&skill) {
+                Ok(file) if file.is_file() => {
+                    let (name, description) = front_matter(&skill);
+                    let folder = path.file_name().unwrap_or_default().to_string_lossy();
+                    let plugin = (self.provider == Provider::Codex && namespace.is_empty())
+                        .then(|| codex_plugin(&path))
+                        .flatten()
+                        .map_or_else(|| namespace.to_owned(), |plugin| format!("{plugin}:"));
+                    self.add(
+                        format!("{plugin}{}", name.unwrap_or_else(|| folder.into_owned())),
+                        description,
+                    );
+                }
+                Err(e) if e.kind() != std::io::ErrorKind::NotFound => {
+                    self.unreadable.push(format!("{}: {e}", path.display()));
+                }
+                _ if depth > 1 => self.skill_folders(&path, namespace, depth - 1),
+                _ => {}
             }
         }
     }
@@ -199,6 +209,14 @@ fn json(path: &Path) -> Result<Option<serde_json::Value>> {
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(None),
         Err(e) => bail!("{}: {e}", path.display()),
     }
+}
+
+/// The plugin whose checkout holds the skill folder `path` resolves to, as
+/// `<checkout>/skills/<skill>` with a `.codex-plugin/plugin.json` naming it.
+fn codex_plugin(path: &Path) -> Option<String> {
+    let checkout = fs::canonicalize(path).ok()?.parent()?.parent()?.to_owned();
+    let manifest = json(&checkout.join(".codex-plugin/plugin.json")).ok()??;
+    manifest["name"].as_str().map(Into::into)
 }
 
 /// "reviso" of "reviso@reviso".
@@ -376,6 +394,53 @@ mod tests {
         );
         assert_eq!(installed.unreadable.len(), 1);
         assert!(installed.unreadable[0].starts_with(&locked.display().to_string()));
+    }
+
+    #[test]
+    fn an_unreadable_skill_folder_inside_a_readable_one_is_noted() {
+        let home = tempfile::tempdir().unwrap();
+        let home = home.path();
+        skill(&home.join(".claude/skills/nix"), "Nix");
+        let locked = home.join(".claude/skills/locked");
+        skill(&locked, "Hidden");
+        fs::set_permissions(&locked, fs::Permissions::from_mode(0o000)).unwrap();
+
+        let installed = read(&folders(home), 1);
+        fs::set_permissions(&locked, fs::Permissions::from_mode(0o755)).unwrap();
+
+        assert_eq!(
+            providers(&installed),
+            [("nix".into(), vec![Provider::Claude])]
+        );
+        assert_eq!(installed.unreadable.len(), 1);
+        assert!(installed.unreadable[0].starts_with(&locked.display().to_string()));
+    }
+
+    #[test]
+    fn codex_names_a_linked_skill_from_a_plugins_checkout_as_the_plugins() {
+        let home = tempfile::tempdir().unwrap();
+        let home = home.path();
+        let checkout = home.join("deps/claudex-loop/checkout");
+        skill(&checkout.join("skills/codex-review"), "Review a plan");
+        write(
+            &checkout.join(".codex-plugin/plugin.json"),
+            r#"{"name": "claudex-loop"}"#,
+        );
+        for linked in [".claude/skills", ".agents/skills"] {
+            fs::create_dir_all(home.join(linked)).unwrap();
+            let link = home.join(linked).join("codex-review");
+            symlink(checkout.join("skills/codex-review"), link).unwrap();
+        }
+
+        let installed = read(&folders(home), 1);
+
+        assert_eq!(
+            providers(&installed),
+            [
+                ("claudex-loop:codex-review".into(), vec![Provider::Codex]),
+                ("codex-review".into(), vec![Provider::Claude]),
+            ]
+        );
     }
 
     #[test]
