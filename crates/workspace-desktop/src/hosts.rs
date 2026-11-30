@@ -597,6 +597,9 @@ pub(crate) fn counts(snapshot: &workspace_core::Snapshot) -> (usize, usize) {
         workspace_core::WorkspaceNote::Terminal(note) => {
             note.kind != workspace_core::TerminalChangeKind::Unknown
         }
+        workspace_core::WorkspaceNote::Control(note) => {
+            note.kind != workspace_core::ControlChangeKind::Unknown
+        }
         _ => true,
     };
     let notes = snapshot.workspace_notes.iter().filter(shown).count();

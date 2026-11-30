@@ -175,8 +175,11 @@ impl HostClient {
                 protocols: [PROTOCOL_VERSION, PROTOCOL_VERSION],
                 app_version: build_version().into(),
                 client,
-                // It can read the `terminal` event and note.
-                capabilities: vec![capability::TERMINAL.into()],
+                // It can read the `terminal` event and note, and Control's notes.
+                capabilities: vec![
+                    capability::TERMINAL.into(),
+                    capability::CONTROL_CHECK.into(),
+                ],
                 credential: None,
             },
             launcher: Mutex::new(launcher),

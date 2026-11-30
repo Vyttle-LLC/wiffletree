@@ -1179,6 +1179,8 @@ impl Inspector {
             WorkspaceNote::Terminal(note) => self
                 .inbox
                 .update(cx, |inbox, cx| inbox.terminal_card(note, p, cx)),
+            // Its card comes with the screens of Face ID for Control.
+            WorkspaceNote::Control(_) => div(),
             WorkspaceNote::Issue(note) => {
                 let (inspector, id) = (cx.entity().downgrade(), note.id.clone());
                 let open: inbox::OpenIssue = Rc::new(move |_, cx| {

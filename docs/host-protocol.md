@@ -434,6 +434,25 @@ Every `Command`, by `type`. A read changes nothing in the store, so no event fol
 | `terminal_set_network` | `network: String`, `allowed: bool` | change, human only | Adds or removes a network terminals work from, such as `192.168.2.0/24`; one address is a /32. A network holding public addresses is refused. Removing one ends the terminals attached from it. |
 | `terminal_dismiss_note` | `note_id: String` | change, human only | Closes an Inbox note about a terminal, the snapshot's `terminal` workspace note. |
 | `terminal_remove_not_allowed` | `id: String` | change, human only | Deletes an entry of `not_allowed`, whatever it holds. Refused for what the host allowed. |
+| `control_status` | — | read | This and the commands down to `control_forget` are given only by a paired Control device; the socket refuses them, with or without the credential. Whether Face ID for Control is set up for the device; answered with `ControlStatus`. No host makes the check yet, so `required` is false and the host does not list `control-check`. |
+| `control_enroll` | `public_key: String`, `proof: String` | change | Offers the device's Face ID key with the proof of having scanned the host's code; answered with `ControlEnrolled`. |
+| `control_nonce` | — | change | Refused: no host makes the check yet. So are the four below. |
+| `control_check` | `nonce: String`, `signature: String` | change | Refused. |
+| `control_resume` | `resume_token: String` | change | Refused. |
+| `control_recover` | `code: String`, `public_key: String` | change | Refused. |
+| `control_forget` | — | change | Refused. |
+| `control_access` | — | read, human only | This and the commands after it are only the host's own, never a remote device's. Who has Face ID for Control set up and what waits for the human; answered with `ControlAccess`, as each command after it that changes something is but `control_enroll_open` and `control_make_code`. |
+| `control_history` | — | read, human only | The changes of the last 30 days; answered with `ControlHistory`. |
+| `control_enroll_open` | `device_id: String` | change, human only | Shows a new setup code for a Control device, voiding the last with any request made with it; answered with `ControlQr`. |
+| `control_enroll_close` | `device_id: String` | change, human only | Closes the device's setup code and forgets any request made with it. |
+| `control_allow` | `device_id: String`, `key_id: String` | change, human only | Allows the requested key, refused as `terminal_allow` is. The key it replaces goes with its recovery code. |
+| `control_decline` | `device_id: String`, `key_id: String` | change, human only | Forgets the request. |
+| `control_disable` | `device_id: String` | change, human only | Forgets the device's key, its recovery code and its request. |
+| `control_exempt` | `device_id: String`, `exempt: bool` | change, human only | Exempts the device from the check, or ends that. |
+| `control_make_code` | `device_id: String` | change, human only | Makes a recovery code for the device's key in place of the last, shown only in this answer. |
+| `control_set_required` | `required: bool` | change, human only | Refused: no host has the switch yet. |
+| `control_dismiss_note` | `note_id: String` | change, human only | Closes an Inbox note about Face ID for Control, the snapshot's `control` workspace note, which only a client that lists `control-check` in its `Hello` is sent. |
+| `control_remove_not_allowed` | `id: String` | change, human only | Deletes an entry of `not_allowed`. Refused for what the host allowed. |
 
 ## The brain index and `query_brain`
 

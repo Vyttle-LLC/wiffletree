@@ -16,6 +16,7 @@ mod checkout;
 pub mod compaction;
 mod compile;
 pub mod context;
+pub mod control;
 mod conversation;
 mod conversation_actions;
 mod conversation_loops;
@@ -95,6 +96,7 @@ mod updates;
 pub mod usage;
 mod verification;
 mod verify_refs;
+mod waiting;
 mod work;
 mod worktree_deletions;
 mod worktrees;
@@ -443,6 +445,7 @@ impl Host {
         spaces::migrate(&db)?;
         repositories::migrate_to_added(&db)?;
         terminal::store::migrate(&db)?;
+        control::store::migrate(&db)?;
         let mut host = Self {
             db,
             _lock: lock,
@@ -2767,7 +2770,19 @@ impl Host {
             | Command::TerminalStop { .. }
             | Command::TerminalSetNetwork { .. }
             | Command::TerminalDismissNote { .. }
-            | Command::TerminalRemoveNotAllowed { .. } => {
+            | Command::TerminalRemoveNotAllowed { .. }
+            | Command::ControlAccess
+            | Command::ControlHistory
+            | Command::ControlEnrollOpen { .. }
+            | Command::ControlEnrollClose { .. }
+            | Command::ControlAllow { .. }
+            | Command::ControlDecline { .. }
+            | Command::ControlDisable { .. }
+            | Command::ControlExempt { .. }
+            | Command::ControlMakeCode { .. }
+            | Command::ControlSetRequired { .. }
+            | Command::ControlDismissNote { .. }
+            | Command::ControlRemoveNotAllowed { .. } => {
                 bail!("Remote access runs only in the host's service")
             }
             // A device's connection gives these straight to the service; here they came from
@@ -2784,6 +2799,13 @@ impl Host {
             | Command::TerminalClose { .. }
             | Command::TerminalDevices
             | Command::TerminalTurnOff { .. } => bail!(socket::ONLY_FROM_A_DEVICE),
+            Command::ControlStatus
+            | Command::ControlEnroll { .. }
+            | Command::ControlNonce
+            | Command::ControlCheck { .. }
+            | Command::ControlResume { .. }
+            | Command::ControlRecover { .. }
+            | Command::ControlForget => bail!(CONTROL_ONLY_FROM_A_DEVICE),
         })
     }
 }

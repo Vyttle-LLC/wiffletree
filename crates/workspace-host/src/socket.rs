@@ -167,6 +167,8 @@ enum Stage {
         human: bool,
         /// It knows the `terminal` event and note, which an older client could not read.
         knows_terminal: bool,
+        /// It knows Control's notes, which an older client could not read.
+        knows_control: bool,
         subscribed: bool,
     },
 }
@@ -317,11 +319,12 @@ impl Session {
                         .is_some_and(|given| same_secret(given, credential)),
                     Peer::Device { .. } => false,
                 };
-                let knows_terminal = hello.capabilities.iter().any(|c| c == capability::TERMINAL);
+                let knows = |known| hello.capabilities.iter().any(|listed| listed == known);
                 self.stage = Stage::Welcomed {
                     protocol,
                     human,
-                    knows_terminal,
+                    knows_terminal: knows(capability::TERMINAL),
+                    knows_control: knows(capability::CONTROL_CHECK),
                     subscribed: false,
                 };
                 HelloAnswer::Welcome(Welcome {
@@ -350,10 +353,14 @@ impl Session {
             Ok(request) => request,
             Err(error) => {
                 let protocol = self.protocol();
-                // The error can quote a field, and a terminal command's may be what was typed.
-                let invalid = match is_terminal(line) {
-                    true => "Invalid terminal command".into(),
-                    false => format!("Invalid command: {error}"),
+                // The error can quote a field, and a terminal command's may be what was typed and
+                // Control's a secret.
+                let invalid = match command_name(line).as_deref() {
+                    Some(name) if name.starts_with("terminal_") => {
+                        "Invalid terminal command".into()
+                    }
+                    Some(name) if name.starts_with("control_") => "Invalid Face ID command".into(),
+                    _ => format!("Invalid command: {error}"),
                 };
                 return self.refuse(line, protocol, &invalid);
             }
@@ -388,6 +395,9 @@ impl Session {
         // A device that may not is refused by its level, and the host's own socket here.
         if local && command.is_device_terminal() {
             return self.reply(version, id, Err(ONLY_FROM_A_DEVICE.into()));
+        }
+        if local && command.is_device_control() {
+            return self.reply(version, id, Err(CONTROL_ONLY_FROM_A_DEVICE.into()));
         }
         if let Some(needed) = command.capability()
             && needed != capability::TERMINAL
@@ -433,6 +443,14 @@ impl Session {
                 self.stage,
                 Stage::Welcomed {
                     knows_terminal: true,
+                    ..
+                }
+            );
+        let hides_control_notes = matches!(command, Command::Snapshot)
+            && !matches!(
+                self.stage,
+                Stage::Welcomed {
+                    knows_control: true,
                     ..
                 }
             );
@@ -483,6 +501,9 @@ impl Session {
             }
             if hides_terminal_notes && let Ok(snapshot) = &mut result {
                 leave_out_terminal_notes(snapshot);
+            }
+            if hides_control_notes && let Ok(snapshot) = &mut result {
+                leave_out_control_notes(snapshot);
             }
             // Dropped before it is sent, so only the message is held while the client collects.
             let message = |id, result| {
@@ -702,18 +723,23 @@ pub fn leave_out_terminal_notes(snapshot: &mut serde_json::Value) {
     }
 }
 
-/// Whether a message that could not be read as a command names a terminal one.
-fn is_terminal(message: &[u8]) -> bool {
-    serde_json::from_slice::<serde_json::Value>(message)
-        .ok()
-        .and_then(|message| {
-            Some(
-                message["command"]["type"]
-                    .as_str()?
-                    .starts_with("terminal_"),
-            )
-        })
-        .unwrap_or_default()
+/// Takes the notes about Face ID for Control out of a snapshot, likewise.
+pub fn leave_out_control_notes(snapshot: &mut serde_json::Value) {
+    if let Some(notes) = snapshot["workspace_notes"].as_array_mut() {
+        notes.retain(|note| note["note"] != "control");
+    }
+}
+
+/// Takes out of a snapshot what a script may not know: it sends no `Hello` to say that it does.
+pub fn leave_out_what_scripts_may_not_know(snapshot: &mut serde_json::Value) {
+    leave_out_terminal_notes(snapshot);
+    leave_out_control_notes(snapshot);
+}
+
+/// The command a message that could not be read as one names.
+fn command_name(message: &[u8]) -> Option<String> {
+    let message = serde_json::from_slice::<serde_json::Value>(message).ok()?;
+    Some(message["command"]["type"].as_str()?.to_owned())
 }
 
 /// Compares in time that does not depend on where the secrets differ.

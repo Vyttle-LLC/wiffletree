@@ -9,6 +9,7 @@ pub mod cascade;
 mod client;
 mod compile;
 mod context;
+mod control;
 pub mod data_dir;
 #[cfg(target_os = "macos")]
 pub mod device_key;
@@ -49,6 +50,7 @@ pub use brain_browser::*;
 pub use client::*;
 pub use compile::*;
 pub use context::*;
+pub use control::*;
 pub use evaluation::*;
 pub use files::*;
 pub use host::*;
@@ -1336,7 +1338,8 @@ impl Snapshot {
             | WorkspaceNote::ScanStopped(_)
             | WorkspaceNote::Conflict(_)
             | WorkspaceNote::DevicePaired(_)
-            | WorkspaceNote::Terminal(_) => None,
+            | WorkspaceNote::Terminal(_)
+            | WorkspaceNote::Control(_) => None,
         })
     }
 
@@ -1546,6 +1549,8 @@ pub enum WorkspaceNote {
     DevicePaired(PairedNotice),
     /// Something about terminals the human should know; `kind` says what.
     Terminal(TerminalNote),
+    /// Something about Face ID for Control the human should know; `kind` says what.
+    Control(ControlNote),
 }
 /// A device that paired by QR code.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -1564,6 +1569,7 @@ impl WorkspaceNote {
             Self::HeldEntry(entry) => entry.project_id.as_deref() == Some(project),
             Self::Alert(alert) => alert.projects.iter().any(|p| p == project),
             Self::Terminal(note) => note.kind != TerminalChangeKind::Unknown,
+            Self::Control(note) => note.kind != ControlChangeKind::Unknown,
             _ => true,
         }
     }
@@ -1575,6 +1581,7 @@ impl WorkspaceNote {
             Self::HeldEntry(entry) => entry.project_id.is_some(),
             Self::Alert(alert) => !alert.projects.is_empty(),
             Self::Terminal(note) => note.kind != TerminalChangeKind::Unknown,
+            Self::Control(note) => note.kind != ControlChangeKind::Unknown,
             _ => true,
         }
     }
@@ -4927,6 +4934,75 @@ pub enum Command {
     TerminalRemoveNotAllowed {
         id: String,
     },
+    /// Whether Face ID for Control is set up for the device; answered with `ControlStatus`. This
+    /// and the commands up to `ControlForget` are only a paired Control device's.
+    ControlStatus,
+    /// Offers the device's Face ID key, with the proof of having scanned the host's code;
+    /// answered with `ControlEnrolled`.
+    ControlEnroll {
+        public_key: String,
+        #[serde(default)]
+        proof: String,
+    },
+    ControlNonce,
+    ControlCheck {
+        nonce: String,
+        signature: String,
+    },
+    ControlResume {
+        resume_token: String,
+    },
+    ControlRecover {
+        code: String,
+        public_key: String,
+    },
+    ControlForget,
+    /// Who has Face ID for Control set up and what waits for the human; answered with
+    /// `ControlAccess`. This and the commands after it are only the host's own.
+    ControlAccess,
+    /// The changes of the last 30 days; answered with `ControlHistory`.
+    ControlHistory,
+    /// Shows a new setup code for a device, voiding the last with any request made with it;
+    /// answered with `ControlQr`.
+    ControlEnrollOpen {
+        device_id: String,
+    },
+    /// Closes a device's setup code and forgets any request made with it.
+    ControlEnrollClose {
+        device_id: String,
+    },
+    /// Allows the key the human saw: refused when the request is for another one.
+    ControlAllow {
+        device_id: String,
+        key_id: String,
+    },
+    ControlDecline {
+        device_id: String,
+        key_id: String,
+    },
+    /// Forgets a device's key, with its recovery code, and its request.
+    ControlDisable {
+        device_id: String,
+    },
+    /// Exempts a device from the check, or ends that.
+    ControlExempt {
+        device_id: String,
+        exempt: bool,
+    },
+    /// Makes a recovery code for a device's key; answered with `ControlCode`.
+    ControlMakeCode {
+        device_id: String,
+    },
+    ControlSetRequired {
+        required: bool,
+    },
+    ControlDismissNote {
+        note_id: String,
+    },
+    /// Deletes what the store holds that this host did not allow, whatever it is.
+    ControlRemoveNotAllowed {
+        id: String,
+    },
 }
 impl Command {
     /// Reads ask for no change in the store, so the host signals none for them and clients reload
@@ -5005,7 +5081,10 @@ impl Command {
             | Self::TerminalStatus
             | Self::TerminalDevices
             | Self::TerminalAccess
-            | Self::TerminalHistory => true,
+            | Self::TerminalHistory
+            | Self::ControlStatus
+            | Self::ControlAccess
+            | Self::ControlHistory => true,
             Self::ImportRepositories { .. }
             | Self::RefreshRepositories
             | Self::RemoveRepositoryRoot { .. }
@@ -5160,7 +5239,23 @@ impl Command {
             | Self::TerminalStop { .. }
             | Self::TerminalSetNetwork { .. }
             | Self::TerminalDismissNote { .. }
-            | Self::TerminalRemoveNotAllowed { .. } => false,
+            | Self::TerminalRemoveNotAllowed { .. }
+            | Self::ControlEnroll { .. }
+            | Self::ControlNonce
+            | Self::ControlCheck { .. }
+            | Self::ControlResume { .. }
+            | Self::ControlRecover { .. }
+            | Self::ControlForget
+            | Self::ControlEnrollOpen { .. }
+            | Self::ControlEnrollClose { .. }
+            | Self::ControlAllow { .. }
+            | Self::ControlDecline { .. }
+            | Self::ControlDisable { .. }
+            | Self::ControlExempt { .. }
+            | Self::ControlMakeCode { .. }
+            | Self::ControlSetRequired { .. }
+            | Self::ControlDismissNote { .. }
+            | Self::ControlRemoveNotAllowed { .. } => false,
         }
     }
     /// Commands only the human should give: on the host socket they need the app's client
@@ -5301,6 +5396,18 @@ impl Command {
                 | Self::TerminalSetNetwork { .. }
                 | Self::TerminalDismissNote { .. }
                 | Self::TerminalRemoveNotAllowed { .. }
+                | Self::ControlAccess
+                | Self::ControlHistory
+                | Self::ControlEnrollOpen { .. }
+                | Self::ControlEnrollClose { .. }
+                | Self::ControlAllow { .. }
+                | Self::ControlDecline { .. }
+                | Self::ControlDisable { .. }
+                | Self::ControlExempt { .. }
+                | Self::ControlMakeCode { .. }
+                | Self::ControlSetRequired { .. }
+                | Self::ControlDismissNote { .. }
+                | Self::ControlRemoveNotAllowed { .. }
         ) || matches!(
             self,
             // Settling a paused issue file writes to its tracker, whichever repository names it:
@@ -5332,6 +5439,49 @@ impl Command {
                 | Self::TerminalSetNetwork { .. }
                 | Self::TerminalDismissNote { .. }
                 | Self::TerminalRemoveNotAllowed { .. }
+        ) || self.is_control_access()
+    }
+    /// The commands about Face ID for Control that only the host itself may give.
+    pub fn is_control_access(&self) -> bool {
+        matches!(
+            self,
+            Self::ControlAccess
+                | Self::ControlHistory
+                | Self::ControlEnrollOpen { .. }
+                | Self::ControlEnrollClose { .. }
+                | Self::ControlAllow { .. }
+                | Self::ControlDecline { .. }
+                | Self::ControlDisable { .. }
+                | Self::ControlExempt { .. }
+                | Self::ControlMakeCode { .. }
+                | Self::ControlSetRequired { .. }
+                | Self::ControlDismissNote { .. }
+                | Self::ControlRemoveNotAllowed { .. }
+        )
+    }
+    /// Those a paired device gives, refused on the host's own socket.
+    pub fn is_device_control(&self) -> bool {
+        matches!(
+            self,
+            Self::ControlStatus
+                | Self::ControlEnroll { .. }
+                | Self::ControlNonce
+                | Self::ControlCheck { .. }
+                | Self::ControlResume { .. }
+                | Self::ControlRecover { .. }
+                | Self::ControlForget
+        )
+    }
+    /// Those that give, which a host that does not set Face ID for Control up refuses.
+    pub fn sets_control_up(&self) -> bool {
+        matches!(
+            self,
+            Self::ControlEnroll { .. }
+                | Self::ControlEnrollOpen { .. }
+                | Self::ControlAllow { .. }
+                | Self::ControlMakeCode { .. }
+                | Self::ControlExempt { exempt: true, .. }
+                | Self::ControlSetRequired { required: true }
         )
     }
     /// The terminal commands a paired device gives, refused on the host's own socket.

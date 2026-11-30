@@ -100,6 +100,22 @@ impl Setups {
         });
         expired
     }
+    /// Whether the device proves it scanned the code it was shown, with a key that can be one.
+    pub(crate) fn proves(
+        &self,
+        host_id: &str,
+        device: &str,
+        public_key: &[u8],
+        proof: &[u8],
+        now: Duration,
+    ) -> bool {
+        let Some(setup) = (self.of.get(device)).filter(|setup| now < setup.expires_at()) else {
+            return false;
+        };
+        let message = face_id::setup_message(self.label, public_key, host_id, device);
+        message.is_ok_and(|message| face_id::setup_proves(&setup.secret, &message, proof))
+            && pairing::is_public_key(public_key)
+    }
     /// A key the device offers from `address`. A wrong proof changes nothing.
     pub(crate) fn offer(
         &mut self,
@@ -110,15 +126,12 @@ impl Setups {
         address: Ipv4Addr,
         now: Duration,
     ) -> Offered {
-        let Some(setup) = (self.of.get_mut(device)).filter(|setup| now < setup.expires_at()) else {
-            return Offered::Wrong;
-        };
-        let message = face_id::setup_message(self.label, public_key, host_id, device);
-        if !message.is_ok_and(|message| face_id::setup_proves(&setup.secret, &message, proof))
-            || !pairing::is_public_key(public_key)
-        {
+        if !self.proves(host_id, device, public_key, proof, now) {
             return Offered::Wrong;
         }
+        let Some(setup) = self.of.get_mut(device) else {
+            return Offered::Wrong;
+        };
         match &mut setup.request {
             None => {
                 setup.request = Some(Request {

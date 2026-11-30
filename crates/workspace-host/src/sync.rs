@@ -1387,8 +1387,14 @@ impl Host {
             vec![]
         });
         let terminal = terminal.into_iter();
+        let control = self.control_notes().unwrap_or_else(|error| {
+            eprintln!("Face ID for Control notes: {error:#}");
+            vec![]
+        });
+        let control = control.into_iter();
         Ok((paired.map(WorkspaceNote::DevicePaired))
             .chain(terminal.map(WorkspaceNote::Terminal))
+            .chain(control.map(WorkspaceNote::Control))
             .chain(self.issue_notes()?)
             .chain(notes)
             .chain(self.held_notes()?)

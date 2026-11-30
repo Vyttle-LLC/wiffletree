@@ -1,4 +1,5 @@
 //! Event-driven host actor: all SQLite access stays on one thread; provider I/O never blocks it.
+mod control;
 mod remote_access;
 mod scheduling;
 mod terminals;

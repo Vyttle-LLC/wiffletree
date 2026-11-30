@@ -151,7 +151,7 @@ fn main() -> Result<()> {
                         .and_then(|r| r.recv_blocking().map_err(|e| e.to_string())?);
                     // With no `Hello`, a script cannot say that it knows them.
                     if let (true, Ok(value)) = (snapshot, &mut result) {
-                        workspace_host::socket::leave_out_terminal_notes(value);
+                        workspace_host::socket::leave_out_what_scripts_may_not_know(value);
                     }
                     result
                 };

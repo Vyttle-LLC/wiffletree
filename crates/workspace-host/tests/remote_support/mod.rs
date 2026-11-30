@@ -16,7 +16,7 @@ use workspace_core::{
     remote_client::{self, PairedHost, RemoteError, RemoteSocket},
     *,
 };
-use workspace_host::{Host, remote, service::Service, terminal};
+use workspace_host::{Host, control, remote, service::Service, terminal};
 
 /// Points both providers at a missing binary, so a message the host delivers starts no real
 /// agent, whatever this Mac has signed in.
@@ -121,6 +121,19 @@ impl Studio {
         terminals: bool,
     ) -> Self {
         let key = KeyPair::generate().unwrap();
+        let control = control::Options::default();
+        Self::with_key(data, port, coordinator, limits, terminals, key, control)
+    }
+    /// A host whose own key is `key`.
+    pub fn with_key(
+        data: tempfile::TempDir,
+        port: u16,
+        coordinator: String,
+        limits: remote::Limits,
+        terminals: bool,
+        key: KeyPair,
+        control: control::Options,
+    ) -> Self {
         let clock = Arc::new(AtomicI64::new(workspace_host::now()));
         let advertised = Advertised::default();
         let uptime = Arc::new(AtomicU64::new(1_000_000));
@@ -150,6 +163,7 @@ impl Studio {
                     move || test_shell(&home)
                 }),
             },
+            control,
         };
         let service = Service::start_with_disk(
             data.path().into(),

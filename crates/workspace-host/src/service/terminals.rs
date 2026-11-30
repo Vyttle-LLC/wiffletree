@@ -1,14 +1,19 @@
 //! The actor's side of terminals: a device's commands, each checked against the store, and the
 //! host's own commands about who may use one.
 use super::{Actor, Reply};
-use crate::remote::{DeviceConnection, devices::Device, setup::Offered};
+use crate::remote::{
+    DeviceConnection,
+    devices::Device,
+    setup::{Offered, Setup},
+};
 use crate::terminal::{
-    AWAY_LIFE, ENDING_LIFE, Ending, GONE, LastWords, MAX_PER_DEVICE, MAX_PER_HOST, MAX_RECORDS,
-    Open, RETRY, Starting, Unsaved,
+    AWAY_LIFE, ENDING_LIFE, Ending, GONE, LastWords, MAX_PER_DEVICE, MAX_PER_HOST, Open, RETRY,
+    Starting, Unsaved,
     networks::Network,
     session::{self, Answer, Typed},
     store::{About, Ended, MAX_ROWS, PairedName, Place, Record, Row, Table},
 };
+use crate::waiting::{Kept, Use};
 use crate::*;
 use base64::{Engine as _, engine::general_purpose::STANDARD as BASE64};
 use std::{
@@ -319,7 +324,7 @@ impl Actor {
 
     /// The key this host allowed, for this very device. It is listed even by a host without
     /// terminals, so that it can be taken away.
-    fn allowed_key(&self, device: &Device) -> Result<Option<Vec<u8>>> {
+    pub(super) fn allowed_key(&self, device: &Device) -> Result<Option<Vec<u8>>> {
         if self.terminals.denies(&device.id) {
             return Ok(None);
         }
@@ -812,21 +817,29 @@ impl Actor {
         let mut left = VecDeque::new();
         let mut held_back = HashSet::new();
         while let Some((at, record)) = waiting.pop_front() {
-            if held_back.contains(record.subject()) {
+            let (whose, subject) = record.subject();
+            let subject = (whose, subject.to_owned());
+            if held_back.contains(&subject) {
                 left.push_back((at, record));
                 continue;
             }
-            match self.host.write_terminal_record(&record, at) {
+            let written = match &record {
+                Kept::Terminal(record) => self.host.write_terminal_record(record, at),
+                Kept::Control(record) => self.host.write_control_record(record, at),
+            };
+            match written {
                 Ok(()) => {
-                    self.terminals.noted.extend(record.noted());
-                    self.terminals.changed = true;
+                    if let Kept::Terminal(record) = &record {
+                        self.terminals.noted.extend(record.noted());
+                        self.terminals.changed = true;
+                    }
                     self.state_changed();
                 }
                 Err(error) => {
                     // A locked store takes none of the others either.
                     let locked = is_locked(&error);
                     self.log_try(error);
-                    held_back.insert(record.subject().to_owned());
+                    held_back.insert(subject);
                     left.push_back((at, record));
                     if locked {
                         left.append(&mut waiting);
@@ -835,10 +848,14 @@ impl Actor {
             }
         }
         self.terminals.records = left;
-        if self.terminals.lost_records > 0 && self.terminals.records.len() < MAX_RECORDS {
-            let lost = std::mem::take(&mut self.terminals.lost_records);
+        if let Some(lost) = self.terminals.take_lost(Use::Terminal) {
             let (kind, about) = (TerminalChangeKind::NotRecorded, About::More(lost));
             self.record(kind, about, None, Place::History);
+            self.write_records();
+        }
+        if let Some(lost) = self.terminals.take_lost(Use::Control) {
+            let about = control::store::About::More(lost);
+            self.keep_control(ControlChangeKind::NotRecorded, about, Place::History);
             self.write_records();
         }
     }
@@ -857,10 +874,23 @@ impl Actor {
                     self.row_written(device, removed)
                 }
                 Unsaved::Network(network) => self.host.remove_terminal_network(*network),
+                Unsaved::ControlKey(device) => {
+                    (self.host.take_control(control::store::Table::Keys, device)).map(drop)
+                }
+                Unsaved::Exemption(device) => (self
+                    .host
+                    .take_control(control::store::Table::Exemptions, device))
+                .map(drop),
             };
             match (written, &change) {
                 (Err(error), _) => self.log_try(error),
-                (Ok(()), Unsaved::Key(_) | Unsaved::Network(_)) => self.saved(change, true),
+                (
+                    Ok(()),
+                    Unsaved::Key(_)
+                    | Unsaved::Network(_)
+                    | Unsaved::ControlKey(_)
+                    | Unsaved::Exemption(_),
+                ) => self.saved(change, true),
                 (Ok(()), Unsaved::Level(device) | Unsaved::Row(device)) => {
                     // It may have connected since, under the level it had.
                     self.remote.close_device(device);
@@ -875,8 +905,10 @@ impl Actor {
         }
     }
 
-    /// A removed device's key and level went with it, whatever became of them before.
+    /// A removed device's keys, exemption and level went with it, whatever became of them before.
     pub(super) fn saved_with_row(&mut self, device: &str) {
+        self.saved(Unsaved::ControlKey(device.into()), true);
+        self.saved(Unsaved::Exemption(device.into()), true);
         self.saved(Unsaved::Key(device.into()), true);
         self.saved(Unsaved::Level(device.into()), true);
     }
@@ -905,6 +937,9 @@ impl Actor {
     /// Takes note of whether the store took in what was taken away. What it did not stays away
     /// all the same.
     pub(super) fn saved(&mut self, change: Unsaved, saved: bool) {
+        if change.told_by() == Use::Control {
+            return self.control_saved(change, saved);
+        }
         let subject = change.subject();
         let bit = change.bit();
         match saved {
@@ -920,7 +955,8 @@ impl Actor {
             false => {
                 self.terminals.expect_retry();
                 let mut unsaved = self.terminals.unsaved.iter();
-                let first = !unsaved.any(|other| other.subject() == subject);
+                let first = !unsaved
+                    .any(|other| other.told_by() == Use::Terminal && other.subject() == subject);
                 let about = match change.device() {
                     Some(device) => About::Device(self.named(device)),
                     None => About::Network(subject),
@@ -937,6 +973,42 @@ impl Actor {
             }
         }
         self.terminals.changed = true;
+    }
+
+    /// `saved` for what was taken of Control, whose history and note are its own.
+    fn control_saved(&mut self, change: Unsaved, saved: bool) {
+        let (subject, bit) = (change.subject(), change.bit());
+        let record = match saved {
+            true => {
+                let denied = self.terminals.unsaved.remove(&change);
+                // The note may also be from before the host restarted.
+                if !denied && !self.host.may_note_control_not_saved(&subject) {
+                    return;
+                }
+                control::store::Record::Saved {
+                    device: subject,
+                    change: bit,
+                }
+            }
+            false => {
+                self.terminals.expect_retry();
+                let mut unsaved = self.terminals.unsaved.iter();
+                let first = !unsaved
+                    .any(|other| other.told_by() == Use::Control && other.subject() == subject);
+                self.terminals.tick();
+                if !self.terminals.unsaved.insert(change) {
+                    return;
+                }
+                control::store::Record::NotSaved {
+                    device: self.named(&subject),
+                    change: bit,
+                    first,
+                }
+            }
+        };
+        let at = self.remote.now();
+        self.terminals.keep_any(at, Kept::Control(record));
+        self.state_changed();
     }
 
     /// Whether the store took in a change to a device's row. One that is not there needs none.
@@ -1040,13 +1112,13 @@ impl Actor {
         self.record(kind, about, by, Place::History);
     }
 
-    fn paired(&self, device: &str) -> Result<PairedName> {
+    pub(super) fn paired(&self, device: &str) -> Result<PairedName> {
         let device = self.host.device(device)?;
         Ok(device.context("No paired device has that id")?.into())
     }
 
     /// The device as records name it, by its short id when the store does not have its name.
-    fn named(&self, device: &str) -> PairedName {
+    pub(super) fn named(&self, device: &str) -> PairedName {
         self.paired(device).unwrap_or_else(|_| PairedName {
             id: device.into(),
             name: pairing::shown_name(&pairing::name_id(device)),
@@ -1073,7 +1145,7 @@ impl Actor {
     }
 
     /// A moment on the uptime clock in Unix milliseconds.
-    fn wall_time(&self, at: Duration) -> i64 {
+    pub(super) fn wall_time(&self, at: Duration) -> i64 {
         let now = self.terminals.now();
         self.remote.now() + at.as_millis() as i64 - now.as_millis() as i64
     }
@@ -1294,25 +1366,29 @@ impl Actor {
         });
     }
 
+    /// A setup as the host shows it, of whichever use of Face ID.
+    pub(super) fn setup_shown(&self, setup: &Setup) -> TerminalSetup {
+        let request = setup.request.as_ref();
+        TerminalSetup {
+            shown_at: self.wall_time(setup.shown_at),
+            expires_at: self.wall_time(setup.expires_at()),
+            request: request.map(|request| TerminalRequest {
+                key_id: pairing::key_id(&request.public_key),
+                address: request.address.to_string(),
+                asked_at: self.wall_time(request.asked_at),
+                allow_at: self.wall_time(request.allow_at()),
+                another_key: request.another_key,
+            }),
+        }
+    }
+
     /// Who may use a terminal. What cannot be read allows nothing, and what is open is listed
     /// all the same, so that it can be ended.
     fn terminal_access(&self) -> TerminalAccess {
         let devices = self.devices_and_open().into_iter().map(|device| {
             let key = or_default(self.allowed_key(&device));
-            let setup = self.terminals.setups.get(&device.id).map(|setup| {
-                let request = setup.request.as_ref();
-                TerminalSetup {
-                    shown_at: self.wall_time(setup.shown_at),
-                    expires_at: self.wall_time(setup.expires_at()),
-                    request: request.map(|request| TerminalRequest {
-                        key_id: pairing::key_id(&request.public_key),
-                        address: request.address.to_string(),
-                        asked_at: self.wall_time(request.asked_at),
-                        allow_at: self.wall_time(request.allow_at()),
-                        another_key: request.another_key,
-                    }),
-                }
-            });
+            let setup = self.terminals.setups.get(&device.id);
+            let setup = setup.map(|setup| self.setup_shown(setup));
             let open = self.open_of(&device.id).into_iter();
             let sessions = open.map(|(id, open)| OpenTerminal {
                 summary: self.terminal_summary(id, open),
@@ -1391,7 +1467,7 @@ fn is_locked(error: &anyhow::Error) -> bool {
 }
 
 /// What was read, or nothing when the store could not be.
-fn or_default<T: Default>(read: Result<T>) -> T {
+pub(super) fn or_default<T: Default>(read: Result<T>) -> T {
     read.unwrap_or_else(|error| {
         eprintln!("Reading about terminals: {error:#}");
         T::default()
@@ -1415,7 +1491,7 @@ fn size(columns: u16, rows: u16) -> Result<TerminalSize> {
 }
 
 /// Reports a record that could not be kept; what it is about has happened all the same.
-fn log(recorded: Result<()>) {
+pub(super) fn log(recorded: Result<()>) {
     if let Err(error) = recorded {
         eprintln!("Recording a terminal: {error:#}");
     }

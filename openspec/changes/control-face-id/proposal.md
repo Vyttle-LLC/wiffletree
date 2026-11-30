@@ -10,7 +10,7 @@ This change is the contract that the host's and the iPhone's tickets are built f
 - **The switch is a sealed row in the store**, which counts as on when it is damaged or lost. A program that edits the store can still turn it off, and the phone says when it was on and no longer is, or is an older one. The host key's Keychain item is not touched.
 - **A key for each device and Mac**, enrolled by a one-time QR code and allowed at the Mac, with Terminal's method and none of its values.
 - **A resume token** in memory only, so that reconnecting does not ask again.
-- **A recovery code**, for one device on one Mac, shown once and spent once, without which the switch does not go on; and notes that only the Mac dismisses.
+- **A recovery code**, for one device on one Mac, shown once and spent once, without which the human cannot turn the switch on; and notes that only the Mac dismisses.
 - **Exemptions**, chosen for each device and shown as what they are.
 - **Taking access away acts on memory first.** A level the store did not lower counts as View only, and a row it did not remove as unpaired, where today either denies only Terminal's commands; a key or exemption it refused denies Control.
 - **One release decision** for Terminal and Control, with a test that fails if terminals are on and the check is not made.

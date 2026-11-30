@@ -15,6 +15,7 @@ pub(crate) mod uploads;
 pub mod uptime;
 mod websocket;
 
+use crate::control::{self, Control};
 use crate::service::Requests;
 use crate::socket::Outbox;
 use crate::terminal;
@@ -86,6 +87,7 @@ pub struct Options {
     pub binary: PathBuf,
     pub limits: Limits,
     pub terminal: terminal::Options,
+    pub control: control::Options,
 }
 /// How long the host waits for a peer, and makes one wait.
 #[derive(Clone, Copy, Debug)]
@@ -121,6 +123,7 @@ impl Default for Options {
             binary: PathBuf::new(),
             limits: Limits::default(),
             terminal: terminal::Options::default(),
+            control: control::Options::default(),
         }
     }
 }
@@ -366,6 +369,7 @@ pub(crate) struct Remote {
     /// The `pairing` TXT field last advertised.
     advertised_pairing: Option<bool>,
     tailscale: TailscaleName,
+    pub(crate) control: Control,
 }
 impl Remote {
     pub(crate) fn new(options: Options, requests: Requests) -> Self {
@@ -384,6 +388,7 @@ impl Remote {
             logged: Mutex::default(),
         });
         Self {
+            control: Control::new(options.control.clone()),
             options,
             shared,
             key: None,
@@ -535,6 +540,10 @@ impl Remote {
             self.key = Some((self.options.key)().context("Read the host's key")?);
         }
         self.key.as_ref().context("The key was just read")
+    }
+    /// The host's key, once it was read.
+    pub(crate) fn key(&self) -> Option<&KeyPair> {
+        self.key.as_ref()
     }
     /// A tag this host alone makes over the fields, once it has read its key.
     pub(crate) fn tag(&self, label: &str, fields: &[&[u8]]) -> Option<Vec<u8>> {
