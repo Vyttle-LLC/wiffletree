@@ -413,6 +413,23 @@ pub fn publish_card(
             "Update pull request",
         ),
     };
+    // Each step's own approval after an unwaived blocked review names what is missing too.
+    let blocked = ticket
+        .verification
+        .as_ref()
+        .is_some_and(|v| v.outcome == VerificationOutcome::Blocked);
+    let (title, note) = match missing(&not_signed_off, ticket)
+        .filter(|_| blocked && request.waived.is_none() && ask != PublishAsk::BlockedReview)
+    {
+        Some(missing) => (
+            format!("{} {missing}?", title.trim_end_matches('?')),
+            match not_signed_off.is_empty() {
+                true => note,
+                false => format!("{NOT_SIGNED_OFF_NOTE} {note}"),
+            },
+        ),
+        None => (title, note),
+    };
     ApprovalCard {
         title,
         rows,

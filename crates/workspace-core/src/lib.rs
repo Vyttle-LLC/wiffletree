@@ -3288,17 +3288,23 @@ impl Verification {
         self.latest_results()
             .into_iter()
             .filter_map(|run| match run.result {
+                VerifierResult::Blocked if run.was_held() => Some(NotSignedOff::DidNotRun {
+                    focus: run.focus.clone(),
+                    cause: run.reason.clone(),
+                }),
                 VerifierResult::Blocked => Some(NotSignedOff::HeldBack {
                     focus: run.focus.clone(),
                     blocked_on: run.blocked_on.clone().unwrap_or(NO_REASON_GIVEN.into()),
                 }),
-                VerifierResult::Pending => match down.get(&run.session_id) {
-                    None if running => None,
-                    cause => Some(NotSignedOff::DidNotRun {
-                        focus: run.focus.clone(),
-                        cause: cause.cloned(),
-                    }),
-                },
+                VerifierResult::Pending => {
+                    match down.get(&run.session_id).or(run.reason.as_ref()) {
+                        None if running => None,
+                        cause => Some(NotSignedOff::DidNotRun {
+                            focus: run.focus.clone(),
+                            cause: cause.cloned(),
+                        }),
+                    }
+                }
                 _ => None,
             })
             .collect()
@@ -3381,21 +3387,22 @@ impl Verification {
                 )
             }
             _ => {
-                let groups: Vec<String> = [
-                    (VerifierResult::Passed, "passed"),
-                    (VerifierResult::Failed, "failed"),
-                    (VerifierResult::Blocked, "held back"),
-                    (VerifierResult::Pending, "didn't run"),
-                ]
-                .into_iter()
-                .filter_map(|(result, words)| {
-                    let focuses: Vec<&str> = (results.iter())
-                        .filter(|run| run.result == result)
-                        .map(|run| run.focus.as_str())
-                        .collect();
-                    (!focuses.is_empty()).then(|| format!("{} {words}", focuses.join(", ")))
-                })
-                .collect();
+                let group_of = |run: &VerifierRun| match run.result {
+                    VerifierResult::Passed => "passed",
+                    VerifierResult::Failed => "failed",
+                    VerifierResult::Blocked if !run.was_held() => "held back",
+                    _ => "didn't run",
+                };
+                let groups: Vec<String> = ["passed", "failed", "held back", "didn't run"]
+                    .into_iter()
+                    .filter_map(|group| {
+                        let focuses: Vec<&str> = (results.iter())
+                            .filter(|run| group_of(run) == group)
+                            .map(|run| run.focus.as_str())
+                            .collect();
+                        (!focuses.is_empty()).then(|| format!("{} {group}", focuses.join(", ")))
+                    })
+                    .collect();
                 format!(
                     "{cycle} at {}, {} of {} rounds · {}",
                     short_sha(verified),
@@ -3498,12 +3505,21 @@ pub struct VerifierRun {
     /// The verifier's report message, once it reported.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub report_id: Option<String>,
-    /// Set by the host when it overrides the reported result.
+    /// Set by the host when it overrides the reported result, when it reported blocked for a
+    /// verifier whose turn it held, or when a turn that took the round's input ended without a
+    /// report.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub reason: Option<String>,
     /// What a verifier that reported blocked needs before it can sign off, in its own words.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub blocked_on: Option<String>,
+}
+impl VerifierRun {
+    /// It is blocked only because the host held its turn, so it never ran: the host's reason
+    /// stands where the verifier's own `blocked_on` would.
+    pub fn was_held(&self) -> bool {
+        self.result == VerifierResult::Blocked && self.blocked_on.is_none() && self.reason.is_some()
+    }
 }
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]

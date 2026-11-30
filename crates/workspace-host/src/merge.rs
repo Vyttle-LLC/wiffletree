@@ -2597,7 +2597,12 @@ mod tests {
         let (mut f, fake) = ready();
         f.review(VerificationOutcome::Blocked);
         f.host
-            .merge_ticket(&coordinator(&f), &f.ticket.clone(), None, None)
+            .merge_ticket(
+                &coordinator(&f),
+                &f.ticket.clone(),
+                None,
+                Some(MERGE_REASON),
+            )
             .unwrap();
         let f = restart(f);
         assert!(f.ticket().merging.is_none());

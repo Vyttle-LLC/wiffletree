@@ -425,6 +425,67 @@ fn a_held_back_verifier_is_shown_in_its_own_words_and_the_title_names_it() {
 }
 
 #[test]
+fn each_steps_card_where_the_owner_is_not_allowed_names_the_missing_sign_off() {
+    let (mut ticket, repository) = waiting_ticket("push", "blocked");
+    let mut codex = run("Codex", VerifierResult::Blocked);
+    codex.blocked_on = Some("wants the CI plan".into());
+    ticket.verification.as_mut().unwrap().rounds[0].verifiers = vec![codex];
+    let card = card(&ticket, &repository, &[]);
+    assert_eq!(
+        card.title,
+        "Push this branch to celadon-theme/website without sign-off from Codex?"
+    );
+    assert!(card.note.starts_with(NOT_SIGNED_OFF_NOTE), "{}", card.note);
+    // A waiver of the coordinator's leaves the step's own card as it was.
+    ticket.publishing.as_mut().unwrap().waived = Some(CommitWaiver {
+        reason: "F1 is acceptable".into(),
+        commits: vec![],
+    });
+    assert_eq!(
+        self::card(&ticket, &repository, &[]).title,
+        "Push this branch to celadon-theme/website?"
+    );
+}
+
+#[test]
+fn a_verifier_the_host_held_or_that_ended_its_turn_without_a_report_didnt_run() {
+    let mut held = run("Codex", VerifierResult::Blocked);
+    held.reason = Some("its turn was held: Codex is not signed in on this Mac".into());
+    let mut silent = run("Claude", VerifierResult::Pending);
+    silent.reason = Some("its turn ended without a report".into());
+    let mut cycle = Verification {
+        cycle: 1,
+        level: None,
+        max_rounds: 2,
+        queued_at: None,
+        small: false,
+        keeper: false,
+        skipped: vec![],
+        outcome: VerificationOutcome::Running,
+        rounds: vec![VerificationRound {
+            round: 1,
+            commit: "55f70fa0".into(),
+            verifiers: vec![held, silent],
+        }],
+    };
+    let lines: Vec<String> = (cycle.not_signed_off(&DownCauses::new()).iter())
+        .map(NotSignedOff::pin_line)
+        .collect();
+    assert_eq!(
+        lines,
+        [
+            "Codex didn't run: its turn was held: Codex is not signed in on this Mac",
+            "Claude didn't run: its turn ended without a report",
+        ]
+    );
+    cycle.outcome = VerificationOutcome::Blocked;
+    assert_eq!(
+        cycle.review_line("55f70fa0"),
+        "Cycle 1 at 55f70fa, 1 of 2 rounds · Codex, Claude didn't run"
+    );
+}
+
+#[test]
 fn a_verifier_that_didnt_run_is_an_error_with_its_cause() {
     let down = DownCauses::from([(
         "Codex".into(),
