@@ -5853,6 +5853,9 @@ pub struct Response {
     pub id: String,
     pub result: Option<serde_json::Value>,
     pub error: Option<String>,
+    /// What an app acts on, never on the words: `face_id_needed` or `face_id_not_set_up`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub code: Option<String>,
     /// Milliseconds from the host reading the request to writing this reply.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub host_ms: Option<u64>,

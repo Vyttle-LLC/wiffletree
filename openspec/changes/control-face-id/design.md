@@ -1,6 +1,6 @@
 ## Context
 
-[contract.md](contract.md) is the wire contract. This is why it is so, what each choice costs, what it does not stop, and where the approved design was wrong about the code. Everything about code that exists is at `6dc0f91c` (#320, #321 and #322) and has an `[E…]` in the [evidence table](#evidence). Of Control, H1 is built.
+[contract.md](contract.md) is the wire contract. This is why it is so, what each choice costs, what it does not stop, and where the approved design was wrong about the code. Everything about code that exists is at `6dc0f91c` (#320, #321 and #322) and has an `[E…]` in the [evidence table](#evidence). Of Control, H1 and H2 are built.
 
 The design it carries out is in the project's folder (`design.md`, `appendix.md`, `pending.md`, 28 and 29 Nov 2026).
 
@@ -172,10 +172,9 @@ Some places of the approved screens no longer match this. Tasks 3.4 and 5.4 list
 ## Not verified
 
 - **The Keychain item's test** was not run or repeated for this revision; what it showed is as H1's implementer recorded it, and what it did not show is in decision 2. Nothing here depends on it any more.
-- **The row's rules**, which are not built. That a replaced device's row cascades, that a dropped table takes its triggers, that a rollback brings it back, and that a table cannot be dropped in a view's place were tried on an in-memory SQLite, not in the host. Such a view, or a page that cannot be read, is lockout 19a.
-- **An older build on a newer store**: from its code, which knows no such table, and not from a run. H2 runs it by hand, with a `key` option.
+- **A page of the store that cannot be read**, which is lockout 19a: tried as a view, another table and columns that fail to read, not as a damaged file.
+- **An older build on a newer store** was run by hand, with a `key` option, at `6dc0f91c` and at H1's merge: way 7 as written. The signed app's own update was not.
 - **Anything on an iPhone**: prompts, the key's death at a change of faces or an added appearance, the Enclave, `ContinuousClock` over a suspension. A3's checklist.
-- **The host's code for Control**, which does not exist. The vectors were made and checked outside it.
 - **The iPhone app's code** was not read for this; what it sends is from the appendix, at the app's commits named there.
 - **The 137 `Change` commands** were counted and classified by the table, not each read for what it does. The reads were read in part: those that start a provider, `git` or `gh`.
 - **The desktop's list** of what it sends by itself is from searching its calls, and is not proven complete. H3 checks it against every caller.

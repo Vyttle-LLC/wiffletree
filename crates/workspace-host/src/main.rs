@@ -177,6 +177,7 @@ fn main() -> Result<()> {
                         id: request.id,
                         result: Some(value),
                         error: None,
+                        code: None,
                         host_ms: None,
                     },
                     Err(error) => Response {
@@ -184,6 +185,7 @@ fn main() -> Result<()> {
                         id: request.id,
                         result: None,
                         error: Some(error),
+                        code: None,
                         host_ms: None,
                     },
                 }
@@ -193,6 +195,7 @@ fn main() -> Result<()> {
                 id: "invalid".into(),
                 result: None,
                 error: Some(format!("Invalid command: {error}")),
+                code: None,
                 host_ms: None,
             },
         };

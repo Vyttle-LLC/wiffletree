@@ -1,6 +1,7 @@
 //! Face ID for Control in the store: each device's key and exemption, the switch's row, the Inbox
 //! notes and the history. Anything that can write to the store may have written any of it, so a
 //! key, exemption or code counts only with its tag. Never a nonce, token, secret, proof or code.
+use super::switch::{self, Held, Seal, Switch};
 use super::{code_tag, exemption_tag, key_tag, switch_tag};
 use crate::terminal::store::{PairedName, Place};
 use crate::*;
@@ -25,13 +26,6 @@ pub(crate) fn migrate(db: &Connection) -> Result<()> {
              device_id TEXT PRIMARY KEY REFERENCES devices(id) ON DELETE CASCADE,
              tag BLOB
          );
-         CREATE TABLE IF NOT EXISTS control_switch (
-             id INTEGER PRIMARY KEY,
-             state TEXT NOT NULL,
-             number BLOB NOT NULL,
-             change BLOB NOT NULL,
-             tag BLOB NOT NULL
-         );
          CREATE TABLE IF NOT EXISTS control_changes (
              id INTEGER PRIMARY KEY,
              at INTEGER NOT NULL,
@@ -50,8 +44,21 @@ pub(crate) fn migrate(db: &Connection) -> Result<()> {
              unsaved INTEGER
          );",
     )?;
+    db.execute_batch(&format!(
+        "CREATE TABLE IF NOT EXISTS control_switch {SWITCH_TABLE}"
+    ))?;
     Ok(())
 }
+
+/// How the switch's table is made, which its row also is when the switch changes.
+const SWITCH_TABLE: &str = "(
+    id INTEGER PRIMARY KEY,
+    state TEXT NOT NULL,
+    number BLOB NOT NULL,
+    change BLOB NOT NULL,
+    tag BLOB NOT NULL
+)";
+const CHANGE_BYTES: usize = 16;
 
 /// How long the history is kept, in milliseconds.
 const HISTORY: i64 = 30 * 24 * 60 * 60 * 1000;
@@ -144,6 +151,20 @@ impl Row {
     }
 }
 
+/// What is where the switch's row should be.
+enum StoredSwitch {
+    /// The table this host made, with no row.
+    Missing,
+    Good {
+        required: bool,
+        row: Held,
+    },
+    /// Something this host did not seal, or more than one row.
+    NotSealed,
+    /// No table this host made, or one that cannot be read.
+    Unreadable,
+}
+
 /// A value as bytes, whatever its type: the column's type binds no one who writes to the store.
 fn bytes(value: ValueRef) -> Vec<u8> {
     match value {
@@ -212,8 +233,9 @@ impl Host {
         host: &KeyPair,
         device: &Device,
         key: &[u8],
-    ) -> Result<()> {
-        self.give_control(host, || self.set_control_key(host, device, key))
+        switch: &Switch,
+    ) -> Result<Option<Held>> {
+        self.give_control(host, switch, || self.set_control_key(host, device, key))
     }
     fn set_control_key(&self, host: &KeyPair, device: &Device, key: &[u8]) -> Result<()> {
         self.db.execute(
@@ -223,8 +245,13 @@ impl Host {
         )?;
         Ok(())
     }
-    pub(crate) fn exempt_from_control(&self, host: &KeyPair, device: &Device) -> Result<()> {
-        self.give_control(host, || {
+    pub(crate) fn exempt_from_control(
+        &self,
+        host: &KeyPair,
+        device: &Device,
+        switch: &Switch,
+    ) -> Result<Option<Held>> {
+        self.give_control(host, switch, || {
             self.db.execute(
                 "INSERT OR REPLACE INTO control_exempt (device_id, tag) VALUES (?1, ?2)",
                 params![device.id, exemption_tag(host, device)],
@@ -232,23 +259,173 @@ impl Host {
             Ok(())
         })
     }
-    /// Runs a write that gives a key or an exemption. The first of either also writes the
-    /// switch's row, so that a host which makes the check finds it off, or neither is written.
-    fn give_control(&self, host: &KeyPair, write: impl FnOnce() -> Result<()>) -> Result<()> {
-        let transaction = Transaction::new_unchecked(&self.db, TransactionBehavior::Immediate)?;
-        let first = !self.has_control_allowed(host) && self.lacks_control_switch();
-        if first {
-            let change = remote::random_bytes(16)?;
-            let (state, number) = ("not_required", 1_u64);
-            let tag = switch_tag(host, state, number, &change);
-            self.db.execute(
-                "INSERT INTO control_switch (id, state, number, change, tag)
-                 VALUES (1, ?1, ?2, ?3, ?4)",
-                params![state, number.to_be_bytes(), change, tag],
-            )?;
-        }
+    /// Runs a write that gives a key or an exemption, with the switch's row, or neither.
+    fn give_control(
+        &self,
+        host: &KeyPair,
+        switch: &Switch,
+        write: impl FnOnce() -> Result<()>,
+    ) -> Result<Option<Held>> {
+        let transaction = self.immediate()?;
+        let host = Some(host);
+        let kept = self.keep_control_switch(&Seal { host, switch })?;
         write()?;
-        Ok(transaction.commit()?)
+        transaction.commit()?;
+        Ok(kept)
+    }
+    /// Begins a transaction in which no one else writes between what it reads and what it writes.
+    fn immediate(&self) -> Result<Transaction<'_>> {
+        let behavior = TransactionBehavior::Immediate;
+        Ok(Transaction::new_unchecked(&self.db, behavior)?)
+    }
+    /// Within a transaction that stores, replaces or deletes a key or an exemption: writes the
+    /// switch's row where there is none, as it is held, and returns it. Without the row, the next
+    /// start could not tell what the switch was once the last of either is gone. Whatever is
+    /// there, good or not, is left.
+    fn keep_control_switch(&self, seal: &Seal) -> Result<Option<Held>> {
+        if !matches!(self.stored_control_switch(seal.host), StoredSwitch::Missing) {
+            return Ok(None);
+        }
+        let host = seal.host.context("The host's key could not be read")?;
+        let row = match &seal.switch.row {
+            Some(row) => row.clone(),
+            None => Held {
+                number: 1,
+                change: remote::random_bytes(CHANGE_BYTES)?,
+            },
+        };
+        self.insert_control_switch(host, seal.switch.state_to_keep(), &row)?;
+        Ok(Some(row))
+    }
+    fn insert_control_switch(&self, host: &KeyPair, state: &str, row: &Held) -> Result<()> {
+        let tag = switch_tag(host, state, row.number, &row.change);
+        self.db.execute(
+            "INSERT INTO control_switch (id, state, number, change, tag)
+             VALUES (1, ?1, ?2, ?3, ?4)",
+            params![state, row.number.to_be_bytes(), row.change, tag],
+        )?;
+        Ok(())
+    }
+    /// Writes the switch, and returns its row. The table is made again, so that neither other
+    /// columns nor a trigger on it keep what was there.
+    pub(crate) fn set_control_switch(
+        &self,
+        host: &KeyPair,
+        switch: &Switch,
+        required: bool,
+    ) -> Result<Held> {
+        let transaction = self.immediate()?;
+        let held = switch.row.as_ref().map_or(0, |row| row.number);
+        let stored = match self.stored_control_switch(Some(host)) {
+            StoredSwitch::Good { row, .. } => row.number,
+            _ => 0,
+        };
+        let last = held.max(stored);
+        let row = Held {
+            number: last.checked_add(1).context("The switch has no number")?,
+            change: remote::random_bytes(CHANGE_BYTES)?,
+        };
+        self.db.execute_batch(&format!(
+            "DROP TABLE IF EXISTS control_switch;
+             CREATE TABLE control_switch {SWITCH_TABLE}"
+        ))?;
+        self.insert_control_switch(host, switch::state_name(required), &row)?;
+        transaction.commit()?;
+        Ok(row)
+    }
+    /// What the switch is, from its row and from whether anything is allowed beside it. A row
+    /// that is gone beside a key or an exemption, or that this host did not seal, is on: no one
+    /// turns the switch off by damaging it.
+    pub(crate) fn read_control_switch(&self, host: &KeyPair) -> Switch {
+        use ControlSwitchProblem::{Missing, NotSealed, Unreadable};
+        let on_because = |problem| Switch {
+            required: true,
+            problem: Some(problem),
+            ..Switch::default()
+        };
+        let switch = match self.stored_control_switch(Some(host)) {
+            StoredSwitch::Good { required, row } => Switch {
+                required,
+                row: Some(row),
+                ..Switch::default()
+            },
+            StoredSwitch::Missing if self.has_control_allowed(host) => on_because(Missing),
+            StoredSwitch::Missing => Switch::default(),
+            StoredSwitch::NotSealed => on_because(NotSealed),
+            StoredSwitch::Unreadable => on_because(Unreadable),
+        };
+        Switch {
+            settled: true,
+            ..switch
+        }
+    }
+    /// Whether the host has anything of Control's that its key is needed to read, or may have.
+    pub(crate) fn uses_control(&self) -> bool {
+        let has_rows = |table| {
+            self.control_rows(table)
+                .map_or(true, |(rows, _)| !rows.is_empty())
+        };
+        has_rows(Table::Keys)
+            || has_rows(Table::Exemptions)
+            || !matches!(self.stored_control_switch(None), StoredSwitch::Missing)
+    }
+    /// Without the host's key no row is good.
+    fn stored_control_switch(&self, host: Option<&KeyPair>) -> StoredSwitch {
+        match self.sealed_control_switch(host) {
+            Ok(stored) => stored,
+            Err(_) => StoredSwitch::Unreadable,
+        }
+    }
+    fn sealed_control_switch(&self, host: Option<&KeyPair>) -> Result<StoredSwitch> {
+        let ours = "SELECT (SELECT type FROM sqlite_schema WHERE name = 'control_switch')
+             IS 'table' AND ?1 IS (SELECT group_concat(name, ',') FROM
+             (SELECT name FROM pragma_table_info('control_switch') ORDER BY cid))";
+        let ours: bool = (self.db).query_row(ours, [SWITCH_COLUMNS], |row| row.get(0))?;
+        ensure!(ours, "The switch's table is not this host's");
+        let sql = format!("SELECT {SWITCH_COLUMNS} FROM control_switch LIMIT 2");
+        let mut statement = self.db.prepare(&sql)?;
+        let mut rows = statement.query([])?;
+        let Some(row) = rows.next()? else {
+            return Ok(StoredSwitch::Missing);
+        };
+        let of = |at: usize, wanted: Type| {
+            let value = row.get_ref(at)?;
+            Ok::<_, rusqlite::Error>((value.data_type() == wanted).then(|| bytes(value)))
+        };
+        let stored = (
+            of(0, Type::Integer)?,
+            of(1, Type::Text)?,
+            of(2, Type::Blob)?,
+            of(3, Type::Blob)?,
+            of(4, Type::Blob)?,
+        );
+        let only = rows.next()?.is_none();
+        let (Some(host), Some(id), Some(state), Some(number), Some(change), Some(tag)) =
+            (host, stored.0, stored.1, stored.2, stored.3, stored.4)
+        else {
+            return Ok(StoredSwitch::NotSealed);
+        };
+        let Ok(number) = number.try_into().map(u64::from_be_bytes) else {
+            return Ok(StoredSwitch::NotSealed);
+        };
+        let required = match state.as_slice() {
+            b"required" => true,
+            b"not_required" => false,
+            _ => return Ok(StoredSwitch::NotSealed),
+        };
+        let sealed = switch_tag(host, switch::state_name(required), number, &change);
+        let good = only
+            && id == b"1"
+            && number > 0
+            && change.len() == CHANGE_BYTES
+            && face_id::same_bytes(&tag, &sealed);
+        Ok(match good {
+            true => StoredSwitch::Good {
+                required,
+                row: Held { number, change },
+            },
+            false => StoredSwitch::NotSealed,
+        })
     }
     /// Whether a key or exemption this host allowed is there. One that may be there counts: a
     /// table that cannot be read, and what is past the rows that are looked at.
@@ -263,25 +440,64 @@ impl Host {
             })
         })
     }
-    /// Whether the switch's table, as this host made it, has no row. Nothing of a row is read.
-    fn lacks_control_switch(&self) -> bool {
-        let ours = "SELECT (SELECT type FROM sqlite_schema WHERE name = 'control_switch')
-             IS 'table' AND ?1 IS (SELECT group_concat(name, ',') FROM
-             (SELECT name FROM pragma_table_info('control_switch') ORDER BY cid))";
-        let count = "SELECT count(*) FROM control_switch";
-        let ours = self.db.query_row(ours, [SWITCH_COLUMNS], |row| row.get(0));
-        let count = self.db.query_row(count, [], |row| row.get::<_, i64>(0));
-        ours.unwrap_or(false) && count.is_ok_and(|count| count == 0)
-    }
-    /// Deletes the device's key with its code, or its exemption, and says whether there was one.
-    /// With none there is nothing to write, whatever the store takes.
-    pub(crate) fn take_control(&self, table: Table, device: &str) -> Result<bool> {
+    /// Deletes the device's key with its code, or its exemption, and says whether there was one,
+    /// with the switch's row if that was written with it. With none there is nothing to write,
+    /// whatever the store takes.
+    pub(crate) fn take_control(
+        &self,
+        table: Table,
+        device: &str,
+        seal: &Seal,
+    ) -> Result<(bool, Option<Held>)> {
         if matches!(self.control_row(table, device), Ok(None)) {
-            return Ok(false);
+            return Ok((false, None));
         }
         let name = name(table);
         let sql = format!("DELETE FROM {name} WHERE device_id = ?1");
-        Ok(self.db.execute(&sql, [device])? > 0)
+        let transaction = self.immediate()?;
+        let kept = self.keep_control_switch(seal)?;
+        let deleted = self.db.execute(&sql, [device])?;
+        transaction.commit()?;
+        Ok((deleted > 0, kept))
+    }
+    /// Runs a write of the device's row that takes its key and exemption along, if it has any.
+    fn with_control_of<T>(
+        &self,
+        device: &str,
+        seal: &Seal,
+        write: impl FnOnce() -> Result<T>,
+    ) -> Result<(T, Option<Held>)> {
+        let transaction = self.immediate()?;
+        let takes = [Table::Keys, Table::Exemptions]
+            .into_iter()
+            .any(|table| !matches!(self.control_row(table, device), Ok(None)));
+        let kept = match takes {
+            true => self.keep_control_switch(seal)?,
+            false => None,
+        };
+        let written = write()?;
+        transaction.commit()?;
+        Ok((written, kept))
+    }
+    /// `remove_device`, with the switch's row if a key or an exemption goes along.
+    pub(crate) fn remove_device_and_control(
+        &self,
+        device: &str,
+        seal: &Seal,
+    ) -> Result<((), Option<Held>)> {
+        self.with_control_of(device, seal, || self.remove_device(device))
+    }
+    /// `add_device`, with the switch's row if the row it replaces takes a key or an exemption
+    /// along.
+    pub(crate) fn add_device_and_control(
+        &self,
+        public_key: &[u8],
+        name: &str,
+        at: i64,
+        seal: &Seal,
+    ) -> Result<(Device, Option<Held>)> {
+        let id = pairing::key_id(public_key);
+        self.with_control_of(&id, seal, || self.add_device(public_key, name, at))
     }
     pub(crate) fn delete_control_row(&self, row: &Row) -> Result<()> {
         let name = name(row.table);
@@ -304,21 +520,16 @@ impl Host {
         ensure!(changed == 1, "The device's key is no longer there");
         Ok(())
     }
-    /// Spends a recovery code: the new key takes the old one's place, the code goes, and the
-    /// history and the Inbox say so, or none of it. The caller has seen that the device is not
-    /// denied, ended what it had in memory, and gives its Terminal key in force, if any. Returns
-    /// the new key's id.
-    pub fn recover_control(
+    /// The device, if the code recovers it with the public key, or why it does not. Changes
+    /// nothing, so that a wrong code ends nothing.
+    pub(crate) fn recoverable_control(
         &self,
         host: &KeyPair,
         device_id: &str,
         code: &[u8],
         public_key: &[u8],
         terminal_key: Option<&[u8]>,
-        at: i64,
-    ) -> Result<String> {
-        // What is spent is what was looked at: no one else writes in between.
-        let transaction = Transaction::new_unchecked(&self.db, TransactionBehavior::Immediate)?;
+    ) -> Result<Device> {
         let device = self.device(device_id)?.context(WRONG_RECOVERY_CODE)?;
         let row = self.allowed_control_row(Table::Keys, host, &device)?;
         let taken = |key: &[u8]| {
@@ -338,6 +549,30 @@ impl Host {
                 && face_id::same_bytes(&row.code_tag, &right),
             WRONG_RECOVERY_CODE
         );
+        Ok(device)
+    }
+    /// Spends a recovery code: the new key takes the old one's place, the code goes, and the
+    /// history and the Inbox say so, with the switch's row if there is none, or none of it. The
+    /// caller has seen that the device is not denied, ended what it had in memory, and gives its
+    /// Terminal key in force, if any. Returns the new key's id.
+    #[allow(clippy::too_many_arguments)]
+    pub fn recover_control(
+        &self,
+        host: &KeyPair,
+        device_id: &str,
+        code: &[u8],
+        public_key: &[u8],
+        terminal_key: Option<&[u8]>,
+        at: i64,
+        switch: &Switch,
+    ) -> Result<(String, Option<Held>)> {
+        // What is spent is what was looked at: no one else writes in between.
+        let transaction = self.immediate()?;
+        let device = self.recoverable_control(host, device_id, code, public_key, terminal_key)?;
+        let kept = self.keep_control_switch(&Seal {
+            host: Some(host),
+            switch,
+        })?;
         self.set_control_key(host, &device, public_key)?;
         let record = Record::Change {
             kind: ControlChangeKind::Recovered,
@@ -346,7 +581,7 @@ impl Host {
         };
         self.add_control_record(&record, at)?;
         transaction.commit()?;
-        Ok(pairing::key_id(public_key))
+        Ok((pairing::key_id(public_key), kept))
     }
 
     /// Writes all of a record, or none of it.
@@ -552,6 +787,7 @@ impl Record {
 
 /// What a change is about.
 pub(crate) enum About {
+    Switch,
     Device(PairedName),
     /// How many: more rows than are listed, or records that were lost.
     More(usize),
@@ -559,6 +795,7 @@ pub(crate) enum About {
 impl About {
     fn parts(&self) -> (Option<&PairedName>, Option<usize>) {
         match self {
+            Self::Switch => (None, None),
             Self::Device(device) => (Some(device), None),
             Self::More(count) => (None, Some(*count)),
         }

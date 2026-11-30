@@ -1792,6 +1792,7 @@ impl Host {
                 id: request.id,
                 result: Some(result),
                 error: None,
+                code: None,
                 host_ms: None,
             },
             Err(error) => Response {
@@ -1799,6 +1800,7 @@ impl Host {
                 id: request.id,
                 result: None,
                 error: Some(format!("{error:#}")),
+                code: None,
                 host_ms: None,
             },
         }

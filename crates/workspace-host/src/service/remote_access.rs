@@ -1,9 +1,11 @@
 //! The actor's side of remote access: the host's own remote-access commands, and what paired
 //! devices' connections send, checked against each device's level in the store.
+use super::control::{Asked, CLOSED, Refused};
 use super::terminals::NOT_SAVED;
 use super::{Actor, Event, Reply};
+use crate::control::class::{Class, control_class};
 use crate::host_files::{self, Reader};
-use crate::remote::{DeviceConnection, ToActor, access};
+use crate::remote::{DeviceConnection, RefusalCode, ToActor, access};
 use crate::terminal::Unsaved;
 use crate::*;
 use std::sync::Arc;
@@ -33,7 +35,7 @@ impl Actor {
                 let mut settings = self.host.settings();
                 settings.remote_access = *enabled;
                 self.host.save_settings(&settings)?;
-                self.remote.apply(*enabled);
+                self.apply_remote_access(*enabled);
             }
             Command::OpenPairing => self.remote.open_pairing()?,
             Command::CancelPairing => self.remote.close_pairing(),
@@ -51,6 +53,7 @@ impl Actor {
                 self.remote.close_device(device_id);
                 let mut forgotten = Ok(());
                 if lowered {
+                    self.read_key_for_control();
                     forgotten = self.forget_device(device_id, None, ended).1;
                     forgotten = forgotten.and(self.take_all_control(device_id));
                 }
@@ -75,9 +78,11 @@ impl Actor {
                 let ended = self.end_device(device_id);
                 self.end_control(device_id);
                 self.remote.close_device(device_id);
+                self.read_key_for_control();
                 let (_, forgotten) = self.forget_device(device_id, None, ended);
                 let forgotten = forgotten.and(self.take_all_control(device_id));
-                let removed = self.host.remove_device(device_id);
+                let removed = self
+                    .with_switch(|store, seal| store.remove_device_and_control(device_id, seal));
                 let saved = self.row_saved(device_id, &removed);
                 self.saved(Unsaved::Row(device_id.clone()), saved);
                 match saved {
@@ -91,6 +96,15 @@ impl Actor {
             command => return self.terminal_access_command(command),
         }
         Ok(serde_json::to_value(self.remote_state()?)?)
+    }
+
+    /// Listens, or stops. What the switch of Face ID for Control is has to be known first.
+    pub(super) fn apply_remote_access(&mut self, enabled: bool) {
+        if enabled {
+            // What fails is told of once the host tries to listen.
+            let _ = self.read_host_key();
+        }
+        self.remote.apply(enabled);
     }
 
     pub(super) fn remote_state(&self) -> Result<RemoteAccess> {
@@ -136,8 +150,10 @@ impl Actor {
                 command,
                 reply,
                 sent,
-            } => self.device_command(connection, command, reply, sent),
+                code,
+            } => self.device_command(connection, command, reply, sent, code),
             ToActor::Closed { connection } => {
+                self.control_connection_closed(connection);
                 self.connection_closed(connection);
                 None
             }
@@ -166,13 +182,25 @@ impl Actor {
                 signature,
                 reply,
             } => {
+                // A removal the store refused counts all the same, before the store is asked.
+                if self.terminals.denies_row(&device) {
+                    let _ = reply.try_send(None);
+                    return None;
+                }
                 // Unanswered when the store cannot be read, so the device tries again rather
-                // than being told it is unpaired.
+                // than being told it is unpaired. So it is when the stored key is not the one
+                // its id is made from: something else put it there.
                 let Ok(stored) = self.host.device(&device) else {
                     return None;
                 };
+                if (stored.as_ref())
+                    .is_some_and(|stored| pairing::key_id(&stored.public_key) != device)
+                {
+                    return None;
+                }
                 let level = stored.and_then(|stored| {
-                    pairing::verify(&stored.public_key, &signed, &signature).then_some(stored.level)
+                    let signed = pairing::verify(&stored.public_key, &signed, &signature);
+                    signed.then(|| self.terminals.level_of(&stored))
                 });
                 if level.is_some() {
                     let _ = self.host.device_connected(&device, now());
@@ -194,7 +222,11 @@ impl Actor {
                 self.end_control(&id);
                 let (_, forgotten) = self.turn_terminal_off(&id, None);
                 let forgotten = forgotten.and(self.take_all_control(&id));
-                let stored = forgotten.and_then(|()| self.host.add_device(&key, &name, now()));
+                let stored = forgotten.and_then(|()| {
+                    self.with_switch(|store, seal| {
+                        store.add_device_and_control(&key, &name, now(), seal)
+                    })
+                });
                 let stored = stored.and_then(|device| {
                     // A row of its own from now, whatever was to become of the last.
                     self.saved(Unsaved::Row(device.id.clone()), true);
@@ -225,7 +257,16 @@ impl Actor {
         command: Command,
         reply: Reply,
         sent: async_channel::Receiver<()>,
+        code: RefusalCode,
     ) -> Option<Event> {
+        let refuse = |refused: Refused| {
+            if let Some(refusal) = refused.code {
+                let _ = code.set(refusal);
+            }
+            let _ = reply.try_send(Err(refused.error));
+        };
+        // Whatever becomes of the command, its nonce is spent.
+        let nonce_spent = self.spend_control_nonce(&connection, &command);
         if command.is_device_terminal()
             && let Err(refusal) = self.terminals.refuse_if_off(&command)
         {
@@ -233,6 +274,12 @@ impl Actor {
             return None;
         }
         let device = &connection.device;
+        // A removal the store refused counts all the same, before the store is asked.
+        if self.terminals.denies_row(device) {
+            self.remote.close_device(device);
+            let _ = reply.try_send(Err(UNPAIRED.into()));
+            return None;
+        }
         let stored = match self.host.device(device) {
             Ok(Some(stored)) => stored,
             Ok(None) => {
@@ -248,11 +295,12 @@ impl Actor {
             }
             Err(error) => {
                 self.end_own_terminals(device, &command);
+                self.end_own_control(&connection, &command);
                 let _ = reply.try_send(Err(format!("{error:#}")));
                 return None;
             }
         };
-        let level = stored.level;
+        let level = self.terminals.level_of(&stored);
         if let Err(refusal) = access::check(&command, level, self.remote.name()) {
             let _ = reply.try_send(Err(refusal));
             return None;
@@ -262,11 +310,45 @@ impl Actor {
             return None;
         }
         if command.is_device_control() {
-            let answer = self.control_command(&connection, &stored, command);
-            let _ = reply.try_send(answer.map_err(|e| format!("{e:#}")));
+            let answer = self.control_command(Asked {
+                connection: &connection,
+                device: &stored,
+                command,
+                nonce_spent,
+            });
+            match answer {
+                Ok(answer) => drop(reply.try_send(Ok(answer))),
+                Err(refused) => refuse(refused),
+            }
             return None;
         }
-        let reader = Reader::Device(level);
+        // View only keeps what it has: nothing it may give is a change.
+        let required = self.remote.control.switch.required && level == AccessLevel::Control;
+        let mut reader = Reader::Device(level);
+        match control_class(&command) {
+            Class::Check if required => {
+                if connection.is_closed() {
+                    refuse(anyhow::anyhow!(CLOSED).into());
+                    return None;
+                }
+                if let Err(refused) = self.control_checked(&connection, &stored) {
+                    refuse(refused);
+                    return None;
+                }
+            }
+            // Never refused with a code, or opening a page could have a device ask for a face.
+            Class::ListFolder
+                if required && self.control_checked(&connection, &stored).is_err() =>
+            {
+                reader = Reader::Device(AccessLevel::ViewOnly);
+            }
+            Class::Check
+            | Class::ListFolder
+            | Class::Read
+            | Class::Terminal
+            | Class::Control
+            | Class::Refused => {}
+        }
         match command {
             Command::ResolvePaths { references, bases }
                 if references.len().saturating_mul(bases.len()) > MAX_DEVICE_PATHS =>

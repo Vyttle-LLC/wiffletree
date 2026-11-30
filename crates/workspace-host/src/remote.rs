@@ -27,7 +27,7 @@ use std::{
     net::{IpAddr, Ipv4Addr, TcpStream},
     path::{Path, PathBuf},
     sync::{
-        Arc, Mutex,
+        Arc, Mutex, OnceLock,
         atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering},
     },
     time::{Duration, Instant},
@@ -38,6 +38,8 @@ use workspace_core::{
 };
 
 type Reply = async_channel::Sender<std::result::Result<serde_json::Value, String>>;
+/// The code of a refusal, set before the reply is sent, for the few that have one.
+pub(crate) type RefusalCode = Arc<OnceLock<&'static str>>;
 /// Milliseconds since the epoch, as the host's clock or a test's says.
 pub type Clock = Arc<dyn Fn() -> i64 + Send + Sync>;
 
@@ -209,6 +211,7 @@ pub(crate) enum ToActor {
         reply: Reply,
         /// Closes once the reply has been sent.
         sent: async_channel::Receiver<()>,
+        code: RefusalCode,
     },
     /// The connection of a device closed.
     Closed { connection: u64 },
@@ -245,6 +248,16 @@ pub(crate) enum ToActor {
     /// A minute passed while listening, so the actor deletes uploads unused for an hour even
     /// when nothing else happens.
     Tick,
+}
+
+impl ToActor {
+    /// The device that gave it, if it is a command.
+    pub(crate) fn given_by(&self) -> Option<&str> {
+        match self {
+            Self::Command { connection, .. } => Some(&connection.device),
+            _ => None,
+        }
+    }
 }
 
 /// Pairing mode while it is open. Exchanges run side by side, and their checks one at a time.

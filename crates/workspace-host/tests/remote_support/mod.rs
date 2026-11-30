@@ -78,6 +78,8 @@ pub struct Studio {
     pub coordinator: String,
     /// While set, the host's own key cannot be read.
     pub keyless: Arc<AtomicBool>,
+    /// How often that was asked for.
+    pub key_reads: Arc<AtomicU64>,
 }
 impl Studio {
     pub fn start(port: u16) -> Self {
@@ -162,13 +164,16 @@ impl Studio {
     ) -> Self {
         let clock = Arc::new(AtomicI64::new(workspace_host::now()));
         let advertised = Advertised::default();
+        let key_reads = Arc::new(AtomicU64::new(0));
         let uptime = Arc::new(AtomicU64::new(1_000_000));
         std::fs::create_dir_all(data.path().join("home")).unwrap();
         let options = remote::Options {
             port,
             key: Box::new({
                 let (key, keyless) = (key.clone(), keyless.clone());
+                let key_reads = key_reads.clone();
                 move || {
+                    key_reads.fetch_add(1, Ordering::SeqCst);
                     anyhow::ensure!(!keyless.load(Ordering::SeqCst), "The key cannot be read");
                     Ok(key.clone())
                 }
@@ -210,6 +215,7 @@ impl Studio {
             advertised,
             coordinator,
             keyless,
+            key_reads,
         }
     }
     /// Moves the clock deadlines are on.

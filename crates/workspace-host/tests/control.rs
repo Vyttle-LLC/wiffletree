@@ -1,7 +1,12 @@
-//! Face ID for Control before its check is built: setup, what the host seals in the store, the
-//! recovery code, and that no device is refused anything by it. Every host here has a key of its
-//! own, and none reads the Keychain.
+//! Face ID for Control: setup, what the host seals in the store, the recovery code, the check and
+//! the switch. Every host here has a key of its own, and none reads the Keychain.
+#[path = "control/check.rs"]
+mod check;
 mod remote_support;
+#[path = "control/switch.rs"]
+mod switch;
+#[path = "control/taking_away.rs"]
+mod taking_away;
 
 use base64::{Engine as _, engine::general_purpose::STANDARD as BASE64};
 use remote_support::*;
@@ -94,6 +99,45 @@ impl Phone {
     fn status(&mut self) -> ControlStatus {
         let status = self.call(json!({"type": "control_status"})).unwrap();
         serde_json::from_value(status).unwrap()
+    }
+    /// The whole answer, as it comes.
+    fn raw(&mut self, command: Value) -> Value {
+        let request = json!({"version": 2, "id": "raw", "command": command});
+        self.line.socket.send(&request).unwrap();
+        loop {
+            let answer: Value = self.line.socket.receive().unwrap();
+            if answer["id"] == "raw" {
+                return answer;
+            }
+        }
+    }
+    fn nonce(&mut self) -> Vec<u8> {
+        let nonce = self.call(json!({"type": "control_nonce"})).unwrap();
+        BASE64.decode(nonce["nonce"].as_str().unwrap()).unwrap()
+    }
+    /// The check of its own key over the nonce.
+    fn signed(&self, studio: &Studio, nonce: &[u8]) -> Value {
+        let (host, id) = (studio.key.id(), self.id());
+        let label = CONTROL_SIGNATURE_LABEL;
+        let message = face_id::signed_message(label, CONTROL_CHECK, nonce, &host, &id, "");
+        json!({"type": "control_check", "nonce": BASE64.encode(nonce),
+               "signature": BASE64.encode(self.face.sign(&message.unwrap()))})
+    }
+    /// Checks its connection, and returns the token.
+    fn check(&mut self, studio: &Studio) -> String {
+        let nonce = self.nonce();
+        let checked = self.call(self.signed(studio, &nonce)).unwrap();
+        let token = checked["checked"]["resume_token"].as_str();
+        token.unwrap_or_else(|| panic!("{checked}")).into()
+    }
+    fn resume(&mut self, token: &str) -> bool {
+        let resume = json!({"type": "control_resume", "resume_token": token});
+        let answer = self.call(resume).unwrap();
+        assert_eq!(
+            answer.get("checked").is_none(),
+            answer == json!({"face_id_needed": {}})
+        );
+        answer.get("checked").is_some()
     }
     fn reconnect(&mut self, studio: &Studio) {
         self.line = studio.connect(&self.device).unwrap();
@@ -518,28 +562,30 @@ fn a_host_that_does_not_set_it_up_refuses_what_gives_and_runs_the_rest() {
 }
 
 #[test]
-fn no_build_has_the_switch_or_the_check() {
+fn every_build_offers_the_check_to_a_control_device_and_to_no_other() {
     for available in [true, false] {
         let mut studio = studio();
         if !available {
             studio = closed(studio);
         }
         let mut phone = Phone::pair(&studio, "iPhone");
-        assert!(!phone.line.capabilities.contains(&"control-check".into()));
-        for required in [true, false] {
-            let set = json!({"type": "control_set_required", "required": required});
-            assert_eq!(host(&studio, set).unwrap_err(), CONTROL_UNAVAILABLE);
-        }
-        for command in device_commands().into_iter().skip(2) {
-            let refused = phone.call(command.clone()).unwrap_err();
-            assert_eq!(refused, CONTROL_UNAVAILABLE, "{command}");
-        }
-        assert!(!phone.status().required && !access(&studio).required);
-        assert_eq!(phone.status().ends_in_ms, None);
+        assert!(phone.line.capabilities.contains(&"control-check".into()));
         let raw = phone.call(json!({"type": "control_status"})).unwrap();
-        assert!(raw.get("switch_number").is_none() && raw.get("switch_change").is_none());
+        let null = Value::Null;
+        for (field, value) in [
+            ("required", &json!(false)),
+            ("switch_number", &json!(0)),
+            ("switch_change", &null),
+            ("available", &json!(available)),
+            ("ends_in_ms", &null),
+        ] {
+            assert_eq!(raw.get(field), Some(value), "{field}");
+        }
         let raw = host(&studio, json!({"type": "control_access"})).unwrap();
-        assert!(raw.get("switch_problem").is_none());
+        assert_eq!(raw.get("switch_problem"), Some(&null));
+        level(&studio, &phone.id(), "view_only").unwrap();
+        phone.reconnect(&studio);
+        assert!(!phone.line.capabilities.contains(&"control-check".into()));
     }
 }
 
@@ -589,6 +635,15 @@ fn the_switch_goes_on_only_with_the_check() {
 /// terminals as a release would have them must check a device's change, or this fails.
 #[test]
 fn a_release_with_terminals_checks_control() {
+    // As a release has them, and forced on, so that there is always something to look at.
+    assert_eq!(
+        offers_terminals_and_checks(terminals_on(true)),
+        TERMINALS_IN_RELEASES
+    );
+    assert!(offers_terminals_and_checks(true));
+}
+/// Whether the host offers terminals. If it does, it must check.
+fn offers_terminals_and_checks(on: bool) -> bool {
     let vectors: Value = serde_json::from_str(VECTORS).unwrap();
     let secret = vectors["keys"]["host_secret"].as_str().unwrap();
     let key = KeyPair::from_secret(&unhex(secret).unwrap()).unwrap();
@@ -600,12 +655,11 @@ fn a_release_with_terminals_checks_control() {
     drop(set_up);
     no_providers();
     let options = control::Options::default();
-    let on = terminals_on(true);
     let studio = Studio::with_key(data, 0, coordinator, LIMITS, on, key.clone(), options);
     studio.on();
     let mut phone = Phone::pair(&studio, "iPhone");
     if !phone.line.capabilities.contains(&"terminal".into()) {
-        return;
+        return false;
     }
     assert!(phone.line.capabilities.contains(&"control-check".into()));
     let switch = &vectors["switch"];
@@ -635,7 +689,7 @@ fn a_release_with_terminals_checks_control() {
                 ["face_id_needed", "face_id_not_set_up"].contains(&code),
                 "{answer}"
             );
-            return;
+            return true;
         }
     }
 }
@@ -1311,7 +1365,9 @@ fn recover(
     code: &[u8],
     new: &KeyPair,
 ) -> Result<String, String> {
-    host.recover_control(key, device, code, &new.public_key(), None, 1_000)
+    let (off, new) = (control::switch::Switch::default(), new.public_key());
+    host.recover_control(key, device, code, &new, None, 1_000, &off)
+        .map(|(key_id, _)| key_id)
         .map_err(|error| format!("{error:#}"))
 }
 /// The key, its tag and its code's tag.
@@ -1414,8 +1470,9 @@ fn a_code_is_spent_once_with_its_note_and_for_its_own_device_and_key() {
     let terminal = KeyPair::generate().unwrap().public_key();
     let refused = |public: &[u8], code: &[u8]| {
         let id = phone.id();
-        let given = opened.recover_control(&key, &id, code, public, Some(&terminal), 1_000);
-        given.unwrap_err().to_string()
+        let off = control::switch::Switch::default();
+        let given = opened.recover_control(&key, &id, code, public, Some(&terminal), 1_000, &off);
+        given.map(drop).unwrap_err().to_string()
     };
     for public in [
         phone.device.public_key(),
@@ -2166,7 +2223,6 @@ fn a_note_is_in_the_snapshot_of_a_client_that_knows_it_alone_and_of_no_script() 
         let mut line = studio.connect_listing(&phone.device, capabilities).unwrap();
         let read = line.call(command(snapshot())).unwrap();
         assert_eq!(has_control_note(&read), has, "{capabilities:?}");
-        assert!(!line.capabilities.contains(&"control-check".into()));
     }
     // What a script's snapshot goes through, which the program that answers scripts calls.
     let mut scripts = host(&studio, snapshot()).unwrap();
@@ -2206,7 +2262,7 @@ fn the_macs_own_client_is_sent_the_notes_and_reads_them() {
     assert!(snapshot.workspace_notes.iter().any(has));
 }
 
-// The switch's row, which this host writes once and never acts on.
+// The switch's row beside what is given and taken.
 
 /// A table as the store has it: how it was made, and every value with its type.
 fn dump(studio: &Studio, table: &str) -> String {
@@ -2356,7 +2412,7 @@ fn neither_the_row_nor_what_comes_with_it_is_written_if_either_fails() {
 }
 
 #[test]
-fn no_row_is_written_beside_what_is_allowed_or_may_be() {
+fn the_row_is_written_whatever_is_beside_it_and_only_with_what_is_given() {
     /// What is there, and which of the two works beside it.
     type Case = (&'static str, fn(&Studio, &Phone), bool, bool);
     let cases: [Case; 8] = [
@@ -2453,8 +2509,11 @@ fn no_row_is_written_beside_what_is_allowed_or_may_be() {
                 _ => exempt(&studio, &phone.id(), true),
             };
             assert_eq!(answer.is_ok(), works, "{case}: {answer:?}");
-            assert_eq!(switch_row(&studio), None, "{case}");
-            if !works {
+            if works {
+                // In the state held, which what was planted since does not change.
+                assert_sealed_not_required(&studio, &case);
+            } else {
+                assert_eq!(switch_row(&studio), None, "{case}");
                 assert_eq!(tables.map(|table| dump(&studio, table)), before, "{case}");
             }
         }
@@ -2570,7 +2629,7 @@ fn good_row(studio: &Studio, state: &str) -> String {
 }
 
 #[test]
-fn a_row_that_is_there_is_left_byte_for_byte_by_everything_and_refuses_no_device() {
+fn a_row_that_is_there_is_left_byte_for_byte_and_nothing_is_read_from_it_while_the_host_runs() {
     let mut cases: Vec<(&str, Option<String>)> = rows()
         .into_iter()
         .map(|(name, sql)| (name, Some(sql)))
@@ -2629,15 +2688,9 @@ fn a_row_that_is_there_is_left_byte_for_byte_by_everything_and_refuses_no_device
         let take = json!({"type": "control_remove_not_allowed", "id": planted});
         host(&studio, take).unwrap();
         same(&studio, "removing what is not allowed");
-        for required in [true, false] {
-            let set = json!({"type": "control_set_required", "required": required});
-            assert_eq!(
-                host(&studio, set).unwrap_err(),
-                CONTROL_UNAVAILABLE,
-                "{name}"
-            );
-            same(&studio, "set_required");
-        }
+        let off = json!({"type": "control_set_required", "required": false});
+        host(&studio, off).unwrap();
+        same(&studio, "off when it is off already");
         // The cascade alone, where the key's own delete is refused.
         let trigger = "CREATE TRIGGER first BEFORE DELETE ON control_keys
                        WHEN (SELECT count(*) FROM devices WHERE id = OLD.device_id) > 0
@@ -2668,18 +2721,17 @@ fn a_row_that_is_there_is_left_byte_for_byte_by_everything_and_refuses_no_device
         give(&studio, &mut phone, "Allow").unwrap();
         let code = make_code(&studio, &phone.id()).unwrap();
         let studio = restarted(studio, true);
+        assert_eq!(version(&studio), made, "{name}");
+        phone.reconnect(&studio);
+        // The next start reads it.
+        let required = phone.status().required;
+        assert_eq!(required, name != "good, not required", "{name}");
         if name == "gone" {
             // Made again, with no row.
             assert_eq!(switch_row(&studio), None);
-            assert_eq!(version(&studio), made, "{name}");
             continue;
         }
         same(&studio, "a stop and start");
-        assert_eq!(version(&studio), made, "{name}");
-        phone.reconnect(&studio);
-        assert!(!phone.line.capabilities.contains(&"control-check".into()));
-        phone.line.call(send("n", &studio.coordinator)).unwrap();
-        assert!(!phone.status().required, "{name}");
         let (data, key) = stopped(studio);
         let opened = Host::open(data.path()).unwrap();
         let new = KeyPair::generate().unwrap();
@@ -2694,69 +2746,7 @@ fn a_row_that_is_there_is_left_byte_for_byte_by_everything_and_refuses_no_device
 }
 
 #[test]
-fn with_no_row_nothing_but_the_first_allow_or_exemption_writes_one() {
-    let studio = studio();
-    let mut phone = Phone::enrolled(&studio, "iPhone");
-    let mut other = Phone::enrolled(&studio, "iPad");
-    DEVICES.with(|devices| devices.borrow_mut().push(other.device.clone()));
-    exempt(&studio, &phone.id(), true).unwrap();
-    store(&studio)
-        .execute_batch("DELETE FROM control_switch")
-        .unwrap();
-    let none = |studio: &Studio, what: &str| assert_eq!(switch_row(studio), None, "{what}");
-    give(&studio, &mut phone, "Allow").unwrap();
-    none(&studio, "a replacement");
-    give(&studio, &mut other, "exemption").unwrap();
-    none(&studio, "an exemption beside a key");
-    let code = make_code(&studio, &phone.id()).unwrap();
-    none(&studio, "a code");
-    exempt(&studio, &phone.id(), false).unwrap();
-    none(&studio, "an exemption's end");
-    level(&studio, &other.id(), "view_only").unwrap();
-    none(&studio, "View only");
-    level(&studio, &other.id(), "control").unwrap();
-    none(&studio, "Control set");
-    other.reconnect(&studio);
-    give(&studio, &mut other, "Allow").unwrap();
-    pair_again(&studio, &other.id()).unwrap();
-    none(&studio, "paired again");
-    remove(&studio, &other.id()).unwrap();
-    none(&studio, "Remove");
-    plant_exemption(&studio, &phone.id(), None);
-    let planted = access(&studio).not_allowed[0].id.clone();
-    let take = json!({"type": "control_remove_not_allowed", "id": planted});
-    host(&studio, take).unwrap();
-    none(&studio, "removing what is not allowed");
-    for required in [true, false] {
-        let set = json!({"type": "control_set_required", "required": required});
-        assert_eq!(host(&studio, set).unwrap_err(), CONTROL_UNAVAILABLE);
-        none(&studio, "set_required");
-    }
-    let studio = restarted(studio, true);
-    none(&studio, "a stop and start");
-    let (data, key) = stopped(studio);
-    let opened = Host::open(data.path()).unwrap();
-    let new = KeyPair::generate().unwrap();
-    recover(&opened, &key, &phone.id(), &code, &new).unwrap();
-    let store = Store::open(data.path().join("workspace.sqlite3")).unwrap();
-    assert!(
-        dump_of(&store, "control_switch").ends_with("Ok([])"),
-        "a recovery"
-    );
-    drop((opened, store));
-    let coordinator = String::new();
-    let options = control::Options { available: true };
-    let studio = Studio::with_key(data, 0, coordinator, LIMITS, true, key, options);
-    studio.on();
-    forget(&studio, &phone.id()).unwrap();
-    none(&studio, "the last key forgotten");
-    phone.reconnect(&studio);
-    give(&studio, &mut phone, "Allow").unwrap();
-    assert_sealed_not_required(&studio, "the next first one");
-}
-
-#[test]
-fn a_host_key_made_anew_leaves_the_row_sealed_with_the_old_one() {
+fn a_host_key_made_anew_leaves_the_row_sealed_with_the_old_one_so_it_is_on_until_turned_off() {
     let studio = studio();
     let mut phone = Phone::enrolled(&studio, "iPhone");
     let before = dump(&studio, "control_switch");
@@ -2767,7 +2757,15 @@ fn a_host_key_made_anew_leaves_the_row_sealed_with_the_old_one() {
     phone.enrol(&studio);
     assert_eq!(phone.status().standing, ControlStanding::FaceId);
     assert_eq!(dump(&studio, "control_switch"), before);
+    assert!(phone.status().required);
+    let not_sealed = Some(ControlSwitchProblem::NotSealed);
+    assert_eq!(access(&studio).switch_problem, not_sealed);
+    let off = json!({"type": "control_set_required", "required": false});
+    host(&studio, off).unwrap();
     assert!(!phone.status().required);
+    let studio = restarted(studio, true);
+    assert!(!access(&studio).required);
+    assert_eq!(access(&studio).switch_problem, None);
 }
 
 #[test]
@@ -2833,11 +2831,53 @@ fn no_secret_proof_tag_or_code_is_in_any_event_snapshot_log_history_note_or_erro
     for command in [
         json!({"type": "control_recover", "code": BASE64.encode(code), "public_key": ""}),
         json!({"type": "control_enroll", "public_key": "", "proof": BASE64.encode(&proof)}),
-        json!({"type": "control_check", "nonce": BASE64.encode(&secret), "signature": ""}),
-        json!({"type": "control_resume", "resume_token": BASE64.encode(&secret)}),
     ] {
         assert!(phone.call(command).is_err());
     }
+    // What a check is made of is in the answers to who made it, and nowhere else. Those are the
+    // only ones this connection is not asked about.
+    let mut watched = studio.connect(&phone.device).unwrap();
+    let subscribe = json!({"type": "subscribe", "after": null});
+    watched.call(command(subscribe)).unwrap();
+    let before = phone.line.received.len();
+    let nonce = phone.call(json!({"type": "control_nonce"})).unwrap();
+    let nonce = BASE64.decode(nonce["nonce"].as_str().unwrap()).unwrap();
+    let signed = face_id::signed_message(
+        CONTROL_SIGNATURE_LABEL,
+        CONTROL_CHECK,
+        &nonce,
+        &studio.key.id(),
+        &phone.id(),
+        "",
+    );
+    let signature = phone.face.sign(&signed.unwrap());
+    let checked = phone
+        .call(
+            json!({"type": "control_check", "nonce": BASE64.encode(&nonce),
+                     "signature": BASE64.encode(&signature)}),
+        )
+        .unwrap();
+    let token = checked["checked"]["resume_token"].as_str().unwrap();
+    let token = BASE64.decode(token).unwrap();
+    let resume = json!({"type": "control_resume", "resume_token": BASE64.encode(&token)});
+    assert!(phone.call(resume).unwrap().get("checked").is_some());
+    phone.line.received.truncate(before);
+    for wrong in [
+        json!({"type": "control_check", "nonce": BASE64.encode(&secret),
+               "signature": BASE64.encode(&signature)}),
+        json!({"type": "control_check", "nonce": BASE64.encode(&nonce),
+               "signature": BASE64.encode(&signature)}),
+        json!({"type": "control_resume", "resume_token": BASE64.encode(&secret)}),
+    ] {
+        let refused = phone.call(wrong).unwrap();
+        assert_eq!(refused, json!({"face_id_needed": {}}));
+    }
+    watched.call(command(json!({"type": "snapshot"}))).unwrap();
+    for required in [true, false] {
+        let set = json!({"type": "control_set_required", "required": required});
+        app.call(set).unwrap();
+    }
+    let switch_tags = [switch_tag, switch_row(&studio).unwrap().4];
     let garbled = json!({"version": 2, "id": "x", "command": {
         "type": "control_recover", "code": [shown], "public_key": 1}});
     phone.line.socket.send(&garbled).unwrap();
@@ -2873,7 +2913,11 @@ fn no_secret_proof_tag_or_code_is_in_any_event_snapshot_log_history_note_or_erro
         &key_tag,
         &code_tag.unwrap(),
         &exempt_tag,
-        &switch_tag,
+        &switch_tags[0],
+        &switch_tags[1],
+        &nonce,
+        &signature,
+        &token,
     ] {
         secrets.extend([BASE64.encode(bytes), hex(bytes), format!("{bytes:?}")]);
     }
@@ -2891,6 +2935,7 @@ fn no_secret_proof_tag_or_code_is_in_any_event_snapshot_log_history_note_or_erro
         ("the log", &log),
         ("the app's connection", &app.received),
         ("the device's connection", &device),
+        ("its other connection", &watched.received.join("\n")),
         ("the history", &told[0]),
         ("the notes", &told[1]),
     ] {

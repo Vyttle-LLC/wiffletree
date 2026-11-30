@@ -870,17 +870,21 @@ impl Actor {
                     self.row_written(device, set)
                 }
                 Unsaved::Row(device) => {
-                    let removed = self.host.remove_device(device);
+                    let removed = self
+                        .with_switch(|store, seal| store.remove_device_and_control(device, seal));
                     self.row_written(device, removed)
                 }
                 Unsaved::Network(network) => self.host.remove_terminal_network(*network),
                 Unsaved::ControlKey(device) => {
-                    (self.host.take_control(control::store::Table::Keys, device)).map(drop)
+                    let keys = control::store::Table::Keys;
+                    self.with_switch(|store, seal| store.take_control(keys, device, seal))
+                        .map(drop)
                 }
-                Unsaved::Exemption(device) => (self
-                    .host
-                    .take_control(control::store::Table::Exemptions, device))
-                .map(drop),
+                Unsaved::Exemption(device) => {
+                    let exemptions = control::store::Table::Exemptions;
+                    self.with_switch(|store, seal| store.take_control(exemptions, device, seal))
+                        .map(drop)
+                }
             };
             match (written, &change) {
                 (Err(error), _) => self.log_try(error),
@@ -1192,7 +1196,7 @@ impl Actor {
                 | Command::TerminalSetNetwork { allowed: false, .. }
         );
         if or_default(rows()) {
-            log(self.remote.read_key().map(drop));
+            log(self.read_host_key());
             if !takes_away {
                 log(self.note_not_allowed());
             }
@@ -1248,7 +1252,7 @@ impl Actor {
                     "Taking Terminal away from {} was not saved. Do that again first",
                     pairing::shown_name(&device.name)
                 );
-                self.remote.read_key()?;
+                self.read_host_key()?;
                 let now = self.terminals.now();
                 let key = self.terminals.setups.allow(device_id, key_id, now)?;
                 // What the old key opened goes with it: a new face may be a new person.
@@ -1284,7 +1288,7 @@ impl Actor {
             } => {
                 let network = Network::parse(network)?;
                 let was_allowed = self.terminal_networks()?.contains(&network);
-                self.remote.read_key()?;
+                self.read_host_key()?;
                 let tag = self.network_tag(network).context("No key to allow with")?;
                 self.host.add_terminal_network(network, &tag)?;
                 self.saved(Unsaved::Network(network), true);

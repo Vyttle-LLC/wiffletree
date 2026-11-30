@@ -27,14 +27,14 @@ Mutations: the setup and store labels swapped for Terminal's; a field left out o
 
 ## 2. H2: the check and the switch (wiffletree), in one merge. Adversarial review before that merge
 
-- [ ] 2.1 `control_class`, naming every command, and its test over the enum's source.
-- [ ] 2.2 Marks, tokens, nonces, `control_check`, `control_resume`, `control_forget`, `control_recover` on the wire.
-- [ ] 2.3 The order of refusals, `Response.code`, and `list_folder` as View only.
-- [ ] 2.4 Revocation for Control in every path of contract section 7, and denial by kind: a level as View only, a row as unpaired at sign-in too, a key or exemption for Control.
-- [ ] 2.5 The sign-in that compares key and id.
-- [ ] 2.6 A command held back for a checkout keeps its device and revocation number. A Check command of a closed connection is refused.
-- [ ] 2.7 The switch, on only with a key in force and a code: all of contract section 10 about the row, in this one merge with the check: reading it once and before the host listens, what it gives, every transaction that writes it, `control_set_required` both ways, `switch_problem`, the status's `switch_number` and `switch_change`, and the notes `required_off` and `switch_lost`. `control-check` in `welcome`. `no_control_module_names_the_keychain` still passes.
-- [ ] 2.8 `docs/remote-protocol.md`, `docs/host-protocol.md`.
+- [x] 2.1 `control_class`, naming every command, and its test over the enum's source.
+- [x] 2.2 Marks, tokens, nonces, `control_check`, `control_resume`, `control_forget`, `control_recover` on the wire.
+- [x] 2.3 The order of refusals, `Response.code`, and `list_folder` as View only.
+- [x] 2.4 Revocation for Control in every path of contract section 7, and denial by kind: a level as View only, a row as unpaired at sign-in too, a key or exemption for Control.
+- [x] 2.5 The sign-in that compares key and id.
+- [x] 2.6 A command held back for a checkout keeps its device and revocation number. A Check command of a closed connection is refused.
+- [x] 2.7 The switch, on only with a key in force and a code: all of contract section 10 about the row, in this one merge with the check: reading it once and before the host listens, what it gives, every transaction that writes it, `control_set_required` both ways, `switch_problem`, the status's `switch_number` and `switch_change`, and the notes `required_off` and `switch_lost`. `control-check` in `welcome`. `no_control_module_names_the_keychain` still passes.
+- [x] 2.8 `docs/remote-protocol.md`, `docs/host-protocol.md`.
 
 Acceptance: all 228 commands and Control's 19, given by each of the five kinds of device and by the host, get exactly the answer of the two tables of contract section 12, from a list in the test and not from `control_class`. A Terminal signature, token and nonce are refused by Control, and the reverse, and none of them, of either, is in an event, snapshot, log, history, note or error. With the switch off, all 228 get what they get today.
 

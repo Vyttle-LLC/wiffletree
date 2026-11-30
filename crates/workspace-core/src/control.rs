@@ -14,6 +14,10 @@ pub const CONTROL_AVAILABLE: bool = crate::TERMINALS_ON;
 /// What a host that does not set it up answers a command that gives.
 pub const CONTROL_UNAVAILABLE: &str =
     "Face ID for Control is not available in this version of Wiffletree";
+/// The code of a refusal for want of a check, which alone has a device ask for a face.
+pub const FACE_ID_NEEDED: &str = "face_id_needed";
+/// That of one to a device with nothing it could be checked by.
+pub const FACE_ID_NOT_SET_UP: &str = "face_id_not_set_up";
 /// The answer to a device's command that no device's connection gave.
 pub const CONTROL_ONLY_FROM_A_DEVICE: &str =
     "Face ID can only be checked on a paired device's own connection";
@@ -33,6 +37,11 @@ pub enum ControlStanding {
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ControlStatus {
     pub required: bool,
+    /// The number of the switch's row, for the device to compare. It is 0 while the host holds
+    /// none.
+    pub switch_number: u64,
+    /// That row's change id, as hex.
+    pub switch_change: Option<String>,
     pub available: bool,
     pub standing: ControlStanding,
     /// The key in force, never the pending one.
@@ -52,6 +61,58 @@ pub enum ControlEnrolled {
     Waiting {},
     /// The secret was spent on another key.
     AlreadyUsed {},
+}
+
+/// `ControlNonce`'s reply.
+#[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ControlNonce {
+    /// Base64, for one signature on this connection.
+    pub nonce: String,
+}
+impl std::fmt::Debug for ControlNonce {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("ControlNonce")
+    }
+}
+
+/// `ControlCheck`'s and `ControlResume`'s reply. Every failure is the one.
+#[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ControlChecked {
+    Checked {
+        /// Base64.
+        resume_token: String,
+        ends_in_ms: u64,
+    },
+    FaceIdNeeded {},
+}
+impl std::fmt::Debug for ControlChecked {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(match self {
+            Self::Checked { .. } => "Checked",
+            Self::FaceIdNeeded {} => "FaceIdNeeded",
+        })
+    }
+}
+
+/// `ControlRecover`'s reply.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ControlRecovered {
+    Recovered { key_id: String },
+}
+
+/// Why the switch is on although no one may have turned it on, or off only for now.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ControlSwitchProblem {
+    /// Its row is gone beside a key or an exemption.
+    Missing,
+    /// Its row is not one this host sealed.
+    NotSealed,
+    Unreadable,
+    /// It is off only until the host restarts.
+    NotSaved,
 }
 
 /// What the QR code of Set up Face ID holds, as one JSON value.
@@ -91,6 +152,7 @@ impl std::fmt::Debug for ControlCode {
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ControlAccess {
     pub required: bool,
+    pub switch_problem: Option<ControlSwitchProblem>,
     pub available: bool,
     pub devices: Vec<ControlDevice>,
     /// What the store holds that this host did not allow, and treats as absent.

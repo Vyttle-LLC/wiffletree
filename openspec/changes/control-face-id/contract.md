@@ -2,7 +2,7 @@
 
 What the host (H1, H2, H3) and the iPhone (K1, A2) both build against. It wins over the approved design where they differ. Revision 2, 29 Nov 2026: the switch is a sealed row in the store, and no longer in the Keychain. Change it only through the coordinator, so that both sides hear.
 
-`[E12]` names a line of the evidence table in `openspec/changes/control-face-id/design.md` of the wiffletree repository, which quotes the host's code at `6dc0f91c`. "The host" is the Mac's `wiffletree-host`. "The device" is a paired device. **H1 is built: the store, setup, the recovery code's storing and the sealed row. The check and the switch are not.** A statement about code that exists has an `[E…]`; every other statement is what must be built.
+`[E12]` names a line of the evidence table in `openspec/changes/control-face-id/design.md` of the wiffletree repository, which quotes the host's code at `6dc0f91c`. "The host" is the Mac's `wiffletree-host`. "The device" is a paired device. **H1 and H2 are built: the store, setup, the recovery code, the sealed row, the check and the switch. The Mac's screens and the iPhone's part are not.** A statement about code that exists has an `[E…]`; every other statement is what must be built.
 
 ## 1. What it is
 
@@ -133,7 +133,7 @@ All need Control, from any network. None needs a check unless it says so. While 
 | Remote access goes off while a command waits, and may be on again by the time it is run | Refused, the checked and the exempt alike: off closed its connection. Remote access being on is not enough to ask. Terminal asks both [E29]; today an ordinary command is asked neither |
 | `face_id_needed` comes for a command the phone thought was covered | One prompt, one resend. It was refused before it did anything, so the resend is the first that can |
 
-**A command that waits for a checkout.** The host today puts a command back when it would touch a ticket whose checkout is being moved, and runs it later **as the host's own, with the device forgotten** [E10]. H2 keeps the device and a number the host raises with every revocation of it, and checks that number again before it runs. Revoked: refused. Only the 5 minutes ended meanwhile, or its connection closed, by the device, by a drop or by the host to make room [E28]: it runs, since the person tapped and was checked. **Nothing limits how long it may have waited.** Turning remote access off raises every device's number, so it is refused then, also once it is on again. (Item 5 of "Decided by Michael" in `openspec/changes/control-face-id/design.md` of the wiffletree repository.)
+**A command that waits for a checkout.** The host today puts a command back when it would touch a ticket whose checkout is being moved, and runs it later **as the host's own, with the device forgotten** [E10]. H2 keeps the device and a number the host raises with every revocation of it, and checks that number again before it runs. Revoked: refused. Only the 5 minutes ended meanwhile, or its connection closed, by the device, by a drop or by the host to make room [E28]: it runs, since the person tapped and was checked. **Nothing limits how long it may have waited.** Turning remote access off raises every device's number, so it is refused then, also once it is on again. The number is compared whatever the switch says. That, and section 7's denied level and denied row, are the only changes of today's answers to a command while the switch is off. (Item 5 of "Decided by Michael" in `openspec/changes/control-face-id/design.md` of the wiffletree repository.)
 
 **After a lost reply.** Which is not a refusal: the command may have run. The phone sends again by itself only what the first two rows name. After any other it reads again, and the person decides.
 
@@ -237,7 +237,7 @@ A refused command answers the ordinary response with `"result": null`, `error`, 
 | --- | --- | --- |
 | Needs a check; the device's key is in force; not checked | `Face ID is needed for this on <host>` | `face_id_needed` |
 | Needs a check; the device has no key in force, a denied one among them (section 4) | `<host> needs Face ID for this, and this device isn't set up for it. Set it up on <host>` | `face_id_not_set_up` |
-| The store could not be read to tell which | the read's own error | none |
+| The store could not be read to tell which | the read's own error; `list_folder`, which may then be no exempt device's, is answered as View only is | none |
 | `control_forget`, not checked, with and without a key | as the first two | as the first two |
 | `control_nonce`, no key | as the second | `face_id_not_set_up` |
 | Wrong recovery code | `That recovery code doesn't work` | none |
@@ -312,7 +312,7 @@ The table `control_switch` has one row: `id` 1, `state` (text, `required` or `no
 - **Deleting needs it too.** With no row there, the last tagged key's deletion would turn a switch that is on off at the next start. A delete whose row cannot be written, or cannot be sealed for want of the host's key, has not happened: what it would have removed is denied in memory and tried again (section 7).
 - A delete that finds no key or exemption to delete writes no row, so a host that never used Control is not touched.
 - Each is one transaction, begun with `BEGIN IMMEDIATE`, that looks for the row inside it, as Terminal's records are one [E49]. It waits about 0.2 s for another's lock, as today [E50]. Memory changes only after the commit.
-- **Switching off goes off even if the write fails**, for any reason, the host's key included: memory says off, `switch_problem` is `not_saved`, the number and change id stay, and the answer says so (section 9). It is not read or tried again. No other transaction saves it. The restart reads what is stored. Clicking again tries again.
+- **Switching off goes off even if the write fails**, for any reason, the host's key included: memory says off, `switch_problem` is `not_saved`, the number and change id stay, and the answer says so (section 9). It is not read or tried again. That holds also where the row was not read yet because the host's key could not be: the human's off wins until the restart, and the row is not read in that run, though the key is later. No other transaction saves it. The restart reads what is stored. Clicking again tries again.
 - **Switching on that fails** changes nothing.
 - There is no read-back. A write that reports success is believed, as in section 7.
 

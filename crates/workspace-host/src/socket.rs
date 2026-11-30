@@ -1,7 +1,7 @@
 //! The host's client socket, `<data folder>/host.sock`: JSON lines, a `Hello` first on every
 //! connection, then requests answered in any order and, after `Subscribe`, events. `Session` is
 //! that protocol over any transport; remote devices speak it over a WebSocket.
-use crate::remote::DeviceConnection;
+use crate::remote::{DeviceConnection, RefusalCode};
 use crate::service::{Requests, Service};
 use anyhow::{Context, Result, bail, ensure};
 use std::{
@@ -199,7 +199,14 @@ impl Peer {
             } => Some(capability::TERMINAL),
             _ => None,
         };
-        (CAPABILITIES.into_iter().chain(terminal))
+        let control = match self {
+            Self::Device {
+                level: AccessLevel::Control,
+                ..
+            } => Some(capability::CONTROL_CHECK),
+            _ => None,
+        };
+        (CAPABILITIES.into_iter().chain(terminal).chain(control))
             .map(String::from)
             .collect()
     }
@@ -463,9 +470,13 @@ impl Session {
             Peer::Local { .. } => None,
             Peer::Device { connection, .. } => Some(connection.clone()),
         };
-        let ask = move || match &connection {
-            None => requests.request(command),
-            Some(connection) => requests.request_from(connection, command, reply_sent),
+        let code = RefusalCode::default();
+        let ask = {
+            let code = code.clone();
+            move || match &connection {
+                None => requests.request(command),
+                Some(connection) => requests.request_from(connection, command, reply_sent, code),
+            }
         };
         // A large one is asked only in its turn; every other at once, so they keep their order.
         let (asked, ask) = match large {
@@ -507,18 +518,19 @@ impl Session {
                 leave_out_control_notes(snapshot);
             }
             // Dropped before it is sent, so only the message is held while the client collects.
-            let message = |id, result| {
+            let message = |id, result, code: Option<&&str>| {
                 let mut answer = response(version, id, result);
+                answer.code = code.map(|code| String::from(*code));
                 answer.host_ms = Some(read_at.elapsed().as_millis() as u64);
                 serde_json::to_vec(&answer)
             };
-            if let Ok(reply) = message(id.clone(), result) {
+            if let Ok(reply) = message(id.clone(), result, code.get()) {
                 let sent = match attaches {
                     true => outbox.send(reply).map(|()| true),
                     false => outbox.reply(reply, permit),
                 };
                 if matches!(sent, Ok(false))
-                    && let Ok(refusal) = message(id, Err(TOO_MUCH_WAITING.into()))
+                    && let Ok(refusal) = message(id, Err(TOO_MUCH_WAITING.into()), None)
                 {
                     let _ = outbox.send(refusal);
                 }
@@ -709,6 +721,7 @@ fn response(
         id,
         result,
         error,
+        code: None,
         host_ms: None,
     }
 }
