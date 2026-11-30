@@ -10935,11 +10935,17 @@ echo '{"type":"result","subtype":"success","is_error":false,"result":"SECRET REP
             let closed = Some(Err("The connection closed".into()));
             assert_eq!(answer, closed, "{command:?}");
         }
-        assert_eq!(
-            terminal_command(&mut actor, &connection, attach),
-            None,
-            "its sender answers"
-        );
+        // Its sender answers, on a thread of its own, which may be before or after this one looks.
+        let (reply, answer) = async_channel::bounded(1);
+        actor.remote_message(remote::ToActor::Command {
+            connection: connection.clone(),
+            command: attach,
+            reply,
+            sent: async_channel::bounded(1).1,
+            code: Default::default(),
+        });
+        let attached = answer.recv_blocking().unwrap().unwrap();
+        assert!(attached.get("attached").is_some(), "{attached}");
         assert!(actor.terminals.open["t"].away_until.is_none());
 
         // Its shell never reports back, so a terminal that starts stays one that is starting.
