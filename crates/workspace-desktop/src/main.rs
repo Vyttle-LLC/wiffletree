@@ -441,6 +441,17 @@ impl Workspace {
         view.refresh(window, cx);
         view.refresh_quota(window, cx);
         view.refresh_repositories(false, window, cx);
+        // A host that outlived the last app read the CLIs' skills when it started, not now.
+        view.ask(
+            ask::refresh_installed_skills(),
+            window,
+            cx,
+            |_, read, _, _| {
+                if let Err(error) = read {
+                    eprintln!("Installed skills: {error}");
+                }
+            },
+        );
         // New clones show up when you come back to the app; there is no file watcher.
         cx.observe_window_activation(window, |view, window, cx| {
             if window.is_window_active() {
