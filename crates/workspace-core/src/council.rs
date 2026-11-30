@@ -443,6 +443,9 @@ pub struct MemberRecord {
     /// Turns it ended in the current pass without a valid reply.
     #[serde(default, skip_serializing_if = "is_zero")]
     pub turns_without_reply: u8,
+    /// Its turn under way gave an accepted reply, so its end is not counted as one without.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub replied_this_turn: bool,
 }
 fn is_zero(n: &u8) -> bool {
     *n == 0

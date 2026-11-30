@@ -12,6 +12,7 @@ const RETURN_FORMAT: &str = "For each criterion of the coordinator's rubric: bet
 const WORKING_HINT: &str =
     "Independent members can't anchor on each other. Rounds cost more and converge faster.";
 const RESOLVE: &str = "Members resolve on the Council row of Who runs what: claude uses its Claude choice, codex its Codex choice, and other the provider the work's author didn't use. A member never moves to the other provider.";
+const REWRITTEN: &str = "sent in place of the stock text; your rules are part of it now. Reset to stock to go back to the stock text and add rules after it.";
 const NO_BUTTON: &str = "There's no Convene button: ask the coordinator in chat, and it convenes the council with a rubric it writes for the ticket.";
 
 /// The open council as the human edits it.
@@ -368,7 +369,7 @@ impl BehaviorsPage {
         let slug = draft.slug.clone();
         let extra = match (saved, slug) {
             (Some(council), Some(slug)) if council.is_stock() => {
-                Some(self.council_rules(draft, slug, p, cx))
+                Some(self.council_rules(draft, slug, council.rewrite.is_some(), p, cx))
             }
             (Some(_), Some(slug)) => Some(
                 (div().flex().gap_2()).child(
@@ -507,11 +508,13 @@ impl BehaviorsPage {
             )
             .child(remove)
     }
-    /// A stock council's rules, which every member gets after its text, and Reset to stock.
+    /// A stock council's rules, which every member gets after its text, and Reset to stock; a
+    /// rewritten one has no rules of its own, only Reset.
     fn council_rules(
         &self,
         draft: &CouncilDraft,
         slug: String,
+        rewritten: bool,
         p: Palette,
         cx: &mut Context<Self>,
     ) -> Div {
@@ -541,6 +544,13 @@ impl BehaviorsPage {
         .on_click(cx.listener(move |v, _, w, c| {
             v.request(Command::ResetCouncil { slug: slug.clone() }, w, c)
         }));
+        // A rewrite holds the rules in its own text, as a role skill's does.
+        if rewritten {
+            return card(p)
+                .gap_2()
+                .child(models_view::card_title("Your rewrite", REWRITTEN, p))
+                .child((div().flex().justify_end()).child(reset));
+        }
         card(p)
             .gap_2()
             .child(models_view::card_title(

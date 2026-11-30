@@ -279,6 +279,7 @@ fn members_sharing_a_provider_are_numbered() {
         reason: None,
         replies: vec![],
         turns_without_reply: 0,
+        replied_this_turn: false,
     };
     let names = member_names(&[
         member(Provider::Claude),

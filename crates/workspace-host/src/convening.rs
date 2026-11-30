@@ -81,6 +81,7 @@ impl Host {
                     reason: seated.left_out,
                     replies: vec![],
                     turns_without_reply: 0,
+                    replied_this_turn: false,
                 };
                 if let (Some(pick), Some(provider)) = (seated.pick, seated.provider) {
                     let name = format!(
@@ -331,9 +332,12 @@ impl Host {
                 let member = &mut result.members[index];
                 member.replies.push(reply);
                 member.turns_without_reply = 0;
-                if member.replies.len() == result.working.passes() {
-                    member.state = MemberState::Replied;
-                }
+                member.replied_this_turn = true;
+                // A member that waited for its provider's reset is working once it replies.
+                member.state = match member.replies.len() == result.working.passes() {
+                    true => MemberState::Replied,
+                    false => MemberState::Working,
+                };
                 json!({"recorded": true})
             }
             false => {
@@ -353,7 +357,9 @@ impl Host {
         Ok(answer)
     }
     /// After a member's turn that finished: a member still owing this pass's reply is told
-    /// once, and after a second such turn the council goes on without it. The service calls it.
+    /// once, and after a second such turn the council goes on without it. A turn that gave an
+    /// accepted reply never counts, even when that reply started the second pass. The service
+    /// calls it.
     pub fn council_turn_ended(&mut self, session: &Session) -> Result<()> {
         let Ok((mut ticket, at, index)) = self.member_council(&session.id) else {
             return Ok(());
@@ -361,12 +367,15 @@ impl Host {
         let result = &mut ticket.councils[at];
         let pass = result.pass;
         let id = result.id.clone();
+        let running = result.state == CouncilState::Running;
         let member = &mut result.members[index];
-        if !result.state.eq(&CouncilState::Running)
-            || member.state != MemberState::Working
-            || member.replies.len() >= pass
-        {
+        if !running || member.state.is_settled() {
             return Ok(());
+        }
+        // A member that waited for its provider's reset has now run a turn.
+        member.state = MemberState::Working;
+        if std::mem::take(&mut member.replied_this_turn) || member.replies.len() >= pass {
+            return self.save_ticket(&ticket);
         }
         member.turns_without_reply += 1;
         if member.turns_without_reply == 1 {

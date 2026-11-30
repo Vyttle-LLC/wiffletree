@@ -177,7 +177,11 @@ impl SkillStore<'_> {
         );
         check_text("Your rules", rules)?;
         let place = self.council_place(slug);
-        readable_edits(&place.folder)?;
+        // A rewrite holds the rules at its end; saving rules here would drop it.
+        ensure!(
+            readable_edits(&place.folder)?.rewrite.is_none(),
+            "This council is rewritten, so its rules are part of its text. Edit them there, or reset it to stock first."
+        );
         let edits = Edits {
             rules: rules.into(),
             rewrite: None,

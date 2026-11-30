@@ -894,3 +894,86 @@ fn a_council_that_cannot_be_read_is_left_out_of_the_coordinators_context() {
     let unreadable = page.iter().find(|c| c.slug == "ux-council").unwrap();
     assert!(unreadable.unreadable.is_some());
 }
+
+/// Messages queued for `session` that would start its next turn.
+fn queued(host: &Host, session: &str) -> Vec<Message> {
+    (host.messages(session, None, 100).unwrap().into_iter())
+        .filter(|m| m.receipt == Receipt::Queued)
+        .collect()
+}
+
+#[test]
+fn a_member_that_waited_for_its_reset_is_reminded_then_left_out_like_any_other() {
+    let mut f = Fixture::new();
+    spend(&f.host, Provider::Claude, 96.);
+    f.compare("Code council").unwrap();
+    assert_eq!(f.council().members[0].state, MemberState::Waiting);
+    // After the reset, its turn runs and ends without a reply.
+    let claude = f.member(0);
+    take_input(&mut f.host, &claude.id);
+    f.host.council_turn_ended(&claude).unwrap();
+    assert_eq!(f.council().members[0].state, MemberState::Working);
+    assert_eq!(queued(&f.host, &claude.id).len(), 1, "one reminder");
+    take_input(&mut f.host, &claude.id);
+    f.host.council_turn_ended(&claude).unwrap();
+    assert_eq!(f.council().members[0].state, MemberState::NoReply);
+    f.reply(1, compare(["same"; 3], "same", "x")).unwrap();
+    assert_eq!(f.council().state, CouncilState::Done);
+}
+
+#[test]
+fn the_turn_whose_reply_starts_the_second_pass_is_not_counted_as_one_without_a_reply() {
+    let mut f = Fixture::new();
+    let solo = "---\nname: Solo\nuse_it: twice\nmembers:\n  - provider: claude\n    duty: Judges.\nmode: rounds\n---\nJudge.\n";
+    f.save_council(solo);
+    f.compare("Solo").unwrap();
+    f.reply(0, compare(["better"; 3], "better", "x")).unwrap();
+    assert_eq!(f.council().pass, 2);
+    // The turn that gave the first reply ends: the second pass's message waits, no reminder.
+    let member = f.member(0);
+    f.host.council_turn_ended(&member).unwrap();
+    let waiting = queued(&f.host, &member.id);
+    assert_eq!(waiting.len(), 1);
+    assert!(waiting[0].body.contains("Reply a second time"));
+    assert_eq!(f.council().members[0].turns_without_reply, 0);
+    // A second-pass turn without a reply is reminded once, not dropped.
+    take_input(&mut f.host, &member.id);
+    f.host.council_turn_ended(&member).unwrap();
+    let council = f.council();
+    assert_eq!(council.members[0].state, MemberState::Working);
+    assert!(
+        queued(&f.host, &member.id)[0]
+            .body
+            .contains("without an accepted reply_to_council")
+    );
+    f.reply(0, compare(["better"; 3], "better", "y")).unwrap();
+    assert_eq!(f.council().state, CouncilState::Done);
+}
+
+#[test]
+fn rules_are_refused_while_a_stock_council_is_rewritten_and_the_rewrite_stays() {
+    let mut f = Fixture::new();
+    let stock = f.host.snapshot().unwrap().councils[0].text().to_owned();
+    let edited = stock.replace("Does the same on Codex", "Reads the tests on Codex");
+    council_command(
+        &mut f.host,
+        Command::SaveCouncil {
+            slug: Some("code-council".into()),
+            text: edited.clone(),
+        },
+    )
+    .unwrap();
+    let refusal = council_command(
+        &mut f.host,
+        Command::SaveCouncilRules {
+            slug: "code-council".into(),
+            rules: "Prefer fewer files.".into(),
+        },
+    )
+    .unwrap_err();
+    assert!(
+        refusal.to_string().contains("This council is rewritten"),
+        "{refusal}"
+    );
+    assert_eq!(f.host.snapshot().unwrap().councils[0].text(), edited);
+}

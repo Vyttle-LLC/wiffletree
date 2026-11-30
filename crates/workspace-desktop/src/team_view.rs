@@ -673,6 +673,7 @@ mod tests {
             reason: None,
             replies: reply.into_iter().collect(),
             turns_without_reply: 0,
+            replied_this_turn: false,
         }
     }
     fn reply(verdicts: [Verdict; 2], overall: Verdict, why: &str) -> Reply {
