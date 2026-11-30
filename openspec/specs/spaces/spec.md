@@ -240,7 +240,7 @@ A Space's sources SHALL list the MCP servers and local CLIs its loops and the As
 - **THEN** its runs are offered `search_threads` and `read_thread` only
 
 ### Requirement: A project uses its Space's repositories
-A project SHALL use a repository when any of these holds: its Space lists the repository and it is in this Mac's workspace, matched by GitHub identity; the human added it to this project; or an open ticket of this project works there, whether or not the project is archived. The first SHALL be worked out when it is read, so that a Space edit, including one synced from another Mac, takes effect with no write to projects. A project SHALL NOT use fewer repositories than its Space lists on this Mac, and no setting SHALL give a project every workspace repository. Only the human SHALL change a project's added repositories or a Space's list, except that a rule the human set MAY add to a Space's list (see "A Space can follow root folders"). New tickets in a repository an open ticket holds SHALL be allowed until the last open one there closes, when it SHALL leave the project unless it was added.
+A project SHALL use a repository when any of these holds: its Space lists the repository and it is in this Mac's workspace, matched by GitHub identity; the human added it to this project; or an open ticket of this project works there, whether or not the project is archived. The first SHALL be worked out when it is read, so that a Space edit, including one synced from another Mac, takes effect with no write to projects. A project SHALL NOT use fewer repositories than its Space lists on this Mac, and no setting SHALL give a project every workspace repository. Only the human SHALL change a project's added repositories or a Space's list. New tickets in a repository an open ticket holds SHALL be allowed until the last open one there closes, when it SHALL leave the project unless it was added.
 
 #### Scenario: A repository joins a Space
 - **WHEN** the human adds `Vyttle-LLC/wiffletree` to Vyttle, or that edit arrives from another Mac
@@ -252,7 +252,7 @@ A project SHALL use a repository when any of these holds: its Space lists the re
 
 #### Scenario: A repository in no Space
 - **WHEN** a project needs a repository that no Space lists
-- **THEN** it reaches it only through Add to this project, and moving Space keeps it
+- **THEN** it reaches it only through Add to this project, or a coordinator's `request_repository` the human approves in the Inbox, and moving Space keeps it
 
 #### Scenario: An addition the Space later lists
 - **WHEN** the human added a repository, its Space later lists it, the human edits the project's other additions, and the Space then drops it

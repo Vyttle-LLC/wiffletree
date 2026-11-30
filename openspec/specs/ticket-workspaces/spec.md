@@ -31,7 +31,7 @@ A ticket SHALL belong to one project coordinator and one repository that the pro
 
 #### Scenario: Repository outside the project
 - **WHEN** the coordinator of project Billing, in the Vyttle Space, calls `create_ticket` with `wiffletree`, which the project does not use
-- **THEN** the host rejects it with "Project Billing does not use repository wiffletree: Vyttle does not list it and it was not added to this project. Ask the human to add it to Vyttle on the Repositories page, or to this project from its Overview.", and creates no worktree or branch
+- **THEN** the host rejects it with "Project Billing does not use repository wiffletree: Vyttle does not list it and it was not added to this project. A coordinator asks for it with request_repository, and the human answers in the Inbox.", and creates no worktree or branch
 
 #### Scenario: Repeated creation is idempotent
 - **WHEN** `create_ticket` is called twice with the same title, brief and repository
