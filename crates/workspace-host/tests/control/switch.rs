@@ -2073,8 +2073,20 @@ fn way_5_off_the_row_alone_lost_once_no_key_or_exemption_is_left() {
 
 /// Objects in the table's place that have its five columns and keep no row, each not an ordinary
 /// table of those columns alone.
-fn other_tables() -> [(&'static str, &'static str); 3] {
+fn other_tables() -> [(&'static str, &'static str); 5] {
     [
+        (
+            "the tag generated",
+            "DROP TABLE control_switch;
+             CREATE TABLE control_switch (id INTEGER PRIMARY KEY, state TEXT NOT NULL,
+                 number BLOB NOT NULL, change BLOB NOT NULL, tag BLOB AS (x'00') VIRTUAL);",
+        ),
+        (
+            "the tag generated and stored",
+            "DROP TABLE control_switch;
+             CREATE TABLE control_switch (id INTEGER PRIMARY KEY, state TEXT NOT NULL,
+                 number BLOB NOT NULL, change BLOB NOT NULL, tag BLOB AS (x'00') STORED);",
+        ),
         (
             "a generated column",
             "DROP TABLE control_switch;

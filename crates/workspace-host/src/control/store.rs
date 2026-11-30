@@ -403,11 +403,13 @@ impl Host {
         if (self.db).query_row(gone, [], |row| row.get(0))? {
             return Ok(StoredSwitch::Missing);
         }
-        // An ordinary table, so no virtual one, with no hidden or generated column beside its own.
+        // An ordinary table, so no virtual one, with no hidden or generated column, be it one of
+        // its own or beside them.
         let ours = "SELECT (SELECT type FROM pragma_table_list('control_switch')
              WHERE schema = 'main' AND name = 'control_switch') IS 'table'
              AND ?1 IS (SELECT group_concat(name, ',') FROM
-             (SELECT name FROM pragma_table_xinfo('control_switch') ORDER BY cid))";
+             (SELECT name FROM pragma_table_xinfo('control_switch') ORDER BY cid))
+             AND NOT EXISTS (SELECT 1 FROM pragma_table_xinfo('control_switch') WHERE hidden != 0)";
         let ours: bool = (self.db).query_row(ours, [SWITCH_COLUMNS], |row| row.get(0))?;
         ensure!(ours, "The switch's table is not this host's");
         let sql = format!("SELECT {SWITCH_COLUMNS} FROM control_switch LIMIT 2");
