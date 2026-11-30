@@ -6,7 +6,7 @@ Each ticket is done when its acceptance holds, its tests pass, and each of its m
 
 There is no 1.1 any more: it was the Keychain test, which failed (design, decision 2). Nothing here writes or tests a Keychain item.
 
-- [x] 1.2 The gate: `FACE_ID_IN_RELEASES`, line 19 of `terminal.rs` made from it, and the host's option. `a_release_with_terminals_checks_control`, and its run in `release.yml`. `the_switch_goes_on_only_with_the_check`.
+- [x] 1.2 The gate: `FACE_ID_IN_RELEASES`, line 19 of `terminal.rs` made from it (undone in H2: two decisions, with an assertion between them), and the host's option. `a_release_with_terminals_checks_control`, and its run in `release.yml`. `the_switch_goes_on_only_with_the_check`.
 - [x] 1.3 Make shared: the clock, what was taken away and not saved, the records still to be written. No behaviour of Terminal changes; its tests are not edited.
 - [x] 1.4 Vectors copied byte for byte, checked by Rust that computes each value and by `scripts/check_control_vectors.swift`.
 - [x] 1.5 The store: five tables, tags of four kinds, rows read as they are, of any type. The switch's row as "H1 writes it and never acts on it" of contract section 10 says, and no more. Forget, View only, Remove, pairing again and ending an exemption delete their rows.

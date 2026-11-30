@@ -632,7 +632,9 @@ fn the_switch_goes_on_only_with_the_check() {
 }
 
 /// Run in CI, and by the release workflow built as a release and as the beta are. A host that has
-/// terminals as a release would have them must check a device's change, or this fails.
+/// terminals as a release would have them must check a device's change, or this fails. Whether
+/// releases have terminals is a decision of its own, which does not compile on while they do not
+/// set Face ID for Control up; that says nothing of whether the check is made, which this does.
 #[test]
 fn a_release_with_terminals_checks_control() {
     // As a release has them, and forced on, so that there is always something to look at.

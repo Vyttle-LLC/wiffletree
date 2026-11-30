@@ -364,9 +364,9 @@ All seven are always there. A client reads a note that has more fields, and one 
 
 ## 11. The release gate
 
-Today one line decides whether a release has terminals: `pub const TERMINALS_IN_RELEASES: bool = false;`, `crates/workspace-core/src/terminal.rs:19` [E14]. It becomes one decision for both:
+Today one line decides whether a release has terminals: `pub const TERMINALS_IN_RELEASES: bool = false;`, `crates/workspace-core/src/terminal.rs:19` [E14]. Control's is another. They are two decisions, with an assertion between them:
 
-- H1 adds `pub const FACE_ID_IN_RELEASES: bool = false;` to `crates/workspace-core/src/face_id.rs`, and line 19 becomes `pub const TERMINALS_IN_RELEASES: bool = FACE_ID_IN_RELEASES;`. Nothing else may set either.
+- H1 adds `pub const FACE_ID_IN_RELEASES: bool = false;` to `crates/workspace-core/src/face_id.rs`. `TERMINALS_IN_RELEASES` stays a constant of its own, with `const _: () = assert!(!TERMINALS_IN_RELEASES || FACE_ID_IN_RELEASES);` beside it, so a build that would have terminals in releases without Face ID for Control does not compile. Nothing else may set either. (H1 made the one an alias of the other; H2 undid that: Michael decides about Terminal in releases by itself.)
 - The gate covers **giving**: `control_enroll_open`, `control_enroll`, `control_allow`, `control_make_code`, `control_exempt` with `true`, `control_set_required` with `true`.
 - **It never covers the check.** A release with the gate closed, started where the switch is on, still checks. Status, nonce, check, resume, recover, forget, disable, switching off, ending an exemption and reading all work in it, or the gate would itself lock someone out.
 - `available` in status and access says what the gate says.
@@ -383,7 +383,11 @@ The switch's row is read and written as section 10 says with the gate open or cl
 
 **The test** `the_switch_goes_on_only_with_the_check`, in H1, in raw JSON, with the gate open, a key in force and a code made. It sends `control_set_required` with `true`. Refused: the switch's row is as it was, byte for byte, `required` is false, and no `welcome` has `control-check`. Accepted: an unchecked `send` from that device is refused with the code `face_id_needed`, and after a restart too. There is no third way to pass, so the switch cannot come before the check, and the check cannot be taken out from under it.
 
-**Before that line may become `true`:** H1, H2 and H3 merged; H2's adversarial review passed at the merged commit; K1 and A2 in a build of the iPhone app; A3's checklist done on a real iPhone, including a change of faces, the recovery code and a setup over Screen Sharing; Terminal's own iPhone and desktop parts done; and Michael's yes to that change by itself. It is one commit that changes that line, the test that pins it, and nothing else.
+**Before `FACE_ID_IN_RELEASES` may become `true`:** H1, H2 and H3 merged; H2's adversarial review passed at the merged commit; K1 and A2 in a build of the iPhone app; A3's checklist done on a real iPhone, including a change of faces, the recovery code and a setup over Screen Sharing; and Michael's yes to that change by itself.
+
+**Before `TERMINALS_IN_RELEASES` may:** all of that; Terminal's own iPhone and desktop parts done; and Michael's yes to that change by itself, which is another.
+
+Each is one commit that changes that line, the test that pins it, and nothing else.
 
 **The test** `a_release_with_terminals_checks_control`, in `crates/workspace-host/tests/`, in H1, is written in raw JSON so that it compiles without the check. It starts a host with terminals as `terminals_on(true)` says, which is what a release gets in whatever build the test runs [E14]. If that host offers `terminal`, it requires three things: that `welcome` has `control-check`; that the host, started again with the vectors' host key and their sealed `required` row in its store, accepts the device's connection; and that it refuses an unchecked `send` with the code `face_id_needed` or `face_id_not_set_up`. Every host of these tests has a `key` option, and none reads the Keychain. A host whose check was not compiled in, or is not called, fails one of them, in ordinary CI, at the commit that turns terminals on. `release.yml` also runs it built as a release and as the beta, with the defaults of that build, beside the existing two [E15], where a filter that matches nothing fails. A constant that merely says the check exists would not do: it could be true while nothing calls the check. H2 makes the test run with terminals forced on besides, so that it stops passing for want of anything to look at.
 

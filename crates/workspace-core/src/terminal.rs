@@ -15,17 +15,21 @@ pub const TERMINAL_PIECE_BYTES: usize = 64 * 1024;
 /// The most rows or columns a terminal has.
 pub const MAX_TERMINAL_SIDE: u16 = 1000;
 
-/// Whether releases have terminals.
-pub const TERMINALS_IN_RELEASES: bool = crate::face_id::FACE_ID_IN_RELEASES;
+/// Whether releases have terminals, a decision of its own.
+pub const TERMINALS_IN_RELEASES: bool = false;
+// Not before they set Face ID for Control up: a build that would have them without it does not
+// compile.
+const _: () = assert!(!TERMINALS_IN_RELEASES || crate::face_id::FACE_ID_IN_RELEASES);
+/// Whether this build is a release. The beta is one too.
+pub(crate) const RELEASE: bool =
+    option_env!("WIFFLETREE_VERSION").is_some() || option_env!("WIFFLETREE_CHANNEL").is_some();
 /// Whether a build has terminals. It guards against a mistake, not against a program running as
 /// the user: a local build has them.
 pub const fn terminals_on(release: bool) -> bool {
     !release || TERMINALS_IN_RELEASES
 }
-/// Whether this build does. The beta is a release too.
-pub const TERMINALS_ON: bool = terminals_on(
-    option_env!("WIFFLETREE_VERSION").is_some() || option_env!("WIFFLETREE_CHANNEL").is_some(),
-);
+/// Whether this build does.
+pub const TERMINALS_ON: bool = terminals_on(RELEASE);
 /// What a host without terminals answers a command about them.
 pub const TERMINALS_OFF: &str = "Terminal is not available in this version of Wiffletree";
 

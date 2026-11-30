@@ -9,8 +9,12 @@ pub const CONTROL_SIGNATURE_LABEL: &str = "wiffletree-control-v1";
 pub const CONTROL_SETUP_LABEL: &str = "wiffletree-control-enroll-v1";
 /// The signed action.
 pub const CONTROL_CHECK: &str = "check";
-/// Whether this build sets Face ID for Control up. It decides nothing about the check.
-pub const CONTROL_AVAILABLE: bool = crate::TERMINALS_ON;
+/// Whether a build sets Face ID for Control up. It decides nothing about the check.
+pub const fn control_available(release: bool) -> bool {
+    !release || crate::face_id::FACE_ID_IN_RELEASES
+}
+/// Whether this build does.
+pub const CONTROL_AVAILABLE: bool = control_available(crate::terminal::RELEASE);
 /// What a host that does not set it up answers a command that gives.
 pub const CONTROL_UNAVAILABLE: &str =
     "Face ID for Control is not available in this version of Wiffletree";
@@ -315,6 +319,13 @@ mod tests {
     }
     fn vectors() -> Value {
         serde_json::from_str(VECTORS).unwrap()
+    }
+
+    /// Only who decides that releases set Face ID for Control up changes this.
+    #[test]
+    fn a_release_does_not_set_face_id_up_and_a_local_build_does() {
+        assert!(!control_available(true));
+        assert!(control_available(false));
     }
 
     #[test]
