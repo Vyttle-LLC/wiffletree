@@ -433,6 +433,9 @@ fn merge(job: &Job, tools: &Tools, method: MergeMethod) -> Decided {
             "GitHub refused the merge: {}. Nothing was merged",
             answer.error
         )),
+        Err(error) if runtime::never_started(&error) => {
+            Decided::Unread(format!("{error:#}. Nothing was merged"))
+        }
         // `gh` was started and gave no answer: it was stopped at its deadline.
         Err(_) => match recover(job, tools) {
             Decided::Merged { commit, .. } => Decided::Merged {
@@ -470,12 +473,12 @@ fn recover(job: &Job, tools: &Tools) -> Decided {
             commit: pr.merge_commit,
         },
         Ok(pr) if pr.state == PrState::Open => Decided::Unfinished,
+        Ok(pr) if pr.state == PrState::Closed => Decided::Refused(format!(
+            "PR #{number} is closed at {} on GitHub, so Wiffletree merged nothing",
+            short_sha(&pr.head)
+        )),
         Ok(pr) => Decided::Stopped(format!(
-            "PR #{number} is {} at {} on GitHub, so Wiffletree merged nothing",
-            match pr.state {
-                PrState::Merged => "merged",
-                _ => "closed",
-            },
+            "PR #{number} is merged at {} on GitHub, so Wiffletree merged nothing",
             short_sha(&pr.head)
         )),
         Err(error) => Decided::Stopped(format!(
@@ -2316,6 +2319,84 @@ mod tests {
             );
             assert!(notes[0].1.contains(why), "{name}: {notes:?}");
             assert!(f.ticket().merging.is_none(), "{name}");
+        }
+    }
+
+    /// `gh pr merge` gives no answer, and what GitHub says when it is read back, or that the
+    /// command never started, decides what the human and the agent are told.
+    #[test]
+    fn a_merge_without_an_answer_is_told_as_github_reads_it_back() {
+        type Answer = fn() -> anyhow::Error;
+        fn late() -> anyhow::Error {
+            anyhow::anyhow!("gh was stopped at its deadline")
+        }
+        let (nothing, unknown) = ("Nothing was", "It isn’t known whether anything was");
+        let cases: [(&str, Answer, &str, &str); 4] = [
+            ("closed", late, nothing, "it changed before"),
+            ("merged at another head", late, unknown, "it was stopped"),
+            ("read back failed", late, unknown, "it was stopped"),
+            (
+                "never started",
+                || {
+                    runtime::gh_answer(Path::new("/nonexistent"), &["pr"])
+                        .err()
+                        .unwrap()
+                },
+                nothing,
+                "Git or GitHub refused it",
+            ),
+        ];
+        for (name, answer, ask, why) in cases {
+            let (mut f, fake) = ready();
+            let item = asked(&mut f, &fake);
+            f.host.resolve_attention(&item.id, "approved").unwrap();
+            let job = f.host.answer_merge(&item.id, true).unwrap().unwrap();
+            let tools = Tools {
+                gh: Arc::new({
+                    let answers = fake.tools.gh.clone();
+                    let fake = Fake {
+                        github: fake.github.clone(),
+                        tools: fake.tools.clone(),
+                    };
+                    let sent = std::sync::atomic::AtomicBool::new(false);
+                    move |path, args| {
+                        if args[..2] == ["pr", "merge"] {
+                            sent.store(true, std::sync::atomic::Ordering::Relaxed);
+                            match name {
+                                "closed" => fake.set(180, "state", json!("CLOSED")),
+                                "merged at another head" => {
+                                    fake.set(180, "state", json!("MERGED"));
+                                    fake.set(180, "headRefOid", json!("another"));
+                                }
+                                _ => {}
+                            }
+                            return Err(answer());
+                        }
+                        let sent = sent.load(std::sync::atomic::Ordering::Relaxed);
+                        if sent && name == "read back failed" {
+                            bail!("gh could not run: Git query timed out");
+                        }
+                        answers(path, args)
+                    }
+                }),
+                git: fake.tools.git.clone(),
+            };
+            let (_, sending) = f.host.record_merge(run(&job, &tools), false).unwrap();
+            let sending = sending.unwrap();
+            f.host.record_merge(run(&sending, &tools), false).unwrap();
+            let notes = notes(&f);
+            assert_eq!(notes.len(), 1, "{name}: {notes:?}");
+            assert_eq!(
+                notes[0].0,
+                format!("{ask} merged in allowed-org/app"),
+                "{name}"
+            );
+            assert!(notes[0].1.contains(why), "{name}: {notes:?}");
+            let told = messages(&f.host).pop().unwrap();
+            assert!(told.contains("was not merged"), "{name}: {told}");
+            if name == "never started" {
+                assert!(told.contains("Nothing was merged"), "{told}");
+            }
         }
     }
 

@@ -396,7 +396,7 @@ fn cut_text(text: &str, room: usize) -> String {
 /// The most a name takes in a host sentence, inside a JSON string: the sentences that repeat a
 /// name must fit the card whatever name an agent chooses.
 const MOST_NAME: usize = 160;
-const NAME_START: usize = 90;
+const NAME_START: usize = 80;
 const NAME_END: usize = 40;
 
 /// A name an agent can choose, as it stands in the host's own sentences: Git lets a branch hold
@@ -428,7 +428,7 @@ pub fn shown(name: &str) -> String {
     let start = fit(&mut lengths.iter(), NAME_START);
     let end = fit(&mut lengths.iter().rev(), NAME_END);
     let (start, end) = (&drawn[..start], &drawn[drawn.len() - end..]);
-    let hash = hex(&Sha256::digest(name)[..8]);
+    let hash = hex(&Sha256::digest(name)[..16]);
     format!("{}{CUT}{hash}{CUT}{}", start.concat(), end.concat())
 }
 fn hex(bytes: &[u8]) -> String {
@@ -547,11 +547,19 @@ fn is_blocked(ticket: &Ticket) -> bool {
     (ticket.verification.as_ref()).is_some_and(|v| v.outcome == VerificationOutcome::Blocked)
 }
 /// The review's rows, for the commit the card is about.
-fn review_details(card: &mut Card, ticket: &Ticket, commit: &str) {
+fn review_details(card: &mut Card, ticket: &Ticket, commit: &str, unreviewed: &[String]) {
     let Some(review) = &ticket.verification else {
         return;
     };
-    card.detail("Review", review.review_line(commit));
+    // A commit past the reviewed one does not have its changes, as the review's line would say.
+    let passed = review.outcome == VerificationOutcome::Passed;
+    card.detail(
+        "Review",
+        match passed && !unreviewed.is_empty() {
+            true => review.passed_line(),
+            false => review.review_line(commit),
+        },
+    );
     if !review.is_full_review()
         && let Some(full_review) = ticket.last_full_review()
     {

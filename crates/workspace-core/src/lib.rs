@@ -2636,10 +2636,14 @@ pub struct PublishRequest {
     /// The numbers of `size`.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub counts: Option<CommitCounts>,
-    /// The commit carries the change the ticket's earlier pull request merged, worked out when
+    /// The ticket's earlier pull request whose merged change the commit carries, worked out when
     /// the item that opens another was raised.
-    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
-    pub same_as_ended: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub same_as_ended: Option<u64>,
+    /// The commits the push takes that no review checked, as the publish's check found them:
+    /// `waived` leaves them out when no waiver covers them any more.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub unreviewed: Vec<String>,
 }
 /// How much a publish request's push sends.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]

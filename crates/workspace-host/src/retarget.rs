@@ -65,6 +65,7 @@ pub(crate) fn run(job: &Job, tools: &Tools) -> Outcome {
         // `gh` that was started and gave no answer was stopped at its deadline.
         let answer = match (tools.gh)(&job.checkout, &args) {
             Ok(answer) => answer,
+            Err(error) if runtime::never_started(&error) => return Err(error),
             Err(error) => return Ok(Moved::Unfinished(format!("{error:#}"))),
         };
         ensure!(
@@ -741,22 +742,24 @@ pub(crate) mod tests {
     fn each_end_of_an_approved_move_tells_the_human_what_happened() {
         let nothing = "Nothing was moved in allowed-org/app";
         let unknown = "It isn’t known whether anything was moved in allowed-org/app";
-        // `gh` refused it, and `gh` was stopped at its deadline.
-        for (refuses, ask, why) in [
-            (true, nothing, "Git or GitHub refused it"),
-            (false, unknown, "it was stopped"),
+        // `gh` refused it, could not start, and was stopped at its deadline.
+        for (end, ask, why) in [
+            ("refused", nothing, "Git or GitHub refused it"),
+            ("never started", nothing, "Git or GitHub refused it"),
+            ("late", unknown, "it was stopped"),
         ] {
             let mut f = fixture();
             let item = asked_to_main(&mut f);
             let job = approve(&mut f, &item).unwrap();
             let (mut tools, _) = offline();
-            tools.gh = Arc::new(move |_, _| match refuses {
-                true => Ok(runtime::GhAnswer {
+            tools.gh = Arc::new(move |_, args| match end {
+                "never started" => runtime::gh_answer(Path::new("/nonexistent"), args),
+                "refused" => Ok(runtime::GhAnswer {
                     status: crate::publish::tests::exit(1),
                     output: String::new(),
                     error: "no".into(),
                 }),
-                false => bail!("gh could not run: Git query timed out"),
+                _ => bail!("gh could not run: Git query timed out"),
             });
             f.host.record_retarget(run(&job, &tools)).unwrap();
             let notes = notes(&f);

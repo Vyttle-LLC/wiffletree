@@ -255,7 +255,8 @@ fn the_reason_is_frozen_with_the_item() {
         VerificationOutcome,
         Change,
         PublishAsk,
-        &'a [(Change, &'a str)],
+        // Each change, and what it adds to the card: `None` leaves the card as it was.
+        &'a [(Change, Option<&'a str>)],
         bool,
     );
     let cases: [Case; 4] = [
@@ -264,7 +265,11 @@ fn the_reason_is_frozen_with_the_item() {
             VerificationOutcome::Passed,
             nothing,
             PublishAsk::NotAllowed,
-            &[(nothing, ""), (allow, "This wouldn’t ask now."), (ask, "")],
+            &[
+                (nothing, None),
+                (allow, Some("This wouldn’t ask now.")),
+                (ask, None),
+            ],
             true,
         ),
         (
@@ -273,9 +278,9 @@ fn the_reason_is_frozen_with_the_item() {
             nothing,
             PublishAsk::NotAllowed,
             &[
-                (nothing, ""),
-                (allow, "The review ended blocked."),
-                (ask, ""),
+                (nothing, None),
+                (allow, Some("The review ended blocked.")),
+                (ask, None),
             ],
             true,
         ),
@@ -288,9 +293,9 @@ fn the_reason_is_frozen_with_the_item() {
             },
             PublishAsk::AlwaysAsk,
             &[
-                (nothing, ""),
-                (allow_and_stop_asking, "This wouldn’t ask now."),
-                (deny, "isn’t an owner you let Wiffletree publish to"),
+                (nothing, None),
+                (allow_and_stop_asking, Some("This wouldn’t ask now.")),
+                (deny, Some("isn’t an owner you let Wiffletree publish to")),
             ],
             true,
         ),
@@ -300,8 +305,8 @@ fn the_reason_is_frozen_with_the_item() {
             allow,
             PublishAsk::BlockedReview,
             &[
-                (nothing, ""),
-                (ask, "Publishing is set to “Always ask first” here."),
+                (nothing, None),
+                (ask, Some("Publishing is set to “Always ask first” here.")),
             ],
             false,
         ),
@@ -316,9 +321,19 @@ fn the_reason_is_frozen_with_the_item() {
             assert!(publish(&mut f).is_none(), "{name}");
             let promised = shows(&f, "You’re asked again before a pull request opens.");
             assert_eq!(promised, asks_again, "{name}");
+            let read = card(&f);
             change(&mut f);
             assert_eq!(request(&f).ask, Some(frozen), "{name}");
-            assert!(shows(&f, drawn), "{name}: {drawn}");
+            match drawn {
+                Some(drawn) => assert!(shows(&f, drawn), "{name}: {drawn}"),
+                None => assert_eq!(card(&f), read, "{name}"),
+            }
+            // A reason is said once, as why it asks or as what came since.
+            let json = serde_json::to_string(&card(&f)).unwrap();
+            for reason in ["isn’t an owner you let", "Publishing is set to"] {
+                assert!(json.matches(reason).count() <= 1, "{name}: {json}");
+            }
+            let drawn = drawn.unwrap_or("nothing");
             assert_eq!(
                 shows(&f, "You’re asked again before a pull request opens."),
                 promised,
@@ -464,14 +479,121 @@ fn the_change_the_earlier_pull_request_merged_is_worked_out_when_asked() {
         publish(&mut f).expect("the push does not ask");
         assert!(pushed(&mut f).is_none());
         assert_eq!(request(&f).ask, Some(PublishAsk::EndedPullRequest));
-        assert_eq!(request(&f).same_as_ended, same);
+        assert_eq!(request(&f).same_as_ended, same.then_some(45));
         assert_eq!(shows(&f, "It’s the same change #45 merged."), same);
-        // Frozen: what is read about the earlier one later does not make it up again.
+        // Frozen: another pull request read later neither makes it up nor takes its number.
         let mut ticket = f.ticket();
-        ticket.pull_request.as_mut().unwrap().head = "later".into();
+        let verified = git(&f.worktree, &["rev-parse", "HEAD"]);
+        let later = ticket.pull_request.as_mut().unwrap();
+        (later.head, later.number, later.state) = (verified, 50, PrState::Merged);
         f.host.save_ticket(&ticket).unwrap();
-        assert_eq!(request(&f).same_as_ended, same);
+        assert_eq!(shows(&f, "It’s the same change #45 merged."), same);
+        assert!(!shows(&f, "the same change #50"));
     }
+}
+
+/// A waiver recorded at the review cap stops covering its commits once the cap is raised, and
+/// the publish's check then finds commits that no review checked and no waiver names.
+#[test]
+fn commits_no_review_checked_are_said_without_a_waiver_too() {
+    let mut f = fixture();
+    let unreviewed = f.commit("c.txt", "three\n");
+    let mut ticket = f.ticket();
+    ticket.waiver = Some(format!("Only {unreviewed}"));
+    ticket.waived_commits = vec![unreviewed.clone()];
+    f.host.save_ticket(&ticket).unwrap();
+    with_pr(&mut f, PrState::Merged, "tide-client");
+    let verified = f.ticket().verification.unwrap();
+    let mut ticket = f.ticket();
+    ticket.pull_request.as_mut().unwrap().head = verified.verified_commit().unwrap().into();
+    f.host.save_ticket(&ticket).unwrap();
+    publish(&mut f);
+    assert_eq!(
+        request(&f).waived,
+        None,
+        "below the cap no waiver covers it"
+    );
+    let said = "Review passed, except 1 commit no review checked.";
+    for _ in ["push", "open"] {
+        assert!(shows(&f, said));
+        assert!(!shows(&f, "Review passed for this change."));
+        assert!(!shows(&f, "the same change"));
+        assert!(shows(&f, short_sha(&unreviewed)));
+        if request(&f).step == PublishStep::Push {
+            approve(&mut f).unwrap();
+            pushed(&mut f);
+        }
+    }
+    assert_eq!(request(&f).step, PublishStep::OpenPullRequest);
+    assert_eq!(request(&f).same_as_ended, None);
+}
+
+#[test]
+fn a_title_and_description_are_marked_as_their_callers() {
+    for (caller, by) in [
+        ("implementer", "implementer"),
+        ("coordinator", "coordinator"),
+        ("keeper", "agent"),
+        ("gone", "agent"),
+    ] {
+        let mut f = fixture();
+        publish(&mut f);
+        approve(&mut f).unwrap();
+        pushed(&mut f);
+        let ticket = f.ticket();
+        let other = (f.host)
+            .assign_ticket(&ticket.id, Role::Tester, Provider::Claude, "Do", None)
+            .unwrap();
+        let mut ticket = f.ticket();
+        ticket.publishing.as_mut().unwrap().caller = match caller {
+            "implementer" => f.implementer.id.clone(),
+            "coordinator" => f.coordinator.id.clone(),
+            "keeper" => other.id,
+            _ => "gone".into(),
+        };
+        f.host.save_ticket(&ticket).unwrap();
+        let card = serde_json::to_value(card(&f)).unwrap();
+        assert_eq!(card["read"]["by"], by, "{caller}");
+        assert_eq!(card["body"][1]["from"], "publishing.title");
+        assert_eq!(card["body"][1]["by"], by, "{caller}");
+    }
+}
+
+/// A look that could not compare the changes is made again, and until then the card says
+/// nothing of them.
+#[test]
+fn a_look_that_could_not_compare_is_made_again() {
+    let mut f = fixture();
+    publish(&mut f);
+    let read = card(&f).revision;
+    let base = git(&f.worktree, &["rev-parse", "refs/remotes/origin/main"]);
+    let gone = ["update-ref", "-d", "refs/remotes/origin/main"];
+    let back = ["update-ref", "refs/remotes/origin/main", base.as_str()];
+    f.commit("c.txt", "three\n");
+    git(&f.repository, &gone);
+    assert!(!look_now(&mut f, BRANCHES_REFRESH_MS));
+    assert_eq!(card(&f).revision, read);
+    git(&f.repository, &back);
+    assert!(look_now(&mut f, 2 * BRANCHES_REFRESH_MS));
+    assert!(!card(&f).can_approve());
+    // The head moves on, and cannot be compared: what was known of another head is not kept.
+    f.commit("d.txt", "four\n");
+    git(&f.repository, &gone);
+    assert!(look_now(&mut f, 3 * BRANCHES_REFRESH_MS));
+    assert_eq!(card(&f).revision, read);
+    git(&f.repository, &back);
+    assert!(look_now(&mut f, 4 * BRANCHES_REFRESH_MS));
+    assert!(shows(&f, "The branch changed since this was asked."));
+}
+
+#[test]
+fn a_command_that_never_started_sent_nothing() {
+    let never = crate::runtime::gh_answer(Path::new("/nonexistent"), &["pr"])
+        .err()
+        .unwrap();
+    assert!(matches!(publish::unanswered(&never), StepResult::Failed(_)));
+    let late = anyhow::anyhow!("Git query timed out");
+    assert!(matches!(publish::unanswered(&late), StepResult::Unfinished));
 }
 
 fn look_now(f: &mut Fixture, at: i64) -> bool {
@@ -559,7 +681,7 @@ fn branches_are_looked_at_once_in_each_interval_and_never_while_nothing_waits() 
     assert!(!card(&f).can_approve());
     // A worktree that cannot be read leaves it too.
     let checks = f.host.branches_due(12 * BRANCHES_REFRESH_MS).unwrap();
-    let unread = vec![(checks[0].request.id.clone(), None)];
+    let unread = vec![(checks[0].request.id.clone(), Look::Unread)];
     assert!(!f.host.record_branches(unread));
     assert!(!card(&f).can_approve());
     // Answered: nothing waits.

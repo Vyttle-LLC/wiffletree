@@ -94,7 +94,8 @@ fn a_ticket_stored_before_publishing_decodes_and_a_request_round_trips() {
             deletions: 7,
             since_push: true,
         }),
-        same_as_ended: true,
+        same_as_ended: Some(45),
+        unreviewed: vec!["1f09b2d0".into()],
     };
     ticket.publishing = Some(request.clone());
     ticket.pushed = Some("9e03c1b".into());

@@ -652,8 +652,8 @@ impl Publication {
         }
     }
     /// Whether the check `run` makes would refuse an approval of `request` because the branch
-    /// has other changes.
-    pub(crate) fn branch_changed(&self, request: &PublishRequest) -> bool {
+    /// has other changes, when that can be told.
+    pub(crate) fn branch_changed(&self, request: &PublishRequest) -> Option<bool> {
         publish::branch_changed(
             &self.ticket,
             self.repository.clone(),

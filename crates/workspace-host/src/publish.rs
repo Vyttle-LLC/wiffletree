@@ -110,6 +110,8 @@ pub(crate) struct Checked {
     waived: Option<CommitWaiver>,
     /// Why the human decides, in the caller's words, after a blocked review without a waiver.
     reason: Option<CallerReason>,
+    /// The commits past the verified one, also when no waiver covers them any more.
+    unreviewed: Vec<String>,
 }
 
 /// Whether `commit` contains `older`. A commit this repository does not have is not contained.
@@ -320,8 +322,7 @@ fn push(job: &Job, tools: &Tools) -> StepResult {
     match (tools.git)(&job.worktree, &args) {
         Ok(pushed) if pushed.status.success() => StepResult::Pushed { already: false },
         Ok(pushed) => StepResult::Failed(format!("git push failed{}", pushed.reason())),
-        // Git was started and gave no answer: it was stopped at the push's deadline.
-        Err(_) => StepResult::Unfinished,
+        Err(error) => unanswered(&error),
     }
 }
 
@@ -422,8 +423,7 @@ fn open_pull_request(job: &Job, tools: &Tools) -> StepResult {
             }
         }
         Ok(answer) => StepResult::Failed(format!("gh pr create failed: {}", answer.error)),
-        // `gh` was started and gave no answer: it was stopped at its deadline.
-        Err(_) => StepResult::Unfinished,
+        Err(error) => unanswered(&error),
     }
 }
 
@@ -449,8 +449,7 @@ fn edit_pull_request(job: &Job, tools: &Tools) -> StepResult {
     match (tools.gh)(&job.worktree, &args) {
         Ok(answer) if answer.status.success() => StepResult::Edited,
         Ok(answer) => StepResult::Failed(format!("gh pr edit failed: {}", answer.error)),
-        // `gh` was started and gave no answer: it was stopped at its deadline.
-        Err(_) => StepResult::Unfinished,
+        Err(error) => unanswered(&error),
     }
 }
 
@@ -688,7 +687,8 @@ impl Host {
             ask: None,
             approved: None,
             counts: Some(counts),
-            same_as_ended: false,
+            same_as_ended: None,
+            unreviewed: checked.unreviewed,
         });
         self.save_ticket(ticket)?;
         self.start_step(ticket, &checked.repository)
@@ -714,7 +714,7 @@ impl Host {
             PublishStep::EditPullRequest => "pull_request_edit",
         };
         request.ask = Some(ask);
-        request.same_as_ended = is_same_as_ended(ticket, &request);
+        request.same_as_ended = same_as_ended(ticket, &request);
         // The text states the rules as they stand now, as the card it is drawn from does.
         let ask = now.unwrap_or(PublishAsk::EndedPullRequest);
         let item = self.request_attention(
@@ -864,9 +864,10 @@ pub(crate) fn check(
             .filter(|_| !waived_commits.is_empty())
             .map(|reason| CommitWaiver {
                 reason: reason.into(),
-                commits: waived_commits,
+                commits: waived_commits.clone(),
             }),
         reason: None,
+        unreviewed: waived_commits,
         repository,
     })
 }
@@ -928,27 +929,48 @@ fn promised_ask(request: &PublishRequest) -> Option<PublishAsk> {
 
 /// Whether opening a pull request would open the change the ticket's earlier one merged. The
 /// publish's own check, made when it was asked, already found that the commit is the verified
-/// one or has its patch.
-fn is_same_as_ended(ticket: &Ticket, request: &PublishRequest) -> bool {
+/// one or has its patch, unless it found commits no review checked.
+fn same_as_ended(ticket: &Ticket, request: &PublishRequest) -> Option<u64> {
     let verified = ticket.verification.as_ref();
     let verified = verified.and_then(Verification::verified_commit);
-    request.step == PublishStep::OpenPullRequest
-        && (request.waived.as_ref()).is_none_or(|waived| waived.commits.is_empty())
-        && (ticket.ended_pull_request())
-            .is_some_and(|pr| pr.state == PrState::Merged && Some(pr.head.as_str()) == verified)
+    let reviewed = request.step == PublishStep::OpenPullRequest && request.unreviewed.is_empty();
+    (ticket.ended_pull_request())
+        .filter(|pr| reviewed && pr.state == PrState::Merged && Some(pr.head.as_str()) == verified)
+        .map(|pr| pr.number)
 }
 
 /// Whether the answer's check would end the request because the branch has other changes.
+/// `None` when the changes could not be compared.
 pub(crate) fn branch_changed(
     ticket: &Ticket,
     repository: Repository,
     base: &stacks::Base,
     waived: Option<&str>,
     request: &PublishRequest,
-) -> bool {
+) -> Option<bool> {
     let checked = check(ticket, repository, base, waived)
         .and_then(|checked| recheck_checked(checked, request));
-    checked.is_err_and(|error| error.is::<live::BranchChanged>())
+    // A refusal for something else leaves open whether the changes were compared.
+    let compared = match checked {
+        Err(error) if !error.is::<live::BranchChanged>() => {
+            let verified = ticket.verification.as_ref()?.verified_commit()?;
+            live::verified_head(ticket, verified, || Ok(base.clone()), waived).map(drop)
+        }
+        checked => checked.map(drop),
+    };
+    match compared {
+        Ok(()) => Some(false),
+        Err(error) => error.is::<live::BranchChanged>().then_some(true),
+    }
+}
+
+/// How a step's command that gave no answer ended: one that never started sent nothing, and any
+/// other was stopped at its deadline.
+pub(crate) fn unanswered(error: &anyhow::Error) -> StepResult {
+    match runtime::never_started(error) {
+        true => StepResult::Failed(format!("{error:#}")),
+        false => StepResult::Unfinished,
+    }
 }
 
 /// The repository, when the ticket still passes its checks and would send what the request

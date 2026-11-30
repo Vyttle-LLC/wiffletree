@@ -216,40 +216,46 @@ impl<'a> Step<'a> {
             card.fact(Tone::Good, &self.passed());
         }
     }
-    fn waived_commits(&self) -> &[String] {
-        (self.request.waived.as_ref()).map_or(&[], |waived| &waived.commits)
+    /// The commits no review checked, whether or not a waiver still covers them.
+    fn unreviewed_commits(&self) -> &[String] {
+        match &self.request.waived {
+            Some(waived) if self.request.unreviewed.is_empty() => &waived.commits,
+            _ => &self.request.unreviewed,
+        }
     }
     fn review(&self, card: &mut Card) {
         let ticket = self.facts.ticket;
-        let commits = self.waived_commits();
-        if self.request.outcome == VerificationOutcome::Blocked {
-            let mut sentences =
-                vec![(!self.covers_all()).then(|| "The review ended blocked.".to_owned())];
-            sentences.extend(open_problems(ticket));
-            sentences.push(unreviewed(commits));
-            card.fact(Tone::Danger, &sentences);
-            findings(card, ticket);
-        } else if !commits.is_empty() {
+        let commits = self.unreviewed_commits();
+        let blocked = self.request.outcome == VerificationOutcome::Blocked;
+        if !blocked && !commits.is_empty() {
             let except = format!(
                 "Review passed, except {} no review checked.",
                 counted(commits.len(), "commit", "commits")
             );
             card.fact(Tone::Caution, &[Some(except)]);
         }
+        if blocked || !ticket.open_findings().is_empty() {
+            let ended = blocked && !self.covers_all();
+            let mut sentences = vec![ended.then(|| "The review ended blocked.".to_owned())];
+            sentences.extend(open_problems(ticket));
+            sentences.push(unreviewed(commits).filter(|_| blocked));
+            card.fact(Tone::Danger, &sentences);
+            findings(card, ticket);
+        }
         if let Some(waived) = &self.request.waived {
             card.words(By::Agent, "Waiver", &waived.reason);
         }
     }
     fn passed(&self) -> Vec<Option<String>> {
-        if self.request.outcome != VerificationOutcome::Passed || !self.waived_commits().is_empty()
+        if self.request.outcome != VerificationOutcome::Passed
+            || !self.unreviewed_commits().is_empty()
         {
             return vec![];
         }
-        let merged = self.ended.filter(|pr| pr.state == PrState::Merged);
-        match merged.filter(|_| self.request.same_as_ended) {
-            Some(pr) => vec![
+        match self.request.same_as_ended {
+            Some(number) => vec![
                 Some("Review passed.".into()),
-                Some(format!("It’s the same change #{} merged.", pr.number)),
+                Some(format!("It’s the same change #{number} merged.")),
             ],
             None => vec![Some("Review passed for this change.".into())],
         }
@@ -472,10 +478,11 @@ impl<'a> Step<'a> {
             );
         }
         if !self.newer_review {
-            review_details(card, self.facts.ticket, &request.commit);
+            let unreviewed = self.unreviewed_commits();
+            review_details(card, self.facts.ticket, &request.commit, unreviewed);
         }
         let branches = (request.branch.as_str(), request.base.as_str());
         commit_details(card, branches, &request.repository, &request.commit);
-        unreviewed_details(card, self.waived_commits());
+        unreviewed_details(card, self.unreviewed_commits());
     }
 }

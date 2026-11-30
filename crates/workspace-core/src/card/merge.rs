@@ -86,7 +86,7 @@ pub fn merge_approval(facts: &MergeFacts) -> Option<Card> {
     if let Some(method) = request.method {
         card.detail("Method", capitalized(method.label()));
     }
-    review_details(&mut card, ticket, &request.head);
+    review_details(&mut card, ticket, &request.head, &request.unreviewed);
     let branches = (request.branch.as_str(), request.base.as_str());
     commit_details(&mut card, branches, &request.repository, &request.head);
     unreviewed_details(&mut card, &request.unreviewed);

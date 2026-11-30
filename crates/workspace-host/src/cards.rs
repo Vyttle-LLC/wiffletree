@@ -35,26 +35,33 @@ pub(crate) struct BranchCheck {
     publication: checkout::Publication,
 }
 impl BranchCheck {
-    /// Reads the head, and runs the answer's own check only when it moved. `None` when the head
-    /// could not be read, which leaves what was known.
-    pub(crate) fn run(&self) -> Option<Seen> {
-        let head = runtime::git_output(&self.worktree, &["rev-parse", "HEAD"]).ok()?;
+    /// Reads the head, and runs the answer's own check only when it moved.
+    fn run(&self) -> Look {
+        let Ok(head) = runtime::git_output(&self.worktree, &["rev-parse", "HEAD"]) else {
+            return Look::Unread;
+        };
         let head = head.trim().to_owned();
-        match &self.seen {
-            Some(seen) if seen.head == head => Some(seen.clone()),
-            None if head == self.request.commit => Some(Seen {
-                head,
-                changed: false,
-            }),
-            _ => Some(Seen {
-                changed: self.publication.branch_changed(&self.request),
-                head,
-            }),
-        }
+        let changed = match &self.seen {
+            Some(seen) if seen.head == head => Some(seen.changed),
+            None if head == self.request.commit => Some(false),
+            _ => self.publication.branch_changed(&self.request),
+        };
+        changed.map_or(Look::NotCompared, |changed| {
+            Look::Seen(Seen { head, changed })
+        })
     }
 }
+/// What became of a look.
+pub(crate) enum Look {
+    Seen(Seen),
+    /// The head could not be read, which leaves what was known.
+    Unread,
+    /// The head moved and its changes could not be compared: nothing is known of it, and the
+    /// next look compares again.
+    NotCompared,
+}
 /// What became of each request's look.
-pub(crate) type Looks = Vec<(String, Option<Seen>)>;
+pub(crate) type Looks = Vec<(String, Look)>;
 pub(crate) fn look(checks: &[BranchCheck]) -> Looks {
     (checks.iter())
         .map(|check| (check.request.id.clone(), check.run()))
@@ -109,9 +116,14 @@ impl Host {
         let changed = |seen: &std::collections::HashMap<String, Seen>, id: &String| {
             seen.get(id).is_some_and(|seen| seen.changed)
         };
-        for (request, seen) in &looks {
-            if let Some(seen) = seen.clone().or_else(|| before.get(request).cloned()) {
-                self.branches.seen.insert(request.clone(), seen);
+        for (request, look) in &looks {
+            let known = match look {
+                Look::Seen(seen) => Some(seen),
+                Look::Unread => before.get(request),
+                Look::NotCompared => None,
+            };
+            if let Some(seen) = known {
+                self.branches.seen.insert(request.clone(), seen.clone());
             }
         }
         (looks.iter()).any(|(id, _)| changed(&before, id) != changed(&self.branches.seen, id))

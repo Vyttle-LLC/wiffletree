@@ -17,10 +17,11 @@ An approval's prompt lists facts and never says why the human is asked or what e
 
 - `ticket-publishing`: the card, the frozen reason, the revision, the branch check and the note.
 - `ticket-merging`: the card, its revision and the note.
+- `ticket-workspaces`: what a stacked ticket rebased off its merged parent is measured from.
 
 ## Impact
 
-- `workspace-core`: `card.rs`, `Attention.card`, `PublishRequest` (`ask`, `approved`, `counts`, `same_as_ended`), `RetargetRequest.ask`, `ResolveAttention.revision`.
+- `workspace-core`: `card.rs`, `Attention.card`, `PublishRequest` (`ask`, `approved`, `counts`, `same_as_ended`, `unreviewed`), `RetargetRequest.ask`, `ResolveAttention.revision`.
 - `workspace-host`: `cards.rs`, `publish.rs`, `merge.rs`, `retarget.rs`, one event of the actor.
 - Neither app draws a card yet. An older app ignores the field and sends no revision; a newer one against an older host finds no card. An older store loads unchanged, and a request from before has no card and is answered as before.
 - Permission, repository, evaluators, questions and Wiffletree's other notes get their cards in their own change.
