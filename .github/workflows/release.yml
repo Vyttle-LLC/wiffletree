@@ -62,6 +62,10 @@ jobs:
           "${core[@]}" | tee /dev/stderr | grep "$passed"
           "${host[@]}" | tee /dev/stderr | grep "$passed"
           env -u WIFFLETREE_VERSION WIFFLETREE_CHANNEL=beta "${core[@]}" | tee /dev/stderr | grep "$passed"
+          control=(cargo test --locked -p workspace-host --test control -- --exact
+            a_release_with_terminals_checks_control)
+          "${control[@]}" | tee /dev/stderr | grep "$passed"
+          env -u WIFFLETREE_VERSION WIFFLETREE_CHANNEL=beta "${control[@]}" | tee /dev/stderr | grep "$passed"
 
       - name: Import the Developer ID certificate
         run: |

@@ -11,8 +11,10 @@ use crate::remote::{
     uptime::{Uptime, uptime},
 };
 use crate::service::{Reply, Requests};
-use crate::waiting::Waiting;
-pub(crate) use crate::waiting::{MAX_RECORDS, RETRY, Unsaved};
+#[cfg(test)]
+pub(crate) use crate::waiting::MAX_RECORDS;
+use crate::waiting::{Kept, Use, Waiting};
+pub(crate) use crate::waiting::{RETRY, Unsaved};
 use anyhow::{Context, Result};
 use networks::Network;
 use session::Session;
@@ -142,7 +144,8 @@ impl DerefMut for Terminals {
 impl Terminals {
     /// Whether something taken from the device was not saved.
     pub(crate) fn denies(&self, device: &str) -> bool {
-        (self.unsaved.iter()).any(|unsaved| unsaved.device() == Some(device))
+        let mut unsaved = self.unsaved.iter();
+        unsaved.any(|it| it.told_by() == Use::Terminal && it.device() == Some(device))
     }
     /// Refuses a command about terminals that this host, without them, does not run.
     pub(crate) fn refuse_if_off(&self, command: &workspace_core::Command) -> Result<()> {
@@ -156,7 +159,7 @@ impl Terminals {
         self.unsaved.contains(&Unsaved::Network(network))
     }
     pub(crate) fn keep(&mut self, at: i64, record: Record) {
-        self.waiting.keep(at, record);
+        self.waiting.keep_any(at, Kept::Terminal(record));
         self.changed = true;
     }
     /// What changed since the last time, if anything did: the notes raised, by kind.

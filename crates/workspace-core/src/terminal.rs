@@ -16,7 +16,7 @@ pub const TERMINAL_PIECE_BYTES: usize = 64 * 1024;
 pub const MAX_TERMINAL_SIDE: u16 = 1000;
 
 /// Whether releases have terminals.
-pub const TERMINALS_IN_RELEASES: bool = false;
+pub const TERMINALS_IN_RELEASES: bool = crate::face_id::FACE_ID_IN_RELEASES;
 /// Whether a build has terminals. It guards against a mistake, not against a program running as
 /// the user: a local build has them.
 pub const fn terminals_on(release: bool) -> bool {

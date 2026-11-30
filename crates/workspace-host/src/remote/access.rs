@@ -21,6 +21,8 @@ pub(crate) enum Row {
     HostProcess,
     /// Using a terminal, and cutting a device off: only a device with Control, never the host.
     Terminal,
+    /// Setting Face ID for Control up and being checked: likewise.
+    Control,
 }
 
 /// The row each command belongs to. Every command is named, so a new one must be classified.
@@ -240,7 +242,26 @@ pub(crate) fn row(command: &Command) -> Row {
         | Command::TerminalStop { .. }
         | Command::TerminalSetNetwork { .. }
         | Command::TerminalDismissNote { .. }
-        | Command::TerminalRemoveNotAllowed { .. } => Row::RemoteAccess,
+        | Command::TerminalRemoveNotAllowed { .. }
+        | Command::ControlAccess
+        | Command::ControlHistory
+        | Command::ControlEnrollOpen { .. }
+        | Command::ControlEnrollClose { .. }
+        | Command::ControlAllow { .. }
+        | Command::ControlDecline { .. }
+        | Command::ControlDisable { .. }
+        | Command::ControlExempt { .. }
+        | Command::ControlMakeCode { .. }
+        | Command::ControlSetRequired { .. }
+        | Command::ControlDismissNote { .. }
+        | Command::ControlRemoveNotAllowed { .. } => Row::RemoteAccess,
+        Command::ControlStatus
+        | Command::ControlEnroll { .. }
+        | Command::ControlNonce
+        | Command::ControlCheck { .. }
+        | Command::ControlResume { .. }
+        | Command::ControlRecover { .. }
+        | Command::ControlForget => Row::Control,
         Command::TerminalStatus
         | Command::TerminalEnroll { .. }
         | Command::TerminalForget
@@ -263,8 +284,10 @@ pub(crate) fn check(command: &Command, level: AccessLevel, host: &str) -> Result
     let view_only = || format!("View only: {host} refuses changes from this device");
     match (row(command), level) {
         (Row::Read | Row::HostPath, _) => Ok(()),
-        (Row::Scan | Row::Change | Row::Terminal, AccessLevel::ViewOnly) => Err(view_only()),
-        (Row::Terminal, AccessLevel::Control) => Ok(()),
+        (Row::Scan | Row::Change | Row::Terminal | Row::Control, AccessLevel::ViewOnly) => {
+            Err(view_only())
+        }
+        (Row::Terminal | Row::Control, AccessLevel::Control) => Ok(()),
         (Row::Change, AccessLevel::Control) => match command {
             Command::Send { attachments, .. } | Command::SendToAssistant { attachments, .. }
                 if !attachments.is_empty() =>

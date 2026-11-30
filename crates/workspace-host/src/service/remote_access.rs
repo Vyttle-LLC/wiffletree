@@ -27,6 +27,7 @@ impl Actor {
             Command::SetRemoteAccess { enabled } => {
                 if !enabled {
                     self.end_all_terminals();
+                    self.end_all_control();
                     self.remote.apply(false);
                 }
                 let mut settings = self.host.settings();
@@ -44,10 +45,14 @@ impl Actor {
                 // What is in memory goes first, so that nothing the store does keeps it.
                 let lowered = *level == AccessLevel::ViewOnly;
                 let ended = lowered && self.end_device(device_id);
+                if lowered {
+                    self.end_control(device_id);
+                }
                 self.remote.close_device(device_id);
                 let mut forgotten = Ok(());
                 if lowered {
                     forgotten = self.forget_device(device_id, None, ended).1;
+                    forgotten = forgotten.and(self.take_all_control(device_id));
                 }
                 let set = self.host.set_device_level(device_id, *level);
                 let saved = self.row_saved(device_id, &set);
@@ -68,8 +73,10 @@ impl Actor {
             }
             Command::RemoveDevice { device_id } => {
                 let ended = self.end_device(device_id);
+                self.end_control(device_id);
                 self.remote.close_device(device_id);
                 let (_, forgotten) = self.forget_device(device_id, None, ended);
+                let forgotten = forgotten.and(self.take_all_control(device_id));
                 let removed = self.host.remove_device(device_id);
                 let saved = self.row_saved(device_id, &removed);
                 self.saved(Unsaved::Row(device_id.clone()), saved);
@@ -80,6 +87,7 @@ impl Actor {
                 self.saved_with_row(device_id);
                 drop(forgotten);
             }
+            command if command.is_control_access() => return self.control_access_command(command),
             command => return self.terminal_access_command(command),
         }
         Ok(serde_json::to_value(self.remote_state()?)?)
@@ -146,7 +154,10 @@ impl Actor {
             }
             ToActor::TerminalTick => {
                 self.expire_terminals();
-                self.terminals.rest();
+                self.expire_control();
+                if self.remote.control.setups.is_empty() {
+                    self.terminals.rest();
+                }
                 None
             }
             ToActor::Authenticate {
@@ -178,7 +189,11 @@ impl Actor {
             } => {
                 // The exchange has taken its pairing mode already; one opened since stays open.
                 // A device paired again starts anew, so what it had of terminals goes.
-                let (_, forgotten) = self.turn_terminal_off(&pairing::key_id(&key), None);
+                // So does its Control key, with its code, and its exemption.
+                let id = pairing::key_id(&key);
+                self.end_control(&id);
+                let (_, forgotten) = self.turn_terminal_off(&id, None);
+                let forgotten = forgotten.and(self.take_all_control(&id));
                 let stored = forgotten.and_then(|()| self.host.add_device(&key, &name, now()));
                 let stored = stored.and_then(|device| {
                     // A row of its own from now, whatever was to become of the last.
@@ -223,6 +238,7 @@ impl Actor {
             Ok(None) => {
                 // Removed while connected: its connections close now if they have not, and what
                 // it has of terminals goes if the host did not remove it.
+                self.end_control(device);
                 if let Err(error) = self.turn_terminal_off(device, None).1 {
                     eprintln!("Turning off the Terminal of a removed device: {error:#}");
                 }
@@ -243,6 +259,11 @@ impl Actor {
         }
         if command.is_device_terminal() {
             self.terminal_command(&connection, stored, command, reply, sent);
+            return None;
+        }
+        if command.is_device_control() {
+            let answer = self.control_command(&connection, &stored, command);
+            let _ = reply.try_send(answer.map_err(|e| format!("{e:#}")));
             return None;
         }
         let reader = Reader::Device(level);

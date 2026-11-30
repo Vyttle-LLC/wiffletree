@@ -44,6 +44,9 @@ pub mod capability {
     /// The terminal commands, listed only for a Control device. In a client's `Hello` it asks
     /// for the `terminal` event.
     pub const TERMINAL: &str = "terminal";
+    /// Face ID for Control's check, which no host makes yet, so none lists it. In a client's
+    /// `Hello` it asks for Control's Inbox notes.
+    pub const CONTROL_CHECK: &str = "control-check";
 }
 
 /// The newest protocol both ranges, each `[oldest, newest]`, include.
