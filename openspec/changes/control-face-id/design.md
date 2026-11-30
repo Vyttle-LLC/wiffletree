@@ -1,6 +1,6 @@
 ## Context
 
-[contract.md](contract.md) is the wire contract. This is why it is so, what each choice costs, what it does not stop, and where the approved design was wrong about the code. Everything about code that exists is at `6dc0f91c` (#320, #321 and #322) and has an `[E…]` in the [evidence table](#evidence). Nothing of Control is built.
+[contract.md](contract.md) is the wire contract. This is why it is so, what each choice costs, what it does not stop, and where the approved design was wrong about the code. Everything about code that exists is at `6dc0f91c` (#320, #321 and #322) and has an `[E…]` in the [evidence table](#evidence). Of Control, H1 is built.
 
 The design it carries out is in the project's folder (`design.md`, `appendix.md`, `pending.md`, 28 and 29 Nov 2026).
 
@@ -19,7 +19,7 @@ Each has its cost and what it does not stop. Michael decided the open ones on 29
   - *Cost:* Allow and an exemption fail if the row cannot be written, and so do the deletes when there is none. A false "on", new lockouts and a new note (contract section 10; lockouts 19, 19a, 19b and what is new in 18). A phone that shows false warnings after a restored backup.
   - *Does not stop:* the eight ways off of contract section 10, the one list of them. And the phone's warning stops nothing.
   - *Off works even if the store refuses it*, in memory and until the restart. Otherwise a damaged page or a program's trigger could lock every device to reading for good, with the human at the Mac clicking. The restart falls back to on, which is the safe side.
-  - *H1 writes the row and never acts on it.* It has no check, so it has no switch to act on, and what reads the row comes with the check in H2's one merge. It writes the first `not_required`, so that the update to H2 can't switch it on, and changes no row that is there. *Cost:* H1 on a store whose row says required is open, as any older build is (way 7).
+  - *H1 writes the row and never acts on it.* It has no check, so it has no switch to act on, and what reads the row comes with the check in H2's one merge. It writes the first `not_required`, so that the update to H2 can't switch it on while the row and the host's key are as they were, and changes no row that is there. *Cost:* H1 on a store whose row says required is open, as any older build is (way 7).
 
 **3. Control comes from a tag, not from a level.** With the switch on, a device may change things only with a tagged key that was just signed with, or a tagged exemption. The level in `devices` takes away (View only) and never gives. So a level changed in the store from View only to Control gives what an unchecked Control device has, which is to read, and `terminal_turn_off`. And **existing levels at the update need nothing**: no level is tagged, so none is blessed. *Cost:* none. *Does not stop:* with the switch off, a changed level is full Control, as today. A key or exemption row from before the device was lowered, put back together with the level, counts again. Terminal reads the level for itself and has the same limit, which its documentation states.
 
@@ -108,7 +108,7 @@ What stops each, and what is left, in plain words. "As the user" means a program
 | 15 | The store cannot be read | nothing | none | SS |
 | 16 | A store from an older backup, with the switch on in it | reading | none, or a code of that time | SS: set up |
 | 17 | The Keychain item cannot be read (locked, overwritten by any program, or a build it does not list) | nothing | none | SS. So today |
-| 18 | The Keychain item is gone, or the folder moved, or the Mac migrated | nothing: a new host key | none | SS: pair everything again. So today. **New:** if the store has a row of the switch, the new key does not fit it and the switch is on, so turn it off there before setting up |
+| 18 | The Keychain item is gone, or the folder moved, or the Mac migrated | nothing: a new host key | none | SS: pair everything again. So today. **New:** if the store has a row of the switch, the new key does not fit it, so a host that makes the check is on: turn it off there before setting up. Under H1, which has no switch, turn it off after the update |
 | 19 | **A false on:** the row is damaged, unsealed, unreadable, or gone beside a tagged key or exemption, by damage or by a program, and the human may never have turned it on | reading, for every device; changes by a device with a key in force, after its face | its face, or the recovery code | SS: the switch off, which makes the table again. `switch_lost` says it |
 | 19a | The same as 19, and **the store takes no write of the row**: locked, full, or damaged past making the table again | as 19, and turning it off works until the restart. After each restart it is on again | as 19 | SS: the switch off, after every restart, until the store is mended. Allow and an exemption work if a row is there or cannot be read, and fail if there is none |
 | 19b | There is no row, and a Forget, Remove, View only or ended exemption whose row cannot be written | as 14, 14a and 14b: what was to go is denied | as there | as there |

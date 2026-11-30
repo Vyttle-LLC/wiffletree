@@ -75,8 +75,12 @@ A build that stores keys and does not make the check SHALL NOT read the row or a
 This does not stop a program that edits the store. The contract's section 10 lists each way that the switch is still off or unasked, some by damage alone, and the Mac says nothing of the switch in the first seven.
 
 #### Scenario: The update
-- **WHEN** a key was allowed or a device exempted before the host had a check, and it is updated to one that has
+- **WHEN** a key was allowed or a device exempted before the host had a check, its row is as it was then written, the host has the same key, and it is updated to one that makes the check
 - **THEN** the switch is off
+
+#### Scenario: The update after a new host key
+- **WHEN** a build without the check wrote the row, the host's key was then made anew, a device was allowed under it, and the host is updated to one that makes the check
+- **THEN** the switch is on, everyone can read, and the human can turn it off at the Mac
 
 #### Scenario: The row deleted beside a key
 - **WHEN** the row alone is deleted and the host starts where a tagged key or exemption exists
