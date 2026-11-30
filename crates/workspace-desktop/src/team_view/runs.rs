@@ -253,6 +253,27 @@ fn heading(title: String, status: String, color: Hsla) -> Div {
         .child(pill(status, color))
 }
 
+/// A run's rubric, each criterion's id and text, which the coordinator wrote and the run froze.
+fn rubric_section(run: &MethodRun, p: Palette) -> Div {
+    let rubric = (run.rubric.iter()).map(|criterion| {
+        div()
+            .flex()
+            .items_start()
+            .gap_2()
+            .child(mono(criterion.id.clone(), p).w(px(24.)).flex_none())
+            .child(hint(criterion.text.clone(), p).flex_1().min_w_0())
+    });
+    div()
+        .flex()
+        .flex_col()
+        .gap_1()
+        .child(eyebrow_line(
+            "RUBRIC · written by the coordinator, frozen for this run",
+            p,
+        ))
+        .children(rubric)
+}
+
 /// A hill climb: its stages, its frozen rubric, the last council's next step, and a row for the
 /// first version and each round with each criterion's mark against the best commit so far.
 pub(super) fn hill_climb_block(ticket: &Ticket, run: &MethodRun, p: Palette) -> Div {
@@ -262,14 +283,6 @@ pub(super) fn hill_climb_block(ticket: &Ticket, run: &MethodRun, p: Palette) -> 
         true => p.yellow,
         false => p.subtle,
     };
-    let rubric = (run.rubric.iter()).map(|criterion| {
-        div()
-            .flex()
-            .items_start()
-            .gap_2()
-            .child(mono(criterion.id.clone(), p).w(px(24.)).flex_none())
-            .child(hint(criterion.text.clone(), p).flex_1().min_w_0())
-    });
     let rounds = run.rounds(councils);
     let last_done = rounds.iter().rev().find(|c| c.combined.is_some());
     let next = last_done.and_then(|council| {
@@ -340,11 +353,7 @@ pub(super) fn hill_climb_block(ticket: &Ticket, run: &MethodRun, p: Palette) -> 
             status_color,
         ))
         .child(stage_strip(stages, at, p))
-        .child(eyebrow_line(
-            "RUBRIC · written by the coordinator, frozen for this run",
-            p,
-        ))
-        .children(rubric)
+        .child(rubric_section(run, p))
         .child(
             hint(
                 "Compared against: the best commit so far. Changing the rubric starts a new run.",
@@ -445,6 +454,7 @@ pub(super) fn attempts_block(ticket: &Ticket, run: Option<&MethodRun>, p: Palett
     frame(p)
         .child(heading(title, status, p.green))
         .child(stage_strip(stages, at, p))
+        .children(run.map(|run| rubric_section(run, p)))
         .children(rows)
         .children(unused)
         .children(summary)

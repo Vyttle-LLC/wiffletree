@@ -675,3 +675,75 @@ fn the_coordinators_instructions_carry_each_method_with_the_humans_rules() {
     let implementer = f.host.session_instructions(&f.implementer).unwrap();
     assert!(!implementer.contains("### Method:"));
 }
+
+#[test]
+fn no_attempt_is_added_once_one_was_kept() {
+    let mut f = Fixture::new();
+    f.attempt_b();
+    f.tool("keep_attempt", json!({"attempt":"A"})).unwrap();
+    let refused = refusal(f.tool("create_attempt", json!({})));
+    assert!(
+        refused.contains("already kept attempt A; attempts are added only before one is kept"),
+        "{refused}"
+    );
+    assert_eq!(f.ticket().attempts.len(), 2);
+}
+
+#[test]
+fn an_implementer_with_a_focus_is_attempt_as_and_keeping_a_takes_its_report() {
+    let mut f = Fixture::new();
+    let repository = f.ticket.repository_id.clone();
+    let ticket = f
+        .host
+        .create_ticket(&f.coordinator.id, &repository, "Results view", "Show them")
+        .unwrap();
+    let focused = f
+        .host
+        .assign_ticket(
+            &ticket.id,
+            Role::Implementer,
+            Provider::Claude,
+            "Build",
+            Some("Store"),
+        )
+        .unwrap();
+    f.ticket = ticket;
+    f.attempt_b();
+    let a = f.ticket().attempt("A").unwrap().clone();
+    assert_eq!(a.implementer.as_deref(), Some(focused.id.as_str()));
+    commit(&f.worktree(), "a.txt");
+    f.report(&focused.id, "ready_for_testing");
+    let b = f
+        .ticket()
+        .attempt("B")
+        .unwrap()
+        .implementer
+        .clone()
+        .unwrap();
+    f.report(&b, "blocked");
+    f.tool("keep_attempt", json!({"attempt":"A"})).unwrap();
+    assert_eq!(f.ticket().state, TicketState::ReadyForTesting);
+}
+
+#[test]
+fn keeping_b_while_a_council_runs_leaves_its_members_and_the_council_ends_with_their_replies() {
+    let mut f = Fixture::new();
+    let a_head = commit(&f.worktree(), "a.txt");
+    f.attempt_b();
+    let b_head = commit(&f.attempt_worktree("B"), "b.txt");
+    f.tool("convene_council", json!({"council":"Code council","mode":"rank","subject":{"commits":[a_head, b_head]},"rubric":["Simpler"]}))
+        .unwrap();
+    let members = [f.member(0), f.member(1)];
+    f.tool("keep_attempt", json!({"attempt":"B"})).unwrap();
+    for member in &members {
+        assert!(!f.host.session(member).unwrap().archived);
+    }
+    f.reply(0, rank_reply(&[&["B", "A"]])).unwrap();
+    f.reply(1, rank_reply(&[&["B", "A"]])).unwrap();
+    let ticket = f.ticket();
+    assert!(ticket.running_council().is_none());
+    assert_eq!(
+        ticket.councils[0].combined.as_ref().unwrap().order,
+        ["B", "A"]
+    );
+}

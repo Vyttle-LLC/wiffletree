@@ -9,7 +9,8 @@ impl Host {
     /// `create_attempt`: adds the ticket's next attempt, B then C, on a new branch named after
     /// the ticket's with `-b` or `-c` and a worktree beside its own, both from the commit where
     /// the ticket's branch left its base. Refused at three attempts, once the ticket has a
-    /// verification cycle or a pull request, and for a ticket that is accepted or closed.
+    /// verification cycle or a pull request, once an attempt was kept, and for a ticket that is
+    /// accepted or closed.
     pub fn create_attempt(&mut self, ticket_id: &str) -> Result<Attempt> {
         let mut ticket = self.ticket(ticket_id)?;
         ensure!(
@@ -24,6 +25,15 @@ impl Host {
             ticket.title
         );
         ensure!(
+            ticket
+                .attempts
+                .iter()
+                .all(|a| a.state == AttemptState::Open),
+            "Ticket \"{}\" already kept attempt {}; attempts are added only before one is kept",
+            ticket.title,
+            ticket.own_attempt()
+        );
+        ensure!(
             ticket.attempts.len() < MAX_ATTEMPTS,
             "Ticket \"{}\" has attempts A, B and C; a ticket has at most three attempts",
             ticket.title
@@ -33,7 +43,9 @@ impl Host {
         let tip = format!("refs/heads/{}", ticket.branch);
         let start = worktrees::merge_base(&repository, base.measured(), &tip)?;
         if ticket.attempts.is_empty() {
-            let implementer = self.existing_assignment(&ticket.id, Role::Implementer, None)?;
+            // A's implementer, whatever its focus.
+            let implementer = (self.attempt_agents(&ticket, attempt::FIRST)?.into_iter())
+                .find(|agent| agent.role == Role::Implementer);
             ticket.attempts.push(Attempt {
                 letter: attempt::FIRST.into(),
                 branch: ticket.branch.clone(),
@@ -184,7 +196,8 @@ impl Host {
         self.stop_archived(&archived);
         Ok(ticket)
     }
-    /// The ticket's unarchived agents working on attempt `letter`.
+    /// The ticket's unarchived agents working on attempt `letter`. Council members and PR
+    /// keeper agents work in folders of their own, not in an attempt.
     fn attempt_agents(&self, ticket: &Ticket, letter: &str) -> Result<Vec<Session>> {
         let mut agents = vec![];
         for runtime in self.runtimes()? {
@@ -192,7 +205,8 @@ impl Host {
                 && runtime_attempt(&runtime) == letter
             {
                 let session = self.session(&runtime.session_id)?;
-                if !session.archived {
+                if !session.archived && !matches!(session.role, Role::CouncilMember | Role::Keeper)
+                {
                     agents.push(session);
                 }
             }

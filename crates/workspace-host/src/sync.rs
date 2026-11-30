@@ -4183,6 +4183,8 @@ pub(crate) mod tests {
         );
         let behaviors = behaviors::stock_sentences(Skill::Coordinating);
         let sent = host.instructions(Role::ProjectOrchestrator);
+        // The methods follow the coordinator's own skill.
+        let (sent, _) = sent.split_once("\n## Methods\n").unwrap();
         assert!(sent.ends_with(&format!("{text}\n{behaviors}")));
     }
 
