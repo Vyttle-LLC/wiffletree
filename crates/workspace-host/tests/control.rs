@@ -2636,11 +2636,7 @@ fn a_row_that_is_there_is_left_byte_for_byte_and_nothing_is_read_from_it_while_t
         .into_iter()
         .map(|(name, sql)| (name, Some(sql)))
         .collect();
-    cases.extend([
-        ("good, required", None),
-        ("good, not required", None),
-        ("gone", None),
-    ]);
+    cases.extend([("good, required", None), ("good, not required", None)]);
     for (name, sql) in cases {
         let studio = studio();
         let version = |studio: &Studio| -> i64 {
@@ -2649,8 +2645,7 @@ fn a_row_that_is_there_is_left_byte_for_byte_and_nothing_is_read_from_it_while_t
         let made = version(&studio);
         let sql = sql.unwrap_or_else(|| match name {
             "good, required" => good_row(&studio, "required"),
-            "good, not required" => good_row(&studio, "not_required"),
-            _ => "DROP TABLE control_switch;".into(),
+            _ => good_row(&studio, "not_required"),
         });
         tamper(&studio, &sql);
         let before = dump(&studio, "control_switch");
@@ -2728,11 +2723,6 @@ fn a_row_that_is_there_is_left_byte_for_byte_and_nothing_is_read_from_it_while_t
         // The next start reads it.
         let required = phone.status().required;
         assert_eq!(required, name != "good, not required", "{name}");
-        if name == "gone" {
-            // Made again, with no row.
-            assert_eq!(switch_row(&studio), None);
-            continue;
-        }
         same(&studio, "a stop and start");
         let (data, key) = stopped(studio);
         let opened = Host::open(data.path()).unwrap();

@@ -153,7 +153,7 @@ impl Row {
 
 /// What is where the switch's row should be.
 enum StoredSwitch {
-    /// The table this host made, with no row.
+    /// The table this host made, with no row, or nothing of its name.
     Missing,
     Good {
         required: bool,
@@ -294,8 +294,14 @@ impl Host {
                 change: remote::random_bytes(CHANGE_BYTES)?,
             },
         };
+        self.make_control_switch()?;
         self.insert_control_switch(host, seal.switch.state_to_keep(), &row)?;
         Ok(Some(row))
+    }
+    fn make_control_switch(&self) -> Result<()> {
+        Ok(self.db.execute_batch(&format!(
+            "CREATE TABLE IF NOT EXISTS control_switch {SWITCH_TABLE}"
+        ))?)
     }
     fn insert_control_switch(&self, host: &KeyPair, state: &str, row: &Held) -> Result<()> {
         let tag = switch_tag(host, state, row.number, &row.change);
@@ -377,8 +383,13 @@ impl Host {
         }
     }
     fn sealed_control_switch(&self, host: Option<&KeyPair>) -> Result<StoredSwitch> {
-        let ours = "SELECT (SELECT type FROM sqlite_schema WHERE name = 'control_switch')
-             IS 'table' AND ?1 IS (SELECT group_concat(name, ',') FROM
+        let gone = "SELECT NOT EXISTS (SELECT 1 FROM sqlite_schema
+             WHERE type != 'trigger' AND name = 'control_switch' COLLATE NOCASE)";
+        if (self.db).query_row(gone, [], |row| row.get(0))? {
+            return Ok(StoredSwitch::Missing);
+        }
+        let ours = "SELECT (SELECT type FROM sqlite_schema
+             WHERE type != 'trigger' AND name = 'control_switch') IS 'table' AND ?1 IS (SELECT group_concat(name, ',') FROM
              (SELECT name FROM pragma_table_info('control_switch') ORDER BY cid))";
         let ours: bool = (self.db).query_row(ours, [SWITCH_COLUMNS], |row| row.get(0))?;
         ensure!(ours, "The switch's table is not this host's");

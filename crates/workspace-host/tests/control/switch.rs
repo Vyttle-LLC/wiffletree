@@ -47,7 +47,10 @@ pub(super) fn edited(studio: Studio, edit: impl FnOnce(&Store)) -> Studio {
     edit(&store);
     drop(store);
     let options = control::Options { available: true };
-    Studio::with_key(data, 0, coordinator, LIMITS, true, key, options)
+    let studio = Studio::with_key(data, 0, coordinator, LIMITS, true, key, options);
+    // It answers, whatever it says, once it has started, which is when it reads the row.
+    let _ = host(&studio, json!({"type": "remote_access"}));
+    studio
 }
 fn sql(sql: impl Into<String>) -> impl FnOnce(&Store) {
     let sql = sql.into();
@@ -1157,6 +1160,92 @@ fn with_no_row_and_no_key_of_the_hosts_a_delete_is_not_saved() {
     forget(&studio, &id).unwrap();
     assert_eq!(count(&studio, "control_keys"), 0);
     assert_eq!(stored(&studio), Some(("required".into(), 9)));
+}
+
+/// A table that is not there is no row, so the delete of the last key or exemption writes both, or
+/// leaves what the next start finds in its place, which is on.
+#[test]
+fn a_table_taken_away_while_it_is_on_never_leaves_the_next_start_off() {
+    let forgets: Change = |studio, phone| {
+        phone.check(studio);
+        phone.call(json!({"type": "control_forget"})).map(drop)
+    };
+    std::thread::scope(|scope| {
+        for (what, damage, gone) in [
+            ("dropped", "DROP TABLE control_switch", true),
+            ("renamed", "ALTER TABLE control_switch RENAME TO gone", true),
+            (
+                "dropped, with a trigger of its name",
+                "DROP TABLE control_switch;
+                 CREATE TRIGGER control_switch AFTER INSERT ON devices BEGIN SELECT 1; END",
+                true,
+            ),
+            (
+                "a view",
+                "DROP TABLE control_switch; CREATE VIEW control_switch AS SELECT 1 AS id",
+                false,
+            ),
+            (
+                "a view of it renamed",
+                "ALTER TABLE control_switch RENAME TO gone;
+                 CREATE VIEW Control_Switch AS SELECT * FROM gone",
+                false,
+            ),
+            (
+                "other columns",
+                "DROP TABLE control_switch; CREATE TABLE control_switch (id, other)",
+                false,
+            ),
+        ] {
+            scope.spawn(move || {
+                let own = ("control_forget", "control_keys", forgets);
+                for (name, table, take) in takes().into_iter().chain([own]) {
+                    let what = format!("{what}: {name} {table}");
+                    let (studio, mut phone) = without_row(0);
+                    leave_only(&studio, table);
+                    tamper(&studio, &numbered(&studio.key, "required", 9));
+                    tamper(&studio, damage);
+                    let before = dump_schema(&studio);
+                    take(&studio, &mut phone).unwrap_or_else(|e| panic!("{what}: {e}"));
+                    assert_eq!(given(&studio), (0, 0), "{what}");
+                    assert_eq!(on_and_why(&studio), (true, None), "{what}");
+                    let problem = match gone {
+                        true => {
+                            let row = Some(("required".into(), 9));
+                            assert_eq!(stored(&studio), row, "{what}");
+                            None
+                        }
+                        false => {
+                            assert_eq!(dump_schema(&studio), before, "{what}: it is left");
+                            Some(Unreadable)
+                        }
+                    };
+                    let studio = restart(studio);
+                    assert_eq!(on_and_why(&studio), (true, problem), "{what}");
+                }
+            });
+        }
+    });
+}
+/// What the store has that bears the switch's name.
+fn dump_schema(studio: &Studio) -> Vec<(String, Option<String>)> {
+    let store = store(studio);
+    let sql = "SELECT type, sql FROM sqlite_schema WHERE name LIKE 'control_switch'";
+    let mut statement = store.prepare(sql).unwrap();
+    let rows = statement.query_map([], |row| Ok((row.get(0)?, row.get(1)?)));
+    rows.unwrap().map(Result::unwrap).collect()
+}
+
+/// What gives writes the table too.
+#[test]
+fn with_no_table_what_gives_writes_it_as_memory_holds_it() {
+    for (name, give) in gives() {
+        let (studio, mut phone) = without_row(1);
+        tamper(&studio, "DROP TABLE control_switch");
+        give(&studio, &mut phone).unwrap_or_else(|e| panic!("{name}: {e}"));
+        let row = Some(("not_required".into(), 9));
+        assert_eq!(stored(&studio), row, "{name}");
+    }
 }
 
 #[test]
