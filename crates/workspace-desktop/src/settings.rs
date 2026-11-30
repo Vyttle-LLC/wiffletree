@@ -1212,6 +1212,7 @@ mod tests {
             closing,
             [
                 "Behaviors",
+                "Skills",
                 "Reviews",
                 "PR keeper",
                 "Sage",
