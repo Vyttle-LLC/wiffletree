@@ -651,6 +651,17 @@ impl Publication {
             .map_err(|error| format!("{error:#}")),
         }
     }
+    /// Whether the check `run` makes would refuse an approval of `request` because the branch
+    /// has other changes, when that can be told.
+    pub(crate) fn branch_changed(&self, request: &PublishRequest) -> Option<bool> {
+        publish::branch_changed(
+            &self.ticket,
+            self.repository.clone(),
+            &self.base,
+            self.waived.as_deref(),
+            request,
+        )
+    }
     pub(crate) fn failed(&self) -> PublicationResult {
         PublicationResult {
             ticket: self.ticket.clone(),

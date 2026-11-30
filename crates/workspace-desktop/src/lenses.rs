@@ -507,6 +507,7 @@ mod tests {
                 answer: None,
                 repository_request: None,
                 route,
+                card: None,
             });
         }
         /// `name` has a ticket, so it has started.

@@ -482,6 +482,7 @@ fn inbox_answers_need_the_apps_credential_and_other_commands_do_not() {
             Command::ResolveAttention {
                 id: question.clone(),
                 answer: "yes".into(),
+                revision: None,
             },
         )
     };

@@ -7,6 +7,7 @@
 //! fetch and GitHub run off it.
 use crate::*;
 use publish::Tools;
+use workspace_core::{EndedStep, HowItEnded};
 
 /// One request's fetch and move, with everything it needs off the host thread.
 #[derive(Debug)]
@@ -32,6 +33,8 @@ pub(crate) enum Moved {
     Protected(String),
     /// Why nothing changed.
     Failed(String),
+    /// The move's command gave no answer, or the job stopped: whether it moved is not known.
+    Unfinished(String),
 }
 
 /// Fetches the base, then moves the pull request to it. A move the human did not approve reads
@@ -59,7 +62,12 @@ pub(crate) fn run(job: &Job, tools: &Tools) -> Outcome {
             "--base",
             &request.base,
         ];
-        let answer = (tools.gh)(&job.checkout, &args)?;
+        // `gh` that was started and gave no answer was stopped at its deadline.
+        let answer = match (tools.gh)(&job.checkout, &args) {
+            Ok(answer) => answer,
+            Err(error) if runtime::never_started(&error) => return Err(error),
+            Err(error) => return Ok(Moved::Unfinished(format!("{error:#}"))),
+        };
         ensure!(
             answer.status.success(),
             "gh pr edit failed: {}",
@@ -94,12 +102,17 @@ fn protected_now(job: &Job, tools: &Tools) -> Result<Option<String>> {
     })
 }
 
-/// The outcome of a job whose thread stopped before it reported, such as by a panic.
+/// The outcome of a job whose thread stopped before it reported, such as by a panic. One
+/// without a pull request moves nothing on GitHub.
 pub(crate) fn stopped(job: &Job) -> Outcome {
+    let why = "the job stopped unexpectedly".to_owned();
     Outcome {
         ticket_id: job.ticket_id.clone(),
         request_id: job.request.id.clone(),
-        result: Moved::Failed("the job stopped unexpectedly".into()),
+        result: match job.request.number {
+            Some(_) => Moved::Unfinished(why),
+            None => Moved::Failed(why),
+        },
     }
 }
 
@@ -145,6 +158,7 @@ impl Host {
             Some(_) => self.retarget_ask(&ticket, &repository, base)?,
             None => None,
         };
+        let (ask, asks) = asks.unzip();
         let request = RetargetRequest {
             id: new_id(),
             caller: caller.into(),
@@ -159,6 +173,7 @@ impl Host {
             from,
             base: base.into(),
             asks,
+            ask,
             waiting: None,
         };
         ticket.retargeting = Some(request.clone());
@@ -185,14 +200,17 @@ impl Host {
         ticket: &Ticket,
         repository: &Repository,
         base: &str,
-    ) -> Result<Option<String>> {
+    ) -> Result<Option<(RetargetAsk, String)>> {
         Ok(
             if let Some(why) = ProtectedBranches::of(repository).why(base) {
-                Some(format!("{base} is protected: {why}"))
+                Some((
+                    RetargetAsk::Protected,
+                    format!("{base} is protected: {why}"),
+                ))
             } else if !is_allowed(repository, &self.settings().allowed_owners) {
-                Some(not_allowed_reason(repository))
+                Some((RetargetAsk::NotAllowed, not_allowed_reason(repository)))
             } else if self.always_asks_before_publishing(ticket)? {
-                Some(ALWAYS_ASK_REASON.to_owned())
+                Some((RetargetAsk::AlwaysAsk, ALWAYS_ASK_REASON.to_owned()))
             } else {
                 None
             },
@@ -241,16 +259,20 @@ impl Host {
         let request = ticket.retargeting.clone().context("No retarget request")?;
         let (named, base) = (named(&ticket, &request), &request.base);
         let refused = match (approved, finished_pull_request(&ticket, &request)) {
-            (false, _) => Some(format!(
-                "The human did not approve moving {named} to {base}. Nothing changed."
+            (false, _) => Some((
+                format!("The human did not approve moving {named} to {base}. Nothing changed."),
+                None,
             )),
-            (true, Some(finished)) => Some(format!(
-                "The human approved moving {named} to {base}, but the pull request {finished} before it moved. Nothing changed."
+            (true, Some(finished)) => Some((
+                format!(
+                    "The human approved moving {named} to {base}, but the pull request {finished} before it moved. Nothing changed."
+                ),
+                Some((HowItEnded::Changed, format!("The pull request {finished}."))),
             )),
             (true, None) => None,
         };
-        if let Some(result) = refused {
-            self.end_retarget(&mut ticket, &result)?;
+        if let Some((result, how)) = refused {
+            self.end_retarget(&mut ticket, &result, how)?;
             return Ok(None);
         }
         let request = RetargetRequest {
@@ -272,11 +294,17 @@ impl Host {
             return Ok(None);
         };
         let named = named(&ticket, &request);
+        let how = match &outcome.result {
+            Moved::Done | Moved::Protected(_) => None,
+            Moved::Failed(why) => Some((HowItEnded::Refused, why.clone())),
+            Moved::Unfinished(why) => Some((HowItEnded::Stopped, why.clone())),
+        };
         let result = match outcome.result {
             Moved::Protected(why) => {
                 // The coordinator hears the outcome once the human answers.
                 let asks = RetargetRequest {
                     asks: Some(why),
+                    ask: Some(RetargetAsk::Protected),
                     ..request
                 };
                 self.ask_human(&mut ticket, asks)?;
@@ -284,6 +312,10 @@ impl Host {
             }
             Moved::Failed(why) => format!(
                 "Changing the base of {named} to {} failed: {why}. Nothing changed.",
+                request.base
+            ),
+            Moved::Unfinished(why) => format!(
+                "Changing the base of {named} to {} did not finish: {why}. The pull request may or may not have moved. If it did, the PR watcher makes that its base; otherwise call set_ticket_base again.",
                 request.base
             ),
             Moved::Done => {
@@ -307,16 +339,32 @@ impl Host {
                 )
             }
         };
-        self.end_retarget(&mut ticket, &result)?;
+        self.end_retarget(&mut ticket, &result, how)?;
         Ok(Some(ticket.repository_id))
     }
 
     /// Ends the ticket's request: sends its caller the one result message and withdraws its
     /// Inbox item if one still waits. A request whose message cannot be queued is kept.
-    fn end_retarget(&mut self, ticket: &mut Ticket, result: &str) -> Result<()> {
+    /// `how` it ended also reaches the human, when they approved it.
+    fn end_retarget(&mut self, ticket: &mut Ticket, result: &str, how: cards::How) -> Result<()> {
         let Some(request) = ticket.retargeting.clone() else {
             return Ok(());
         };
+        let approved = match &request.waiting {
+            Some(item) => self.is_approved(item)?,
+            // A request that asks runs only once it is approved.
+            None => request.asks.is_some(),
+        };
+        if let Some((how, cause)) = how.filter(|_| approved) {
+            let ended = cards::Ended {
+                request: &request.id,
+                repository: &request.repository,
+                step: EndedStep::Move,
+                how,
+                cause: &cause,
+            };
+            self.tell_human_it_ended(ticket, &ended);
+        }
         // Sent before the request is cleared: after a crash in between, the repeated id sends
         // nothing more.
         let id = format!("{RETARGET_PREFIX}{}", request.id);
@@ -356,7 +404,8 @@ impl Host {
                     named(&ticket, &request),
                     request.base
                 );
-                self.end_retarget(&mut ticket, &notice)?;
+                let how = (HowItEnded::Stopped, cards::HOST_STOPPED.into());
+                self.end_retarget(&mut ticket, &notice, Some(how))?;
             }
         }
         Ok(())
@@ -376,7 +425,8 @@ impl Host {
             named(ticket, &request),
             request.base
         );
-        self.end_retarget(ticket, &result)
+        let how = (HowItEnded::Changed, format!("The pull request {finished}."));
+        self.end_retarget(ticket, &result, Some(how))
     }
 }
 
@@ -683,6 +733,211 @@ pub(crate) mod tests {
                 f.ticket
             )]
         );
+    }
+
+    /// The notes that an approved move did not happen, as their ask and why.
+    fn notes(f: &Fixture) -> Vec<(String, String)> {
+        (f.open_items().into_iter())
+            .filter(|item| item.operation_id.starts_with(APPROVAL_ENDED))
+            .filter_map(|item| Some((item.card.as_ref()?.ask.clone(), item.card?.why?)))
+            .collect()
+    }
+    fn approve(f: &mut Fixture, item: &str) -> Option<Job> {
+        f.host.resolve_attention(item, "approved").unwrap();
+        f.host.answer_retarget(item, true).unwrap()
+    }
+
+    /// The agent hears what the note says: that nothing changed, or that it may have.
+    fn told_as_the_note(f: &Fixture, unknown: bool) {
+        let told = results(f).pop().unwrap();
+        assert_eq!(
+            told.contains("may or may not have moved"),
+            unknown,
+            "{told}"
+        );
+        assert_eq!(told.contains("Nothing changed."), !unknown, "{told}");
+    }
+
+    #[test]
+    fn each_end_of_an_approved_move_tells_the_human_what_happened() {
+        let nothing = "Nothing was moved in allowed-org/app";
+        let unknown = "It isn’t known whether anything was moved in allowed-org/app";
+        // `gh` refused it, could not start, and was stopped at its deadline.
+        for (end, ask, why) in [
+            ("refused", nothing, "Git or GitHub refused it"),
+            ("never started", nothing, "Git or GitHub refused it"),
+            ("late", unknown, "it was stopped"),
+        ] {
+            let mut f = fixture();
+            let item = asked_to_main(&mut f);
+            let job = approve(&mut f, &item).unwrap();
+            let (mut tools, _) = offline();
+            tools.gh = Arc::new(move |_, args| match end {
+                "never started" => runtime::gh_answer(Path::new("/nonexistent"), args),
+                "refused" => Ok(runtime::GhAnswer {
+                    status: crate::publish::tests::exit(1),
+                    output: String::new(),
+                    error: "no".into(),
+                }),
+                _ => bail!("gh could not run: Git query timed out"),
+            });
+            f.host.record_retarget(run(&job, &tools)).unwrap();
+            let notes = notes(&f);
+            assert_eq!(notes.len(), 1, "{notes:?}");
+            assert!(notes[0].0 == ask && notes[0].1.contains(why), "{notes:?}");
+            told_as_the_note(&f, ask == unknown);
+        }
+        // The job stopped, and the pull request merged before it moved.
+        let mut f = fixture();
+        let item = asked_to_main(&mut f);
+        let mut job = approve(&mut f, &item).unwrap();
+        f.host.record_retarget(stopped(&job)).unwrap();
+        assert_eq!(notes(&f)[0].0, unknown);
+        told_as_the_note(&f, true);
+        job.request.number = None;
+        assert!(matches!(stopped(&job).result, Moved::Failed(_)));
+        let mut f = fixture();
+        let item = asked_to_main(&mut f);
+        let mut ticket = f.ticket();
+        ticket.pull_request.as_mut().unwrap().state = PrState::Merged;
+        f.host.save_ticket(&ticket).unwrap();
+        assert!(approve(&mut f, &item).is_none());
+        let notes = notes(&f);
+        assert!(
+            notes[0].0 == nothing && notes[0].1.contains("it changed before"),
+            "{notes:?}"
+        );
+    }
+
+    #[test]
+    fn a_move_that_happened_was_denied_or_never_asked_leaves_no_note() {
+        let mut f = fixture();
+        let item = asked_to_main(&mut f);
+        let job = approve(&mut f, &item).unwrap();
+        f.host.record_retarget(run(&job, &offline().0)).unwrap();
+        assert!(notes(&f).is_empty());
+        let mut f = fixture();
+        let item = asked_to_main(&mut f);
+        f.host.resolve_attention(&item, "denied").unwrap();
+        assert!(f.host.answer_retarget(&item, false).unwrap().is_none());
+        assert!(notes(&f).is_empty());
+        // It failed, and nobody had approved it.
+        let mut f = fixture();
+        f.allow("allowed-org");
+        watch_open_pr(&mut f, 45);
+        let ticket = f.ticket.clone();
+        let (_, job) = set(&mut f, &ticket, "release").unwrap();
+        f.host.record_retarget(stopped(&job.unwrap())).unwrap();
+        assert!(notes(&f).is_empty());
+        // A restart once it was answered, or while the approved move ran.
+        for (answer, acted, told) in [
+            ("approved", false, 1),
+            ("denied", false, 0),
+            ("approved", true, 1),
+        ] {
+            let mut f = fixture();
+            let item = asked_to_main(&mut f);
+            f.host.resolve_attention(&item, answer).unwrap();
+            if acted {
+                f.host.answer_retarget(&item, true).unwrap().unwrap();
+            }
+            let f = crate::publish::tests::restart(f);
+            assert_eq!(notes(&f).len(), told, "{answer}, acted: {acted}");
+        }
+    }
+
+    #[test]
+    fn a_moves_card_says_why_it_asks_and_follows_what_protects_the_base() {
+        let card = |f: &Fixture| *f.host.snapshot().unwrap().attention.remove(0).card.unwrap();
+        let why = |f: &Fixture| card(f).why.unwrap_or_default();
+        let mut f = fixture();
+        asked_to_main(&mut f);
+        assert_eq!(why(&f), "main is protected: it’s this repository’s base.");
+        let afterwards = "main is protected, so afterwards only you can merge #45.";
+        assert!(
+            serde_json::to_string(&card(&f))
+                .unwrap()
+                .contains(afterwards)
+        );
+        // Not allowed, and the Publishing Behavior.
+        let mut f = fixture();
+        watch_open_pr(&mut f, 45);
+        let ticket = f.ticket.clone();
+        set(&mut f, &ticket, "release").unwrap();
+        let read = card(&f);
+        assert_eq!(
+            read.why.as_deref(),
+            Some("allowed-org isn’t an owner you let Wiffletree publish to without asking.")
+        );
+        // The base became protected: the card says so, and the one read before is refused.
+        let repository = f.ticket().repository_id;
+        (f.host)
+            .set_protected_branch(&repository, "release", true)
+            .unwrap();
+        assert!(
+            serde_json::to_string(&card(&f))
+                .unwrap()
+                .contains("release is protected, so afterwards only you can merge #45.")
+        );
+        let id = f.open_items().remove(0).id;
+        let answer = |revision: String| Command::ResolveAttention {
+            id: id.clone(),
+            answer: "approved".into(),
+            revision: Some(revision),
+        };
+        assert!(f.host.execute(answer(read.revision)).is_err());
+        let now = card(&f).revision;
+        f.host.execute(answer(now)).unwrap();
+        // GitHub protects it since the daily read.
+        let mut f = fixture();
+        f.allow("allowed-org");
+        watch_open_pr(&mut f, 45);
+        let ticket = f.ticket.clone();
+        let (_, job) = set(&mut f, &ticket, "release").unwrap();
+        let outcome = Outcome {
+            ticket_id: ticket,
+            request_id: job.unwrap().request.id,
+            result: Moved::Protected("release is protected: a GitHub ruleset protects it".into()),
+        };
+        f.host.record_retarget(outcome).unwrap();
+        assert_eq!(
+            why(&f),
+            "release is protected: a GitHub ruleset protects it."
+        );
+    }
+
+    #[test]
+    fn a_moves_card_says_always_ask_first_only_while_it_is_set() {
+        use workspace_core::cascade::{LayerValues, Scope};
+        let mut f = fixture();
+        f.allow("allowed-org");
+        watch_open_pr(&mut f, 45);
+        let always = |f: &mut Fixture, always: bool| {
+            let set = [(behaviors::PUBLISHING.into(), behaviors::ALWAYS_ASK.into())];
+            let behaviors = match always {
+                true => set.into(),
+                false => Default::default(),
+            };
+            let values = LayerValues {
+                behaviors,
+                additions: String::new(),
+            };
+            f.host.set_layer_values(&Scope::Workspace, values).unwrap();
+        };
+        always(&mut f, true);
+        let ticket = f.ticket.clone();
+        super::tests::set(&mut f, &ticket, "release").unwrap();
+        let card = |f: &Fixture| *f.host.snapshot().unwrap().attention.remove(0).card.unwrap();
+        let read = card(&f);
+        assert_eq!(
+            read.why.as_deref(),
+            Some("Publishing is set to “Always ask first” here.")
+        );
+        always(&mut f, false);
+        assert_eq!(card(&f).why, None);
+        assert_ne!(card(&f).revision, read.revision);
+        always(&mut f, true);
+        assert_eq!(card(&f), read);
     }
 
     #[test]

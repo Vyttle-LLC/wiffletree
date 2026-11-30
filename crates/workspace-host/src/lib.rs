@@ -12,6 +12,7 @@ mod brains;
 mod branches;
 pub mod build_gate;
 pub mod build_output;
+mod cards;
 mod checkout;
 pub mod compaction;
 mod compile;
@@ -189,6 +190,8 @@ pub struct Host {
     progress: progress::Progress,
     checked_publish: Option<checkout::PublicationResult>,
     checkout_reservations: checkout::Reservations,
+    /// The branches of the publishes that wait for the human; see `cards`.
+    branches: cards::Branches,
     completed_move: Option<checkout::KeeperResult>,
     checkout_rollbacks: Vec<(String, KeeperReview, String)>,
     /// Sessions in a turn this host started; see `shown`.
@@ -315,15 +318,26 @@ pub(crate) const WORKTREE_KEPT: &str = "worktree-kept:";
 /// and must not count as the session's turn: not for check-ins, not as its latest turn.
 pub(crate) const IS_TURN_RUN: &str =
     "CASE WHEN json_valid(detail) THEN json_extract(detail,'$.kind') END IS NULL";
-/// Whether an inbox item is a host check-in or brain item rather than an agent's question.
-pub(crate) fn is_check_in(operation: &str) -> bool {
+/// Prefix of the note that something the human approved did not happen; the rest is the
+/// request's id. Reserved like `CHECK_IN`. v0.27.0 did not reserve it, so an agent may have
+/// asked a question under it: only the host's own note has a card.
+pub(crate) const APPROVAL_ENDED: &str = "approval-ended:";
+/// Whether an inbox item is a host check-in, note or brain item rather than an agent's question.
+pub(crate) fn is_check_in(item: &Attention) -> bool {
     [CHECK_IN, TURN_COUNT, LEFTOVER_PROCESS, BRAIN_NOTICE_PREFIX]
         .iter()
-        .any(|prefix| operation.starts_with(prefix))
+        .any(|prefix| item.operation_id.starts_with(prefix))
+        || (is_under_approval_ended(item) && item.card.is_some())
 }
 /// Whether an Inbox item is a coordinator's own question, raised with `ask_user`.
-pub(crate) fn is_question(operation: &str) -> bool {
-    ensure_unreserved(operation).is_ok()
+pub(crate) fn is_question(item: &Attention) -> bool {
+    match is_under_approval_ended(item) {
+        true => item.card.is_none(),
+        false => ensure_unreserved(&item.operation_id).is_ok(),
+    }
+}
+fn is_under_approval_ended(item: &Attention) -> bool {
+    item.operation_id.starts_with(APPROVAL_ENDED)
 }
 /// Refuses an Inbox id only the host may use: its check-ins and notices, and the approvals it
 /// draws with Approve and Deny, which an agent could otherwise raise in its own words.
@@ -333,6 +347,7 @@ fn ensure_unreserved(operation: &str) -> Result<()> {
         TURN_COUNT,
         LEFTOVER_PROCESS,
         BRAIN_NOTICE_PREFIX,
+        APPROVAL_ENDED,
         WORKTREE_KEPT,
         DELETE_FAILED_OPERATION,
         BUILDS_HELD_OPERATION,
@@ -466,6 +481,7 @@ impl Host {
             progress: Default::default(),
             checked_publish: None,
             checkout_reservations: Default::default(),
+            branches: Default::default(),
             completed_move: None,
             checkout_rollbacks: vec![],
             in_turn: Default::default(),
@@ -692,7 +708,7 @@ impl Host {
         let me_facts = self.me_facts(&projects)?;
         let reads = self.pull_request_reads()?;
         let answers = self.pull_request_answers(&reads)?;
-        Ok(Snapshot { project_tags, me_facts, projects, spaces, space_locals, issue_trackers: self.issue_trackers()?, last_filed_space: self.last_filed_space()?, linear_import: self.linear.status.clone(), repositories: self.repositories()?, open_ticket_repositories: repositories::open_ticket_repositories(&self.db)?, sessions: self.live_sessions()?, attention: self.list_data(&format!("SELECT data FROM attention WHERE {WITH_THE_HUMAN} ORDER BY rowid"), [])?, questions_with_parent: self.questions_with_parents()?, tickets: self.list_data::<Ticket, _>(&format!("SELECT data FROM tickets WHERE {} OR id IN (SELECT json_extract(data,'$.ticket_id') FROM runtimes WHERE session_id IN ({in_turn})) ORDER BY rowid", tickets_listed(true)), [&turning])?.into_iter().map(|t| self.shown_ticket(t)).collect(), runtimes: self.list_data(&format!("SELECT data FROM runtimes WHERE session_id IN (SELECT id FROM sessions WHERE {}) OR session_id IN ({in_turn}) ORDER BY rowid", sessions_where(true)), [&turning])?, archive_stamp: self.archive_stamp()?, message_revisions: self.message_revisions()?, archived_sessions: self.db.query_row(&format!("SELECT count(*) FROM sessions WHERE {ARCHIVED_FLAG}=1"), [], |r| r.get(0))?, tickets_owned: (self.db.prepare("SELECT coordinator_id,count(*) FROM tickets GROUP BY coordinator_id")?).query_map([], |r| Ok((r.get(0)?, r.get(1)?)))?.collect::<rusqlite::Result<_>>()?, live_projects: self.live_projects()?, repository_roots: self.repository_roots()?, missing_repositories: self.missing_repositories()?, schedules: self.active_schedules(None)?, model_selection: self.model_selection()?, guide_saved: self.shared().guide().is_some(), undelivered: self.undelivered()?, branch_warnings: self.open_branch_warnings()?, pull_request_checks: self.pull_request_checks.values().cloned().collect(), pull_requests_watched: Some(reads.watched), pull_request_reads: Some(reads.reads), pull_requests_another_open: Some(reads.another_open), pull_requests_unwatched: Some(reads.unwatched), pull_request_answers: Some(answers), questions_waiting: self.questions_waiting()?, allowed_owners: self.settings().allowed_owners, github_error: self.github_error.clone(), keeper_parts: self.keeper_parts(), keeper: self.settings().keeper, running_processes: self.running_process_counts()?, workspace_notes: self.workspace_notes(&skills)?, skills, core_instructions: provider::core_instructions(), still_needs: self.still_needs()?, settings_sync: self.sync_status()?, keeper_held: self.keeper_held(), assistant_name: self.assistant_name(), threads: self.thread_tabs(now())?, jobs: self.job_states()?, conversation: self.conversation_state()?, evaluations: self.listed_evaluations()?, evaluator_permissions: self.evaluator_permissions()? })
+        Ok(Snapshot { project_tags, me_facts, projects, spaces, space_locals, issue_trackers: self.issue_trackers()?, last_filed_space: self.last_filed_space()?, linear_import: self.linear.status.clone(), repositories: self.repositories()?, open_ticket_repositories: repositories::open_ticket_repositories(&self.db)?, sessions: self.live_sessions()?, attention: self.with_cards(self.list_data(&format!("SELECT data FROM attention WHERE {WITH_THE_HUMAN} ORDER BY rowid"), [])?)?,questions_with_parent: self.questions_with_parents()?, tickets: self.list_data::<Ticket, _>(&format!("SELECT data FROM tickets WHERE {} OR id IN (SELECT json_extract(data,'$.ticket_id') FROM runtimes WHERE session_id IN ({in_turn})) ORDER BY rowid", tickets_listed(true)), [&turning])?.into_iter().map(|t| self.shown_ticket(t)).collect(), runtimes: self.list_data(&format!("SELECT data FROM runtimes WHERE session_id IN (SELECT id FROM sessions WHERE {}) OR session_id IN ({in_turn}) ORDER BY rowid", sessions_where(true)), [&turning])?, archive_stamp: self.archive_stamp()?, message_revisions: self.message_revisions()?, archived_sessions: self.db.query_row(&format!("SELECT count(*) FROM sessions WHERE {ARCHIVED_FLAG}=1"), [], |r| r.get(0))?, tickets_owned: (self.db.prepare("SELECT coordinator_id,count(*) FROM tickets GROUP BY coordinator_id")?).query_map([], |r| Ok((r.get(0)?, r.get(1)?)))?.collect::<rusqlite::Result<_>>()?, live_projects: self.live_projects()?, repository_roots: self.repository_roots()?, missing_repositories: self.missing_repositories()?, schedules: self.active_schedules(None)?, model_selection: self.model_selection()?, guide_saved: self.shared().guide().is_some(), undelivered: self.undelivered()?, branch_warnings: self.open_branch_warnings()?, pull_request_checks: self.pull_request_checks.values().cloned().collect(), pull_requests_watched: Some(reads.watched), pull_request_reads: Some(reads.reads), pull_requests_another_open: Some(reads.another_open), pull_requests_unwatched: Some(reads.unwatched), pull_request_answers: Some(answers), questions_waiting: self.questions_waiting()?, allowed_owners: self.settings().allowed_owners, github_error: self.github_error.clone(), keeper_parts: self.keeper_parts(), keeper: self.settings().keeper, running_processes: self.running_process_counts()?, workspace_notes: self.workspace_notes(&skills)?, skills, core_instructions: provider::core_instructions(), still_needs: self.still_needs()?, settings_sync: self.sync_status()?, keeper_held: self.keeper_held(), assistant_name: self.assistant_name(), threads: self.thread_tabs(now())?, jobs: self.job_states()?, conversation: self.conversation_state()?, evaluations: self.listed_evaluations()?, evaluator_permissions: self.evaluator_permissions()? })
     }
     /// The snapshot's sessions: the live ones, then archived ones still in a turn, which show as
     /// working until it ends.
@@ -1619,6 +1635,28 @@ impl Host {
         options: &[String],
         repository_request: Option<RepositoryRequest>,
     ) -> Result<Attention> {
+        self.raise_with_card(
+            session,
+            host,
+            operation,
+            prompt,
+            options,
+            repository_request,
+            None,
+        )
+    }
+    /// `raise_attention` for a note that keeps the card it was raised with.
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn raise_with_card(
+        &mut self,
+        session: &str,
+        host: &str,
+        operation: &str,
+        prompt: &str,
+        options: &[String],
+        repository_request: Option<RepositoryRequest>,
+        card: Option<Box<Card>>,
+    ) -> Result<Attention> {
         text(host, 128)?;
         text(operation, 128)?;
         text(prompt, 4096)?;
@@ -1653,6 +1691,7 @@ impl Host {
             answer: None,
             repository_request,
             route: QuestionRoute::Human,
+            card,
         };
         // A savepoint, so a note can be raised inside another change, such as an archive.
         let tx = self.db.savepoint()?;
@@ -2176,9 +2215,14 @@ impl Host {
                 verification,
             } => serde_json::to_value(self.set_setup(&selection, verification)?)?,
             Command::DismissModelNotes => serde_json::to_value(self.dismiss_model_notes()?)?,
-            Command::ResolveAttention { id, answer } => {
+            Command::ResolveAttention {
+                id,
+                answer,
+                revision,
+            } => {
+                self.ensure_card_read(&id, &answer, revision.as_deref())?;
                 let item = self.answer_attention(&id, &answer)?;
-                if is_question(&item.operation_id) {
+                if is_question(&item) {
                     let contact = HumanContact::Answered;
                     self.tell_parent_of_human(&item.session_id, contact, &item.id, &answer);
                 }

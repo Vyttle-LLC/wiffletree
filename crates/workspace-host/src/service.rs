@@ -436,12 +436,7 @@ fn spawn_publish_step(sender: Sender<Event>, job: publish::Job, tools: publish::
         sender,
         job,
         move |job| publish::run(job, &tools),
-        |job| publish::Outcome {
-            ticket_id: job.ticket_id.clone(),
-            request_id: job.request.id.clone(),
-            github: None,
-            result: publish::StepResult::Failed("The publish step stopped unexpectedly".into()),
-        },
+        publish::stopped,
         |_, outcome| Event::Published(outcome),
     );
 }
@@ -641,6 +636,8 @@ enum Event {
     ),
     KeeperCheckoutDone(Box<checkout::KeeperCheckout>, Box<checkout::KeeperResult>),
     PublicationChecked(Box<checkout::PublicationResult>, PublishAction),
+    /// The branches of waiting publishes were looked at; see `cards`.
+    BranchesLooked(crate::cards::Looks),
     WorktreePrepared(Box<checkout::Worktree>, Result<()>),
     CreationInspected(Box<checkout::Creation>, Result<Vec<String>>, Reply),
     CreationCompleted(Box<checkout::ReservedCreation>, Result<()>),
@@ -2047,6 +2044,7 @@ impl Actor {
         }
         let inbox_changed = self.host.take_inbox_changed();
         self.refresh_overlaps(now());
+        self.refresh_branches(now());
         self.refresh_pull_requests(now(), dirty);
         self.watch_gh_account(spaces::gh_account_stamp());
         // Storage first, as a write to a Space stored in the settings clone makes its pass due.
@@ -2675,6 +2673,22 @@ impl Actor {
         }
     }
 
+    /// Looks at the branches of the publishes that wait for the human, off this thread and
+    /// without reserving their tickets, so that no answer waits for a look.
+    fn refresh_branches(&mut self, at: i64) {
+        match self.host.branches_due(at) {
+            Ok(checks) if checks.is_empty() => {}
+            Ok(checks) => spawn_job(
+                self.sender.clone(),
+                checks,
+                |checks| crate::cards::look(checks),
+                |_| vec![],
+                |_, looks| Event::BranchesLooked(looks),
+            ),
+            Err(e) => eprintln!("Workspace branch check: {e:#}"),
+        }
+    }
+
     fn handle(&mut self, event: Event) -> bool {
         match event {
             Event::KeeperCheckoutDone(job, done) => {
@@ -2740,6 +2754,7 @@ impl Actor {
                 self.host.checkout_reservations.release(&ticket_id);
                 true
             }
+            Event::BranchesLooked(looks) => self.host.record_branches(looks),
             Event::WorktreePrepared(plan, result) => {
                 self.checkout_jobs = self.checkout_jobs.saturating_sub(1);
                 self.preparing_worktrees.remove(plan.id());
@@ -3289,7 +3304,7 @@ impl Actor {
                     ) {
                         self.refresh_github();
                     }
-                    if let Command::ResolveAttention { id, answer } = &command {
+                    if let Command::ResolveAttention { id, answer, .. } = &command {
                         let attention: Attention = serde_json::from_value(response.clone())?;
                         if let Some(permission) = self.permissions.remove(id) {
                             let decision = if answer == "approved" {
@@ -7916,6 +7931,7 @@ echo '{"type":"result","subtype":"success","is_error":false,"result":"SECRET REP
         let answer = Command::ResolveAttention {
             id: item.clone(),
             answer: "approved".into(),
+            revision: None,
         };
         let answered = command(&mut actor, answer).unwrap();
         assert_eq!(answered["answer"], "approved");
@@ -7966,7 +7982,7 @@ echo '{"type":"result","subtype":"success","is_error":false,"result":"SECRET REP
         let results = publish::tests::results(&actor.host);
         assert_eq!(
             results[0].1,
-            "Publishing wiffletree/fix-contrast to allowed-org/app failed: The publish step stopped unexpectedly. Nothing was pushed."
+            "Pushing wiffletree/fix-contrast to allowed-org/app stopped unexpectedly. The push may or may not have reached GitHub. Call publish_ticket again; repeating it is safe."
         );
         assert!(remote.branch("wiffletree/fix-contrast").is_none());
         // The next call is a new request.
@@ -8117,7 +8133,16 @@ echo '{"type":"result","subtype":"success","is_error":false,"result":"SECRET REP
         };
         let resolve = |actor: &mut Actor, id: String, answer: &str| {
             let answer = answer.to_owned();
-            command(actor, Command::ResolveAttention { id, answer }).unwrap()
+            let revision = None;
+            command(
+                actor,
+                Command::ResolveAttention {
+                    id,
+                    answer,
+                    revision,
+                },
+            )
+            .unwrap()
         };
         assert_eq!(publish(&mut actor)["status"], "waiting_for_human");
         // Denied: the caller gets the request's one message, and no "Human answer" beside it.
@@ -8148,6 +8173,47 @@ echo '{"type":"result","subtype":"success","is_error":false,"result":"SECRET REP
         assert!(events.try_recv().is_err());
         assert_eq!(messages_to(&actor, &caller, "publish:").len(), 2);
         assert!(messages_to(&actor, &caller, "answer:").is_empty());
+    }
+
+    #[test]
+    fn a_stale_approval_resolves_nothing_and_a_moved_branch_changes_the_card() {
+        let mut f = publish::tests::fixture();
+        let caller = f.implementer.id.clone();
+        f.publish(&caller).unwrap();
+        let (worktree, home) = (f.worktree.clone(), tempfile::tempdir().unwrap());
+        let host = std::mem::replace(&mut f.host, Host::open(home.path()).unwrap());
+        let (mut actor, _, _) = idle_actor(host);
+        let (sender, events) = async_channel::bounded(8);
+        actor.sender = sender;
+        let item = |actor: &Actor| actor.host.snapshot().unwrap().attention.remove(0);
+        let answer = |actor: &Actor, revision: &str| Command::ResolveAttention {
+            id: item(actor).id,
+            answer: "approved".into(),
+            revision: Some(revision.into()),
+        };
+        // The branch gains a commit: the look runs off this thread, and its result is news.
+        let read = item(&actor).card.unwrap().revision;
+        git(
+            &worktree,
+            &["commit", "-q", "--allow-empty", "-m", "nothing"],
+        );
+        std::fs::write(worktree.join("c.txt"), "three\n").unwrap();
+        git(&worktree, &["add", "."]);
+        git(&worktree, &["commit", "-q", "-m", "c"]);
+        actor.refresh_branches(crate::cards::BRANCHES_REFRESH_MS);
+        let looked = events.recv_blocking().unwrap();
+        assert!(matches!(looked, Event::BranchesLooked(_)));
+        assert!(!actor.host.checkout_reservations.contains(&f.ticket));
+        assert!(actor.handle(looked), "the card changed");
+        assert!(!item(&actor).card.unwrap().can_approve());
+        // The card that was read is refused, and no check or step starts.
+        let (reply, replies) = async_channel::bounded(1);
+        let stale = answer(&actor, &read);
+        actor.handle(Event::Command(stale, reply));
+        let refused = replies.try_recv().unwrap().unwrap_err();
+        assert_eq!(refused, crate::cards::CHANGED_SINCE_READ);
+        assert!(events.try_recv().is_err());
+        assert!(item(&actor).answer.is_none());
     }
 
     #[test]
@@ -8201,6 +8267,7 @@ echo '{"type":"result","subtype":"success","is_error":false,"result":"SECRET REP
             Command::ResolveAttention {
                 id: question.id,
                 answer: "The new one".into(),
+                revision: None,
             },
         )
         .unwrap();
@@ -8235,6 +8302,7 @@ echo '{"type":"result","subtype":"success","is_error":false,"result":"SECRET REP
                 Command::ResolveAttention {
                     id: item.id.clone(),
                     answer: answer.into(),
+                    revision: None,
                 },
             )
             .unwrap();
@@ -9739,6 +9807,7 @@ echo '{"type":"result","subtype":"success","is_error":false,"result":"SECRET REP
         let answer = Command::ResolveAttention {
             id: item.id,
             answer: "denied".into(),
+            revision: None,
         };
         command(&mut actor, answer).unwrap();
         let spoken = Command::Send {
@@ -10320,6 +10389,7 @@ echo '{"type":"result","subtype":"success","is_error":false,"result":"SECRET REP
         let answer = Command::ResolveAttention {
             id: question.id.clone(),
             answer: "Yes".into(),
+            revision: None,
         };
         let reply = requests
             .request(answer)
@@ -12431,7 +12501,7 @@ echo '{"type":"result","subtype":"success","is_error":false,"result":"SECRET REP
 
     /// Runs a client command through the actor, as the desktop sends it.
     fn command(actor: &mut Actor, command: Command) -> std::result::Result<Value, String> {
-        let approved_publish = matches!(&command, Command::ResolveAttention { id, answer } if answer == "approved" && actor.host.tickets().unwrap().iter().any(|ticket| ticket.publishing.as_ref().is_some_and(|request| request.waiting.as_deref() == Some(id))));
+        let approved_publish = matches!(&command, Command::ResolveAttention { id, answer, .. } if answer == "approved" && actor.host.tickets().unwrap().iter().any(|ticket| ticket.publishing.as_ref().is_some_and(|request| request.waiting.as_deref() == Some(id))));
         let (reply, replies) = async_channel::bounded(1);
         if approved_publish {
             let (sender, events) = async_channel::bounded(8);

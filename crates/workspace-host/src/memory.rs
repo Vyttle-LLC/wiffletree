@@ -631,7 +631,7 @@ impl Host {
     /// The ticket's `ref` from its branch, which its worktree has checked out: the commits since
     /// its base, and its open or merged pull request. Read in the repository, so a ticket whose
     /// worktree was removed on accepting still has one; `—` once its branch is gone.
-    fn ticket_reference(&self, ticket: &Ticket) -> Result<String> {
+    pub(crate) fn ticket_reference(&self, ticket: &Ticket) -> Result<String> {
         let repository = PathBuf::from(self.ticket_repository(ticket)?.path);
         let branch = format!("refs/heads/{}", ticket.branch);
         let present =
@@ -640,7 +640,7 @@ impl Host {
             return Ok(NO_REF.into());
         }
         let base = self.ticket_base(ticket)?;
-        let range = format!("{}..{branch}", base.measured());
+        let range = format!("{}..{branch}", base.built_on(&repository, &branch));
         let commits = runtime::git_output(&repository, &["rev-list", "--reverse", &range])?;
         let commits: Vec<&str> = commits.lines().collect();
         let pull_request = (ticket.pull_request.as_ref())

@@ -85,6 +85,17 @@ fn a_ticket_stored_before_publishing_decodes_and_a_request_round_trips() {
         keeper: false,
         always_ask: false,
         reason: None,
+        ask: Some(PublishAsk::AlwaysAsk),
+        approved: Some(PublishStep::Push),
+        counts: Some(CommitCounts {
+            commits: 2,
+            files: 3,
+            insertions: 41,
+            deletions: 7,
+            since_push: true,
+        }),
+        same_as_ended: Some(45),
+        unreviewed: vec!["1f09b2d0".into()],
     };
     ticket.publishing = Some(request.clone());
     ticket.pushed = Some("9e03c1b".into());
@@ -108,6 +119,7 @@ fn a_publish_item_is_an_approval_and_its_result_comes_from_wiffletree() {
         answer: None,
         repository_request: None,
         route: Default::default(),
+        card: None,
     };
     let publish = attention("publish:r1:push");
     assert!(publish.is_permission() && publish.is_publish());
@@ -696,6 +708,20 @@ fn pull_request(number: u64, state: &str) -> PullRequest {
             "unresolved_threads": 0, "comments": {}}),
     )
     .unwrap()
+}
+
+/// The card an app without the host's field draws says what the host will do.
+#[test]
+fn a_waiting_push_card_keeps_the_promise_its_reason_was_frozen_with() {
+    let (mut ticket, repository) = waiting_ticket("push", "passed");
+    ticket.publishing.as_mut().unwrap().ask = Some(PublishAsk::NotAllowed);
+    let request = ticket.publishing.as_ref().unwrap();
+    let allowed = ["celadon-theme".to_owned()];
+    let note = waiting_card(&ticket, request, &repository, &allowed, &DownCauses::new()).note;
+    assert!(
+        note.ends_with("Opening the pull request is a separate approval."),
+        "{note}"
+    );
 }
 
 #[test]

@@ -278,6 +278,7 @@ impl Inbox {
         let command = Command::ResolveAttention {
             id: id.into(),
             answer: answer.into(),
+            revision: None,
         };
         self.settle(id, command, window, cx);
     }

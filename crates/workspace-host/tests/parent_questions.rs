@@ -76,6 +76,7 @@ impl Fixture {
         self.host.execute(Command::ResolveAttention {
             id: item.id.clone(),
             answer: answer.into(),
+            revision: None,
         })
     }
     /// The ids of the items in the human's Inbox.

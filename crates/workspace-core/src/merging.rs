@@ -140,7 +140,7 @@ pub fn merge_card(
 }
 
 /// The coordinator's own waiver, not the reason the host records when it gave none.
-fn coordinator_waiver(request: &MergeRequest) -> Option<&str> {
+pub(crate) fn coordinator_waiver(request: &MergeRequest) -> Option<&str> {
     request
         .waived
         .as_deref()

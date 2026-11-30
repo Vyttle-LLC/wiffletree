@@ -3,12 +3,14 @@
 //! same card, so the two cannot disagree.
 use crate::{
     DownCauses, EntryStatus, NotSignedOff, PrState, PublishRequest, PublishStep, Repository,
-    Severity, Ticket, VerificationOutcome, is_allowed, job::and_list, origin_branch, owner_entry,
-    short_sha,
+    Serialize, Severity, Ticket, VerificationOutcome, is_allowed, job::and_list, origin_branch,
+    owner_entry, short_sha,
 };
+use serde::Deserialize;
 
 /// Why a step of a publish request waits for the human.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
 pub enum PublishAsk {
     /// The repository does not publish without asking, so each step asks.
     NotAllowed,
@@ -20,6 +22,10 @@ pub enum PublishAsk {
     /// The ticket's Publishing Behavior is "always ask first", so each step asks even in an
     /// allowed owner's repository.
     AlwaysAsk,
+    /// A reason a newer release stored. Read strictly: it has no card, its answer covers one
+    /// step, and the next step asks again.
+    #[default]
+    Unknown,
 }
 
 /// Whether the request's next step must wait for the human, and why. `None` runs it without
@@ -377,8 +383,11 @@ pub fn publish_card(
                 "Wiffletree runs the push itself, for exactly this commit. If the branch has moved by the time you answer, nothing is pushed.{}",
                 match (
                     request.after_push(),
-                    matches!(ask, PublishAsk::NotAllowed | PublishAsk::AlwaysAsk)
-                        || ticket.ended_pull_request().is_some(),
+                    // A step that asked for either asks again, whatever the rules are by now.
+                    matches!(
+                        request.ask.unwrap_or(ask),
+                        PublishAsk::NotAllowed | PublishAsk::AlwaysAsk | PublishAsk::Unknown
+                    ) || ticket.ended_pull_request().is_some(),
                 ) {
                     (None, _) => "",
                     (Some(PublishStep::EditPullRequest), true) => {

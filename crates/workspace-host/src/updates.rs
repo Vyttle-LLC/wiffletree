@@ -109,7 +109,7 @@ impl Host {
             });
         }
         let questions = (self.open_attention(&coordinator.project_id)?.into_iter())
-            .filter(|item| !is_check_in(&item.operation_id))
+            .filter(|item| !is_check_in(item))
             .map(|item| {
                 let prompt = item.prompt.lines().next().unwrap_or_default().to_owned();
                 (item.id, prompt)

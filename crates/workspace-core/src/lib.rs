@@ -5,6 +5,7 @@ pub mod backoff;
 pub mod board;
 mod brain;
 mod brain_browser;
+mod card;
 pub mod cascade;
 mod client;
 mod compile;
@@ -48,6 +49,8 @@ mod usage;
 use anyhow::{Context, Result, bail, ensure};
 pub use brain::*;
 pub use brain_browser::*;
+use card::some_or_unknown;
+pub use card::*;
 pub use client::*;
 pub use compile::*;
 pub use context::*;
@@ -791,6 +794,10 @@ pub struct Attention {
     /// Where the item waits. An item from a store older than parent projects is the human's.
     #[serde(default, skip_serializing_if = "QuestionRoute::is_direct")]
     pub route: QuestionRoute,
+    /// What the item asks, why, and what each answer does. An approval's is made again for each
+    /// snapshot and never stored; a note's is stored as it was raised.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub card: Option<Box<Card>>,
 }
 /// Where a question waits: a child project's `ask_user` goes to its parent project first.
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
@@ -2620,6 +2627,39 @@ pub struct PublishRequest {
     /// Why the human decides, in the caller's words, after a blocked review without a waiver.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub reason: Option<CallerReason>,
+    /// Why the latest Inbox item was raised, frozen then. It decides what an answer covers,
+    /// whatever the rules have become since.
+    #[serde(
+        default,
+        deserialize_with = "some_or_unknown",
+        skip_serializing_if = "Option::is_none"
+    )]
+    pub ask: Option<PublishAsk>,
+    /// The step the human last approved.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub approved: Option<PublishStep>,
+    /// The numbers of `size`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub counts: Option<CommitCounts>,
+    /// The ticket's earlier pull request whose merged change the commit carries, worked out when
+    /// the item that opens another was raised.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub same_as_ended: Option<u64>,
+    /// The commits the push takes that no review checked, as the publish's check found them:
+    /// `waived` leaves them out when no waiver covers them any more.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub unreviewed: Vec<String>,
+}
+/// How much a publish request's push sends.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct CommitCounts {
+    pub commits: usize,
+    pub files: usize,
+    pub insertions: usize,
+    pub deletions: usize,
+    /// Counted from the commit the host last pushed, rather than from the ticket's base.
+    #[serde(default)]
+    pub since_push: bool,
 }
 /// One line an agent wrote for the human, with the role of the agent that wrote it.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -2646,9 +2686,27 @@ pub struct RetargetRequest {
     /// Why the human approves it first, such as that `base` is protected.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub asks: Option<String>,
+    /// The kind of reason `asks` gives.
+    #[serde(
+        default,
+        deserialize_with = "some_or_unknown",
+        skip_serializing_if = "Option::is_none"
+    )]
+    pub ask: Option<RetargetAsk>,
     /// The Inbox item it waits on; none while it runs.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub waiting: Option<String>,
+}
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum RetargetAsk {
+    /// The new base is protected.
+    Protected,
+    NotAllowed,
+    AlwaysAsk,
+    /// A kind a newer release stored: the item has no card.
+    #[default]
+    Unknown,
 }
 /// One accepted `merge_ticket` call: the pull request and head the host merges, decided on one
 /// review. Only the host changes it.
@@ -3460,24 +3518,46 @@ pub fn down_cause(
     let provider = session.provider.label();
     if let Some(runtime) = runtime {
         if runtime.limit_retry.is_some() {
-            return Some(format!(
-                "its turn hit {provider}'s usage limit and waits for the reset"
-            ));
+            return Some(limit_cause(provider));
         }
         if runtime.waiting {
-            return Some("every model its row allows is spent until a reset".into());
+            return Some(MODELS_SPENT.into());
         }
         if let Some(error) = &runtime.last_error {
             return Some(format!("its turn failed: {}", first_line(error, 160)));
         }
         if runtime.held {
-            return Some("its input is held".into());
+            return Some(INPUT_HELD.into());
         }
     }
     if session.status == Status::Paused {
-        return Some("it was stopped".into());
+        return Some(WAS_STOPPED.into());
     }
-    (session.archived && running).then(|| "it was archived".into())
+    (session.archived && running).then(|| WAS_ARCHIVED.into())
+}
+const MODELS_SPENT: &str = "every model its row allows is spent until a reset";
+const INPUT_HELD: &str = "its input is held";
+const WAS_STOPPED: &str = "it was stopped";
+const WAS_ARCHIVED: &str = "it was archived";
+/// Why a verifier's pending run says it didn't run once its turn ended without a report.
+pub const TURN_WITHOUT_REPORT: &str = "its turn ended without a report";
+fn limit_cause(provider: &str) -> String {
+    format!("its turn hit {provider}'s usage limit and waits for the reset")
+}
+/// Whether a cause is one of the host's own sentences, whole. Any other, such as a failed turn's,
+/// holds an error that can quote what an agent or a tool printed.
+pub(crate) fn is_hosts_cause(cause: &str) -> bool {
+    [
+        MODELS_SPENT,
+        INPUT_HELD,
+        WAS_STOPPED,
+        WAS_ARCHIVED,
+        TURN_WITHOUT_REPORT,
+    ]
+    .contains(&cause)
+        || [Provider::Claude, Provider::Codex]
+            .map(|p| limit_cause(p.label()))
+            .contains(&cause.to_owned())
 }
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
@@ -4037,6 +4117,10 @@ pub enum Command {
     ResolveAttention {
         id: String,
         answer: String,
+        /// The `revision` of the card that was read. An approval of another one is refused and
+        /// resolves nothing; a denial never is. An app that drew no card leaves it out.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        revision: Option<String>,
     },
     /// Clears a question from the inbox without answering or waking its asker.
     DismissAttention {
