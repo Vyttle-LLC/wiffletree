@@ -1467,7 +1467,7 @@ fn is_locked(error: &anyhow::Error) -> bool {
 }
 
 /// What was read, or nothing when the store could not be.
-pub(super) fn or_default<T: Default>(read: Result<T>) -> T {
+fn or_default<T: Default>(read: Result<T>) -> T {
     read.unwrap_or_else(|error| {
         eprintln!("Reading about terminals: {error:#}");
         T::default()
@@ -1491,7 +1491,7 @@ fn size(columns: u16, rows: u16) -> Result<TerminalSize> {
 }
 
 /// Reports a record that could not be kept; what it is about has happened all the same.
-pub(super) fn log(recorded: Result<()>) {
+fn log(recorded: Result<()>) {
     if let Err(error) = recorded {
         eprintln!("Recording a terminal: {error:#}");
     }

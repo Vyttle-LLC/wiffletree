@@ -1,7 +1,7 @@
 //! The actor's side of Face ID for Control: a device's setup, and the host's own commands about
 //! it. No build has the switch or makes the check yet.
 use super::Actor;
-use super::terminals::{NOT_SAVED, log, or_default};
+use super::terminals::NOT_SAVED;
 use crate::control::store::{About, Record, Row, Table, USE_A_NEW_KEY};
 use crate::remote::{DeviceConnection, devices::Device, setup::Offered};
 use crate::terminal::store::{PairedName, Place};
@@ -445,6 +445,21 @@ impl Actor {
             not_allowed: not_allowed.collect(),
             not_allowed_more: more as u64,
         }
+    }
+}
+
+/// What was read, or nothing when the store could not be.
+fn or_default<T: Default>(read: Result<T>) -> T {
+    read.unwrap_or_else(|error| {
+        eprintln!("Reading about Face ID for Control: {error:#}");
+        T::default()
+    })
+}
+
+/// Reports what could not be done; what it is about has happened all the same.
+fn log(done: Result<()>) {
+    if let Err(error) = done {
+        eprintln!("Face ID for Control: {error:#}");
     }
 }
 
