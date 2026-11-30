@@ -10862,6 +10862,7 @@ echo '{"type":"result","subtype":"success","is_error":false,"result":"SECRET REP
             ..Default::default()
         };
         actor.remote = remote::Remote::new(options, Requests::stopped());
+        actor.remote.read_key().unwrap();
         actor.remote.apply(true);
         let (device, face) = (
             pairing::KeyPair::generate().unwrap(),
@@ -11407,6 +11408,7 @@ echo '{"type":"result","subtype":"success","is_error":false,"result":"SECRET REP
             ..Default::default()
         };
         actor.remote = remote::Remote::new(options, Requests::stopped());
+        actor.remote.read_key().unwrap();
         actor.remote.apply(true);
         let nonce = terminal_command(&mut actor, &phone, Command::TerminalNonce);
         assert!(nonce.unwrap().is_ok(), "the row is still allowed");

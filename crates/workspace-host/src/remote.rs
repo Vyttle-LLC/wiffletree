@@ -436,9 +436,12 @@ impl Remote {
     pub(crate) fn cannot_listen(&mut self, error: &anyhow::Error) {
         self.error = Some(format!("{error:#}"));
     }
+    /// Listens with the key that was read. To read it here would be to listen without having read
+    /// the switch of Face ID for Control with it.
     fn listen(&mut self) -> Result<()> {
+        let key = self.key().context("The host's key could not be read")?;
         let identity = Arc::new(Identity {
-            key: self.read_key()?.clone(),
+            key: key.clone(),
             name: self.name.clone(),
         });
         let listening = listener::listen(self.options.port, identity, self.shared.clone())?;
@@ -753,6 +756,7 @@ mod tests {
             ..Options::default()
         };
         let mut remote = Remote::new(options, Requests::stopped());
+        remote.read_key().unwrap();
         remote.apply(true);
         let port = remote.listening.as_ref().unwrap().port;
 
@@ -767,6 +771,23 @@ mod tests {
         }
     }
 
+    /// Whoever turns it on read the key first, and with it the switch of Face ID for Control.
+    #[test]
+    fn listening_reads_no_key_of_its_own() {
+        let key = KeyPair::generate().unwrap();
+        let options = Options {
+            port: 0,
+            key: Box::new(move || Ok(key.clone())),
+            name: Some("Studio Mac".into()),
+            ..Options::default()
+        };
+        let mut remote = Remote::new(options, Requests::stopped());
+        remote.apply(true);
+        assert!(remote.port().is_none() && remote.key().is_none());
+        let error = remote.error().unwrap();
+        assert_eq!(error, "The host's key could not be read");
+    }
+
     #[test]
     fn the_listener_stops_though_nothing_can_connect_to_it() {
         let key = KeyPair::generate().unwrap();
@@ -777,6 +798,7 @@ mod tests {
             ..Options::default()
         };
         let mut remote = Remote::new(options, Requests::stopped());
+        remote.read_key().unwrap();
         remote.apply(true);
         let listening = remote.listening.as_mut().unwrap();
         let port = std::mem::replace(&mut listening.port, 0);

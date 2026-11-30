@@ -98,8 +98,8 @@ impl Actor {
         Ok(serde_json::to_value(self.remote_state()?)?)
     }
 
-    /// Listens, or stops. What the switch of Face ID for Control is has to be known first, so a
-    /// host whose key could not be read does not try to listen: that would read it again, alone.
+    /// Listens, or stops. What the switch of Face ID for Control is has to be known first, so the
+    /// key it listens with is the one read here, with the switch's row.
     pub(super) fn apply_remote_access(&mut self, enabled: bool) {
         match enabled.then(|| self.read_host_key()) {
             Some(Err(error)) => self.remote.cannot_listen(&error),

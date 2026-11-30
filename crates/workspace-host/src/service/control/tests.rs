@@ -2,6 +2,7 @@
 //! what becomes of every command, none of which is run. The rest is tested over the network, in
 //! `tests/control.rs`.
 mod held_back;
+mod listening;
 mod queued;
 mod sign_in;
 mod table;
@@ -12,7 +13,7 @@ use crate::remote::{self, RefusalCode, ToActor};
 use crate::service::Event;
 use std::sync::{
     Arc,
-    atomic::{AtomicU64, Ordering},
+    atomic::{AtomicU64, AtomicUsize, Ordering},
 };
 
 const CHECK_LIFE: Duration = Duration::from_secs(5 * 60);
@@ -58,13 +59,26 @@ impl Rig {
         Self::over(host, home)
     }
     fn over(host: Host, home: tempfile::TempDir) -> Self {
+        Self::start(host, home, pairing::KeyPair::generate().unwrap(), 0)
+    }
+    /// A host whose key cannot be read the first `unreadable` times.
+    fn start(
+        host: Host,
+        home: tempfile::TempDir,
+        key: pairing::KeyPair,
+        unreadable: usize,
+    ) -> Self {
         let (mut actor, ..) = idle_actor(host);
-        let key = pairing::KeyPair::generate().unwrap();
         let options = remote::Options {
             port: 0,
             key: Box::new({
                 let key = key.clone();
-                move || Ok(key.clone())
+                let reads = AtomicUsize::new(0);
+                move || {
+                    let read = reads.fetch_add(1, Ordering::SeqCst);
+                    ensure!(read >= unreadable, "The key cannot be read");
+                    Ok(key.clone())
+                }
             }),
             name: Some("Studio Mac".into()),
             control: control::Options { available: true },
@@ -83,6 +97,15 @@ impl Rig {
             clock,
             home,
         }
+    }
+    /// The same data under another start, whose key cannot be read the first `unreadable` times.
+    fn restart(self, unreadable: usize) -> Self {
+        let Self {
+            actor, key, home, ..
+        } = self;
+        drop(actor);
+        let host = Host::open_set_up(home.path()).unwrap();
+        Self::start(host, home, key, unreadable)
     }
     fn store(&self) -> Connection {
         Connection::open(self.home.path().join(STORE_FILE)).unwrap()
