@@ -355,6 +355,16 @@ impl Host {
                 cycle.cycle
             );
         }
+        if let Some(council) = ticket.running_council() {
+            ensure!(
+                !(council.members.iter()).any(|member| {
+                    member.session_id.as_deref() == Some(&agent.id) && !member.state.is_settled()
+                }),
+                "{} still owes {} a reply; it is archived when the council ends",
+                agent.name,
+                council.council
+            );
+        }
         self.set_archived(&agent.id, true)?;
         self.session(&agent.id)
     }

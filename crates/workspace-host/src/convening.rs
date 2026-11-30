@@ -562,13 +562,14 @@ impl Host {
     }
 }
 
-/// Where a ticket's council `number` keeps its worktrees: beside the ticket's worktree.
+/// Where a ticket's council `number` keeps its worktrees: beside the ticket's worktree, under a
+/// name starting with a dot, which no ticket's folder name, a slug of its title, can take.
 fn council_folder(ticket: &Ticket, number: u32) -> PathBuf {
     let worktree = Path::new(&ticket.worktree);
     let name = worktree
         .file_name()
         .map_or_else(Default::default, |n| n.to_string_lossy());
-    worktree.with_file_name(format!("{name}-council-{number}"))
+    worktree.with_file_name(format!(".{name}-council-{number}"))
 }
 /// Member `at`'s own folder in the council's: its working folder, holding its worktrees.
 fn member_folder(folder: &Path, at: usize) -> PathBuf {

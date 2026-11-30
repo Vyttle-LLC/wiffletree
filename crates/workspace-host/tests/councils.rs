@@ -1064,12 +1064,64 @@ fn a_leftover_council_folder_does_not_block_the_next_council() {
     // A host that stopped mid-convening left council 1's folder with no saved council.
     let worktree = PathBuf::from(&f.ticket.worktree);
     let name = worktree.file_name().unwrap().to_string_lossy().into_owned();
-    let leftover = worktree.with_file_name(format!("{name}-council-1"));
+    let leftover = worktree.with_file_name(format!(".{name}-council-1"));
     std::fs::create_dir_all(leftover.join("1/a")).unwrap();
     std::fs::write(leftover.join("1/a/stale.txt"), "stale").unwrap();
     f.compare("Code council").unwrap();
     assert!(!leftover.join("1/a/stale.txt").exists());
     assert_eq!(git(&f.worktree(0, 1), &["rev-parse", "HEAD"]), f.head);
+}
+
+#[test]
+fn a_council_never_touches_a_ticket_whose_folder_looks_like_a_councils() {
+    let mut f = Fixture::new();
+    // The ticket "Skills page council 1" has the folder a council's would have without the dot.
+    let repository = f.ticket.repository_id.clone();
+    let lookalike = f
+        .host
+        .create_ticket(
+            &f.coordinator.id,
+            &repository,
+            "Skills page council 1",
+            "Other work",
+        )
+        .unwrap();
+    let unsaved = PathBuf::from(&lookalike.worktree).join("unsaved.txt");
+    std::fs::write(&unsaved, "work in progress").unwrap();
+    f.compare("Code council").unwrap();
+    assert!(unsaved.exists());
+    assert!(!f.worktree(0, 0).starts_with(&lookalike.worktree));
+    f.reply(0, compare(["same"; 3], "same", "x")).unwrap();
+    f.reply(1, compare(["same"; 3], "same", "x")).unwrap();
+    assert_eq!(f.council().state, CouncilState::Done);
+    assert!(
+        unsaved.exists(),
+        "ending the council removes only its own folder"
+    );
+}
+
+#[test]
+fn a_member_the_council_still_needs_cannot_be_archived() {
+    let mut f = Fixture::new();
+    spend(&f.host, Provider::Claude, 96.);
+    f.compare("Code council").unwrap();
+    let waiting = f.member(0);
+    let refusal = f
+        .host
+        .agent_tool(
+            &f.coordinator.id,
+            "archive_agent",
+            json!({"session_id": waiting.id}),
+        )
+        .unwrap_err();
+    assert!(
+        refusal
+            .to_string()
+            .contains("still owes Code council a reply"),
+        "{refusal}"
+    );
+    assert!(!f.host.session(&waiting.id).unwrap().archived);
+    assert_eq!(f.council().state, CouncilState::Running);
 }
 
 #[test]
