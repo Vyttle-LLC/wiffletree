@@ -2494,7 +2494,7 @@ mod tests {
             tabs,
             [
                 "Contract v14",
-                "Coordinator v22",
+                "Coordinator v23",
                 "Implementer v6",
                 "Verifier v2",
                 "PR keeper v1",

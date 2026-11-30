@@ -205,13 +205,6 @@ impl Host {
             })
             .context("Ticket not found")
     }
-    pub(crate) fn save_ticket(&self, ticket: &Ticket) -> Result<()> {
-        self.db.execute(
-            "UPDATE tickets SET data=?2 WHERE id=?1",
-            params![ticket.id, encode(ticket)?],
-        )?;
-        Ok(())
-    }
     pub fn assign_ticket(
         &mut self,
         ticket_id: &str,
@@ -1052,6 +1045,7 @@ impl Host {
                     self.triage_findings(&ticket.id, &decisions)?,
                 )?)
             }
+            "mark_ticket" => self.mark_ticket(id, &args),
             "accept_ticket" => {
                 let ticket = self.owned_ticket(id, string("ticket_id")?)?;
                 let accepted = self.accept_ticket(&ticket.id, args["waived"].as_str())?;

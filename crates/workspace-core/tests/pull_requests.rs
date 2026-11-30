@@ -77,6 +77,7 @@ fn a_snapshot_stored_before_pull_request_checks_decodes() {
     assert_eq!(snapshot.pull_request_reads, None);
     assert_eq!(snapshot.pull_requests_another_open, None);
     assert_eq!(snapshot.pull_requests_unwatched, None);
+    assert_eq!(snapshot.pull_request_answers, None);
     let read = PullRequestRead {
         found: None,
         read_at: 5,
@@ -104,5 +105,41 @@ fn only_the_hosts_own_ids_are_host_notices() {
     }
     for id in ["timer:s:1", "answer:a", "output:r", "xpr:t", "m1"] {
         assert_eq!(host_notice(id), None, "{id}");
+    }
+}
+
+#[test]
+fn a_mark_is_stored_with_names_that_stay_and_a_ticket_without_one_has_none() {
+    let mut word: MergeWord = serde_json::from_value(json!({"id": "w", "kind": "held",
+        "number": 4, "head": "h", "base": "main", "reason": "It waits", "at": 1}))
+    .unwrap();
+    word.lifts = vec![
+        Lift::Merged("o/r#3".into()),
+        Lift::Recheck {
+            ticket: "t".into(),
+            after_cycle: 2,
+            contains: Some("c".into()),
+        },
+    ];
+    assert!(word.look(Cause::Head("i".into()), 5));
+    assert!(!word.look(Cause::Head("i".into()), 6));
+    assert!(word.look(Cause::Lifted(0), 7));
+    assert_eq!(
+        serde_json::to_value(&word).unwrap(),
+        json!({"id": "w", "kind": "held", "number": 4, "head": "h", "base": "main",
+            "reason": "It waits", "at": 1,
+            "lifts": [{"merged": "o/r#3"},
+                {"recheck": {"ticket": "t", "after_cycle": 2, "contains": "c"}}],
+            "look_again": [{"n": 1, "cause": {"head": "i"}, "at": 5},
+                {"n": 2, "cause": {"lifted": 0}, "at": 7}]})
+    );
+    assert_eq!(word.changes(), "o/r#3 merged; its head moved from h to i");
+    let ticket: Ticket = serde_json::from_value(json!({"id": "t", "project_id": "p",
+        "coordinator_id": "c", "repository_id": "r", "title": "T", "brief": "", "worktree": "",
+        "branch": "", "state": "planned"}))
+    .unwrap();
+    let stored = serde_json::to_value(&ticket).unwrap();
+    for field in ["merge_word", "word_head", "pushed_cycle"] {
+        assert!(stored.get(field).is_none(), "{field}");
     }
 }

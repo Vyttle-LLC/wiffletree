@@ -137,6 +137,12 @@ pub fn tools() -> Value {
             vec!["ticket_id"]
         ),
         tool(
+            "mark_ticket",
+            "Project coordinator only: say whether the human may merge the ticket's open pull request now. word is ready, held or withdraw. Ready is your word for this one commit into this base, and is refused, naming the rule, while a fact Wiffletree knows contradicts it; the base must be protected. Held needs reason, one line the human reads, and lifts, 1 to 8 things that would lift it: merged, another pull request as owner/name#number, or recheck, one of your open tickets by id, with contains, a full commit its reviewed head must hold, if you want. Give number, head and base as pull_request in workspace_context shows them. A new head, base or review, or a lift that happens or no longer can, makes the mark look again and wakes you: mark it again. Held and look again also stop merge_ticket. A mark approves and merges nothing.",
+            json!({"ticket_id":string,"word":{"type":"string","enum":["ready","held","withdraw"]},"number":{"type":"integer"},"head":string,"base":string,"reason":string,"lifts":{"type":"array","items":{"type":"object","properties":{"merged":string,"recheck":string,"contains":string,"hand_check":string},"additionalProperties":false}}}),
+            vec!["ticket_id", "word", "number", "head", "base"]
+        ),
+        tool(
             "set_ticket_base",
             "Project coordinator only: move an open ticket to base, the name of a branch on origin, such as when its pull request should open into another branch or a stale base makes reviews and overlap warnings measure against the wrong branch. The ticket is unstacked if it was stacked, and from then on its reviews, sizes, overlap warnings, publishes and merge_ticket measure against origin/<base>; its branch is not rebased. When the ticket's pull request is open into another branch, the workspace moves it to base on GitHub itself, under publish_ticket's rules: without asking when the repository publishes without asking, as publishes_without_asking in workspace_context shows, and its Publishing Behavior does not always ask; otherwise, and always when base is protected, only after the human approves it in their inbox. It never merges. It refuses while a publish, merge or another change of base of the ticket runs or waits. Returns unchanged, setting_base or waiting_for_human; the result of a change arrives later as a message from Wiffletree, so finish your turn.",
             json!({"ticket_id":string,"base":string}),
@@ -235,7 +241,8 @@ pub fn tools() -> Value {
     ])
 }
 /// The tools listed for a session in `role`: every tool, except `log_work` for the roles that do
-/// not log and `query_brain` for those that do not read the brain. The host still refuses a call
+/// not log, `query_brain` for those that do not read the brain, and `mark_ticket` for all but the
+/// project's coordinator. The host still refuses a call
 /// its caller may not make.
 pub fn tools_for(role: Option<Role>) -> Value {
     let mut tools = tools();
@@ -245,6 +252,9 @@ pub fn tools_for(role: Option<Role>) -> Value {
     }
     if !role.is_some_and(brain_index::queries_brain) {
         listed.retain(|tool| tool["name"] != "query_brain");
+    }
+    if role != Some(Role::ProjectOrchestrator) {
+        listed.retain(|tool| tool["name"] != "mark_ticket");
     }
     tools
 }

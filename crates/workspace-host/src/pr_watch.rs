@@ -495,6 +495,8 @@ struct Pace {
     due_at: i64,
     running: bool,
     failures: u32,
+    /// The last pass failed or left too little of GitHub's rate limit, so the next one waits.
+    held_back: bool,
     /// `check_now` was called during the running pass, which may have read too early.
     again: bool,
 }
@@ -516,6 +518,17 @@ impl Watch {
         pace.due_at = 0;
         pace.again = pace.running;
     }
+    /// `check_now` after a step that changed nothing that shows, whose reads are unknown until the
+    /// next pass: not while the repository backs off or waits for GitHub's rate limit.
+    pub(crate) fn check_soon(&mut self, repository: &str) {
+        if !self
+            .repositories
+            .get(repository)
+            .is_some_and(|pace| pace.held_back)
+        {
+            self.check_now(repository);
+        }
+    }
     /// Marks the repositories due at `at` with no pass running as running, and returns them.
     pub(crate) fn start_due(&mut self, at: i64) -> Vec<String> {
         let mut due = vec![];
@@ -532,6 +545,11 @@ impl Watch {
     pub(crate) fn finish(&mut self, repository: &str, at: i64, outcome: &Outcome) -> Option<i64> {
         let pace = self.repositories.get_mut(repository)?;
         pace.running = false;
+        pace.held_back = match outcome {
+            Outcome::Failed(_) => true,
+            Outcome::NotOnGitHub => false,
+            Outcome::Read(_) => !outcome.leaves_headroom(),
+        };
         pace.due_at = match outcome {
             Outcome::Failed(_) => {
                 pace.failures += 1;
@@ -1467,6 +1485,44 @@ pub(crate) mod tests {
         assert_eq!(watch.next_due(), Some(0));
         watch.keep(["r"]);
         assert_eq!(watch.next_due(), Some(3 * MINUTE + ACTIVE_MS));
+    }
+
+    #[test]
+    fn a_step_that_changed_nothing_is_checked_at_once_but_never_before_a_wait_ends() {
+        let pass = |remaining| {
+            Outcome::Read(Pass {
+                found: vec![],
+                finished: vec![],
+                open: Default::default(),
+                sent: pr_reads::Sent::now(0),
+                repository: None,
+                rate_limit: RateLimit {
+                    remaining,
+                    reset_at: 90 * MINUTE,
+                },
+            })
+        };
+        for (outcome, soon) in [
+            (pass(4000), true),
+            (Outcome::NotOnGitHub, true),
+            (failed(), false),
+            (pass(RATE_LIMIT_FLOOR - 1), false),
+        ] {
+            let mut watch = Watch::default();
+            watch.keep(["r"]);
+            watch.start_due(0);
+            let due = watch.finish("r", 0, &outcome);
+            watch.check_soon("r");
+            assert_eq!(watch.next_due() == Some(0), soon);
+            assert!(soon || watch.next_due() == due);
+            // A step that did change something still overrides the wait.
+            watch.check_now("r");
+            assert_eq!(watch.next_due(), Some(0));
+            watch.start_due(0);
+            watch.finish("r", 0, &pass(4000));
+            watch.check_soon("r");
+            assert_eq!(watch.next_due(), Some(0), "the wait ended");
+        }
     }
 
     #[test]

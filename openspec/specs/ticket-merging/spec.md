@@ -172,3 +172,40 @@ The bundled coordinator instructions SHALL say that it merges a ticket's pull re
 #### Scenario: Coordinator instructions
 - **WHEN** the host builds the coordinator's instructions with every skill at stock
 - **THEN** they name `merge_ticket` and say only the human merges into a protected branch
+
+### Requirement: The coordinator marks a pull request ready or held
+The host SHALL offer one tool, `mark_ticket`, listed for and accepted only from the project coordinator that owns the ticket, with which it marks the ticket's pull request ready or held or withdraws the mark. The call SHALL give the number, head and base the host recorded and SHALL be refused on any other. Ready SHALL be refused, naming the rule, unless the pull request is open, is not a draft, is in no merge queue, opens into a base known to be protected with the repository's protection read from GitHub, has its latest review standing on its head, has successful checks, a known and clean merge state and no unresolved thread, has no unmerged stacked parent and no publish, change of base, merge or keeper try under way, and was itself read and saved less than 10 minutes ago with its repository's last check working. Held SHALL need a one-line reason and 1 to 8 lifts, each a watched pull request's merge or a passed re-check of one of the coordinator's own open tickets, and SHALL be refused for a lift that already happened. A mark SHALL approve and merge nothing. Its reason SHALL be in no event, message, notification or log, and a refusal SHALL tell nothing of another project's ticket but whether the named pull request merged, was closed or is watched.
+
+#### Scenario: An implementer marks its ticket
+- **WHEN** a ticket's implementer calls `mark_ticket`
+- **THEN** it is refused, and the ticket has no mark
+
+#### Scenario: Ready while checks run
+- **WHEN** the coordinator marks a pull request ready whose checks have not finished
+- **THEN** it is refused, naming rule 5 and the checks
+
+#### Scenario: Waiting for a merge that happened
+- **WHEN** the coordinator holds a pull request until another merges, which has merged
+- **THEN** it is refused, and told to give a re-check that contains the merge
+
+### Requirement: A mark looks again
+A mark SHALL become look again when the pull request's head or base changes, a review ends, its number changes, it ends, its ticket moves to another coordinator, or a lift happens or no longer can, and SHALL stay so until the coordinator marks it again or withdraws it. The host SHALL record a change of the ticket's own facts in the save that changes them. It SHALL wake the ticket's coordinator, unless archived, once per cause, over a restart and a full queue. A ready mark's new head that is its only untold cause SHALL instead wake when it first meets every other rule, or after 60 minutes. When a pull request into a protected base first meets every other rule and has no mark, the host SHALL wake the coordinator once per head.
+
+#### Scenario: The keeper rebases a ready pull request
+- **WHEN** the PR keeper pushes a rebase of a pull request marked ready, and its checks pass
+- **THEN** it looks again from the rebase on, and its coordinator gets one message once the checks pass
+
+#### Scenario: The old head returns
+- **WHEN** the head moves and then returns to the marked one
+- **THEN** the mark still looks again
+
+### Requirement: The host answers whether a pull request waits for the human
+The snapshot SHALL list each unarchived project's open pull request that opens into a protected base, whose base's protection is not known, or that has a mark, accepted and closed tickets included, with one answer: look again; held; unknown, when its read or the repository's protection is not known; not yet, with the first rule that fails; not said; or ready. No answer SHALL be ready when a fact a rule needs is missing. `merge_ticket` SHALL be refused while the mark is held or look again, at each check up to just before the merge is sent, and a hold SHALL withdraw a merge that waits.
+
+#### Scenario: A read that was not saved
+- **WHEN** a pull request marked ready has no read time
+- **THEN** its answer is unknown
+
+#### Scenario: A held stacked pull request
+- **WHEN** the coordinator calls `merge_ticket` for a held pull request into a branch that is not protected
+- **THEN** it is refused with the reason, and nothing is merged

@@ -2007,7 +2007,12 @@ impl Actor {
         if let Some(at) = self.host.expire_linear_key(now()) {
             self.wake(at);
         }
-        if self.scheduling.take_due() {
+        let swept = self.host.sweep_words();
+        dirty |= swept;
+        if let Some(wait) = self.host.words.due_in_ms() {
+            self.wake(now().saturating_add(wait));
+        }
+        if self.scheduling.take_due() || swept {
             dirty |= self.end_keeper_reviews();
             if let Err(e) = self.schedule() {
                 eprintln!("Workspace scheduler: {e:#}");
@@ -2057,6 +2062,7 @@ impl Actor {
                         | "close_ticket"
                         | "publish_ticket"
                         | "merge_ticket"
+                        | "mark_ticket"
                         | "set_ticket_base"
                         | "triage_findings"
                 ) =>
@@ -2463,6 +2469,12 @@ impl Actor {
         let relist_at = self.pr_tickets_stale.then_some(self.pr_tickets_due_at);
         if let Some(due) = self.pr_watch.next_due().into_iter().chain(relist_at).min() {
             self.wake(due);
+        }
+    }
+
+    fn check_soon(&mut self, ticket: &str) {
+        if let Ok(ticket) = self.host.ticket(ticket) {
+            self.pr_watch.check_soon(&ticket.repository_id);
         }
     }
 
@@ -3535,6 +3547,7 @@ impl Actor {
                 outcome,
             } => {
                 let at = now();
+                self.host.words.changed();
                 let Some(next_at) = self.pr_watch.finish(&repository, at, &outcome) else {
                     return false;
                 };
@@ -3698,8 +3711,9 @@ impl Actor {
                 {
                     eprintln!("Workspace publish GitHub facts: {error:#}");
                 }
-                if matches!(outcome.result, publish::StepResult::Pushed { .. }) {
-                    let ticket = outcome.ticket_id.clone();
+                let pushed = matches!(outcome.result, publish::StepResult::Pushed { .. });
+                let ticket = outcome.ticket_id.clone();
+                if pushed {
                     if let Err(error) = self
                         .inspect_publication(&ticket, PublishAction::Continued(Box::new(outcome)))
                     {
@@ -3711,6 +3725,9 @@ impl Actor {
                         Err(error) => eprintln!("Workspace publish: {error:#}"),
                     }
                 }
+                if !sent {
+                    self.check_soon(&ticket);
+                }
                 true
             }
             #[cfg(test)]
@@ -3720,9 +3737,10 @@ impl Actor {
             }
             Event::Retargeted(outcome) => {
                 self.host.pr_reads.change_ended(&outcome.request_id);
+                let ticket = outcome.ticket_id.clone();
                 match self.host.record_retarget(outcome) {
                     Ok(Some(repository)) => self.pr_watch.check_now(&repository),
-                    Ok(None) => {}
+                    Ok(None) => self.check_soon(&ticket),
                     Err(error) => eprintln!("Workspace set_ticket_base: {error:#}"),
                 }
                 true
@@ -3740,6 +3758,9 @@ impl Actor {
                 {
                     self.pr_watch.check_now(&ticket.repository_id);
                 }
+                let ticket = outcome.ticket_id.clone();
+                let sent_none = outcome.stage == MergeStage::Merging
+                    && !matches!(outcome.result, merge::Decided::Merged { .. });
                 let recorded = match self.host.record_merge(*outcome, reply.is_some()) {
                     // The job that sends the merge answers a waiting call in turn.
                     Ok((_, Some(job))) => {
@@ -3749,6 +3770,11 @@ impl Actor {
                     Ok((status, None)) => Ok(status),
                     Err(error) => Err(error),
                 };
+                // One that still waits would be decided again by the pass, which must not start
+                // because of it.
+                if sent_none && (self.host.ticket(&ticket)).is_ok_and(|t| t.merging.is_none()) {
+                    self.check_soon(&ticket);
+                }
                 match reply {
                     Some(reply) => {
                         let _ = reply.try_send(recorded.map_err(|error| format!("{error:#}")));
@@ -7071,6 +7097,153 @@ echo '{"type":"result","subtype":"success","is_error":false,"result":"SECRET REP
             actor.handle(event);
             assert!(counts(&mut actor), "{step}: after");
         }
+    }
+
+    #[test]
+    fn a_step_that_ends_with_nothing_changed_makes_its_repository_due_and_a_wait_does_not() {
+        let mut f = publish::tests::fixture();
+        f.allow("allowed-org");
+        publish::tests::watch_open_pr(&mut f, 45);
+        let (ticket, repository) = (f.ticket(), f.ticket().repository_id);
+        let publish::tests::Fixture {
+            host, home: _home, ..
+        } = f;
+        let (mut actor, _, _) = idle_actor(host);
+        let published = |result| {
+            Event::Published(publish::Outcome {
+                ticket_id: ticket.id.clone(),
+                request_id: "p".into(),
+                github: None,
+                result,
+            })
+        };
+        let retargeted = || {
+            Event::Retargeted(retarget::Outcome {
+                ticket_id: ticket.id.clone(),
+                request_id: "r".into(),
+                result: retarget::Moved::Failed("offline".into()),
+            })
+        };
+        let merged = |stage: MergeStage| {
+            let outcome = merge::Outcome {
+                ticket_id: ticket.id.clone(),
+                request_id: "m".into(),
+                stage,
+                result: merge::Decided::Refused("no".into()),
+                children: vec![],
+            };
+            Event::Merged(Box::new(outcome), None)
+        };
+        let waits = MergeRequest {
+            id: "waits".into(),
+            caller: "c".into(),
+            repository: "allowed-org/app".into(),
+            number: 45,
+            branch: "b".into(),
+            base: "release".into(),
+            head: "h".into(),
+            cycle: 1,
+            waived: None,
+            needs_approval: false,
+            approved: false,
+            method: None,
+            unreviewed: vec![],
+            read: None,
+            stage: MergeStage::WaitingForChecks,
+        };
+        for (event, waiting, soon) in [
+            (
+                published(publish::StepResult::Failed("no".into())),
+                false,
+                true,
+            ),
+            (
+                published(publish::StepResult::Pushed { already: true }),
+                false,
+                true,
+            ),
+            (retargeted(), false, true),
+            (merged(MergeStage::Merging), false, true),
+            (merged(MergeStage::Merging), true, false),
+            (merged(MergeStage::Checking), false, false),
+        ] {
+            let mut stored = actor.host.ticket(&ticket.id).unwrap();
+            stored.merging = waiting.then(|| waits.clone());
+            actor.host.save_ticket(&stored).unwrap();
+            actor.pr_watch = Default::default();
+            actor.pr_watch.keep([repository.as_str()]);
+            actor.pr_watch.start_due(0);
+            actor
+                .pr_watch
+                .finish(&repository, 0, &pr_watch::Outcome::NotOnGitHub);
+            actor.handle(event);
+            assert_eq!(actor.pr_watch.next_due() == Some(0), soon);
+        }
+    }
+
+    #[test]
+    fn the_host_thread_sweeps_marks_after_each_event_and_arms_a_waiting_heads_hour() {
+        let mut f = publish::tests::fixture();
+        publish::tests::watch_open_pr(&mut f, 45);
+        let (ticket, coordinator) = (f.ticket(), f.coordinator.clone());
+        let publish::tests::Fixture {
+            host, home: _home, ..
+        } = f;
+        // Never started, so no provider runs.
+        let paused = "UPDATE sessions SET data=json_set(data,'$.status','paused') WHERE id=?1";
+        host.db.execute(paused, [&coordinator.id]).unwrap();
+        let (mut actor, _, _) = idle_actor(host);
+        let pr = ticket.pull_request.clone().unwrap();
+        let args = json!({"ticket_id": ticket.id, "word": "held", "number": pr.number,
+            "head": pr.head, "base": pr.base, "reason": "It waits",
+            "lifts": [{"recheck": ticket.id}]});
+        (actor.host)
+            .agent_tool(&coordinator.id, "mark_ticket", args)
+            .unwrap();
+        let mut moved = actor.host.ticket(&ticket.id).unwrap();
+        moved.pull_request.as_mut().unwrap().base = "release".into();
+        actor.host.save_ticket(&moved).unwrap();
+        actor.process(Event::Wake(0));
+        let looks = |actor: &Actor| -> i64 {
+            let count = "SELECT count(*) FROM messages WHERE id LIKE 'pr:%:look:%'";
+            actor.host.db.query_row(count, [], |r| r.get(0)).unwrap()
+        };
+        assert_eq!(looks(&actor), 1);
+        // A ready word whose head moved waits, and the host arms a wake for it.
+        let mut word = actor.host.ticket(&ticket.id).unwrap();
+        let mark = word.merge_word.as_mut().unwrap();
+        mark.kind = WordKind::Ready;
+        mark.look_again.clear();
+        mark.lifts.clear();
+        mark.base = "release".into();
+        mark.id = "second".into();
+        let data = serde_json::to_string(&word).unwrap();
+        (actor.host.db)
+            .execute("UPDATE tickets SET data=?2 WHERE id=?1", [&word.id, &data])
+            .unwrap();
+        moved.pull_request.as_mut().unwrap().head = "another".into();
+        actor.host.save_ticket(&moved).unwrap();
+        actor.scheduling.wake_at = None;
+        actor.process(Event::Wake(0));
+        assert_eq!(looks(&actor), 1);
+        let left = actor.host.words.due_in_ms().unwrap();
+        assert!(left > 3_500_000 && actor.scheduling.wake_at.is_some());
+        let armed = actor.scheduling.wake_at.unwrap() - now();
+        assert!(armed <= 3_600_001, "{armed}");
+        // Sooner than anything else the host waits for.
+        actor.host.words.due_in(Duration::from_secs(20));
+        actor.scheduling.wake_at = None;
+        actor.process(Event::Wake(0));
+        let armed = actor.scheduling.wake_at.unwrap() - now();
+        assert!(armed <= 20_001, "{armed}");
+        // The end of a pass sweeps, whatever it recorded.
+        assert!(!actor.host.sweep_words());
+        let outcome = pr_watch::Outcome::Failed("offline".into());
+        actor.handle(Event::PullRequests {
+            repository: ticket.repository_id.clone(),
+            outcome,
+        });
+        assert!(actor.host.words.is_stale());
     }
 
     #[test]
