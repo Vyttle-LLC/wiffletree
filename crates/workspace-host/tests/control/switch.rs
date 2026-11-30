@@ -591,6 +591,46 @@ fn the_row_is_read_before_the_host_listens() {
     service.shutdown();
 }
 
+/// The key cannot be read the first time it is asked for and can the next, as a Keychain that is
+/// unlocked in between. A host that listened by that second read would not have read the row.
+#[test]
+fn a_host_whose_key_cannot_be_read_does_not_listen_by_reading_it_again() {
+    for (state, on, code) in [
+        ("not_required", false, "runs"),
+        ("required", true, "face_id_needed"),
+    ] {
+        for at_start in [true, false] {
+            let what = format!("{state}, remote access on at the start: {at_start}");
+            let studio = studio();
+            let mut phone = Phone::enrolled(&studio, "iPhone");
+            if !at_start {
+                let off = json!({"type": "set_remote_access", "enabled": false});
+                host(&studio, off).unwrap();
+            }
+            tamper(&studio, &numbered(&studio.key, state, 7));
+            let studio = failing_once(studio);
+            let turn_on = json!({"type": "set_remote_access", "enabled": true});
+            if !at_start {
+                host(&studio, turn_on.clone()).unwrap();
+            }
+            let shown = studio.state();
+            assert_eq!(shown.port, None, "{what}: there is no remote access");
+            assert_eq!(studio.key_reads.load(Ordering::SeqCst), 1, "{what}");
+            assert!(
+                shown.error.unwrap().contains("The key cannot be read"),
+                "{what}"
+            );
+            // Turned on again, the key is read and the row with it, before it listens.
+            host(&studio, turn_on).unwrap();
+            phone.reconnect(&studio);
+            let number = number_and_change(&mut phone).0;
+            assert_eq!(number, 7, "{what}");
+            assert_eq!(send_code(&studio, &mut phone), code, "{what}");
+            assert_eq!(on_and_why(&studio), (on, None), "{what}");
+        }
+    }
+}
+
 /// A host whose remote access is off at its start reads its key only for a host that has anything
 /// of Control's.
 #[test]
@@ -741,6 +781,14 @@ fn off_while_the_key_cannot_be_read_stands_though_it_is_read_later_in_that_run()
 
 /// The same data under another start whose key cannot be read.
 fn keyless(studio: Studio) -> Studio {
+    unreadable_key(studio, u64::MAX)
+}
+/// The same whose key cannot be read the first time.
+fn failing_once(studio: Studio) -> Studio {
+    unreadable_key(studio, 1)
+}
+/// The same whose key cannot be read as often as `times`, or until `keyless` is cleared.
+fn unreadable_key(studio: Studio, times: u64) -> Studio {
     let key = studio.key.clone();
     let Studio {
         data,
@@ -752,6 +800,7 @@ fn keyless(studio: Studio) -> Studio {
     drop(service);
     let options = control::Options { available: true };
     let none = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(true));
+    let none = (none, times);
     Studio::with_key_unless(data, 0, coordinator, LIMITS, true, key, options, none)
 }
 

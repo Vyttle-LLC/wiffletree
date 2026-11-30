@@ -432,6 +432,10 @@ impl Remote {
         }
         self.error = self.listen().err().map(|error| format!("{error:#}"));
     }
+    /// The host does not listen, for want of its key, although remote access is on.
+    pub(crate) fn cannot_listen(&mut self, error: &anyhow::Error) {
+        self.error = Some(format!("{error:#}"));
+    }
     fn listen(&mut self) -> Result<()> {
         let identity = Arc::new(Identity {
             key: self.read_key()?.clone(),

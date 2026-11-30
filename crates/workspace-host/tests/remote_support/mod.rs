@@ -138,7 +138,7 @@ impl Studio {
         key: KeyPair,
         control: control::Options,
     ) -> Self {
-        let keyless = Arc::default();
+        let keyless = (Arc::default(), u64::MAX);
         Self::with_key_unless(
             data,
             port,
@@ -150,7 +150,7 @@ impl Studio {
             keyless,
         )
     }
-    /// `with_key`, whose key cannot be read while `keyless` is set.
+    /// `with_key`, whose key cannot be read while `keyless` is set, the first so many times.
     #[allow(clippy::too_many_arguments)]
     pub fn with_key_unless(
         data: tempfile::TempDir,
@@ -160,7 +160,7 @@ impl Studio {
         terminals: bool,
         key: KeyPair,
         control: control::Options,
-        keyless: Arc<AtomicBool>,
+        (keyless, times): (Arc<AtomicBool>, u64),
     ) -> Self {
         let clock = Arc::new(AtomicI64::new(workspace_host::now()));
         let advertised = Advertised::default();
@@ -173,8 +173,9 @@ impl Studio {
                 let (key, keyless) = (key.clone(), keyless.clone());
                 let key_reads = key_reads.clone();
                 move || {
-                    key_reads.fetch_add(1, Ordering::SeqCst);
-                    anyhow::ensure!(!keyless.load(Ordering::SeqCst), "The key cannot be read");
+                    let before = key_reads.fetch_add(1, Ordering::SeqCst);
+                    let unreadable = keyless.load(Ordering::SeqCst) && before < times;
+                    anyhow::ensure!(!unreadable, "The key cannot be read");
                     Ok(key.clone())
                 }
             }),
