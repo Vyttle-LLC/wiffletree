@@ -11,6 +11,7 @@ use std::{
     io::{BufRead, BufReader, Write},
     os::unix::net::UnixStream,
     path::{Path, PathBuf},
+    sync::atomic::Ordering,
     time::Duration,
 };
 use workspace_core::{
@@ -127,6 +128,16 @@ fn restarted(studio: Studio, available: bool) -> Studio {
 }
 /// The same data under another start, whose own key is `key`.
 fn restarted_as(studio: Studio, key: KeyPair, available: bool) -> Studio {
+    let studio = started_again(studio, key, available);
+    studio.on();
+    studio
+}
+/// The same data and key under another start, with remote access as it was left.
+fn restarted_off(studio: Studio) -> Studio {
+    let key = studio.key.clone();
+    started_again(studio, key, true)
+}
+fn started_again(studio: Studio, key: KeyPair, available: bool) -> Studio {
     let Studio {
         data,
         service,
@@ -136,9 +147,7 @@ fn restarted_as(studio: Studio, key: KeyPair, available: bool) -> Studio {
     service.shutdown();
     drop(service);
     let options = control::Options { available };
-    let studio = Studio::with_key(data, 0, coordinator, LIMITS, true, key, options);
-    studio.on();
-    studio
+    Studio::with_key(data, 0, coordinator, LIMITS, true, key, options)
 }
 fn host(studio: &Studio, json: Value) -> Result<Value, String> {
     studio.host(command(json))
@@ -1072,6 +1081,78 @@ fn what_was_not_allowed_is_noted_once_and_more_than_is_listed_as_one_count() {
     plant_many(&studio, "control_exempt", 1001);
     assert_eq!(phone.status().standing, ControlStanding::FaceId);
     assert_eq!(access(&studio).not_allowed_more, 1954);
+}
+
+/// A key or exemption this host allowed is never taken for one it did not, so that it cannot be
+/// removed as one.
+#[test]
+fn what_cannot_be_told_is_neither_listed_nor_removed() {
+    type Damage = (&'static str, fn(&Studio), fn(&Studio));
+    let cases: [Damage; 3] = [
+        (
+            "the host's key",
+            |studio| studio.keyless.store(true, Ordering::SeqCst),
+            |studio| studio.keyless.store(false, Ordering::SeqCst),
+        ),
+        (
+            "the device's row",
+            |studio| {
+                tamper(
+                    studio,
+                    "CREATE TABLE kept AS SELECT * FROM devices;
+                     UPDATE devices SET public_key = 'text'",
+                )
+            },
+            |studio| {
+                let kept = "SELECT public_key FROM kept WHERE kept.id = devices.id";
+                tamper(studio, &format!("UPDATE devices SET public_key = ({kept})"))
+            },
+        ),
+        (
+            "every device's",
+            |studio| tamper(studio, "ALTER TABLE devices RENAME COLUMN level TO other"),
+            |studio| tamper(studio, "ALTER TABLE devices RENAME COLUMN other TO level"),
+        ),
+    ];
+    for (what, damage, mend) in cases {
+        let studio = studio();
+        let phone = Phone::enrolled(&studio, "iPhone");
+        exempt(&studio, &phone.id(), true).unwrap();
+        // One that is for no device, which no damage makes allowed.
+        plant_many(&studio, "control_keys", 1);
+        let off = json!({"type": "set_remote_access", "enabled": false});
+        host(&studio, off).unwrap();
+        let studio = restarted_off(studio);
+        damage(&studio);
+        let listed = access(&studio);
+        let of_the_phone = |it: &ControlNotAllowed| it.device_id == phone.id();
+        assert!(!listed.not_allowed.iter().any(of_the_phone), "{what}");
+        assert_eq!(listed.not_allowed_more, 0, "{what}");
+        let before = ["control_keys", "control_exempt"].map(|table| dump(&studio, table));
+        for (table, id) in [("control_keys", "key"), ("control_exempt", "exempt")] {
+            let sql = format!("SELECT rowid FROM {table} WHERE device_id = ?1");
+            let rowid: i64 = (store(&studio))
+                .query_row(&sql, [phone.id()], |row| row.get(0))
+                .unwrap();
+            let remove =
+                json!({"type": "control_remove_not_allowed", "id": format!("{id}:{rowid}")});
+            let refused = host(&studio, remove).unwrap_err();
+            assert_eq!(
+                refused, "Whether that was allowed could not be read",
+                "{what}"
+            );
+        }
+        let after = ["control_keys", "control_exempt"].map(|table| dump(&studio, table));
+        assert_eq!(after, before, "{what}");
+        let noted = format!("control_notes WHERE id = 'not_allowed:{}'", phone.id());
+        assert_eq!(count(&studio, &noted), 0, "{what}: nor noted");
+        mend(&studio);
+        let listed = access(&studio).not_allowed;
+        assert_eq!(listed.len(), 1, "{what}: the one that is for no device");
+        let remove = json!({"type": "control_remove_not_allowed", "id": listed[0].id});
+        host(&studio, remove).unwrap();
+        assert_eq!(given(&studio), (1, 1), "{what}");
+    }
 }
 
 // The recovery code.

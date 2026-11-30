@@ -6,7 +6,7 @@ use std::{
     path::{Path, PathBuf},
     sync::{
         Arc, Mutex,
-        atomic::{AtomicI64, AtomicU64, Ordering},
+        atomic::{AtomicBool, AtomicI64, AtomicU64, Ordering},
     },
     time::{Duration, Instant},
 };
@@ -76,6 +76,8 @@ pub struct Studio {
     pub uptime: Arc<AtomicU64>,
     pub advertised: Advertised,
     pub coordinator: String,
+    /// While set, the host's own key cannot be read.
+    pub keyless: Arc<AtomicBool>,
 }
 impl Studio {
     pub fn start(port: u16) -> Self {
@@ -134,6 +136,30 @@ impl Studio {
         key: KeyPair,
         control: control::Options,
     ) -> Self {
+        let keyless = Arc::default();
+        Self::with_key_unless(
+            data,
+            port,
+            coordinator,
+            limits,
+            terminals,
+            key,
+            control,
+            keyless,
+        )
+    }
+    /// `with_key`, whose key cannot be read while `keyless` is set.
+    #[allow(clippy::too_many_arguments)]
+    pub fn with_key_unless(
+        data: tempfile::TempDir,
+        port: u16,
+        coordinator: String,
+        limits: remote::Limits,
+        terminals: bool,
+        key: KeyPair,
+        control: control::Options,
+        keyless: Arc<AtomicBool>,
+    ) -> Self {
         let clock = Arc::new(AtomicI64::new(workspace_host::now()));
         let advertised = Advertised::default();
         let uptime = Arc::new(AtomicU64::new(1_000_000));
@@ -141,8 +167,11 @@ impl Studio {
         let options = remote::Options {
             port,
             key: Box::new({
-                let key = key.clone();
-                move || Ok(key.clone())
+                let (key, keyless) = (key.clone(), keyless.clone());
+                move || {
+                    anyhow::ensure!(!keyless.load(Ordering::SeqCst), "The key cannot be read");
+                    Ok(key.clone())
+                }
             }),
             advertiser: Box::new(Recorder(advertised.clone())),
             name: Some("Studio Mac".into()),
@@ -180,6 +209,7 @@ impl Studio {
             uptime,
             advertised,
             coordinator,
+            keyless,
         }
     }
     /// Moves the clock deadlines are on.

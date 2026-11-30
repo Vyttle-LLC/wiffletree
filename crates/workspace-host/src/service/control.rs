@@ -220,8 +220,10 @@ impl Actor {
                 self.state_changed();
             }
             Command::ControlRemoveNotAllowed { id } => {
-                let found = self.control_rows_not_allowed()?.listed;
-                let (row, device) = (found.into_iter())
+                let found = self.control_rows_not_allowed()?;
+                let unknown = found.unknown.contains(id);
+                ensure!(!unknown, "Whether that was allowed could not be read");
+                let (row, device) = (found.listed.into_iter())
                     .find(|(row, _)| row.id() == *id)
                     .context("That is no longer there")?;
                 self.host.delete_control_row(&row)?;
@@ -354,26 +356,30 @@ impl Actor {
     }
 
     /// What the store holds that this host did not allow, with the device it is for: as many as
-    /// are listed, and how many more.
+    /// are listed, and how many more. What cannot be told, because this host's key or the device's
+    /// row cannot be read, may be allowed, so it is not among them.
     fn control_rows_not_allowed(&self) -> Result<NotAllowed> {
         let mut found = vec![];
+        let mut unknown = vec![];
         let mut more = 0;
         for table in [Table::Keys, Table::Exemptions] {
             let (rows, beyond) = self.host.control_rows(table)?;
             // Those not looked at count too.
-            more += beyond;
+            if self.remote.key().is_some() {
+                more += beyond;
+            }
             for row in rows {
-                let device = row.of().and_then(|id| self.host.device(id).ok().flatten());
-                let allowed = match (self.remote.key(), &device) {
-                    (Some(host), Some(device)) => row.is_allowed(host, device),
-                    _ => false,
+                let device = row.of().map_or(Ok(None), |id| self.host.device(id));
+                let (Some(host), Ok(device)) = (self.remote.key(), device) else {
+                    unknown.push(row.id());
+                    continue;
                 };
-                if !allowed {
-                    let unknown = || PairedName {
+                if !(device.as_ref()).is_some_and(|device| row.is_allowed(host, device)) {
+                    let unpaired = || PairedName {
                         id: row.shown(),
                         name: "A device".into(),
                     };
-                    let device = device.map(PairedName::from).unwrap_or_else(unknown);
+                    let device = device.map(PairedName::from).unwrap_or_else(unpaired);
                     found.push((row, device));
                 }
             }
@@ -383,6 +389,7 @@ impl Actor {
         found.truncate(MAX_NOT_ALLOWED);
         Ok(NotAllowed {
             listed: found,
+            unknown,
             more,
         })
     }
@@ -394,7 +401,7 @@ impl Actor {
         if self.remote.key().is_none() {
             return Ok(());
         }
-        let NotAllowed { listed, more } = self.control_rows_not_allowed()?;
+        let NotAllowed { listed, more, .. } = self.control_rows_not_allowed()?;
         let kind = ControlChangeKind::NotAllowed;
         for (row, device) in listed {
             if self.remote.control.not_allowed.insert(row.content()) {
@@ -424,7 +431,7 @@ impl Actor {
                 device_id: device.id,
             }
         });
-        let NotAllowed { listed, more } = or_default(self.control_rows_not_allowed());
+        let NotAllowed { listed, more, .. } = or_default(self.control_rows_not_allowed());
         let not_allowed = listed.into_iter().map(|(row, device)| ControlNotAllowed {
             id: row.id(),
             short_id: pairing::name_id(&device.id),
@@ -445,5 +452,7 @@ impl Actor {
 #[derive(Default)]
 struct NotAllowed {
     listed: Vec<(Row, PairedName)>,
+    /// The ids of those that cannot be told.
+    unknown: Vec<String>,
     more: usize,
 }
