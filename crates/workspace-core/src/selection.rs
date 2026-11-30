@@ -6,7 +6,7 @@ use crate::{
     ModelProfile, Provider, QuotaReading, QuotaWindow, Role, VerificationSettings, model_name,
     same_name,
 };
-use anyhow::{Result, bail, ensure};
+use anyhow::{Context, Result, bail, ensure};
 use serde::{Deserialize, Serialize};
 use std::{
     collections::{BTreeMap, BTreeSet},
@@ -154,6 +154,10 @@ pub struct Line {
 impl Line {
     pub fn choices(&self) -> impl Iterator<Item = &ModelProfile> {
         std::iter::once(&self.first).chain(self.then.model())
+    }
+    /// The line's choice on `provider`: its first when that is on it, else its then model.
+    pub fn on(&self, provider: Provider) -> Option<&ModelProfile> {
+        self.choices().find(|p| p.provider == provider)
     }
 }
 /// What a line does once its first choice is spent. Saved as the model, as `"skip"`, or left
@@ -427,18 +431,21 @@ impl ModelSelection {
         limits: &Limits,
         when: &dyn Fn(i64) -> String,
     ) -> Result<Pick> {
+        resolve(self.job_row(job)?, small, may_skip, limits, when)
+    }
+    /// The row `job` resolves.
+    fn job_row(&self, job: &Job) -> Result<&JobRow> {
         // Without a Job row, jobs run as the assistant's threads do.
         let row = match job {
             Job::Job => self.row(job).or_else(|| self.row(&Job::Assistant)),
             _ => self.row(job),
         };
-        let Some(row) = row else {
-            bail!(
+        row.with_context(|| {
+            format!(
                 "{} has no row in Models → Who runs what. Add one there first.",
                 job.name()
-            );
-        };
-        resolve(row, small, may_skip, limits, when)
+            )
+        })
     }
 }
 
@@ -686,16 +693,80 @@ impl SpaceTable {
                 ))
             })
             .collect();
-        let over = self.overrides.iter().find(|row| row.job.is(&used));
-        let from_space = over
-            .zip(selection.row(&used))
-            .is_some_and(|(over, used)| over.main == used.main && over.small == used.small);
-        said.push(match from_space {
+        said.push(match self.is_spaces_row(selection, &used) {
             true => format!("{space}'s {} row: {reason}", used.name()),
             false => reason,
         });
         said.join(" ")
     }
+    /// Whether `selection`'s row for `job` is the Space's.
+    fn is_spaces_row(&self, selection: &ModelSelection, job: &Job) -> bool {
+        let over = self.overrides.iter().find(|row| row.job.is(job));
+        over.zip(selection.row(job))
+            .is_some_and(|(over, used)| over.main == used.main && over.small == used.small)
+    }
+    /// What `job` starts on now when the coordinator asked for a provider: only the choice on
+    /// that provider of the line it would use, never the other provider. It refuses when that
+    /// line has no such choice, naming the rows whose line has one, or when the provider is
+    /// not signed in, and waits when the provider is spent, even on a row that says skip.
+    pub fn resolve_requested(
+        &self,
+        job: &Job,
+        small: bool,
+        request: &ProviderRequest,
+        limits: &Limits,
+        when: &dyn Fn(i64) -> String,
+    ) -> Result<Pick> {
+        let provider = request.provider.label();
+        ensure!(
+            limits.usable(request.provider),
+            "{provider} is not signed in on this Mac, so nothing starts. Sign in, or ask without a provider."
+        );
+        let selection = self.table(small);
+        let row = selection.job_row(job)?;
+        let Some(choice) = row.line(small).on(request.provider).cloned() else {
+            let rows: Vec<String> = (selection.jobs.iter())
+                .filter(|row| row.line(small).on(request.provider).is_some())
+                .map(|row| row.job.name())
+                .collect();
+            match rows.is_empty() {
+                true => bail!("That row has no {provider} choice, and no row has one."),
+                false => bail!(
+                    "That row has no {provider} choice. Rows with one: {}.",
+                    rows.join(", ")
+                ),
+            }
+        };
+        let whose = match &self.space {
+            Some(space) if self.is_spaces_row(selection, &row.job) => {
+                format!("{space}'s {} row", row.job.name())
+            }
+            _ => format!("{} row", row.job.name()),
+        };
+        let mut reason = format!(
+            "the coordinator asked for {provider}: “{}”. {whose}'s {provider} choice: {}.",
+            request.reason,
+            choice.short()
+        );
+        let spent = limits.spent(request.provider);
+        if let Some(spent) = &spent {
+            reason = format!("{reason} {}", spent.waiting(false, limits.switch_at, when));
+        }
+        Ok(Pick {
+            profile: choice,
+            waits: spent.is_some(),
+            skip: None,
+            until: spent.and_then(|spent| spent.until),
+            reason,
+        })
+    }
+}
+
+/// A provider the coordinator asked for on `assign_ticket`, with its one-line reason.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ProviderRequest {
+    pub provider: Provider,
+    pub reason: String,
 }
 
 /// A row of the table as the resolver sees it: this Mac's as the base, and a Space's on top
@@ -818,10 +889,15 @@ impl Limits<'_> {
     }
 }
 impl Spent {
-    /// Why a turn pinned to this provider waits, as its chat and its parent read it.
-    pub fn waiting(&self, switch_at: u32, when: &dyn Fn(i64) -> String) -> String {
+    /// Why a turn pinned to this provider waits, as its chat and its parent read it; `asked`
+    /// when the coordinator asked for the provider.
+    pub fn waiting(&self, asked: bool, switch_at: u32, when: &dyn Fn(i64) -> String) -> String {
+        let asked = match asked {
+            true => ", which the coordinator asked for",
+            false => "",
+        };
         format!(
-            "Waits for {}: {} (moves on at {switch_at}%). {}",
+            "Waits for {}{asked}: {} (moves on at {switch_at}%). {}",
             self.provider.label(),
             self.said("is", true),
             starts(self.until, switch_at, when)
@@ -981,6 +1057,9 @@ pub struct Selection {
     pub reason: String,
     pub revision: u64,
     pub at: i64,
+    /// The provider the coordinator asked for, so a wait for its reset says so.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub requested: Option<Provider>,
 }
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(tag = "kind", rename_all = "snake_case")]

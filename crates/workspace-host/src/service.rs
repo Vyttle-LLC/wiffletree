@@ -5631,6 +5631,7 @@ impl Actor {
                 reason: "Role default".into(),
                 revision: self.host.model_selection()?.revision,
                 at: now(),
+                requested: None,
             });
         }
         runtime.profile = Some(profile.clone());
@@ -8885,6 +8886,49 @@ echo '{"type":"result","subtype":"success","is_error":false,"result":"SECRET REP
         actor.host.save_runtime(&runtime).unwrap();
         spend(&mut actor.host, Provider::Codex, 99.);
         assert_eq!(actor.host.hold_reason(&reviewer).unwrap(), None);
+    }
+
+    #[test]
+    fn an_agent_on_a_requested_spent_provider_waits_and_its_coordinator_is_told_once() {
+        let (_home, mut actor, first, tester, coordinator) = ticket_in_turn();
+        let ticket = (actor.host)
+            .create_ticket(&coordinator.id, &first.repository_id, "Codex", "Do")
+            .unwrap();
+        spend(&mut actor.host, Provider::Codex, 99.);
+        let args = json!({"ticket_id":ticket.id,"role":"implementer","instruction":"Do",
+            "provider":"codex","reason":"A Codex attempt"});
+        let result = (actor.host)
+            .agent_tool(&coordinator.id, "assign_ticket", args)
+            .unwrap();
+        let implementer: Session = serde_json::from_value(result).unwrap();
+        for id in [&tester.id, &coordinator.id] {
+            actor.host.set_status(id, Status::Paused).unwrap();
+        }
+        actor.host.set_live(&implementer.project_id, true).unwrap();
+        let told = |host: &Host| -> Vec<String> {
+            host.db
+                .prepare("SELECT body FROM messages WHERE recipient=?1 AND id LIKE 'wait:%'")
+                .unwrap()
+                .query_map([&coordinator.id], |r| r.get(0))
+                .unwrap()
+                .collect::<rusqlite::Result<_>>()
+                .unwrap()
+        };
+        for _ in 0..2 {
+            actor.schedule().unwrap();
+            assert!(!actor.active.contains_key(&implementer.id));
+            let session = actor.host.session(&implementer.id).unwrap();
+            assert_eq!(session.status, Status::Blocked);
+            let told = told(&actor.host);
+            assert_eq!(told.len(), 1, "{told:?}");
+            assert!(
+                told[0].contains(": Waits for Codex, which the coordinator asked for: its weekly limit is at 99% (moves on at 95%). Starts after the reset, "),
+                "{}",
+                told[0]
+            );
+        }
+        let runtime = actor.host.session_runtime(&implementer.id).unwrap();
+        assert_eq!(runtime.profile.unwrap().provider, Provider::Codex);
     }
 
     #[test]

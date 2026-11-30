@@ -204,6 +204,30 @@ impl Host {
         small: bool,
         may_skip: bool,
     ) -> Result<Pick> {
+        self.resolve_in(space, |table, limits| {
+            table.resolve(job, small, may_skip, limits, &reset_time)
+        })
+    }
+    /// What `job` starts on now for an agent in the Space `space` when the coordinator asked
+    /// for a provider: only its line's choice on that provider; see
+    /// [`SpaceTable::resolve_requested`].
+    pub(crate) fn resolve_requested(
+        &self,
+        space: Option<&SpaceId>,
+        job: &Job,
+        small: bool,
+        request: &ProviderRequest,
+    ) -> Result<Pick> {
+        self.resolve_in(space, |table, limits| {
+            table.resolve_requested(job, small, request, limits, &reset_time)
+        })
+    }
+    /// `resolve` run on the Space's table with what the latest readings say now.
+    fn resolve_in(
+        &self,
+        space: Option<&SpaceId>,
+        resolve: impl FnOnce(&SpaceTable, &Limits) -> Result<Pick>,
+    ) -> Result<Pick> {
         let (quotas, unusable, switch_at) = self.limits()?;
         let limits = Limits {
             quotas: &quotas,
@@ -211,8 +235,7 @@ impl Host {
             switch_at,
             now: now(),
         };
-        let table = self.space_table(space, &unusable)?;
-        table.resolve(job, small, may_skip, &limits, &reset_time)
+        resolve(&self.space_table(space, &unusable)?, &limits)
     }
     /// The rows of Who runs what the Space `space_id` overrides, `threads` and `jobs` read as
     /// its Assistant and Job rows, and what it sets about reviews.
@@ -278,6 +301,7 @@ impl Host {
             reason: reason.into(),
             revision: self.model_selection()?.revision,
             at: now(),
+            requested: None,
         });
         runtime.profile = Some(profile);
         runtime.waiting = false;
@@ -364,9 +388,10 @@ impl Host {
             return Ok(None);
         }
         let switch_at = self.shared().switch_at();
+        let asked = runtime.selection.is_some_and(|s| s.requested.is_some());
         Ok(self
             .spent(profile.provider)?
-            .map(|spent| spent.waiting(switch_at, &reset_time)))
+            .map(|spent| spent.waiting(asked, switch_at, &reset_time)))
     }
     /// Why the latest readings say `provider`'s limit is reached at `at`; see `limit_reached`.
     pub(crate) fn limit_reached(&self, provider: Provider, at: i64) -> Result<Option<Spent>> {
@@ -472,6 +497,7 @@ impl Host {
                     reason: "Kept the model it used before".into(),
                     revision: 1,
                     at: now(),
+                    requested: None,
                 });
                 tx.execute("INSERT INTO runtimes VALUES (?1,?2) ON CONFLICT(session_id) DO UPDATE SET data=excluded.data", params![session.id, encode(&runtime)?])?;
             }

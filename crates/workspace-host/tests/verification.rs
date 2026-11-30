@@ -2630,6 +2630,18 @@ fn verify_ticket_refuses_the_old_choices_and_asks_the_whole_level_for_small_work
             .starts_with("`verifiers` was removed: Wiffletree picks the model"),
         "{refused}"
     );
+    // A provider is named on assign_ticket or through a council, never on a review.
+    let provider =
+        json!({"ticket_id":ticket,"level":"Full","provider":"codex","reason":"A Codex view"});
+    let refused = f
+        .host
+        .agent_tool(&coordinator, "verify_ticket", provider)
+        .unwrap_err();
+    assert_eq!(
+        refused.to_string(),
+        "verify_ticket takes no `provider`: name one on assign_ticket or through a council"
+    );
+    assert!(f.current().verification.is_none(), "no verifier started");
     // Only the Tests row has a small-work line, so only Tests starts on it.
     let small = Line {
         first: ModelProfile {

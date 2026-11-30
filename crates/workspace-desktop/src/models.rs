@@ -1195,6 +1195,21 @@ mod tests {
         assert!(!others.contains(&groups[0].profiles[0]));
     }
     #[test]
+    fn a_requested_provider_shows_as_chosen_by_wiffletree_with_the_coordinators_reason() {
+        let selection = Selection {
+            chosen_by: Chooser::Wiffletree,
+            reason: "the coordinator asked for Codex: “Second attempt for the bake-off”. Implementer row's Codex choice: GPT 6.1 Sol · high.".into(),
+            revision: 1,
+            at: 0,
+            requested: Some(Provider::Codex),
+        };
+        let index = WorkspaceIndex::new(Default::default(), Default::default());
+        assert_eq!(
+            chosen_by(&selection, &index),
+            "Chosen by Wiffletree: the coordinator asked for Codex: “Second attempt for the bake-off”. Implementer row's Codex choice: GPT 6.1 Sol · high."
+        );
+    }
+    #[test]
     fn dropdowns_keep_a_saved_model_the_catalog_no_longer_lists() {
         let mut selection = suggested().selection;
         let legacy = profile(Provider::Claude, "opus-legacy", "medium");

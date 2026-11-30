@@ -108,6 +108,10 @@ fn now() -> i64 {
 }
 /// Records Claude's weekly window at `used` percent, resetting in a day.
 fn spend_claude(host: &Host, used: f64) {
+    spend(host, Provider::Claude, used);
+}
+/// Records `provider`'s weekly window at `used` percent, resetting in a day.
+fn spend(host: &Host, provider: Provider, used: f64) {
     let at = now();
     let window = QuotaWindow {
         key: "seven_day".into(),
@@ -119,7 +123,7 @@ fn spend_claude(host: &Host, used: f64) {
         status: None,
     };
     host.record_quota(QuotaReading {
-        provider: Provider::Claude,
+        provider,
         account: None,
         observed_at: at,
         source: "Claude stream".into(),
@@ -253,15 +257,25 @@ fn assignment_refuses_the_old_arguments_and_an_unknown_like() {
     let cases = [
         (
             with(json!({"profile":claude("opus","high")})),
-            "`profile` was removed: Wiffletree picks the model from Models → Who runs what.",
+            "`profile` was removed: Wiffletree picks the model from Models → Who runs what, and a coordinator may name only a provider, on assign_ticket.",
         ),
-        (with(json!({"reason":"Big"})), "`reason` was removed"),
+        (
+            with(json!({"reason":"Big"})),
+            "A `reason` goes with a `provider`: Wiffletree picks the model from Models → Who runs what",
+        ),
         (with(json!({"size":"big"})), "`size` was removed"),
         (
             with(json!({"complexity":"complex"})),
             "`complexity` was removed",
         ),
-        (with(json!({"provider":"claude"})), "`provider` was removed"),
+        (
+            with(json!({"provider":"claude"})),
+            "A `provider` needs a one-line `reason`",
+        ),
+        (
+            with(json!({"provider":"gemini","reason":"Another view"})),
+            "provider must be claude or codex",
+        ),
         (with(json!({"small":"yes"})), "small must be true or false"),
         (
             with(json!({"like":"Speed"})),
@@ -278,6 +292,184 @@ fn assignment_refuses_the_old_arguments_and_an_unknown_like() {
     }
     assert_eq!(host.sessions().unwrap().len(), sessions, "nothing created");
     assert_eq!(host.runtimes().unwrap().len(), runtimes, "nothing pinned");
+}
+
+fn ask_for(ticket: &Ticket, role: &str, focus: &str, provider: &str) -> Value {
+    json!({"ticket_id":ticket.id,"role":role,"focus":focus,"instruction":"Work",
+        "provider":provider,"reason":"Second attempt for the bake-off"})
+}
+
+#[test]
+fn a_requested_provider_starts_on_its_rows_choice_while_the_first_choice_is_free() {
+    let (_home, _repo, mut host, coordinator, repository) = fixture();
+    let ticket = host
+        .create_ticket(&coordinator.id, &repository.id, "Bake-off", "Try both")
+        .unwrap();
+    let mut args = ask_for(&ticket, "implementer", "", "codex");
+    args.as_object_mut().unwrap().remove("focus");
+    let worker = assign(&mut host, &coordinator, args.clone()).unwrap();
+    assert_eq!(worker.provider, Provider::Codex);
+    let runtime = host.session_runtime(&worker.id).unwrap();
+    assert_eq!(runtime.profile, Some(codex("gpt-6.1-sol", "high")));
+    assert!(!runtime.waiting);
+    let selection = runtime.selection.unwrap();
+    assert_eq!(selection.chosen_by, Chooser::Wiffletree);
+    assert_eq!(selection.requested, Some(Provider::Codex));
+    assert_eq!(
+        selection.reason,
+        "the coordinator asked for Codex: “Second attempt for the bake-off”. Implementer row's Codex choice: GPT 6.1 Sol · high."
+    );
+    assert_eq!(host.hold_reason(&worker).unwrap(), None);
+
+    // An existing agent is returned unchanged whatever provider is named.
+    args["provider"] = json!("claude");
+    let retry = assign(&mut host, &coordinator, args).unwrap();
+    assert_eq!(retry.id, worker.id);
+    let runtime = host.session_runtime(&worker.id).unwrap();
+    assert_eq!(runtime.profile, Some(codex("gpt-6.1-sol", "high")));
+
+    // Small work takes the small-work line's choice on the provider.
+    let mut small = ask_for(&ticket, "implementer", "Docs", "codex");
+    small["small"] = json!(true);
+    let docs = assign(&mut host, &coordinator, small).unwrap();
+    let runtime = host.session_runtime(&docs.id).unwrap();
+    assert_eq!(runtime.profile, Some(codex("gpt-6.1-sol", "medium")));
+    assert_eq!(
+        runtime.selection.unwrap().reason,
+        "the coordinator asked for Codex: “Second attempt for the bake-off”. Implementer row's Codex choice: GPT 6.1 Sol · medium."
+    );
+
+    // Claude, the row's first choice, may be asked for by name too.
+    let claude_tester = assign(
+        &mut host,
+        &coordinator,
+        ask_for(&ticket, "tester", "Claude view", "claude"),
+    )
+    .unwrap();
+    let runtime = host.session_runtime(&claude_tester.id).unwrap();
+    assert_eq!(runtime.profile, Some(claude("sonnet", "high")));
+}
+
+#[test]
+fn a_requested_provider_never_moves_to_the_other_and_is_refused_where_it_cannot_run() {
+    let (_home, _repo, mut host, coordinator, repository) = fixture();
+    let ticket = host
+        .create_ticket(&coordinator.id, &repository.id, "Strict", "Only Codex")
+        .unwrap();
+    let sessions = host.sessions().unwrap().len();
+    // The Claude reviewer's row is Opus · high then wait: no Codex choice.
+    let error = assign(
+        &mut host,
+        &coordinator,
+        ask_for(&ticket, "reviewer", "Correctness", "codex"),
+    )
+    .unwrap_err();
+    assert_eq!(
+        format!("{error:#}"),
+        "That row has no Codex choice. Rows with one: Coordinator, Implementer, Tester, Tests, Regressions, Assistant."
+    );
+    // A provider not signed in on this Mac refuses, and nothing starts on Claude.
+    let signed_out = ProviderStatus {
+        installed: true,
+        signed_in: false,
+        plan: None,
+    };
+    host.record_detection(Provider::Codex, &signed_out);
+    let error = assign(
+        &mut host,
+        &coordinator,
+        ask_for(&ticket, "implementer", "Codex", "codex"),
+    )
+    .unwrap_err();
+    assert!(
+        format!("{error:#}").starts_with("Codex is not signed in on this Mac, so nothing starts."),
+        "{error:#}"
+    );
+    assert_eq!(host.sessions().unwrap().len(), sessions, "nothing created");
+}
+
+#[test]
+fn a_spent_requested_provider_waits_for_its_reset_even_on_a_skip_row() {
+    let (_home, _repo, mut host, coordinator, repository) = fixture();
+    let ticket = host
+        .create_ticket(&coordinator.id, &repository.id, "Spent", "Wait for Codex")
+        .unwrap();
+    // The Codex reviewer's row skips once Codex is spent, in a verify_ticket review.
+    let mut selection = host.model_selection().unwrap();
+    let regressions = Job::Verifier {
+        focus: "Regressions".into(),
+    };
+    selection.row_mut(&regressions).unwrap().main.then = Then::Skip;
+    host.set_model_selection(&selection).unwrap();
+    spend(&host, Provider::Codex, 96.);
+    for (role, focus, profile) in [
+        ("implementer", "Codex", codex("gpt-6.1-sol", "high")),
+        ("reviewer", "Regressions", codex("gpt-6.1-sol", "high")),
+    ] {
+        let worker = assign(
+            &mut host,
+            &coordinator,
+            ask_for(&ticket, role, focus, "codex"),
+        )
+        .unwrap();
+        assert_eq!(worker.provider, Provider::Codex, "{focus}: never Claude");
+        let runtime = host.session_runtime(&worker.id).unwrap();
+        assert_eq!(runtime.profile, Some(profile), "{focus}");
+        assert!(runtime.waiting, "{focus} waits rather than skipping");
+        let reason = runtime.selection.unwrap().reason;
+        let row = if role == "implementer" {
+            "Implementer"
+        } else {
+            focus
+        };
+        let expected = format!(
+            "the coordinator asked for Codex: “Second attempt for the bake-off”. {row} row's Codex choice: GPT 6.1 Sol · high. Waits for Codex: its weekly limit is at 96% (moves on at 95%). Starts after the reset, "
+        );
+        assert!(reason.starts_with(&expected), "{reason}");
+        // The Blocked reason, which its parent is told once, names the requested provider.
+        let held = host.hold_reason(&worker).unwrap().unwrap();
+        assert!(
+            held.starts_with("Waits for Codex, which the coordinator asked for: its weekly limit is at 96% (moves on at 95%). Starts after the reset, "),
+            "{held}"
+        );
+    }
+}
+
+#[test]
+fn a_requested_provider_takes_the_choice_of_a_spaces_row() {
+    let (_home, _repo, mut host, coordinator, repository) = fixture();
+    let ticket = host
+        .create_ticket(&coordinator.id, &repository.id, "Space", "Its own row")
+        .unwrap();
+    let space = host.project(&coordinator.project_id).unwrap().space;
+    let row = JobRow {
+        job: Job::Implementer,
+        main: Line {
+            first: claude("sonnet", "medium"),
+            then: Then::Model(codex("gpt-6.1-sol", "low")),
+        },
+        small: None,
+    };
+    host.set_space_model_settings(
+        &space,
+        cascade::SpaceModelSettings {
+            rows: vec![row],
+            reviews: cascade::ReviewOverrides::default(),
+        },
+    )
+    .unwrap();
+    let name = host.space(&space).unwrap().space.name;
+    let mut args = ask_for(&ticket, "implementer", "", "codex");
+    args.as_object_mut().unwrap().remove("focus");
+    let worker = assign(&mut host, &coordinator, args).unwrap();
+    let runtime = host.session_runtime(&worker.id).unwrap();
+    assert_eq!(runtime.profile, Some(codex("gpt-6.1-sol", "low")));
+    assert_eq!(
+        runtime.selection.unwrap().reason,
+        format!(
+            "the coordinator asked for Codex: “Second attempt for the bake-off”. {name}'s Implementer row's Codex choice: GPT 6.1 Sol · low."
+        )
+    );
 }
 
 #[test]

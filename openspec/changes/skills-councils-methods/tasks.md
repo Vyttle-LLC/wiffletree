@@ -2,12 +2,12 @@ Each stage ships on its own, in this order.
 
 ## 1. Provider choice
 
-- [ ] 1.1 `selection.rs`: resolve a line's choice on a named provider, with refusals that name the rows that have one, strict waiting, and a reviewer on a skip row waiting.
-- [ ] 1.2 `assign_ticket`: `provider` and `reason`, a `reason` alone refused; `verify_ticket` refuses `provider`, pointing to `assign_ticket` or a council; the tool descriptions updated.
-- [ ] 1.3 The agent's model reason and the chat's "Chosen by Wiffletree" line for a requested provider; the waiting reason names it.
-- [ ] 1.4 `coordinator.md` and `communication.md`: a coordinator may name a provider, never a model; new versions.
-- [ ] 1.5 Tests: a provider chosen while the first choice is free; every refusal (no choice on the provider, signed out, reason alone, provider alone, `provider` on `verify_ticket`); spent and waiting with one parent message; a reviewer on a skip row waiting rather than skipping; small work; a Space row; an existing agent returned unchanged; no provider resolves as before.
-- [ ] 1.6 Docs: make the PRD's proposed provider-choice passage current; `docs/host-protocol.md` and `docs/FEATURES.md`.
+- [x] 1.1 `selection.rs`: resolve a line's choice on a named provider, with refusals that name the rows that have one, strict waiting, and a reviewer on a skip row waiting.
+- [x] 1.2 `assign_ticket`: `provider` and `reason`, a `reason` alone refused; `verify_ticket` refuses `provider`, pointing to `assign_ticket` or a council; the tool descriptions updated.
+- [x] 1.3 The agent's model reason and the chat's "Chosen by Wiffletree" line for a requested provider; the waiting reason names it.
+- [x] 1.4 `coordinator.md` and `communication.md`: a coordinator may name a provider, never a model; new versions.
+- [x] 1.5 Tests: a provider chosen while the first choice is free; every refusal (no choice on the provider, signed out, reason alone, provider alone, `provider` on `verify_ticket`); spent and waiting with one parent message; a reviewer on a skip row waiting rather than skipping; small work; a Space row; an existing agent returned unchanged; no provider resolves as before.
+- [x] 1.6 Docs: make the PRD's proposed provider-choice passage current; `docs/host-protocol.md` and `docs/FEATURES.md`.
 
 ## 2. Skills page and installed skills check
 
