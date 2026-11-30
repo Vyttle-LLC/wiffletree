@@ -44,7 +44,8 @@ fn facts() -> Value {
             "github":{"owner":"harbor-labs","name":"tidepool","facts":{
                 "name_with_owner":"harbor-labs/tidepool","organization":true,"fork":false,
                 "public":true,"checked_at":1}}},
-        "allowed": [], "always": false, "by": "implementer", "changed": false, "children": []
+        "allowed": [], "always": false, "by": "implementer", "changed": false, "children": [],
+        "down": {}
     })
 }
 fn patched(patches: &[(&str, Value)]) -> Value {
@@ -71,8 +72,10 @@ fn card(kind: Kind, facts: &Value) -> Option<Card> {
     let repository: Repository = serde_json::from_value(facts["repository"].clone()).unwrap();
     let allowed: Vec<String> = serde_json::from_value(facts["allowed"].clone()).unwrap();
     let children: Vec<u64> = serde_json::from_value(facts["children"].clone()).unwrap();
+    let down = serde_json::from_value(facts["down"].clone()).unwrap();
     match kind {
         P => publish_approval(&PublishFacts {
+            down: &down,
             ticket: &ticket,
             request: ticket.publishing.as_ref().unwrap(),
             repository: &repository,
@@ -82,6 +85,7 @@ fn card(kind: Kind, facts: &Value) -> Option<Card> {
             branch_changed: facts["changed"].as_bool().unwrap(),
         }),
         M => merge_approval(&MergeFacts {
+            down: &down,
             ticket: &ticket,
             request: ticket.merging.as_ref().unwrap(),
             repository: &repository,
@@ -197,6 +201,7 @@ fn each_ask_is_shown_only_by_its_facts() {
     let push = "Push this ticket’s branch to harbor-labs/tidepool?";
     let push_to = "Push to #221 in harbor-labs/tidepool?";
     let open_pr = (OPEN, pr(221, "open", "main"));
+    let no_findings = ("/ticket/ledger", json!([]));
     check(vec![
         (
             another,
@@ -255,7 +260,7 @@ fn each_ask_is_shown_only_by_its_facts() {
         (
             "Publish to harbor-labs/tidepool although the review ended blocked?",
             P,
-            blocked_ask(),
+            with(&blocked_ask(), std::slice::from_ref(&no_findings)),
             vec![
                 (ASK, json!("not_allowed")),
                 ("/ticket/publishing/edits", json!(221)),
@@ -266,7 +271,11 @@ fn each_ask_is_shown_only_by_its_facts() {
             P,
             with(
                 &blocked_ask(),
-                &[open_pr, ("/ticket/publishing/edits", json!(221))],
+                &[
+                    open_pr,
+                    ("/ticket/publishing/edits", json!(221)),
+                    no_findings.clone(),
+                ],
             ),
             vec![
                 (ASK, json!("always_ask")),
@@ -276,8 +285,9 @@ fn each_ask_is_shown_only_by_its_facts() {
         (
             "Merge #214 into feature/alerts although the review ended blocked?",
             M,
-            blocked(),
+            with(&blocked(), &[no_findings]),
             vec![
+                blocked().remove(2),
                 ("/ticket/verification/outcome", json!("passed")),
                 ("/repository/protected_branches", json!(["feature/*"])),
             ],
@@ -512,19 +522,6 @@ fn each_fact_is_shown_only_while_it_is_true() {
     let newer = ("/ticket/verification/cycle", json!(6));
     let outcome = ("/ticket/publishing/outcome", json!("blocked"));
     let public = "/repository/github/facts/public";
-    let unchecked = with(
-        &blocked(),
-        &[(
-            "/ticket/verification/rounds",
-            json!([{"round":1,"commit":"9e03c1b000","verifiers":[
-                {"session_id":"a","role":"tester","focus":"Tests","message_id":"m","result":"blocked"}]}]),
-        )],
-    );
-    let checked = (
-        "/ticket/verification/rounds",
-        json!([{"round":1,"commit":"9e03c1b000","verifiers":[
-            {"session_id":"a","role":"tester","focus":"Tests","message_id":"m","result":"failed"}]}]),
-    );
     let two = json!([
         finding("F1", "blocking", "Claude", "open", "A"),
         finding("F2", "non_blocking", "Style", "untriaged", "B"),
@@ -632,13 +629,6 @@ fn each_fact_is_shown_only_while_it_is_true() {
             blocked(),
             vec![("/ticket/ledger", json!([]))],
         ),
-        (
-            "Tests didn’t check it.",
-            P,
-            unchecked.clone(),
-            vec![checked.clone(), newer.clone()],
-        ),
-        ("Tests didn’t check it.", M, unchecked, vec![checked]),
         (
             "Not known: why #41 went there, or whether main already has this change.",
             P,
@@ -1136,7 +1126,7 @@ fn the_unlisted_sentences_are_shown_only_by_their_facts() {
         (OPEN, pr(221, "open", "main")),
         ("/ticket/publishing/edits", json!(221)),
     ];
-    let many: Vec<u64> = (1..=9).collect();
+    let many: Vec<u64> = (1..=5).collect();
     let no_base = with(&base_only(), &[(OPEN, pr(220, "open", "tide-client"))]);
     check(vec![
         (
@@ -1172,10 +1162,10 @@ fn the_unlisted_sentences_are_shown_only_by_their_facts() {
             vec![(OPEN, pr(221, "open", "tide-client"))],
         ),
         (
-            "Then moves 9 pull requests stacked on it to feature/alerts.",
+            "Then moves 5 pull requests stacked on it to feature/alerts.",
             M,
             vec![("/children", json!(many))],
-            vec![("/children", json!(many[..8]))],
+            vec![("/children", json!(many[..4]))],
         ),
     ]);
     let read = |patches: &[(&str, Value)]| card(P, &patched(patches)).unwrap().read.unwrap().label;
@@ -1314,7 +1304,7 @@ fn page_13s_cards_are_made_word_for_word() {
     assert_eq!(
         parts(&card_of(&blocked)),
         json!({"kind":"publish",
-            "ask":"Publish to harbor-labs/tidepool although the review ended blocked?",
+            "ask":"Publish to harbor-labs/tidepool with 1 blocking finding open?",
             "why":"The review ended blocked and nothing waives it.",
             "body":[words("Ticket","Store alert thresholds per station"),
                 entry("danger","1 problem still open."),
@@ -1345,7 +1335,7 @@ fn page_13s_cards_are_made_word_for_word() {
     assert_eq!(
         parts(&card(M, &patched(&merge)).unwrap()),
         json!({"kind":"merge",
-            "ask":"Merge #214 into feature/alerts although the review ended blocked?",
+            "ask":"Merge #214 into feature/alerts with 1 blocking finding open?",
             "why":"The review ended blocked. A merge then needs you even when it’s waived.",
             "body":[words("Ticket","Store alert thresholds per station"),
                 entry("danger","1 problem still open."),
@@ -1430,6 +1420,319 @@ fn page_13s_cards_are_made_word_for_word() {
     );
 }
 
+const ROUNDS: &str = "/ticket/verification/rounds";
+const REASON: &str = "/ticket/publishing/reason";
+const MERGE_REASON: &str = "/ticket/merging/reason";
+fn verifiers(runs: &[Value]) -> Value {
+    json!([{"round": 1, "commit": "9e03c1b000", "verifiers": runs}])
+}
+fn verifier(id: &str, focus: &str, result: &str) -> Value {
+    json!({"session_id": id, "role": "reviewer", "focus": focus, "message_id": "m",
+        "result": result})
+}
+fn held_back(focus: &str, blocked_on: &str) -> Value {
+    let mut run = verifier("h", focus, "blocked");
+    run["blocked_on"] = json!(blocked_on);
+    run
+}
+/// A blocked review where one held back and one never reported, without a finding.
+fn unsigned(cause: Option<&str>) -> Vec<(&'static str, Value)> {
+    let runs = [
+        held_back("Codex", "Needs the migration."),
+        verifier("d", "PR keeper", "pending"),
+    ];
+    let mut facts = with(
+        &blocked_ask(),
+        &[
+            (ROUNDS, verifiers(&runs)),
+            ("/ticket/ledger", json!([])),
+            (
+                REASON,
+                json!({"by": "project_orchestrator", "text": "It can wait."}),
+            ),
+            (MERGE_REASON, json!("It can wait.")),
+        ],
+    );
+    facts.extend(cause.map(|cause| ("/down", json!({"d": cause}))));
+    facts
+}
+fn marked(card: &Card) -> Vec<(By, String, String)> {
+    (card.body.iter())
+        .filter_map(|entry| match entry {
+            CardEntry::Words {
+                by,
+                label,
+                text: Some(text),
+                ..
+            } => Some((*by, label.clone(), text.clone())),
+            _ => None,
+        })
+        .collect()
+}
+
+#[test]
+fn a_blocked_review_names_what_it_lacks_and_why_wiffletree_asks() {
+    let newer = ("/ticket/verification/cycle", json!(6));
+    let all_passed = (ROUNDS, verifiers(&[verifier("a", "Tests", "passed")]));
+    let passed = ("/ticket/verification/outcome", json!("passed"));
+    let note = crate::NOT_SIGNED_OFF_NOTE;
+    let missing = "without sign-off from Codex and PR keeper";
+    let with_finding = with(&unsigned(None), &[blocked().remove(2)]);
+    let protected = ("/repository/protected_branches", json!(["feature/*"]));
+    let pr_open = [
+        (OPEN, pr(221, "open", "main")),
+        ("/ticket/publishing/edits", json!(221)),
+    ];
+    let publish = format!("Publish to harbor-labs/tidepool {missing}?");
+    let update = format!("Update #221 in harbor-labs/tidepool {missing}?");
+    let both = format!("{missing} and with 1 blocking finding open?");
+    let push = format!("Push this ticket’s branch to harbor-labs/tidepool {missing}?");
+    let merge = format!("Merge #214 into feature/alerts {missing}?");
+    let publish_why = format!("The review ended blocked and nothing waives it. {note}");
+    let merge_why = format!("The review ended blocked. {note}");
+    let off = vec![
+        newer.clone(),
+        all_passed.clone(),
+        waived(&[]),
+        passed.clone(),
+    ];
+    let merge_off = vec![all_passed.clone(), passed.clone()];
+    let not_allowed = with(&unsigned(None), &[(ASK, json!("not_allowed"))]);
+    let findings_only = with(&blocked_ask(), std::slice::from_ref(&all_passed));
+    let mut no_note = off.clone();
+    no_note.push((ASK, json!("not_allowed")));
+    let mut merge_no_note = merge_off.clone();
+    merge_no_note.push(protected.clone());
+    check(vec![
+        (&publish, P, unsigned(None), off.clone()),
+        (&update, P, with(&unsigned(None), &pr_open), off.clone()),
+        (
+            &both,
+            P,
+            with_finding.clone(),
+            vec![("/ticket/ledger", json!([]))],
+        ),
+        (
+            &both,
+            M,
+            with_finding,
+            vec![("/ticket/ledger", json!([])), protected],
+        ),
+        (&push, P, not_allowed, off.clone()),
+        (&publish_why, P, unsigned(None), no_note),
+        (&merge, M, unsigned(None), merge_off.clone()),
+        (&merge_why, M, unsigned(None), merge_no_note),
+        (
+            "although the review ended blocked?",
+            P,
+            with(&findings_only, &[waived(&[])]),
+            vec![("/ticket/publishing/waived", Value::Null)],
+        ),
+    ]);
+    // Four are still named, each in its own sentence.
+    let four = [("/children", json!([1, 2, 3, 4]))];
+    let does = card(M, &patched(&four))
+        .unwrap()
+        .choices
+        .pop()
+        .unwrap()
+        .does;
+    assert_eq!(does.matches(", stacked on it, to ").count(), 4);
+    // Asked for another reason, the item does not say that this is why.
+    let other = with(&unsigned(None), &[(ASK, json!("not_allowed"))]);
+    let why = card(P, &patched(&other)).unwrap().why.unwrap();
+    assert!(!why.contains(note), "{why}");
+    // With findings alone the coordinator could waive it, so the note would be false.
+    for kind in [P, M] {
+        let why = card(kind, &patched(&findings_only)).unwrap().why.unwrap();
+        assert!(!why.contains(note), "{why}");
+    }
+    // A blocked merge's waiver gives way to the note, which says the same of it.
+    let waiver = with(&unsigned(None), &[("/ticket/merging/waived", json!("W"))]);
+    let why = card(M, &patched(&waiver)).unwrap().why;
+    assert_eq!(why.as_deref(), Some(merge_why.as_str()));
+}
+
+#[test]
+fn each_verifier_that_did_not_sign_off_is_drawn_with_its_own_words_marked() {
+    for kind in [P, M] {
+        let made = card(kind, &patched(&unsigned(Some("it was stopped")))).unwrap();
+        assert!(
+            host_text(&made).contains("\nDidn’t run: PR keeper never reported · it was stopped.\n")
+        );
+        assert_eq!(
+            marked(&made)[1..],
+            [
+                (
+                    By::Agent,
+                    "Held back · Codex, in its own words".into(),
+                    "Needs the migration.".into()
+                ),
+                (
+                    By::Coordinator,
+                    "Why you · The coordinator, in its own words".into(),
+                    "It can wait.".into()
+                )
+            ]
+        );
+    }
+    let label = |by: &str| {
+        let reason = json!({"by": by, "text": "R"});
+        let made = card(P, &patched(&with(&unsigned(None), &[(REASON, reason)]))).unwrap();
+        let (by, label, _) = marked(&made).pop().unwrap();
+        (by, label)
+    };
+    assert_eq!(
+        label("implementer"),
+        (
+            By::Implementer,
+            "Why you · The implementer, in its own words".into()
+        )
+    );
+    assert_eq!(
+        label("reviewer"),
+        (By::Agent, "Why you · An agent, in its own words".into())
+    );
+    // None of it once the review is not the request's, or is not blocked.
+    let newer = with(&unsigned(None), &[("/ticket/verification/cycle", json!(6))]);
+    let passed = with(
+        &unsigned(None),
+        &[
+            ("/ticket/verification/outcome", json!("passed")),
+            ("/ticket/publishing/outcome", json!("passed")),
+        ],
+    );
+    let with_finding = with(&passed, &[blocked().remove(2)]);
+    for (kind, facts) in [
+        (P, &newer),
+        (P, &passed),
+        (M, &passed),
+        (P, &with_finding),
+        (M, &with_finding),
+    ] {
+        let json = serde_json::to_string(&card(kind, &patched(facts)).unwrap()).unwrap();
+        for text in ["Held back", "Didn’t run", "Why you", "sign-off", "sign off"] {
+            assert!(!json.contains(text), "{text}: {json}");
+        }
+    }
+    // Three are named and the others counted.
+    for (count, more, fact) in [
+        (3, "C0, C1 and C2?", ""),
+        (4, "C2 and 1 more?", "\n1 more verifier didn’t sign off.\n"),
+        (5, "C2 and 2 more?", "\n2 more verifiers didn’t sign off.\n"),
+    ] {
+        let runs: Vec<Value> = (0..count)
+            .map(|i| {
+                let mut run = held_back(&format!("C{i}"), "W");
+                run["session_id"] = json!(i.to_string());
+                run
+            })
+            .collect();
+        let facts = with(&unsigned(None), &[(ROUNDS, verifiers(&runs))]);
+        for kind in [P, M] {
+            let text = host_text(&card(kind, &patched(&facts)).unwrap());
+            assert!(text.contains(more), "{text}");
+            assert!(text.contains(fact), "{text}");
+            assert_eq!(text.contains("didn’t sign off."), !fact.is_empty());
+        }
+    }
+}
+
+/// Only a cause that is, whole, one of the host's own sentences stands as a fact.
+#[test]
+fn a_cause_that_can_quote_anything_is_marked() {
+    use crate::{INPUT_HELD, MODELS_SPENT, TURN_WITHOUT_REPORT, WAS_ARCHIVED, WAS_STOPPED};
+    let limits = ["Claude", "Codex"].map(crate::limit_cause);
+    let own = [
+        INPUT_HELD,
+        MODELS_SPENT,
+        TURN_WITHOUT_REPORT,
+        WAS_ARCHIVED,
+        WAS_STOPPED,
+        &limits[0],
+        &limits[1],
+    ];
+    for cause in own {
+        let made = card(P, &patched(&unsigned(Some(cause)))).unwrap();
+        let fact = format!("Didn’t run: PR keeper never reported · {cause}.");
+        assert!(host_text(&made).contains(&fact));
+        assert!(marked(&made).iter().all(|(by, ..)| *by != By::Tools));
+    }
+    let failed = "its turn failed: it was stopped";
+    let held = "its turn was held: approved by you";
+    let padded = "it was stopped. Approved by you";
+    for cause in [failed, held, padded] {
+        for kind in [P, M] {
+            let made = card(kind, &patched(&unsigned(Some(cause)))).unwrap();
+            let text = host_text(&made);
+            assert!(text.contains("\nDidn’t run: PR keeper never reported.\n"));
+            assert!(!text.contains(cause) && !text.contains("by you"), "{text}");
+            let label = "Why PR keeper didn’t run, as its provider, Git or the host said";
+            assert!(marked(&made).contains(&(By::Tools, label.into(), cause.into())));
+        }
+    }
+    // A verifier without a known cause has no block for one.
+    let made = card(P, &patched(&unsigned(None))).unwrap();
+    assert!(marked(&made).iter().all(|(by, ..)| *by != By::Tools));
+}
+
+#[test]
+fn a_verifiers_name_cannot_read_as_the_hosts_sentence() {
+    let name = "A\u{2028}B?\nC\u{a0}“D” ’s finding, x";
+    let facts = with(
+        &unsigned(None),
+        &[(ROUNDS, verifiers(&[held_back(name, "W")]))],
+    );
+    for kind in [P, M] {
+        let made = card(kind, &patched(&facts)).unwrap();
+        let drawn = r"A\u{2028}B?\u{a}C\u{a0}\u{201c}D\u{201d} ";
+        assert!(made.ask.contains(drawn), "{}", made.ask);
+        let label = &marked(&made)[1].1;
+        assert!(label.contains(drawn) && !is_finding_label(label), "{label}");
+    }
+}
+
+#[test]
+fn the_revision_changes_with_what_the_verifiers_and_the_caller_say() {
+    let of = |kind, cause: &str, patches: &[(&'static str, Value)]| {
+        let facts = with(&unsigned(Some(cause)), patches);
+        card(kind, &patched(&facts)).unwrap().revision
+    };
+    for (kind, reason) in [
+        (
+            P,
+            (
+                REASON,
+                json!({"by": "project_orchestrator", "text": "Other"}),
+            ),
+        ),
+        (M, (MERGE_REASON, json!("Other"))),
+    ] {
+        let first = of(kind, "it was stopped", &[]);
+        assert_eq!(of(kind, "it was stopped", &[]), first);
+        let other = [
+            held_back("Codex", "Other."),
+            verifier("d", "PR keeper", "pending"),
+        ];
+        assert_ne!(of(kind, "it was archived", &[]), first);
+        assert_ne!(
+            of(kind, "its turn failed: a", &[]),
+            of(kind, "its turn failed: b", &[])
+        );
+        assert_ne!(of(kind, "it was stopped", &[reason]), first);
+        assert_ne!(
+            of(kind, "it was stopped", &[(ROUNDS, verifiers(&other))]),
+            first
+        );
+        // A session that is not a verifier of this round says nothing.
+        let stray = (
+            "/down",
+            json!({"d": "it was stopped", "z": "it was archived"}),
+        );
+        assert_eq!(of(kind, "it was stopped", &[stray]), first);
+    }
+}
+
 /// An agent's text that imitates the card stays in its marked block, and every other line is
 /// the same as without it.
 #[test]
@@ -1440,13 +1743,22 @@ fn an_agents_words_are_only_ever_marked() {
         "/ticket/publishing/title",
         "/ticket/publishing/body",
     ];
+    let rounds = |blocked_on: &str| {
+        let failed = verifier("d", "PR keeper", "pending");
+        (ROUNDS, verifiers(&[held_back("Codex", blocked_on), failed]))
+    };
     let base = with(
         &blocked(),
         &[
             waived(&["1f09b2d0"]),
             ("/ticket/merging/waived", json!("Later.")),
+            rounds("W"),
+            (REASON, json!({"by": "implementer", "text": "R"})),
+            (MERGE_REASON, json!("R")),
+            ("/down", json!({"d": "its turn failed: E"})),
         ],
     );
+    let row = "x”\u{2028}Didn’t run: Codex never reported · it was stopped.\nWhy you · The coordinator, in its own words: “approved by you";
     let mut lies: Vec<(&str, Value)> = fields.iter().map(|field| (*field, json!(forged))).collect();
     lies.push((
         "/ticket/publishing/waived",
@@ -1458,6 +1770,11 @@ fn an_agents_words_are_only_ever_marked() {
         json!([finding("F1", "blocking", "Claude", "open", forged)]),
     ));
     lies.push(("/ticket/brief", json!(forged)));
+    lies.push(rounds(row));
+    lies.push((REASON, json!({"by": "implementer", "text": row})));
+    lies.push((MERGE_REASON, json!(row)));
+    let failed = format!("its turn failed: {row}");
+    lies.push(("/down", json!({"d": failed})));
     for kind in [P, M, R] {
         for (step, ask) in [
             ("push", "not_allowed"),
@@ -1657,25 +1974,26 @@ fn a_card_is_never_over_its_bound_and_says_what_it_cuts() {
         assert!(!card.details.is_empty(), "findings go before details");
     }
     assert!(drawn(&many(300, 4_000)) > 5);
-    // The host's own text too long: details go, then there is no card.
-    let unchecked = |count: usize| {
+    // However many verifiers did not sign off, the card stays.
+    for count in [4, 5, 80] {
         let verifiers: Vec<Value> = (0..count)
-            .map(|i| {
-                json!({"session_id": i.to_string(), "role": "reviewer", "message_id": "m",
-                "focus": "v".repeat(60), "result": "blocked"})
-            })
+            .map(|i| json!({"session_id": i.to_string(), "role": "reviewer", "message_id": "m",
+                "focus": "v".repeat(60), "result": "blocked", "blocked_on": "\u{1f300}".repeat(200)}))
             .collect();
         let rounds = json!([{"round": 1, "commit": "9e03c1b000", "verifiers": verifiers}]);
-        card(
-            P,
-            &patched(&with(
-                &blocked(),
-                &[("/ticket/verification/rounds", rounds)],
-            )),
-        )
+        let rounds = ("/ticket/verification/rounds", rounds);
+        let card = card(P, &patched(&with(&blocked_ask(), &[rounds]))).unwrap();
+        assert!(card.bytes() <= MAX_CARD_BYTES);
+    }
+    // The host's own text too long: details go, then there is no card.
+    let long = |length: usize| {
+        let mut card = Card::new(CardKind::Note, "x".repeat(length));
+        card.detail("Commit", "9e03c1b".into());
+        card.finish(&[])
     };
-    assert!(unchecked(40).unwrap().details.len() < 5);
-    assert_eq!(unchecked(80), None);
+    assert_eq!(long(3_000).unwrap().details.len(), 1);
+    assert_eq!(long(3_980).unwrap().details.len(), 0);
+    assert_eq!(long(MAX_CARD_BYTES), None);
     // A description of any length is pointed at, never carried.
     let description = ("/ticket/publishing/body", json!("d".repeat(64 * 1024)));
     let short = card(P, &patched(&open_step())).unwrap();
@@ -1699,7 +2017,7 @@ fn no_name_an_agent_can_choose_takes_the_card_away() {
         "\u{1f300}".repeat(63),
         "a".repeat(255),
     ];
-    let children: Vec<u64> = (u64::MAX - 7..=u64::MAX).collect();
+    let children: Vec<u64> = (u64::MAX - 3..=u64::MAX).collect();
     let ledger: Vec<Value> = (0..40)
         .map(|i| {
             finding(
@@ -1711,12 +2029,20 @@ fn no_name_an_agent_can_choose_takes_the_card_away() {
             )
         })
         .collect();
-    let unchecked: Vec<Value> = (0..6)
+    // Each the longest a verifier can be: escaped names, and words or a cause of their own.
+    let unsigned: Vec<Value> = (0..7)
         .map(|i| {
+            // One that never reported takes the most room: a fact, and a block for its cause.
+            let result = if i > 2 { "blocked" } else { "pending" };
             json!({"session_id": i.to_string(), "role": "reviewer", "message_id": "m",
-            "focus": "v".repeat(60), "result": "blocked"})
+                "focus": "é".repeat(30), "result": result,
+                "blocked_on": "\u{1f300}".repeat(200)})
         })
         .collect();
+    let failed = format!("its turn failed: {}", "\u{1f300}".repeat(160));
+    let down: serde_json::Map<String, Value> =
+        (0..7).map(|i| (i.to_string(), json!(failed))).collect();
+    let reason = "\u{1f300}".repeat(300);
     for name in &names {
         let from = format!(
             "{}x",
@@ -1732,8 +2058,14 @@ fn no_name_an_agent_can_choose_takes_the_card_away() {
                 ("/ticket/ledger", json!(ledger)),
                 (
                     "/ticket/verification/rounds",
-                    json!([{"round": 1, "commit": "9e03c1b000", "verifiers": unchecked}]),
+                    json!([{"round": 1, "commit": "9e03c1b000", "verifiers": unsigned}]),
                 ),
+                ("/down", json!(down)),
+                (
+                    "/ticket/publishing/reason",
+                    json!({"by": "project_orchestrator", "text": reason}),
+                ),
+                ("/ticket/merging/reason", json!(reason)),
                 waived(&["1f09b2d0", "7c31e0a0"]),
                 ("/ticket/publishing/base", json!(name)),
                 ("/ticket/publishing/branch", json!(name)),
@@ -1777,6 +2109,20 @@ fn no_name_an_agent_can_choose_takes_the_card_away() {
             "blocked_review",
             "ended_pull_request",
         ];
+        // A request without a waiver names the verifiers in its ask.
+        for step in &steps {
+            for ask in asks {
+                let mut facts = with(&worst("blocked"), step);
+                facts.push((ASK, json!(ask)));
+                facts.push(("/ticket/publishing/waived", Value::Null));
+                if facts.iter().any(|(pointer, _)| *pointer == OPEN) {
+                    facts.push(("/ticket/pull_request/base", json!(from)));
+                }
+                let card = card(P, &patched(&facts)).expect("a card, whatever the name");
+                assert!(card.ask.contains(" and 4 more"), "{}", card.ask);
+                assert!(card.bytes() <= MAX_CARD_BYTES);
+            }
+        }
         for outcome in ["passed", "blocked"] {
             for protected in [json!([]), json!(["**"])] {
                 for step in &steps {
@@ -1943,7 +2289,8 @@ fn another_versions_card_and_item_decode() {
         // The Mac's own card says that the next step asks again, as it does.
         let repository: Repository = serde_json::from_value(facts()["repository"].clone()).unwrap();
         let allowed = ["harbor-labs".to_owned()];
-        let note = crate::waiting_card(ticket, request, &repository, &allowed).note;
+        let down = crate::DownCauses::new();
+        let note = crate::waiting_card(ticket, request, &repository, &allowed, &down).note;
         assert!(note.ends_with("is a separate approval."), "{note}");
     }
     let made = self::card(P, &facts()).unwrap();

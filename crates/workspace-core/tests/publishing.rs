@@ -717,7 +717,7 @@ fn a_waiting_push_card_keeps_the_promise_its_reason_was_frozen_with() {
     ticket.publishing.as_mut().unwrap().ask = Some(PublishAsk::NotAllowed);
     let request = ticket.publishing.as_ref().unwrap();
     let allowed = ["celadon-theme".to_owned()];
-    let note = waiting_card(&ticket, request, &repository, &allowed).note;
+    let note = waiting_card(&ticket, request, &repository, &allowed, &DownCauses::new()).note;
     assert!(
         note.ends_with("Opening the pull request is a separate approval."),
         "{note}"

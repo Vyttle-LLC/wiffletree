@@ -2152,6 +2152,31 @@ mod tests {
     }
 
     #[test]
+    fn a_blocked_merges_card_follows_why_a_verifier_did_not_run() {
+        let (mut f, fake) = ready();
+        f.review(VerificationOutcome::Blocked);
+        merge(&mut f, &fake, None).unwrap();
+        // A merge is refused while a verifier has not signed off, so this is only ever later.
+        let verifier = f.implementer.id.clone();
+        let mut ticket = f.ticket();
+        let run = &mut ticket.verification.as_mut().unwrap().rounds[0].verifiers[0];
+        (run.session_id, run.focus) = (verifier.clone(), "PR keeper".into());
+        (run.result, run.reason) = (VerifierResult::Pending, None);
+        f.host.save_ticket(&ticket).unwrap();
+        let card = |f: &Fixture| {
+            let items = f.host.snapshot().unwrap().attention;
+            *(items.into_iter()).find_map(|item| item.card).unwrap()
+        };
+        let before = card(&f);
+        assert!(before.ask.contains("without sign-off from PR keeper"));
+        f.host.set_status(&verifier, Status::Paused).unwrap();
+        let after = card(&f);
+        assert_ne!(before.revision, after.revision);
+        let said = "Didn’t run: PR keeper never reported · it was stopped.";
+        assert!(serde_json::to_string(&after).unwrap().contains(said));
+    }
+
+    #[test]
     fn a_merge_after_a_blocked_review_without_a_waiver_or_a_reason_is_refused() {
         let mut f = fixture();
         f.review(VerificationOutcome::Blocked);

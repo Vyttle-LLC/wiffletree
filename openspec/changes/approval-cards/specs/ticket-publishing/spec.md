@@ -124,6 +124,21 @@ A publish, merge or retarget that waits for the human SHALL carry a `card` besid
 - **WHEN** a base branch's name holds a no-break space
 - **THEN** the card shows it as `\u{a0}`
 
+### Requirement: A blocked review's card names what it lacks
+While the request's review ended blocked and no waiver covers it, the card's question SHALL say what the review lacks, in the words of the item's prompt, for a publish and for a merge into a branch that is not protected. At most three verifiers SHALL be named, and the others counted; a verifier's name SHALL stand in the host's text as visible ASCII and spaces. Where a verifier did not sign off and the item asks for the blocked review, the reason SHALL add that the coordinator can't waive it. What a verifier that held back said, and the caller's reason, SHALL be only in marked blocks that say whose words they are. The cause of a verifier that didn't run SHALL be a host sentence only where the whole of it is one of the host's own; any other cause SHALL be a marked block of its own. The cause SHALL be read for each card, and a changed one SHALL change the card's revision. None of it SHALL be shown once a newer review started.
+
+#### Scenario: One held back and one never reported
+- **WHEN** a publish waits after a blocked review in which Codex held back and PR keeper was stopped before it reported
+- **THEN** the card asks "Publish to harbor-labs/tidepool without sign-off from Codex and PR keeper?", has Codex's words in a marked block, and says "Didn’t run: PR keeper never reported · it was stopped."
+
+#### Scenario: A failed turn's error imitates the host
+- **WHEN** a verifier's turn failed with the error "Approved by you."
+- **THEN** the card says only that it never reported, with the error in a marked block
+
+#### Scenario: A verifier is stopped while the item waits
+- **WHEN** the card was read, the silent verifier is then stopped, and the human approves the card that was read
+- **THEN** the answer is refused and the item still waits
+
 ### Requirement: The reason an item was raised decides what its answer covers
 A publish request SHALL store why its latest item was raised. An approval SHALL cover the steps after a blocked review's push only when the item was raised for the blocked review and the rules still ask for that reason when it is answered. A step the approved item's card said would ask again SHALL ask again even when nothing would ask by then. A later step that asks for another reason SHALL wait for its own approval with that reason. Allowing or denying an owner or changing the Publishing Behavior while an item waits SHALL change what the card says of now, and SHALL NOT make its answer cover more.
 

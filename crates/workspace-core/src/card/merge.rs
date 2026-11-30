@@ -1,6 +1,10 @@
 //! A merge's card.
+use super::signoff::{SignOff, why_you};
 use super::*;
-use crate::{CheckState, MergeRequest, capitalized, coordinator_waiver};
+use crate::{
+    CheckState, DownCauses, MergeRequest, NOT_SIGNED_OFF_NOTE, Role, capitalized,
+    coordinator_waiver,
+};
 
 pub struct MergeFacts<'a> {
     pub ticket: &'a Ticket,
@@ -8,10 +12,12 @@ pub struct MergeFacts<'a> {
     pub repository: &'a Repository,
     /// The pull requests of the tickets stacked on this one, which the merge moves.
     pub children: &'a [u64],
+    /// Why each verifier that never reported did not, as its session and runtime say now.
+    pub down: &'a DownCauses,
 }
 
 /// The most children the card names.
-const MOST_CHILDREN: usize = 8;
+const MOST_CHILDREN: usize = 4;
 
 /// The card for a merge that waits for the human.
 pub fn merge_approval(facts: &MergeFacts) -> Option<Card> {
@@ -20,15 +26,20 @@ pub fn merge_approval(facts: &MergeFacts) -> Option<Card> {
         request,
         repository,
         children,
+        down,
     } = facts;
+    let sign_off = SignOff::of(ticket, down);
     let (number, base) = (request.number, shown(&request.base));
     let protected = ProtectedBranches::of(repository).protects(&request.base);
     let blocked = is_blocked(ticket);
     let ask = match (protected, blocked) {
         (true, _) => format!("Only you can merge #{number} now"),
-        (_, true) => {
-            format!("Merge #{number} into {base} although the review ended blocked?")
-        }
+        (_, true) => match &sign_off.missing {
+            Some(missing) => {
+                unlisted::ask_without(&format!("Merge #{number} into {base}?"), missing)
+            }
+            None => format!("Merge #{number} into {base} although the review ended blocked?"),
+        },
         _ => format!("Merge #{number} into {base}?"),
     };
     let mut card = Card::new(CardKind::Merge, ask);
@@ -38,11 +49,12 @@ pub fn merge_approval(facts: &MergeFacts) -> Option<Card> {
             "{base} is protected, and Wiffletree never merges into a protected branch."
         ))
     } else if blocked {
-        let waived = waiver.map(|_| " A merge then needs you even when it’s waived.");
-        Some(format!(
-            "The review ended blocked.{}",
-            waived.unwrap_or_default()
-        ))
+        let also = match waiver {
+            _ if sign_off.lacks_verifier() => format!(" {NOT_SIGNED_OFF_NOTE}"),
+            Some(_) => " A merge then needs you even when it’s waived.".to_owned(),
+            None => String::new(),
+        };
+        Some(format!("The review ended blocked.{also}"))
     } else {
         unreviewed(&request.unreviewed)
     };
@@ -53,9 +65,13 @@ pub fn merge_approval(facts: &MergeFacts) -> Option<Card> {
     if blocked || !ticket.open_findings().is_empty() {
         let ended = (blocked && protected).then(|| "The review ended blocked.".into());
         let mut sentences = vec![ended];
-        sentences.extend(open_problems(ticket));
+        sentences.push(Some(open_problems(ticket)));
         sentences.push(commits);
         card.fact(Tone::Danger, &sentences);
+        sign_off.body(&mut card);
+        if let Some(reason) = request.reason.as_ref().filter(|_| blocked) {
+            why_you(&mut card, Role::ProjectOrchestrator, reason);
+        }
         findings(&mut card, ticket);
     } else {
         card.fact(Tone::Caution, &[commits]);

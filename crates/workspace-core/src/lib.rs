@@ -3518,24 +3518,46 @@ pub fn down_cause(
     let provider = session.provider.label();
     if let Some(runtime) = runtime {
         if runtime.limit_retry.is_some() {
-            return Some(format!(
-                "its turn hit {provider}'s usage limit and waits for the reset"
-            ));
+            return Some(limit_cause(provider));
         }
         if runtime.waiting {
-            return Some("every model its row allows is spent until a reset".into());
+            return Some(MODELS_SPENT.into());
         }
         if let Some(error) = &runtime.last_error {
             return Some(format!("its turn failed: {}", first_line(error, 160)));
         }
         if runtime.held {
-            return Some("its input is held".into());
+            return Some(INPUT_HELD.into());
         }
     }
     if session.status == Status::Paused {
-        return Some("it was stopped".into());
+        return Some(WAS_STOPPED.into());
     }
-    (session.archived && running).then(|| "it was archived".into())
+    (session.archived && running).then(|| WAS_ARCHIVED.into())
+}
+const MODELS_SPENT: &str = "every model its row allows is spent until a reset";
+const INPUT_HELD: &str = "its input is held";
+const WAS_STOPPED: &str = "it was stopped";
+const WAS_ARCHIVED: &str = "it was archived";
+/// Why a verifier's pending run says it didn't run once its turn ended without a report.
+pub const TURN_WITHOUT_REPORT: &str = "its turn ended without a report";
+fn limit_cause(provider: &str) -> String {
+    format!("its turn hit {provider}'s usage limit and waits for the reset")
+}
+/// Whether a cause is one of the host's own sentences, whole. Any other, such as a failed turn's,
+/// holds an error that can quote what an agent or a tool printed.
+pub(crate) fn is_hosts_cause(cause: &str) -> bool {
+    [
+        MODELS_SPENT,
+        INPUT_HELD,
+        WAS_STOPPED,
+        WAS_ARCHIVED,
+        TURN_WITHOUT_REPORT,
+    ]
+    .contains(&cause)
+        || [Provider::Claude, Provider::Codex]
+            .map(|p| limit_cause(p.label()))
+            .contains(&cause.to_owned())
 }
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]

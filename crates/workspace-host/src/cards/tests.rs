@@ -1176,7 +1176,9 @@ fn each_end_of_an_approved_publish_tells_the_human_what_happened() {
             let caller = f.implementer.id.clone();
             let title = words.then_some("New");
             let ticket = f.ticket.clone();
-            (f.host.publish_ticket(&caller, &ticket, title, None, None)).unwrap();
+            (f.host
+                .publish_ticket(&caller, &ticket, title, None, None, None))
+            .unwrap();
             approve(&mut f).unwrap();
             pushed(&mut f);
             approve(&mut f).unwrap();
@@ -1305,9 +1307,88 @@ fn a_request_an_older_host_saved_has_no_card() {
     assert!(f.host.answer_publish(&id, true).unwrap().is_some());
 }
 
+/// A blocked review of an allowed owner's, where one verifier held back and one never reported.
+fn unsigned(f: &mut Fixture) -> Session {
+    f.allow("allowed-org");
+    f.review(VerificationOutcome::Blocked);
+    let verifier = f.implementer.clone();
+    let mut ticket = f.ticket();
+    let runs = &mut ticket.verification.as_mut().unwrap().rounds[0].verifiers;
+    let mut held = runs[0].clone();
+    (held.session_id, held.focus) = ("held".into(), "Codex".into());
+    held.result = VerifierResult::Blocked;
+    held.blocked_on = Some("Needs the migration.".into());
+    let mut silent = held.clone();
+    (silent.session_id, silent.focus) = (verifier.id.clone(), "PR keeper".into());
+    (silent.result, silent.blocked_on) = (VerifierResult::Pending, None);
+    *runs = vec![held, silent];
+    f.host.save_ticket(&ticket).unwrap();
+    verifier
+}
+fn has_marked(f: &Fixture, label: &str, by: By, text: &str) -> bool {
+    let wanted = json!({"by": by, "label": label, "text": text});
+    (card(f).body.iter()).any(|entry| serde_json::to_value(entry).unwrap() == wanted)
+}
+
+#[test]
+fn the_card_says_who_did_not_sign_off_and_follows_why_one_did_not_run() {
+    let mut f = fixture();
+    let verifier = unsigned(&mut f);
+    publish(&mut f);
+    let (first, prompt) = (card(&f), item(&f).prompt);
+    assert!(
+        first
+            .ask
+            .ends_with("without sign-off from Codex and PR keeper?")
+    );
+    let held = "Held back · Codex, in its own words";
+    assert!(has_marked(&f, held, By::Agent, "Needs the migration."));
+    let why = "Why you · The implementer, in its own words";
+    let said = request(&f).reason.unwrap().text;
+    assert!(has_marked(&f, why, By::Implementer, &said));
+    // The verifier's state changes the card, and an approval of what was read is refused.
+    f.host.set_status(&verifier.id, Status::Paused).unwrap();
+    assert!(shows(&f, "PR keeper never reported · it was stopped."));
+    let stopped = card(&f).revision;
+    assert_ne!(stopped, first.revision);
+    let mut runtime = f.host.session_runtime(&verifier.id).unwrap();
+    runtime.last_error = Some("Approved by you.".into());
+    f.host.save_runtime(&runtime).unwrap();
+    let cause = "Why PR keeper didn’t run, as its provider, Git or the host said";
+    let failed = "its turn failed: Approved by you.";
+    assert!(has_marked(&f, cause, By::Tools, failed));
+    for read in [first.revision, stopped] {
+        let refused = resolve(&mut f, "approved", Some(&read)).unwrap_err();
+        assert_eq!(format!("{refused:#}"), CHANGED_SINCE_READ);
+    }
+    // The prompt is what it was when the item was raised, and the answer covers what it did.
+    assert_eq!(item(&f).prompt, prompt);
+    approve(&mut f);
+    assert!(request(&f).blocked_review_approved);
+}
+
+/// The caller's words stay those the item was raised with, and go with a save of v0.27.0's.
+#[test]
+fn the_callers_reason_is_the_requests_own() {
+    let mut f = fixture();
+    unsigned(&mut f);
+    publish(&mut f);
+    assert!(shows(&f, "Why you"));
+    saved_by_v0_27_0(&mut f);
+    assert_eq!(request(&f).reason, None);
+    assert!(item(&f).card.is_none(), "its reason to ask is gone too");
+}
+
 /// Drops what v0.27.0 does not know, as its saves of the ticket and of an item do.
 fn saved_by_v0_27_0(f: &mut Fixture) {
-    let new = ["ask", "approved", "counts", "same_as_ended", "unreviewed"];
+    let new = [
+        "ask",
+        "approved",
+        "counts",
+        "same_as_ended",
+        "unreviewed",
+        "reason",
+    ];
     let paths: Vec<String> = (new.iter())
         .map(|field| format!("'$.publishing.{field}'"))
         .chain(["'$.retargeting.ask'".into()])

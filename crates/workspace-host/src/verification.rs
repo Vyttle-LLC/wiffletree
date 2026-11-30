@@ -176,9 +176,6 @@ pub(crate) enum BlockedOn<'a> {
     Held(&'a str),
 }
 
-/// Why a verifier's pending run says it didn't run once its turn ended without a report.
-const TURN_WITHOUT_REPORT: &str = "its turn ended without a report";
-
 /// The longest `blocked_on` a verifier may give, in characters.
 const BLOCKED_ON_CHARS: usize = 200;
 
