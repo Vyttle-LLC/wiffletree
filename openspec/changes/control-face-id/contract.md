@@ -343,7 +343,7 @@ So what H2 left is what H2 finds, but for a missing row whose last tagged key an
 
 ### History and notes
 
-History kinds: `key_allowed`, `declined`, `expired`, `withdrawn`, `forgotten`, `recovered`, `code_made`, `exempted`, `exemption_ended`, `required_on`, `required_off`, `switch_lost`, `not_allowed`, `not_allowed_removed`, `not_saved`, `not_recorded`. A note is an entry of the snapshot's `workspace_notes`, beside the others, told apart by `note` as they are [E38]:
+History kinds: `key_allowed`, `declined`, `expired`, `withdrawn`, `forgotten`, `recovered`, `code_made`, `exempted`, `exemption_ended`, `required_on`, `required_off`, `switch_lost`, `not_allowed`, `not_allowed_removed`, `not_saved`, `not_recorded`. `withdrawn` is recorded when a request that waits ends by its code being closed or replaced, remote access turned off, Forget, View only, Remove, pairing again or an ended exemption, beside that change's own entry. A code with no request leaves nothing. A note is an entry of the snapshot's `workspace_notes`, beside the others, told apart by `note` as they are [E38]:
 
 ```json
 {"note": "control", "id": "recovered:6d23aaa2769b03ede587f79616627e40ba12f88ef0d9033a767195266ce007c2", "kind": "recovered", "device_name": "iPhone", "short_id": "6d23aaa2", "at": 1795980000000, "more": null}

@@ -271,11 +271,9 @@ impl Actor {
     }
 
     /// Ends what the device has in memory, before the store is asked anything, and says whether
-    /// it had anything.
+    /// it had anything. A request that waited is recorded, as nothing else would tell of it.
     pub(super) fn end_control(&mut self, device: &str) -> bool {
-        self.state_changed();
-        let now = self.terminals.now();
-        self.remote.control.setups.forget(device, now).is_some()
+        self.withdraw_control_request(device)
     }
 
     /// Takes the device's key with its code, and its exemption. Each is tried and denied by
@@ -332,14 +330,16 @@ impl Actor {
         }
     }
 
-    /// Forgets the device's setup code, and records it when a request goes with it.
-    fn withdraw_control_request(&mut self, device: &str) {
+    /// Forgets the device's setup code, and records it when a request goes with it. Says whether
+    /// there was a code.
+    fn withdraw_control_request(&mut self, device: &str) -> bool {
         let now = self.terminals.now();
         let code = self.remote.control.setups.forget(device, now);
-        if code.is_some_and(|code| code.request.is_some()) {
+        if code.as_ref().is_some_and(|code| code.request.is_some()) {
             self.record_control(ControlChangeKind::Withdrawn, device, Place::History);
         }
         self.state_changed();
+        code.is_some()
     }
 
     /// Keeps a change of a device's to be written once the event is over.

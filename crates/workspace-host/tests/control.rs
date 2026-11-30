@@ -1619,6 +1619,26 @@ fn every_way_of_taking_away_deletes_the_rows_and_ends_the_setup() {
     }
 }
 
+/// It may be someone else's key, and nothing else would tell of it.
+#[test]
+fn a_waiting_request_that_a_take_away_ends_is_recorded() {
+    for (name, _, take) in ways() {
+        for waits in [true, false] {
+            let studio = studio();
+            let mut phone = Phone::pair(&studio, "iPhone");
+            DEVICES.with(|devices| devices.borrow_mut().push(phone.device.clone()));
+            match waits {
+                true => drop(phone.request(&studio)),
+                false => drop(setup_code(&studio, &phone.id())),
+            }
+            take(&studio, &phone.id()).unwrap();
+            let expected = if waits { 1 } else { 0 };
+            let withdrawn = recorded(&studio, ControlChangeKind::Withdrawn);
+            assert_eq!(withdrawn, expected, "{name}, a request: {waits}");
+        }
+    }
+}
+
 #[test]
 fn what_was_taken_and_not_saved_is_denied_until_it_is() {
     // Each waits for the host's own next try, so they run side by side.
