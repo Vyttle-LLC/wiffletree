@@ -59,5 +59,7 @@ pub fn retarget_approval(facts: &RetargetFacts) -> Option<Card> {
 fn protected(asks: &str, request: &RetargetRequest) -> String {
     let cause = asks.strip_prefix(request.base.as_str()).unwrap_or(asks);
     let cause = one_line(cause).replace(": it is ", ": it’s ");
-    format!("{}{cause}.", shown(&request.base))
+    format!("{}{}.", shown(&request.base), cut_text(&cause, MOST_CAUSE))
 }
+/// A ruleset or a pattern that protects the base can have a long name.
+const MOST_CAUSE: usize = 400;
