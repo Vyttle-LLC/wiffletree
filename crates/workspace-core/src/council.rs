@@ -433,6 +433,10 @@ pub struct MemberRecord {
     pub profile: Option<ModelProfile>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub session_id: Option<String>,
+    /// Its own detached worktree of each subject commit, in the subject's order, removed when
+    /// the council ends; none for a member left out.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub worktrees: Vec<String>,
     pub state: MemberState,
     /// Why it was skipped, discarded or gave no reply, or why its model was chosen.
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -480,10 +484,10 @@ pub struct CouncilResult {
     /// Full commit ids, lettered A, B and C in order; in compare, the best so far then the
     /// candidate.
     pub subject: Vec<String>,
-    /// The detached worktree of each subject commit, in the subject's order, removed when the
-    /// council ends.
+    /// Where the ticket's branch left its base, as "<commit> (<base>)", which members measure
+    /// the subject against.
     #[serde(default)]
-    pub worktrees: Vec<String>,
+    pub base: String,
     /// The council's instructions, with the human's rules for it, as convened: every member
     /// gets them, whatever is saved later.
     #[serde(default)]

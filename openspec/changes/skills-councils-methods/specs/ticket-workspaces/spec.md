@@ -49,7 +49,7 @@ A ticket SHALL belong to one project coordinator and one repository that the pro
 
 #### Scenario: A council's worktrees
 - **WHEN** the coordinator convenes a council on two commits of a ticket
-- **THEN** the host adds one detached worktree at each commit, on no branch and apart from the ticket's worktree, and its members work only there
+- **THEN** the host adds, for each member, its own detached worktree at each commit, on no branch and apart from the ticket's worktree, and each member works only in its own
 - **AND** once the council ends, both worktrees are removed and the ticket's worktree and branch are unchanged
 
 #### Scenario: Repository outside the project

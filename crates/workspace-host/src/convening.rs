@@ -1,5 +1,5 @@
-//! Convening a council on a ticket: its members start read-only in detached worktrees at the
-//! subject commits, each on the Council row's choice on its own provider, reply once in the
+//! Convening a council on a ticket: its members start read-only, each in detached worktrees of
+//! its own at the subject commits, each on the Council row's choice on its own provider, reply once in the
 //! fixed format with `reply_to_council`, and their replies combine into a result kept on the
 //! ticket. One council runs on a ticket at a time; its result never gates the ticket.
 use crate::councils::member_text;
@@ -64,9 +64,12 @@ impl Host {
             .map(|commit| resolve_commit(&repository, commit))
             .collect::<Result<Vec<_>>>()?;
         council::check_subject(mode, &subject)?;
+        let base = self.ticket_commits(&ticket, &repository, &subject)?;
         let seated = self.seat_members(&ticket, &skill, &text)?;
-        let worktrees = self.council_worktrees(&ticket, &repository, &subject)?;
         let number = ticket.councils.len() as u32 + 1;
+        let folder = council_folder(&ticket, number);
+        let starting: Vec<bool> = seated.iter().map(|s| s.pick.is_some()).collect();
+        let worktrees = council_worktrees(&repository, &folder, &subject, &starting)?;
         let created = self.atomically(|host| {
             let coordinator = host.session(&ticket.coordinator_id)?;
             let mut members = vec![];
@@ -77,6 +80,9 @@ impl Host {
                     duty: seated.duty,
                     profile: None,
                     session_id: None,
+                    worktrees: (worktrees[at].iter())
+                        .map(|w| w.display().to_string())
+                        .collect(),
                     state: MemberState::Skipped,
                     reason: seated.left_out,
                     replies: vec![],
@@ -103,7 +109,7 @@ impl Host {
                         session_id: session.id.clone(),
                         ticket_id: Some(ticket.id.clone()),
                         focus: Some(format!("council {number} · member {}", at + 1)),
-                        workdir: Some(council_folder(&ticket, number).display().to_string()),
+                        workdir: Some(member_folder(&folder, at).display().to_string()),
                         ..Default::default()
                     })?;
                     host.pin_pick(&session, &pick)?;
@@ -127,7 +133,7 @@ impl Host {
                 working: text.header.mode,
                 rubric: rubric.clone(),
                 subject: subject.clone(),
-                worktrees: worktrees.iter().map(|w| w.display().to_string()).collect(),
+                base: base.clone(),
                 instructions: provider::council_instructions(
                     &text.header.name,
                     &text.body,
@@ -165,7 +171,7 @@ impl Host {
         let result = match created {
             Ok(result) => result,
             Err(error) => {
-                remove_worktrees(&repository, &worktrees, &council_folder(&ticket, number));
+                remove_worktrees(&repository, &worktrees.concat(), &folder);
                 return Err(error);
             }
         };
@@ -272,36 +278,34 @@ impl Host {
             ),
         }
     }
-    /// Adds a detached worktree at each subject commit in the council's folder, removing what
-    /// it added when one fails.
-    fn council_worktrees(
+    /// Refuses a subject commit that is not the ticket's: one its branch does not reach, or one
+    /// not past where the branch left its base. Answers with that base, as "<commit> (<base>)".
+    fn ticket_commits(
         &self,
         ticket: &Ticket,
         repository: &Path,
         subject: &[String],
-    ) -> Result<Vec<PathBuf>> {
-        let folder = council_folder(ticket, ticket.councils.len() as u32 + 1);
-        ensure!(
-            !folder.exists(),
-            "{} is in the way of the council's worktrees",
-            folder.display()
-        );
-        let mut added = vec![];
-        for (at, commit) in subject.iter().enumerate() {
-            let path = folder.join(letter(at).to_lowercase());
-            let made = path
-                .to_str()
-                .context("Invalid worktree path")
-                .and_then(|path| {
-                    runtime::git_output(repository, &["worktree", "add", "--detach", path, commit])
-                });
-            if let Err(error) = made {
-                remove_worktrees(repository, &added, &folder);
-                return Err(error.context("Make the council's worktree"));
-            }
-            added.push(path);
+    ) -> Result<String> {
+        let base = self.ticket_base(ticket)?;
+        let measured = base.measured();
+        let tip = format!("refs/heads/{}", ticket.branch);
+        let left = worktrees::merge_base(repository, measured, &tip)?;
+        let ancestor = |older: &str, newer: &str| {
+            runtime::git_output(repository, &["merge-base", "--is-ancestor", older, newer]).is_ok()
+        };
+        for commit in subject {
+            let short = council::short(commit);
+            ensure!(
+                ancestor(commit, &tip),
+                "{short} is not on the ticket's branch {}",
+                ticket.branch
+            );
+            ensure!(
+                *commit != left && ancestor(&left, commit),
+                "{short} is not past the ticket's base, {measured}: name the ticket's own commits"
+            );
         }
-        Ok(added)
+        Ok(format!("{left} ({measured})"))
     }
 
     /// `reply_to_council` from a member: refused, with what is wrong, for a reply the format
@@ -325,9 +329,10 @@ impl Host {
             .map_err(|error| anyhow!("The reply does not fit the format: {error}"))?;
         let reply = reply.checked(result.mode, &result.rubric, result.subject.len())?;
         let repository = PathBuf::from(&self.ticket_repository(&ticket)?.path);
-        let changed = changed_worktrees(result);
+        // Each member has worktrees of its own, so only the one that changed them is discarded.
+        let changed = changed_worktrees(member, &result.subject);
         let result = &mut ticket.councils[at];
-        let answer = match changed.is_empty() {
+        let answer = match !changed {
             true => {
                 let member = &mut result.members[index];
                 member.replies.push(reply);
@@ -341,12 +346,6 @@ impl Host {
                 json!({"recorded": true})
             }
             false => {
-                // Put the worktrees back, so the other members are judged on the subject.
-                for (worktree, commit) in &changed {
-                    if let Err(error) = restore_worktree(worktree, commit) {
-                        eprintln!("Council {}: {}: {error:#}", result.id, worktree.display());
-                    }
-                }
                 let member = &mut result.members[index];
                 member.state = MemberState::Discarded;
                 member.reason = Some(CHANGED.into());
@@ -355,6 +354,18 @@ impl Host {
         };
         self.council_progress(&mut ticket, at, &repository)?;
         Ok(answer)
+    }
+    /// As a member's turn starts: only a reply this turn gives keeps its end from counting,
+    /// whatever an earlier turn stopped by a restart or a failure replied. The service calls it.
+    pub fn council_turn_started(&mut self, session_id: &str) -> Result<()> {
+        let Ok((mut ticket, at, index)) = self.member_council(session_id) else {
+            return Ok(());
+        };
+        let member = &mut ticket.councils[at].members[index];
+        match std::mem::take(&mut member.replied_this_turn) {
+            true => self.save_ticket(&ticket),
+            false => Ok(()),
+        }
     }
     /// After a member's turn that finished: a member still owing this pass's reply is told
     /// once, and after a second such turn the council goes on without it. A turn that gave an
@@ -472,10 +483,9 @@ impl Host {
         result.combined = combined;
         result.finished_at = Some(now());
         let result = result.clone();
-        let worktrees: Vec<PathBuf> = result.worktrees.iter().map(PathBuf::from).collect();
         remove_worktrees(
             repository,
-            &worktrees,
+            &all_worktrees(&result),
             &council_folder(ticket, result.number),
         );
         let members: Vec<String> = (result.members.iter())
@@ -544,8 +554,7 @@ impl Host {
         let repository = PathBuf::from(&self.ticket_repository(ticket)?.path);
         let folder = council_folder(ticket, ticket.councils[at].number);
         let result = &mut ticket.councils[at];
-        let worktrees: Vec<PathBuf> = result.worktrees.iter().map(PathBuf::from).collect();
-        remove_worktrees(&repository, &worktrees, &folder);
+        remove_worktrees(&repository, &all_worktrees(result), &folder);
         result.state = CouncilState::NoResult;
         result.why = Some(why.into());
         result.finished_at = Some(now());
@@ -561,6 +570,49 @@ fn council_folder(ticket: &Ticket, number: u32) -> PathBuf {
         .map_or_else(Default::default, |n| n.to_string_lossy());
     worktree.with_file_name(format!("{name}-council-{number}"))
 }
+/// Member `at`'s own folder in the council's: its working folder, holding its worktrees.
+fn member_folder(folder: &Path, at: usize) -> PathBuf {
+    folder.join((at + 1).to_string())
+}
+/// Every member's worktrees.
+fn all_worktrees(result: &CouncilResult) -> Vec<PathBuf> {
+    (result.members.iter())
+        .flat_map(|m| m.worktrees.iter().map(PathBuf::from))
+        .collect()
+}
+/// Adds, for each member that starts, a detached worktree at each subject commit in its own
+/// folder, `<folder>/<member>/a`, `b` and `c`; none for a member left out. A folder no saved
+/// council holds, left by a host that stopped mid-convening, is removed first. What it added is
+/// removed when one fails.
+fn council_worktrees(
+    repository: &Path,
+    folder: &Path,
+    subject: &[String],
+    starting: &[bool],
+) -> Result<Vec<Vec<PathBuf>>> {
+    if folder.exists() {
+        fs::remove_dir_all(folder)
+            .with_context(|| format!("Remove the leftover {}", folder.display()))?;
+        runtime::git_output(repository, &["worktree", "prune"])?;
+    }
+    let mut added: Vec<Vec<PathBuf>> = vec![];
+    for (at, starts) in starting.iter().enumerate() {
+        let mut own = vec![];
+        for (letter_at, commit) in subject.iter().enumerate().filter(|_| *starts) {
+            let path = member_folder(folder, at).join(letter(letter_at).to_lowercase());
+            let made = (path.to_str().context("Invalid worktree path")).and_then(|path| {
+                runtime::git_output(repository, &["worktree", "add", "--detach", path, commit])
+            });
+            if let Err(error) = made {
+                remove_worktrees(repository, &[added.concat(), own].concat(), folder);
+                return Err(error.context("Make the council's worktree"));
+            }
+            own.push(path);
+        }
+        added.push(own);
+    }
+    Ok(added)
+}
 /// The full id of `commit` in the repository, refusing one it does not have.
 fn resolve_commit(repository: &Path, commit: &str) -> Result<String> {
     let spec = format!("{}^{{commit}}", commit.trim());
@@ -570,23 +622,15 @@ fn resolve_commit(repository: &Path, commit: &str) -> Result<String> {
         .trim()
         .to_owned())
 }
-/// Each worktree not at its commit or holding uncommitted or untracked files, with its commit;
-/// ignored build output does not count.
-fn changed_worktrees(result: &CouncilResult) -> Vec<(PathBuf, String)> {
-    (result.worktrees.iter().zip(&result.subject))
-        .map(|(worktree, commit)| (PathBuf::from(worktree), commit.clone()))
-        .filter(|(worktree, commit)| {
-            let head = worktrees::head(worktree).ok();
-            let clean = worktrees::is_clean(worktree).unwrap_or(false);
-            head.as_deref() != Some(commit) || !clean
-        })
-        .collect()
-}
-/// Puts a worktree back at `commit` with no changes, keeping ignored build output.
-fn restore_worktree(worktree: &Path, commit: &str) -> Result<()> {
-    runtime::git_output(worktree, &["checkout", "--detach", "--force", commit])?;
-    runtime::git_output(worktree, &["clean", "-fd"])?;
-    Ok(())
+/// Whether one of the member's worktrees is off its commit or holds uncommitted or untracked
+/// files; ignored build output does not count.
+fn changed_worktrees(member: &MemberRecord, subject: &[String]) -> bool {
+    (member.worktrees.iter().zip(subject)).any(|(worktree, commit)| {
+        let worktree = Path::new(worktree);
+        let head = worktrees::head(worktree).ok();
+        let clean = worktrees::is_clean(worktree).unwrap_or(false);
+        head.as_deref() != Some(commit) || !clean
+    })
 }
 /// Removes the council's worktrees and its folder; what cannot be removed is logged.
 fn remove_worktrees(repository: &Path, worktrees: &[PathBuf], folder: &Path) {
@@ -623,7 +667,7 @@ fn briefing(result: &CouncilResult, member: &MemberRecord, ticket: &Ticket) -> S
                 (Mode::Compare, _) => " (the candidate)",
                 (Mode::Rank, _) => "",
             };
-            let worktree = result.worktrees.get(at).map_or("", String::as_str);
+            let worktree = member.worktrees.get(at).map_or("", String::as_str);
             format!(
                 "- {}{role}: commit {commit}, worktree {worktree}",
                 letter(at)
@@ -645,7 +689,8 @@ fn briefing(result: &CouncilResult, member: &MemberRecord, ticket: &Ticket) -> S
         }
     };
     format!(
-        "# Your part in {council}\nTicket: {title}\n{brief}\n\nYour duty: {duty}\n\nRubric, written by the coordinator for this council:\n{rubric}\n\nSubject ({mode}):\n{subject}\n\n{asked}{rounds}",
+        "# Your part in {council}\nTicket: {title}\n{brief}\n\nYour duty: {duty}\n\nRubric, written by the coordinator for this council:\n{rubric}\n\nSubject ({mode}), each in a worktree of your own:\n{subject}\nThe ticket's base, where its branch left it: {base}. Read each commit's diff from there.\n\n{asked}{rounds}",
+        base = result.base,
         council = result.council,
         title = ticket.title,
         brief = ticket.brief,

@@ -68,11 +68,14 @@ struct Fixture {
     coordinator: Session,
     implementer: Session,
     ticket: Ticket,
+    /// The repository's base commit, which is not the ticket's.
     base: String,
+    /// The ticket's first commit, the best so far, and its second, the candidate.
+    best: String,
     head: String,
 }
 impl Fixture {
-    /// A ticket whose Claude implementer committed one change over the base, which ignores
+    /// A ticket whose Claude implementer committed two changes over the base, which ignores
     /// `target/`.
     fn new() -> Self {
         let directory = tempfile::tempdir().unwrap();
@@ -104,10 +107,14 @@ impl Fixture {
             )
             .unwrap();
         let worktree = PathBuf::from(&ticket.worktree);
-        std::fs::write(worktree.join("page.txt"), "page").unwrap();
-        git(&worktree, &["add", "page.txt"]);
-        git(&worktree, &["commit", "-q", "-m", "Page"]);
-        let head = git(&worktree, &["rev-parse", "HEAD"]);
+        let commit = |file: &str| {
+            std::fs::write(worktree.join(file), file).unwrap();
+            git(&worktree, &["add", file]);
+            git(&worktree, &["commit", "-q", "-m", file]);
+            git(&worktree, &["rev-parse", "HEAD"])
+        };
+        let best = commit("page.txt");
+        let head = commit("chips.txt");
         Self {
             directory,
             host,
@@ -115,6 +122,7 @@ impl Fixture {
             implementer,
             ticket,
             base,
+            best,
             head,
         }
     }
@@ -133,13 +141,13 @@ impl Fixture {
         let coordinator = self.coordinator.id.clone();
         self.host.agent_tool(&coordinator, "convene_council", args)
     }
-    /// Convenes `council` to compare the head with the base on three criteria.
+    /// Convenes `council` to compare the head with the best so far on three criteria.
     fn compare(&mut self, council: &str) -> anyhow::Result<Value> {
-        let (base, head) = (self.base.clone(), self.head.clone());
+        let (best, head) = (self.best.clone(), self.head.clone());
         let args = self.args(
             council,
             "compare",
-            &[&base, &head],
+            &[&best, &head],
             &["R one", "R two", "R three"],
         );
         self.convene_with(args)
@@ -161,8 +169,9 @@ impl Fixture {
         take_input(&mut self.host, &member.id);
         self.host.agent_tool(&member.id, "reply_to_council", reply)
     }
-    fn worktree(&self, at: usize) -> PathBuf {
-        PathBuf::from(&self.council().worktrees[at])
+    /// Member `member`'s own worktree of subject commit `at`.
+    fn worktree(&self, member: usize, at: usize) -> PathBuf {
+        PathBuf::from(&self.council().members[member].worktrees[at])
     }
     /// Messages to the coordinator that would wake it: queued and from Wiffletree.
     fn coordinator_wakes(&self) -> Vec<Message> {
@@ -201,12 +210,19 @@ fn a_council_starts_each_member_read_only_on_the_council_rows_choice_for_its_pro
     );
     assert_eq!(f.member(2).provider, Provider::Codex);
     assert_eq!(f.member(0).role, Role::CouncilMember);
-    // Each subject commit has its own detached worktree, outside the ticket's.
-    for (at, commit) in [&f.base, &f.head].into_iter().enumerate() {
-        let worktree = f.worktree(at);
-        assert_eq!(&git(&worktree, &["rev-parse", "HEAD"]), commit);
-        assert_ne!(worktree, PathBuf::from(&f.ticket.worktree));
+    // Each member has its own detached worktree of each subject commit, outside the ticket's,
+    // and works in its own folder.
+    for member in 0..3 {
+        for (at, commit) in [&f.best, &f.head].into_iter().enumerate() {
+            let worktree = f.worktree(member, at);
+            assert_eq!(&git(&worktree, &["rev-parse", "HEAD"]), commit);
+            assert_ne!(worktree, PathBuf::from(&f.ticket.worktree));
+        }
+        let runtime = f.host.session_runtime(&f.member(member).id).unwrap();
+        let workdir = PathBuf::from(runtime.workdir.unwrap());
+        assert_eq!(f.worktree(member, 0).parent().unwrap(), workdir);
     }
+    assert_ne!(f.worktree(0, 1), f.worktree(1, 1));
     let runtime = f.host.session_runtime(&f.member(0).id).unwrap();
     assert_eq!(runtime.selection.unwrap().chosen_by, Chooser::Wiffletree);
     // Its only tool is reply_to_council.
@@ -268,11 +284,25 @@ fn second_opinion_on_a_claude_implementers_work_starts_on_codex() {
 #[test]
 fn each_refusal_starts_nothing() {
     let mut f = Fixture::new();
-    let (base, head) = (f.base.clone(), f.head.clone());
+    let (base, head) = (f.best.clone(), f.head.clone());
+    // A commit past the base that the ticket's branch does not reach.
+    let worktree = PathBuf::from(&f.ticket.worktree);
+    let stray = git(
+        &worktree,
+        &["commit-tree", "HEAD^{tree}", "-p", "HEAD", "-m", "Stray"],
+    );
     let sessions = f.host.sessions().unwrap().len();
     let refused = |f: &mut Fixture, args: Value| format!("{:#}", f.convene_with(args).unwrap_err());
     let three = ["R one", "R two", "R three"];
     let cases = [
+        (
+            f.args("Code council", "compare", &[&f.base, &head], &three),
+            "is not past the ticket's base",
+        ),
+        (
+            f.args("Code council", "compare", &[&base, &stray], &three),
+            "is not on the ticket's branch",
+        ),
         (
             f.args("Nobody", "compare", &[&base, &head], &three),
             "There is no council named Nobody",
@@ -448,7 +478,16 @@ fn two_of_three_better_wins_keeps_the_dissent_and_wakes_the_coordinator_once() {
     assert!(body.contains("Dissent: Codex on R2, worse: “chips now unreadable in dark theme”"));
     assert!(body.contains("Next: “Fix dark chips” (2 of 3 members)"));
     // The worktrees are gone and the members archived.
-    assert!(!Path::new(&council.worktrees[0]).exists());
+    let folder = Path::new(&council.members[0].worktrees[0])
+        .ancestors()
+        .nth(2);
+    assert!(
+        council
+            .members
+            .iter()
+            .all(|m| !Path::new(&m.worktrees[0]).exists())
+    );
+    assert!(!folder.unwrap().exists());
     assert!(council.members.iter().all(|m| {
         f.host
             .session(m.session_id.as_ref().unwrap())
@@ -476,18 +515,19 @@ fn a_member_that_commits_is_discarded_and_ignored_build_output_is_kept() {
     f.save_council(UX);
     f.compare("UX council").unwrap();
     // The first member builds the app: only ignored output.
-    let candidate = f.worktree(1);
-    std::fs::create_dir_all(candidate.join("target")).unwrap();
-    std::fs::write(candidate.join("target/app"), "built").unwrap();
+    let built = f.worktree(0, 1);
+    std::fs::create_dir_all(built.join("target")).unwrap();
+    std::fs::write(built.join("target/app"), "built").unwrap();
+    // The second commits in its own worktree of the candidate before the others reply.
+    let hacked = f.worktree(1, 1);
+    std::fs::write(hacked.join("hack.txt"), "hack").unwrap();
+    git(&hacked, &["add", "hack.txt"]);
+    git(&hacked, &["commit", "-q", "-m", "Hack"]);
     f.reply(0, compare(["better"; 3], "better", "a")).unwrap();
-    // The second commits in the candidate's worktree.
-    std::fs::write(candidate.join("hack.txt"), "hack").unwrap();
-    git(&candidate, &["add", "hack.txt"]);
-    git(&candidate, &["commit", "-q", "-m", "Hack"]);
     let answer = f.reply(1, compare(["worse"; 3], "worse", "b")).unwrap();
     assert_eq!(answer["discarded"], "worktree changed during the council");
-    // The worktree is back at its commit for the others.
-    assert_eq!(git(&candidate, &["rev-parse", "HEAD"]), f.head);
+    // The third's worktrees were never touched, so its reply counts.
+    assert_eq!(git(&f.worktree(2, 1), &["rev-parse", "HEAD"]), f.head);
     f.reply(2, compare(["better"; 3], "better", "c")).unwrap();
     let council = f.council();
     let states: Vec<MemberState> = council.members.iter().map(|m| m.state).collect();
@@ -709,7 +749,7 @@ fn a_council_result_never_accepts_or_blocks_a_ticket() {
             json!({"message_id":"p","kind":"passed","body":"passed"}),
         )
         .unwrap();
-    let (base, head) = (f.base.clone(), f.head.clone());
+    let (base, head) = (f.best.clone(), f.head.clone());
     f.convene_with(f.args("Second opinion", "compare", &[&base, &head], &["Worse?"]))
         .unwrap();
     f.reply(0, json!({"criteria":[{"id":"R1","verdict":"worse","why":"worse"}],"overall":"worse","next":"x"}))
@@ -717,6 +757,12 @@ fn a_council_result_never_accepts_or_blocks_a_ticket() {
     assert_eq!(f.council().combined.unwrap().overall, Some(Verdict::Worse));
     let accepted = f.host.accept_ticket(&f.ticket.id, None).unwrap();
     assert_eq!(accepted.state, TicketState::Accepted);
+    // No council is convened on an accepted ticket.
+    let refusal = format!("{:#}", f.compare("Second opinion").unwrap_err());
+    assert!(
+        refusal.contains("is accepted; a council is convened only on an open ticket"),
+        "{refusal}"
+    );
 }
 
 #[test]
@@ -976,4 +1022,118 @@ fn rules_are_refused_while_a_stock_council_is_rewritten_and_the_rewrite_stays() 
         "{refusal}"
     );
     assert_eq!(f.host.snapshot().unwrap().councils[0].text(), edited);
+}
+
+#[test]
+fn a_reply_in_a_turn_a_restart_interrupted_does_not_excuse_the_resumed_turn() {
+    let mut f = Fixture::new();
+    let solo = "---\nname: Solo\nuse_it: twice\nmembers:\n  - provider: claude\n    duty: Judges.\nmode: rounds\n---\nJudge.\n";
+    f.save_council(solo);
+    f.compare("Solo").unwrap();
+    // The first reply is accepted mid-turn, and the host stops before the turn ends.
+    f.reply(0, compare(["better"; 3], "better", "x")).unwrap();
+    let member = f.member(0);
+    f.host.set_status(&member.id, Status::Working).unwrap();
+    let home = f.host.home.clone();
+    drop(std::mem::replace(
+        &mut f.host,
+        Host::open_set_up(f.directory.path().join("spare")).unwrap(),
+    ));
+    f.host = Host::open_set_up(home).unwrap();
+    // The resumed turn ends with no reply: one reminder, then no reply, and the council ends.
+    for turn in 0..2 {
+        take_input(&mut f.host, &member.id);
+        f.host.council_turn_started(&member.id).unwrap();
+        f.host.council_turn_ended(&member).unwrap();
+        if turn == 0 {
+            assert!(
+                queued(&f.host, &member.id)[0]
+                    .body
+                    .contains("without an accepted reply_to_council")
+            );
+        }
+    }
+    let council = f.council();
+    assert_eq!(council.members[0].state, MemberState::NoReply);
+    assert_eq!(council.state, CouncilState::NoResult);
+}
+
+#[test]
+fn a_leftover_council_folder_does_not_block_the_next_council() {
+    let mut f = Fixture::new();
+    // A host that stopped mid-convening left council 1's folder with no saved council.
+    let worktree = PathBuf::from(&f.ticket.worktree);
+    let name = worktree.file_name().unwrap().to_string_lossy().into_owned();
+    let leftover = worktree.with_file_name(format!("{name}-council-1"));
+    std::fs::create_dir_all(leftover.join("1/a")).unwrap();
+    std::fs::write(leftover.join("1/a/stale.txt"), "stale").unwrap();
+    f.compare("Code council").unwrap();
+    assert!(!leftover.join("1/a/stale.txt").exists());
+    assert_eq!(git(&f.worktree(0, 1), &["rev-parse", "HEAD"]), f.head);
+}
+
+#[test]
+fn a_members_briefing_names_the_tickets_base() {
+    let mut f = Fixture::new();
+    f.compare("Second opinion").unwrap();
+    let text = f.host.session_instructions(&f.member(0)).unwrap();
+    assert!(
+        text.contains(&format!(
+            "The ticket's base, where its branch left it: {} (",
+            f.base
+        )),
+        "{text}"
+    );
+    assert_eq!(f.council().base.split(' ').next(), Some(f.base.as_str()));
+}
+
+#[test]
+fn a_closed_ticket_takes_no_council() {
+    let mut f = Fixture::new();
+    f.host.close_ticket(&f.ticket.id).unwrap();
+    let refusal = format!("{:#}", f.compare("Code council").unwrap_err());
+    assert!(
+        refusal.contains("a council is convened only on an open ticket"),
+        "{refusal}"
+    );
+}
+
+#[test]
+fn other_is_refused_when_the_work_has_both_providers_or_no_implementer() {
+    let mut f = Fixture::new();
+    f.host
+        .assign_ticket(
+            &f.ticket.id,
+            Role::Implementer,
+            Provider::Codex,
+            "Help",
+            Some("second"),
+        )
+        .unwrap();
+    let refusal = format!("{:#}", f.compare("Second opinion").unwrap_err());
+    assert!(
+        refusal.contains("written on both Claude and Codex"),
+        "{refusal}"
+    );
+    // A ticket no implementer worked on has no author to be the other provider of.
+    let repository = f.ticket.repository_id.clone();
+    let unworked = f
+        .host
+        .create_ticket(&f.coordinator.id, &repository, "Copy", "Fix the copy")
+        .unwrap();
+    let worktree = PathBuf::from(&unworked.worktree);
+    let mut commits = vec![];
+    for file in ["one.txt", "two.txt"] {
+        std::fs::write(worktree.join(file), file).unwrap();
+        git(&worktree, &["add", file]);
+        git(&worktree, &["commit", "-q", "-m", file]);
+        commits.push(git(&worktree, &["rev-parse", "HEAD"]));
+    }
+    let args = json!({"ticket_id":unworked.id,"council":"Second opinion","mode":"compare",
+        "subject":{"commits":commits},"rubric":["Plain"]});
+    let refusal = format!("{:#}", f.convene_with(args).unwrap_err());
+    assert!(
+        refusal.contains("the ticket has no implementer"),
+        "{refusal}"
+    );
 }

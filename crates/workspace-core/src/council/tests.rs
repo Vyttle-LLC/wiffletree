@@ -275,6 +275,7 @@ fn members_sharing_a_provider_are_numbered() {
         duty: "d".into(),
         profile: None,
         session_id: None,
+        worktrees: vec![],
         state: MemberState::Working,
         reason: None,
         replies: vec![],

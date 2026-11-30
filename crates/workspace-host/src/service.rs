@@ -5778,6 +5778,9 @@ impl Actor {
         if evaluator.is_some() {
             self.host.evaluation_turn_started(&session.id)?;
         }
+        if session.role == Role::CouncilMember {
+            self.host.council_turn_started(&session.id)?;
+        }
         let push_branch = self
             .host
             .push_branch(&session, runtime.ticket_id.as_deref())?;
