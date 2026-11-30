@@ -328,6 +328,19 @@ pub(crate) fn only_arguments(tool: &str, args: &Value, allowed: &[&str]) -> Resu
     }
     Ok(())
 }
+/// An agent's text in a permission prompt, kept on one line: what may break or hide it shows as
+/// its JSON escape, so serialized input still reads as the same JSON.
+fn escaped_line(text: &str) -> String {
+    let escape = |c: char| -> String {
+        match breaks_or_hides(c) {
+            false => c.into(),
+            true => (c.encode_utf16(&mut [0; 2]).iter())
+                .map(|unit| format!("\\u{unit:04x}"))
+                .collect(),
+        }
+    };
+    text.chars().map(escape).collect()
+}
 /// The id of the plan step `set_plan` records; one per run, updated in place.
 const SET_PLAN_STEP: &str = "set_plan";
 /// A `set_plan` checklist as (done, text) pairs. Input over the bounds is refused, never cut.
@@ -3564,9 +3577,12 @@ impl Actor {
                             "local",
                             &format!("{PERMISSION_PREFIX}{}", new_id()),
                             &format!(
-                                "{} requests {tool}\n{}",
+                                "{} requests {}\n{}",
                                 self.host.session(&id)?.name,
-                                input.to_string().chars().take(3000).collect::<String>()
+                                escaped_line(tool),
+                                (escaped_line(&input.to_string()).chars())
+                                    .take(3000)
+                                    .collect::<String>()
                             ),
                             &[],
                         )?;
@@ -14920,6 +14936,37 @@ echo '{"type":"result","subtype":"success","is_error":false,"result":"SECRET REP
                 .map(|(done, text)| json!({"text":text,"done":done}))
                 .collect::<Vec<_>>()
         )
+    }
+
+    #[test]
+    fn a_permission_prompt_keeps_the_tool_and_its_input_on_one_line_each() {
+        let mut crew = Crew::new();
+        for c in crate::test_support::NOT_IN_ONE_LINE {
+            let text = format!("one{c}two");
+            let input = json!({ "command": text });
+            let (reply, _result) = async_channel::bounded(1);
+            crew.handle(Event::Tool {
+                token: String::new(),
+                name: "request_permission".into(),
+                args: json!({"tool_name": text, "input": input}),
+                reply,
+            });
+            let project = crew.coordinator.project_id.clone();
+            let mut items = crew.actor.host.open_attention(&project).unwrap();
+            let item = items.pop().unwrap();
+            let lines: Vec<&str> = item.prompt.split('\n').collect();
+            let [asks, shown] = lines[..] else {
+                panic!("{c:?}: {:?}", item.prompt);
+            };
+            assert!(!asks.chars().chain(shown.chars()).any(breaks_or_hides));
+            let shown: Value = serde_json::from_str(shown).unwrap();
+            assert_eq!(shown, input, "{c:?}: the input reads as it was");
+            assert_eq!(crew.actor.permissions[&item.id].input, input);
+            crew.actor
+                .host
+                .resolve_attention(&item.id, "denied")
+                .unwrap();
+        }
     }
 
     #[test]

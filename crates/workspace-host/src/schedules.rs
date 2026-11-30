@@ -183,6 +183,10 @@ impl Host {
         let label = string("label").context("Missing label")?;
         let prompt = string("prompt").context("Missing prompt")?;
         text(label, MAX_LABEL_BYTES)?;
+        ensure!(
+            !label.trim().chars().any(breaks_or_hides),
+            "label is one line, with no invisible or direction characters"
+        );
         text(prompt, MAX_PROMPT_BYTES)?;
         let every_ms = string("every").map(parse_duration).transpose()?;
         if let Some(every) = every_ms {

@@ -1,6 +1,34 @@
 //! Small helpers shared by host unit tests.
 use std::path::{Path, PathBuf};
 
+/// Characters an agent's one-line text may not hold: those drawn as line breaks, every
+/// direction mark, and some that draw as nothing.
+pub(crate) const NOT_IN_ONE_LINE: [char; 23] = [
+    '\n',
+    '\r',
+    '\u{b}',
+    '\u{c}',
+    '\u{1c}',
+    '\u{85}',
+    '\u{2028}',
+    '\u{2029}',
+    '\u{61c}',
+    '\u{200e}',
+    '\u{200f}',
+    '\u{202a}',
+    '\u{202b}',
+    '\u{202c}',
+    '\u{202d}',
+    '\u{202e}',
+    '\u{2066}',
+    '\u{2067}',
+    '\u{2068}',
+    '\u{2069}',
+    '\u{200b}',
+    '\u{fe0f}',
+    '\u{e0041}',
+];
+
 pub(crate) fn git(path: &Path, args: &[&str]) -> String {
     let output = std::process::Command::new("git")
         .current_dir(path)

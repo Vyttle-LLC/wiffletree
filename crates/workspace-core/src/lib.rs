@@ -2208,8 +2208,13 @@ impl VerificationSettings {
                     "{name} names the verifier \"{focus}\" twice"
                 );
             }
+            // The human's own words, checked again on every stored and synced setting, so not
+            // by an agent's rule.
+            let use_when = level.use_when.trim();
             ensure!(
-                one_line_reason(&level.use_when).is_ok(),
+                !use_when.is_empty()
+                    && !use_when.chars().any(char::is_control)
+                    && use_when.chars().count() <= MAX_REASON_CHARS,
                 "Say when to use {name}, in one line of at most {MAX_REASON_CHARS} characters"
             );
         }

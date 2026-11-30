@@ -52,6 +52,8 @@ mod memory;
 mod merge;
 mod merge_word;
 mod methods;
+#[cfg(test)]
+mod one_line_tests;
 mod order;
 mod overlaps;
 mod parents;

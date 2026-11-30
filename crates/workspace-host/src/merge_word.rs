@@ -216,28 +216,6 @@ fn pull_request_name(text: &str) -> Option<(String, u64)> {
     Some((repos::key(repository), number))
 }
 
-/// Whether a character shows nothing, or changes how the text around it shows: Unicode's category
-/// Cf, the line and paragraph separators, the fillers and the variation selectors. The block of
-/// tags is refused whole.
-fn is_hidden(c: char) -> bool {
-    matches!(c, '\u{ad}' | '\u{600}'..='\u{605}' | '\u{61c}' | '\u{6dd}' | '\u{70f}'
-        | '\u{890}'..='\u{891}' | '\u{8e2}' | '\u{115f}'..='\u{1160}' | '\u{180b}'..='\u{180f}'
-        | '\u{200b}'..='\u{200f}' | '\u{2028}'..='\u{202e}' | '\u{2060}'..='\u{206f}'
-        | '\u{3164}' | '\u{fe00}'..='\u{fe0f}' | '\u{feff}' | '\u{ffa0}'
-        | '\u{fff9}'..='\u{fffb}' | '\u{110bd}' | '\u{110cd}' | '\u{13430}'..='\u{1343f}'
-        | '\u{1bca0}'..='\u{1bca3}' | '\u{1d173}'..='\u{1d17a}' | '\u{e0000}'..='\u{e0fff}')
-}
-
-/// A hold's reason, which is shown to people: one line, without what could reorder or hide text.
-fn shown_reason(reason: &str) -> Result<&str> {
-    let reason = one_line_reason(reason)?;
-    ensure!(
-        !reason.chars().any(is_hidden),
-        "The reason must not hold invisible or direction characters"
-    );
-    Ok(reason)
-}
-
 /// A lift's fields as the tool was given them, or nothing unless each is a string and they name
 /// one kind of lift.
 enum GivenLift<'a> {
@@ -543,7 +521,7 @@ impl Host {
                 let reason = args["reason"]
                     .as_str()
                     .context("Give reason: why it is held, in one line. Nothing was marked")?;
-                let reason = shown_reason(reason)?.to_owned();
+                let reason = one_line_reason(reason)?.to_owned();
                 (
                     WordKind::Held,
                     Some(reason),

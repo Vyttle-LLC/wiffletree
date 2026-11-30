@@ -489,7 +489,8 @@ impl Host {
         let verification = ticket.verification.as_ref().context(
             "Start verification with verify_ticket; acceptance needs the commit it verified",
         )?;
-        let waived = waived.map(one_line_reason).transpose()?;
+        // Checked as it came in: a merge's stored waiver comes through here again.
+        let waived = waived.map(str::trim);
         let unreviewed_waiver = self.unreviewed_waiver(ticket, waived);
         match (verification.outcome, waived) {
             (VerificationOutcome::Passed, None) | (VerificationOutcome::Blocked, Some(_)) => {}
@@ -1188,7 +1189,8 @@ impl Host {
             }
             "accept_ticket" => {
                 let ticket = self.owned_ticket(id, string("ticket_id")?)?;
-                let accepted = self.accept_ticket(&ticket.id, args["waived"].as_str())?;
+                let waived = args["waived"].as_str().map(one_line_reason).transpose()?;
+                let accepted = self.accept_ticket(&ticket.id, waived)?;
                 let result = serde_json::to_value(&accepted)?;
                 self.with_milestone_prompt(result, &session, &accepted, "accepted")
             }

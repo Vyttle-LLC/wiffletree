@@ -87,11 +87,13 @@ pub(crate) fn local_date(at: i64) -> String {
     format!("{:04}-{:02}-{:02}", at.year(), at.month(), at.day())
 }
 
-/// One line: whitespace runs, newlines included, become one space, and HTML comments are
-/// escaped so that no entry carries the gate's `gate:allow` suppression marker.
+/// One line: runs of whitespace, newlines included, and of what else may break or hide a line
+/// become one space, and HTML comments are escaped so that no entry carries the gate's
+/// `gate:allow` suppression marker.
 pub(crate) fn one_line(value: &str) -> String {
     value
-        .split_whitespace()
+        .split(|c: char| c.is_whitespace() || breaks_or_hides(c))
+        .filter(|word| !word.is_empty())
         .collect::<Vec<_>>()
         .join(" ")
         .replace("<!--", "&lt;!--")

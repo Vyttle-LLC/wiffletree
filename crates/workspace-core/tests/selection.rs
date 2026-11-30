@@ -5,6 +5,20 @@ const NOW: i64 = 1_000_000;
 const MONDAY: i64 = NOW + 3_600_000;
 const THURSDAY: i64 = NOW + 7_200_000;
 
+#[test]
+fn a_one_line_text_refuses_all_that_a_shown_device_name_leaves_out() {
+    for c in (0..=0x10FFFF).filter_map(char::from_u32) {
+        if pairing::shown_name(&format!("a{c}b")) == "ab" {
+            assert!(breaks_or_hides(c), "U+{:04X}", c as u32);
+        }
+    }
+    for c in ['\u{85}', '\u{2028}', '\u{2029}'] {
+        assert!(breaks_or_hides(c), "U+{:04X}", c as u32);
+    }
+    let ordinary = "Zoë’s “fix” — 中文, עברית, 📱 ✅\u{a0}done";
+    assert_eq!(one_line_reason(ordinary).unwrap(), ordinary);
+}
+
 fn profile(provider: Provider, model: &str, effort: &str) -> ModelProfile {
     ModelProfile {
         provider,

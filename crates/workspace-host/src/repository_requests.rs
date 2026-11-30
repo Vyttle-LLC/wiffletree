@@ -46,7 +46,10 @@ impl Host {
         let asked = args["repository"].as_str().context("Missing repository")?;
         let reason = args["reason"].as_str().context("Missing reason")?.trim();
         text(reason, MAX_REASON_BYTES)?;
-        ensure!(!reason.contains('\n'), "Give reason as one short line");
+        ensure!(
+            !reason.chars().any(breaks_or_hides),
+            "Give reason as one short line, with no invisible or direction characters"
+        );
         let project = self.project(&caller.project_id)?;
         let request = self.requested(&project, asked.trim(), reason)?;
         if self.uses_path(&project, &request.path)? {
