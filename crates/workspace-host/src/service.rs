@@ -7499,6 +7499,34 @@ echo '{"type":"result","subtype":"success","is_error":false,"result":"SECRET REP
     }
 
     #[test]
+    fn an_agents_question_under_the_hand_check_prefix_is_answered_as_any_other() {
+        let mut f = publish::tests::fixture();
+        let coordinator = f.coordinator.clone();
+        let asked = (f.host)
+            .request_attention(&coordinator.id, "local", "hand-check:mine", "Which?", &[])
+            .unwrap();
+        let publish::tests::Fixture {
+            host, home: _home, ..
+        } = f;
+        // Never started, so no provider runs.
+        let paused = "UPDATE sessions SET data=json_set(data,'$.status','paused')";
+        host.db.execute(paused, []).unwrap();
+        let (mut actor, _, _) = idle_actor(host);
+        let (reply, replied) = async_channel::bounded(1);
+        let answer = Command::ResolveAttention {
+            id: asked.id.clone(),
+            answer: "The first".into(),
+        };
+        actor.process(Event::Command(answer, reply));
+        replied.try_recv().unwrap().unwrap();
+        let messages = actor.host.messages(&coordinator.id, None, 100).unwrap();
+        let told = messages
+            .iter()
+            .find(|m| m.id == format!("answer:{}", asked.id));
+        assert!(told.unwrap().body.contains("The first"));
+    }
+
+    #[test]
     fn every_wrong_caller_that_calls_mark_ticket_is_refused() {
         let mut f = publish::tests::fixture();
         publish::tests::watch_open_pr(&mut f, 45);

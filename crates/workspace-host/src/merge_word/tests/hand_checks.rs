@@ -1,9 +1,9 @@
 //! A hold that waits for the human to try something by hand.
 use super::*;
 
-const TEXT: &str = "does the list open offline?";
+pub(super) const TEXT: &str = "does the list open offline?";
 
-fn asked(f: &mut Fixture) -> Attention {
+pub(super) fn asked(f: &mut Fixture) -> Attention {
     let args = held(&f.ticket(), json!([{"hand_check": TEXT}]));
     let answer = call(f, args).unwrap();
     assert!(
@@ -14,7 +14,7 @@ fn asked(f: &mut Fixture) -> Attention {
     );
     question(f).unwrap()
 }
-fn open(f: &Fixture) -> Vec<Attention> {
+pub(super) fn open(f: &Fixture) -> Vec<Attention> {
     let inbox = f.host.snapshot().unwrap().attention;
     inbox.into_iter().filter(|i| i.is_hand_check()).collect()
 }
@@ -23,24 +23,24 @@ fn question(f: &Fixture) -> Option<Attention> {
     assert!(open.len() < 2, "{open:?}");
     open.pop()
 }
-fn item(f: &Fixture, id: &str) -> Attention {
+pub(super) fn item(f: &Fixture, id: &str) -> Attention {
     let select = "SELECT data FROM attention WHERE id=?1";
     (f.host.db)
         .query_row(select, [id], |r| decode(r, 0))
         .unwrap()
 }
-fn answers(f: &mut Fixture, item: &Attention, answer: &str) -> Result<Value> {
+pub(super) fn answers(f: &mut Fixture, item: &Attention, answer: &str) -> Result<Value> {
     f.host.execute(Command::ResolveAttention {
         id: item.id.clone(),
         answer: answer.into(),
     })
 }
-fn dismisses(f: &mut Fixture, item: &Attention) -> Result<Value> {
+pub(super) fn dismisses(f: &mut Fixture, item: &Attention) -> Result<Value> {
     f.host.execute(Command::DismissAttention {
         id: item.id.clone(),
     })
 }
-fn withdrawn(f: &Fixture, id: &str) -> bool {
+pub(super) fn withdrawn(f: &Fixture, id: &str) -> bool {
     let check = item(f, id).hand_check.unwrap();
     check.unanswered == Some(Unanswered::Withdrawn) && item(f, id).answer.is_some()
 }
@@ -71,8 +71,8 @@ fn it_asks_in_the_hosts_words_with_the_text_raw_beside_them() {
     );
     assert!(!item.is_permission());
     assert_eq!(answer(&f).0, Answer::Held);
-    let lifts = serde_json::to_value(row(&f).lifts).unwrap();
-    assert_eq!(lifts, json!([{"hand_check": TEXT}]));
+    assert!(row(&f).lifts.is_empty());
+    assert_eq!(row(&f).hand_check.as_deref(), Some(TEXT));
     assert_eq!(f.host.attention_count().unwrap(), 1, "it is in the badge");
     assert!(
         sweep(&mut f).is_empty(),
@@ -136,7 +136,7 @@ fn any_answer_asks_for_one_look_with_its_words_and_makes_nothing_ready() {
         let said = format!("because the human answered its hand check: {quoted}. Until you");
         assert!(sent[0].contains(&said), "{}", sent[0]);
         assert_eq!(sent[0].lines().count(), 1);
-        assert_eq!(causes(&f), [Cause::Lifted(0)]);
+        assert_eq!(causes(&f), [Cause::Impossible(0)]);
         assert_eq!(answer(&f).0, Answer::LookAgain);
         assert!(stops_merge(&f.ticket()).is_some());
         assert_eq!(f.ticket().state, state);
@@ -160,19 +160,19 @@ fn a_dismissal_wakes_once_as_dismissed_and_not_answered() {
     assert_eq!(sent.len(), 1);
     assert!(sent[0].contains("its hand check was dismissed, not answered. Until"));
     assert!(!sent[0].contains("Dismissed by the human"));
-    assert_eq!(causes(&f), [Cause::Dismissed(0)]);
+    assert_eq!(causes(&f), [Cause::Impossible(0)]);
     assert_eq!(answer(&f).0, Answer::LookAgain);
     let mut f = restarted(f);
     assert!(sweep(&mut f).is_empty(), "once, over a restart");
     assert!(dismisses(&mut f, &item).is_err());
     assert!(answers(&mut f, &item, "It works").is_err());
-    assert_eq!(causes(&f), [Cause::Dismissed(0)]);
+    assert_eq!(causes(&f), [Cause::Impossible(0)]);
     // An answer in the dismissal's words is still an answer.
     let mut f = met();
     let item = asked(&mut f);
     answers(&mut f, &item, "Dismissed by the human").unwrap();
     assert_eq!(sweep(&mut f).len(), 1);
-    assert_eq!(causes(&f), [Cause::Lifted(0)]);
+    assert_eq!(causes(&f), [Cause::Impossible(0)]);
 }
 
 #[test]
@@ -187,7 +187,9 @@ fn with_other_lifts_it_is_shown_and_not_asked_until_it_is_held_for_alone() {
         let args = held(&f.ticket(), lifts.clone());
         let marked = call(&mut f, args).unwrap();
         assert!(marked["hand_check"].as_str().unwrap().contains("Not asked"));
-        assert_eq!(serde_json::to_value(row(&f).lifts).unwrap(), lifts);
+        // The hand check is beside the lifts, whose places don't depend on where it was given.
+        assert_eq!(serde_json::to_value(row(&f).lifts).unwrap(), json!([merge]));
+        assert_eq!(row(&f).hand_check.as_deref(), Some(TEXT));
         assert!(open(&f).is_empty());
     }
     set_state(&f, &other.id, PrState::Merged);
@@ -322,6 +324,7 @@ fn an_answer_survives_a_restart_and_a_full_queue_before_it_is_told() {
     pr(&mut f, |pr| pr.head = OTHER.into());
     let sent = sweep(&mut f);
     assert_eq!(sent.len(), 2);
+    assert!(!sent[0].contains("A problem"), "{}", sent[0]);
     assert!(sent[1].contains("\"A problem\""), "{}", sent[1]);
 }
 

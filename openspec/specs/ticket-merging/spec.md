@@ -210,6 +210,16 @@ A mark SHALL become look again when the pull request's head or base changes, a r
 ### Requirement: A hold waits for the human's hand check
 A hand check SHALL be one line of 1 to 200 characters with a reason's refused characters. When it is a hold's only lift, the host SHALL ask the human in the Inbox, in the save that sets the mark and past any parent project, in its own words with the text escaped in the prompt and kept raw beside it, offering "It works" and "A problem". With other lifts it SHALL NOT ask. Only the human, at the host or from a device at Control, SHALL answer or dismiss it; no agent SHALL raise, close, answer or escalate it. Any answer SHALL make the mark look again and wake its coordinator once with the answer quoted, and a dismissal SHALL do so saying "dismissed, not answered". Neither SHALL approve, merge or mark anything or count as a message from the human. Whatever else makes the mark look again, a new mark, a withdrawal and archiving the coordinator SHALL withdraw the question, in the same write, after which an answer SHALL be refused. The host SHALL ask again only for a new hold. The text SHALL be in no event, message, notification or log.
 
+A host or client of v0.27.0 SHALL be able to read every ticket, snapshot and Inbox item a hand check is in, and SHALL see its hold as held or look again, never as lifted or ready. After such a host saved or settled any of them, a later host SHALL withdraw each question no mark asks, make a hold that lost its hand check look again and wake its coordinator, and take an answer for the human's only when the host sent it on as the human's message. A lift or cause a host doesn't know SHALL be kept, SHALL count as held or look again, and SHALL make nothing unreadable. An Inbox item without a hand check SHALL be an ordinary question whatever its id.
+
+#### Scenario: A step back to v0.27.0 and forward
+- **WHEN** v0.27.0 saves a ticket whose hand check waits, and a later host starts on that store
+- **THEN** the question is withdrawn, the mark looks again, and its coordinator gets one message
+
+#### Scenario: An agent closed it on v0.27.0
+- **WHEN** a coordinator closes the question on v0.27.0 with "It works"
+- **THEN** a later host tells it that the hand check can no longer happen, and not that the human answered
+
 #### Scenario: The human answers
 - **WHEN** the human answers "It works" to a hold's hand check
 - **THEN** the mark looks again, and its coordinator gets one message quoting the answer; nothing is ready until it says so

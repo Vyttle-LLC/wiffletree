@@ -3,6 +3,7 @@
 //! nothing in it lets anyone merge.
 use crate::{PullRequest, Ticket, VerificationOutcome};
 use serde::{Deserialize, Serialize};
+use serde_json::Value;
 
 /// The most things that may lift one hold.
 pub const MAX_LIFTS: usize = 8;
@@ -47,6 +48,22 @@ pub struct MergeWord {
     /// every rule.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub wake_when_met: bool,
+    /// What the human is to try before a hold may be lifted, in the coordinator's own words. It
+    /// is asked only when there are no `lifts`. Beside them, as v0.27.0 can't read another kind
+    /// of lift and keeps a hold with none held.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub hand_check: Option<String>,
+    /// What became of the hand check that was asked. Its cause is `Impossible` with the place
+    /// after the lifts, which v0.27.0 can read.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub hand_check_ended: Option<HandCheckEnd>,
+}
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum HandCheckEnd {
+    Answered,
+    Dismissed,
+    Withdrawn,
 }
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
@@ -61,9 +78,9 @@ pub enum Lift {
         #[serde(default, skip_serializing_if = "Option::is_none")]
         contains: Option<String>,
     },
-    /// The human answers the question the host puts in the Inbox: what to try, in the
-    /// coordinator's own words. Asked only when it is the hold's only lift.
-    HandCheck(String),
+    /// One only a later version knows, kept as it is. It never happens here.
+    #[serde(untagged)]
+    Unknown(Value),
 }
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct LookAgain {
@@ -89,14 +106,15 @@ pub enum Cause {
     Lifted(usize),
     /// The lift at this place can no longer happen.
     Impossible(usize),
-    /// The human dismissed the question of the hand check at this place.
-    Dismissed(usize),
+    /// One only a later version knows, kept as it is.
+    #[serde(untagged)]
+    Unknown(Value),
 }
 impl Cause {
     /// The place of the lift it is about.
     pub fn lift(&self) -> Option<usize> {
         match self {
-            Self::Lifted(at) | Self::Impossible(at) | Self::Dismissed(at) => Some(*at),
+            Self::Lifted(at) | Self::Impossible(at) => Some(*at),
             _ => None,
         }
     }
@@ -147,10 +165,17 @@ impl MergeWord {
     }
     /// What the human is to try, while the hold stands and waits for nothing else.
     pub fn asks(&self) -> Option<&str> {
-        match &self.lifts[..] {
-            [Lift::HandCheck(text)] if self.look_again.is_empty() => Some(text),
-            _ => None,
-        }
+        let text = self.hand_check.as_deref()?;
+        (self.waits_by_hand() && self.look_again.is_empty()).then_some(text)
+    }
+    /// Whether nothing but a hand check lifts the hold. An older version that saved it dropped
+    /// the text, but no hold has ever had nothing to lift it.
+    pub fn waits_by_hand(&self) -> bool {
+        self.kind == WordKind::Held && self.lifts.is_empty()
+    }
+    /// The cause of the hand check's end.
+    pub fn hand_check_cause(&self) -> Cause {
+        Cause::Impossible(self.lifts.len())
     }
     /// What happened, in the host's own words and the lifts' names, newest first.
     pub fn changes(&self) -> String {
@@ -162,7 +187,6 @@ impl MergeWord {
     pub fn change(&self, cause: &Cause) -> String {
         let lift = |at: &usize| match self.lifts.get(*at) {
             Some(Lift::Merged(name)) => name.clone(),
-            Some(Lift::HandCheck(_)) => "its hand check".into(),
             _ => "a re-check".into(),
         };
         match cause {
@@ -178,13 +202,23 @@ impl MergeWord {
             Cause::Moved => "its ticket has another coordinator".into(),
             Cause::Lifted(at) => match self.lifts.get(*at) {
                 Some(Lift::Merged(name)) => format!("{name} merged"),
-                Some(Lift::HandCheck(_)) => "the human answered its hand check".into(),
                 _ => "the re-check it waited for passed".into(),
             },
+            Cause::Impossible(_) if *cause == self.hand_check_cause() => {
+                match self.hand_check_ended {
+                    Some(HandCheckEnd::Answered) => "the human answered its hand check".into(),
+                    Some(HandCheckEnd::Dismissed) => {
+                        "its hand check was dismissed, not answered".into()
+                    }
+                    Some(HandCheckEnd::Withdrawn) | None => {
+                        "its hand check, which it waited for, can no longer happen".into()
+                    }
+                }
+            }
             Cause::Impossible(at) => {
                 format!("{}, which it waited for, can no longer happen", lift(at))
             }
-            Cause::Dismissed(_) => "its hand check was dismissed, not answered".into(),
+            Cause::Unknown(_) => "something happened that this version doesn't know".into(),
         }
     }
 }
@@ -274,6 +308,9 @@ pub struct PullRequestAnswer {
     pub was: Option<SaidBefore>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub lifts: Vec<Lift>,
+    /// What the human is to try before a hold may be lifted, in the coordinator's own words.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub hand_check: Option<String>,
     /// When the coordinator said its word.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub said_at: Option<i64>,

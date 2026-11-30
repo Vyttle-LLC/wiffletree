@@ -61,27 +61,30 @@ pub(crate) fn withdraw(
     let open: Vec<Attention> = db
         .prepare(
             "SELECT data FROM attention WHERE session_id=?1 AND operation_id>=?2
-               AND operation_id<?3 AND json_extract(data,'$.answer') IS NULL",
+               AND operation_id<?3 AND json_extract(data,'$.answer') IS NULL
+               AND json_extract(data,'$.hand_check') IS NOT NULL",
         )?
         .query_map([coordinator, &from, &to], |r| decode(r, 0))?
         .collect::<rusqlite::Result<_>>()?;
-    for mut item in open {
-        if keep == Some(&item.operation_id) {
-            continue;
+    for item in open {
+        if keep != Some(&item.operation_id) {
+            settle_withdrawn(db, item)?;
         }
-        item.answer = Some("Withdrawn: its mark no longer waits for this hand check".into());
-        if let Some(check) = &mut item.hand_check {
-            check.unanswered = Some(Unanswered::Withdrawn);
-        }
-        db.execute(
-            "UPDATE attention SET data=?2 WHERE id=?1",
-            params![item.id, encode(&item)?],
-        )?;
-        let by = Some(item.session_id.as_str());
-        let kind = "attention_resolved";
-        Host::event(db, &item.project_id, by, kind, &item.operation_id)?;
     }
     Ok(())
+}
+fn settle_withdrawn(db: &Connection, mut item: Attention) -> Result<()> {
+    item.answer = Some("Withdrawn: its mark no longer waits for this hand check".into());
+    if let Some(check) = &mut item.hand_check {
+        check.unanswered = Some(Unanswered::Withdrawn);
+    }
+    db.execute(
+        "UPDATE attention SET data=?2 WHERE id=?1",
+        params![item.id, encode(&item)?],
+    )?;
+    let by = Some(item.session_id.as_str());
+    let kind = "attention_resolved";
+    Host::event(db, &item.project_id, by, kind, &item.operation_id)
 }
 
 impl Host {
@@ -133,25 +136,69 @@ impl Host {
             .optional()?)
     }
 
-    /// What the word's hand check, its lift at `at`, came to, if anything.
-    pub(super) fn hand_checked(
+    /// What became of the hand check the word waits by, if that isn't recorded yet.
+    pub(super) fn hand_check_ended(
         &self,
         ticket: &Ticket,
         word: &MergeWord,
-        at: usize,
-    ) -> Result<Option<Cause>> {
-        let Some(item) = (self.hand_check_item(ticket, word)?).filter(|i| i.answer.is_some())
-        else {
+    ) -> Result<Option<HandCheckEnd>> {
+        if !word.waits_by_hand() || word.hand_check_ended.is_some() {
             return Ok(None);
+        }
+        let ended = match self.hand_check_item(ticket, word)? {
+            None => HandCheckEnd::Withdrawn,
+            // An older version that saved the ticket dropped the word's own text.
+            Some(item) if item.answer.is_none() => match word.hand_check {
+                Some(_) if item.is_hand_check() => return Ok(None),
+                _ => HandCheckEnd::Withdrawn,
+            },
+            Some(item) => self.settled(&item)?,
         };
-        Ok(match item.hand_check.and_then(|check| check.unanswered) {
-            None => Some(Cause::Lifted(at)),
-            Some(Unanswered::Dismissed) => Some(Cause::Dismissed(at)),
-            // With another cause that withdrew it, there is nothing more to tell.
-            Some(Unanswered::Withdrawn) => {
-                (word.look_again.is_empty()).then_some(Cause::Impossible(at))
-            }
+        // With another cause that withdrew it, there is nothing more to tell.
+        let told = ended == HandCheckEnd::Withdrawn && !word.look_again.is_empty();
+        Ok((!told).then_some(ended))
+    }
+
+    /// How an item was settled. An older version drops `hand_check` as it does so, and lets an
+    /// agent close it: only a message of the human's shows that the answer is the human's.
+    fn settled(&self, item: &Attention) -> Result<HandCheckEnd> {
+        if let Some(check) = &item.hand_check {
+            return Ok(match check.unanswered {
+                None => HandCheckEnd::Answered,
+                Some(Unanswered::Dismissed) => HandCheckEnd::Dismissed,
+                Some(Unanswered::Withdrawn) => HandCheckEnd::Withdrawn,
+            });
+        }
+        let humans: bool = self.db.query_row(
+            "SELECT EXISTS(SELECT 1 FROM messages WHERE id=?1 AND sender IS NULL)",
+            [format!("answer:{}", item.id)],
+            |r| r.get(0),
+        )?;
+        Ok(match (humans, item.answer.as_deref()) {
+            (true, _) => HandCheckEnd::Answered,
+            (false, Some(DISMISSED)) => HandCheckEnd::Dismissed,
+            (false, _) => HandCheckEnd::Withdrawn,
         })
+    }
+
+    /// Withdraws the questions no mark asks any more, as after an older version changed the mark
+    /// or archived its coordinator, so none is left that nobody can settle.
+    pub(crate) fn withdraw_orphaned_hand_checks(&self) -> Result<()> {
+        let open: Vec<Attention> = self.list_data(
+            "SELECT data FROM attention WHERE json_extract(data,'$.answer') IS NULL
+               AND json_extract(data,'$.hand_check') IS NOT NULL",
+            [],
+        )?;
+        for item in open {
+            let archived = self.session(&item.session_id)?.archived;
+            let ticket = (item.hand_check.iter())
+                .find_map(|check| self.ticket(&check.ticket_id).ok())
+                .filter(|ticket| !archived && ticket.coordinator_id == item.session_id);
+            if ticket.and_then(|ticket| asked(&ticket)).as_ref() != Some(&item.operation_id) {
+                settle_withdrawn(&self.db, item)?;
+            }
+        }
+        Ok(())
     }
 
     /// The human's answer, quoted so that its lines can't read as the host's.
@@ -160,9 +207,9 @@ impl Host {
         ticket: &Ticket,
         word: &MergeWord,
     ) -> Result<Option<String>> {
-        let item = match word.lifts.iter().any(|l| matches!(l, Lift::HandCheck(_))) {
-            true => self.hand_check_item(ticket, word)?,
-            false => None,
+        let item = match word.hand_check_ended {
+            Some(HandCheckEnd::Answered) => self.hand_check_item(ticket, word)?,
+            _ => None,
         };
         Ok(item
             .and_then(|item| item.answer)

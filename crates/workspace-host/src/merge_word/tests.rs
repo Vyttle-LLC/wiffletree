@@ -2311,4 +2311,6 @@ fn a_sweep_reads_only_open_pull_requests_through_the_index_and_asks_git_nothing(
     assert_eq!(swept.brief.len(), 30_000);
 }
 
+mod compatibility;
 mod hand_checks;
+mod v0_27_0;

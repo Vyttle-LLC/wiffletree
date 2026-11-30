@@ -213,7 +213,7 @@ The coordinator of a ticket says whether the human may merge its pull request, w
 
 **Look again.** A mark looks again, for good, when the head or base differs from its own, a review ends, the ticket's pull request is another one, it ends, the ticket moves to another coordinator, or a lift happens or no longer can. The save that records the change records the cause with it, and keeps the stored mark whatever the saved copy says. Lifts are found by a sweep from what is stored, so a restart loses none. A mark keeps the newest cause of each sort. Only `mark_ticket` ends it. A pull request that ended keeps its mark and is swept no more, so nothing of it is lost: what happened to it or its lifts is found and told if it opens again. A hold that waits for it is another pull request's, and is told as before. A lift that happened or no longer can isn't looked at again. Git is asked off the host thread whether a head contains a commit. When it doesn't know one of them, the lift stays and is asked again only once a file was added to the repository's objects; a ticket that is finished makes it impossible. Git that gave no answer is asked again after the next pass. Each lift field is a string and each lift has one kind, or the whole call is refused.
 
-**Hand checks.** The host asks the human when a hold's only lift is its hand check, in the save that sets the mark and whatever rules fail then. With other lifts the hand check is only shown: the coordinator looks again as each happens, and is asked to hold for the hand check alone. The question is an `Attention` with `operation_id` `hand-check:{ticket}:{mark}`, a prefix only the host creates, and `hand_check` `{ticket_id, number, head, base, text, unanswered?}`. It is a question, not a permission, always with the human, a child project's too, and it counts as any other. Its `text` is the coordinator's own words, as given: data wherever it is shown. The `prompt` is the host's, with the text and the base escaped so that they make no Markdown and no link:
+**Hand checks.** The host asks the human when a hold's only lift is its hand check, in the save that sets the mark and whatever rules fail then. With other lifts the hand check is only shown: the coordinator looks again as each happens, and is asked to hold for the hand check alone. The question is an `Attention` with `operation_id` `hand-check:{ticket}:{mark}`, a prefix `ask_user` refuses, and `hand_check` `{ticket_id, number, head, base, text, unanswered?}`. It is a question, not a permission, always with the human, a child project's too, and it counts as any other. Its `text` is the coordinator's own words, as given: data wherever it is shown. The `prompt` is the host's, with the text and the base escaped so that they make no Markdown and no link:
 
 > Try #90 by hand: {text}
 >
@@ -256,7 +256,7 @@ A ready mark whose only cause not yet told is a new head waits: it looks again a
 | Over a restart | A merge that may have been sent is only read. One that was being decided again ends |
 | By a parent's merge that moves the child's base | Look again is in the save that moves it |
 
-**`pull_request_answers`** in the snapshot has a row for each open pull request of an unarchived coordinator's tickets, accepted and closed ones included, that opens into a protected base, whose protection isn't known, or that has a mark: `{ticket_id, project_id, title, repository?, number, base, head, url?, answer, reason?, was?, lifts?, said_at?, read_at?, review, waiver?, open_findings?}`. Absent fields have nothing to say.
+**`pull_request_answers`** in the snapshot has a row for each open pull request of an unarchived coordinator's tickets, accepted and closed ones included, that opens into a protected base, whose protection isn't known, or that has a mark: `{ticket_id, project_id, title, repository?, number, base, head, url?, answer, reason?, was?, lifts?, hand_check?, said_at?, read_at?, review, waiver?, open_findings?}`. Absent fields have nothing to say.
 
 - `title` is clipped to 120 characters. `repository` is `owner/name`, and `url` is built from it and the number, never from the address GitHub answered; both are left out until GitHub's name is known.
 - `reason` is the hold's own words, what changed, or the rule that fails. `was` is `{kind, reason?}`, the words of a mark that looks again: show them only as what was said before.
@@ -269,13 +269,31 @@ A row is about 400 bytes ready, 420 not yet, 780 held and 860 looking again with
 
 The reason is the coordinator's own text. It is on the ticket and in this list, and in no event, message, notification or log. It is data wherever it is shown.
 
-**After a downgrade a hold is gone.** An older host doesn't know `merge_word`, `word_head` and `pushed_cycle`, and drops them when it next saves the ticket: a held pull request then has no mark, `merge_ticket` no longer refuses it, and a later upgrade asks for a word again. Without `pushed_cycle`, `published_cycle` stands in. Which versions read a `hand_check` lift:
+**After a downgrade a hold is gone.** An older host doesn't know `merge_word`, `word_head` and `pushed_cycle`, and drops them when it next saves the ticket: a held pull request then has no mark, `merge_ticket` no longer refuses it, and a later upgrade asks for a word again. Without `pushed_cycle`, `published_cycle` stands in.
 
-| Version | On a store or snapshot with one |
+**v0.27.0 reads everything this stores and sends.** It is the first release with marks, and reads `Lift` and `Cause` strictly, so a hand check is in fields beside them that it ignores: `hand_check` and `hand_check_ended` (`answered`, `dismissed` or `withdrawn`) on the mark, `hand_check` on the row and on the Inbox item. The cause of its end is `{impossible: n}`, with n the number of `lifts`. A later version reads a lift or cause it doesn't know as it is, keeps it, and counts it as held or as look again, never as lifted; such a lift alone waits until the coordinator marks it again.
+
+| Version | With a hand check |
 | --- | --- |
 | v0.26.0 and earlier | Knows no marks: it ignores and then drops the mark as above, and shows a waiting hand check as a plain question, whose answer it sends on as a message |
-| A build of main from `ce8f953d` until hand checks, in no release | Can't read a ticket with that lift, so it fails to list tickets; as a client it can't read the snapshot. Withdraw such marks before going back to one, or update it |
+| v0.27.0, host or client | Shows the hold as held, or as look again once the hand check ended, which it words as "a re-check, which it waited for, can no longer happen"; `merge_ticket` refuses it. A waiting question is a plain one: its answer is sent on as a message and tells a parent project, dismissing it wakes nobody, and its coordinator can close it. Beside other lifts, the hold waits for those |
 | Later ones | Reads it |
+
+When v0.27.0 saves the ticket or settles the item, it drops what it doesn't know. What a later host then makes of it:
+
+| On v0.27.0 | Back on a later host |
+| --- | --- |
+| It saved the ticket while the question waited | The question is withdrawn; the mark looks again, and its wake says that the hand check can no longer happen |
+| The human answered | The mark looks again, told with the answer. Only a message of the human's, `answer:{item}`, shows that it is theirs |
+| The human dismissed it | The mark looks again, told as "dismissed, not answered" |
+| Its coordinator closed it | The mark looks again, told that the hand check can no longer happen |
+| The mark was replaced or withdrawn, looked again, or its coordinator was archived | The question is withdrawn at the start, so none is left that nobody can settle |
+| Nothing | The question waits on |
+| It saved a hold with other lifts | The hold waits for those, without the hand check |
+| It saved a ticket that owed a wake (`wake_when_met`), or itself told a look or took a withdrawal | No wake is owed for that head. The next head is told as any other |
+| It told of a hand check's end before the later host did | The mark looks again and that end isn't told again; an answer is in the Inbox's history |
+
+v0.27.0 doesn't reserve `hand-check:`. An item under it without `hand_check` is an agent's own question, and is answered, closed and dismissed as any other.
 
 ## Host files
 

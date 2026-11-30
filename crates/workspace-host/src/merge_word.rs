@@ -471,6 +471,7 @@ impl Host {
             reason,
             was,
             lifts: word.map(|word| word.lifts.clone()).unwrap_or_default(),
+            hand_check: word.and_then(|word| word.hand_check.clone()),
             said_at: word.map(|word| word.at),
             read_at: known.read(ticket, pr).map(|read| read.read_at),
             review,
@@ -527,6 +528,7 @@ impl Host {
         );
         let given = |key: &str| args.get(key).filter(|value| !value.is_null());
         let bare = given("reason").is_none() && given("lifts").is_none();
+        let mut hand_check = None;
         let (kind, reason, lifts) = match string("word")? {
             "withdraw" => {
                 ensure!(bare, "reason and lifts are for held; nothing was marked");
@@ -561,11 +563,9 @@ impl Host {
                     .as_str()
                     .context("Give reason: why it is held, in one line. Nothing was marked")?;
                 let reason = shown_reason(reason)?.to_owned();
-                (
-                    WordKind::Held,
-                    Some(reason),
-                    self.lifts(&ticket, pr, args, answers)?,
-                )
+                let lifts;
+                (lifts, hand_check) = self.lifts(&ticket, pr, args, answers)?;
+                (WordKind::Held, Some(reason), lifts)
             }
             _ => bail!("word is ready, held or withdraw; nothing was marked"),
         };
@@ -583,12 +583,11 @@ impl Host {
             lifts,
             look_again: vec![],
             wake_when_met: false,
+            hand_check,
+            hand_check_ended: None,
         };
         let asking = word.asks().is_some();
-        let waits = word
-            .lifts
-            .iter()
-            .any(|lift| matches!(lift, Lift::HandCheck(_)));
+        let waits = word.hand_check.is_some();
         self.atomically(|host| {
             host.store_word(&ticket, pr, Some(word.clone()), None)?;
             match asking {
@@ -639,20 +638,21 @@ impl Host {
         Ok(answer)
     }
 
-    /// A hold's lifts from the tool's arguments, refusing those that can never happen.
+    /// A hold's lifts and its hand check from the tool's arguments, refusing those that can never
+    /// happen.
     fn lifts(
         &self,
         ticket: &Ticket,
         pr: &PullRequest,
         args: &Value,
         answers: &Answers,
-    ) -> Result<Vec<Lift>> {
+    ) -> Result<(Vec<Lift>, Option<String>)> {
         let given = args["lifts"].as_array().map_or(&[][..], Vec::as_slice);
         ensure!(
             (1..=MAX_LIFTS).contains(&given.len()),
             "Give lifts: 1 to {MAX_LIFTS} things that lift the hold. Nothing was marked"
         );
-        let mut lifts = vec![];
+        let (mut lifts, mut hand_check) = (vec![], None);
         for lift in given {
             service::only_arguments(
                 "A lift",
@@ -665,19 +665,19 @@ impl Host {
                     self.recheck_lift(ticket, id, contains, answers)?
                 }
                 Some(GivenLift::HandCheck(text)) => {
-                    let asked = |lift: &Lift| matches!(lift, Lift::HandCheck(_));
                     ensure!(
-                        !lifts.iter().any(asked),
+                        hand_check.is_none(),
                         "A hold has at most one hand_check. Nothing was marked"
                     );
-                    Lift::HandCheck(hand_check::shown_text(text)?.to_owned())
+                    hand_check = Some(hand_check::shown_text(text)?.to_owned());
+                    continue;
                 }
                 None => bail!(
                     "Each lift is merged, as owner/name#number, or recheck, a ticket id, with contains, a full commit, if you want, or hand_check, what the human is to try, each a string. Nothing was marked"
                 ),
             });
         }
-        Ok(lifts)
+        Ok((lifts, hand_check))
     }
 
     fn merged_lift(&self, ticket: &Ticket, pr: &PullRequest, name: &str) -> Result<Lift> {
@@ -824,8 +824,7 @@ impl Host {
     /// What a hold's lift came to, if anything.
     fn lifted(&self, at: usize, lift: &Lift) -> Result<Option<Cause>> {
         match lift {
-            // The sweep reads its question.
-            Lift::HandCheck(_) => Ok(None),
+            Lift::Unknown(_) => Ok(None),
             Lift::Merged(name) => {
                 let Some((repository, number)) = pull_request_name(name) else {
                     return Ok(Some(Cause::Impossible(at)));
@@ -1035,13 +1034,14 @@ impl Host {
                 if word.look_again.iter().any(|l| l.cause.lift() == Some(at)) {
                     continue;
                 }
-                let cause = match lift {
-                    Lift::HandCheck(_) => self.hand_checked(&ticket, &word, at)?,
-                    _ => self.lifted(at, lift)?,
-                };
-                if let Some(cause) = cause {
+                if let Some(cause) = self.lifted(at, lift)? {
                     changed |= word.look(cause, known.at);
                 }
+            }
+            if let Some(ended) = self.hand_check_ended(&ticket, &word)? {
+                word.hand_check_ended = Some(ended);
+                word.look(word.hand_check_cause(), known.at);
+                changed = true;
             }
             ticket.merge_word = Some(word);
             if changed {
@@ -1165,8 +1165,7 @@ impl Host {
         Ok((untold.into_iter())
             .map(|look| {
                 let answer = (answer.as_ref()).filter(|_| {
-                    matches!(look.cause, Cause::Lifted(at)
-                        if matches!(word.lifts.get(at), Some(Lift::HandCheck(_))))
+                    look.cause == word.hand_check_cause()
                 });
                 let quoted = answer.map_or(String::new(), |answer| format!(": {answer}"));
                 let body = format!(

@@ -323,8 +323,9 @@ pub(crate) fn is_check_in(operation: &str) -> bool {
         .any(|prefix| operation.starts_with(prefix))
 }
 /// Whether an Inbox item is a coordinator's own question, raised with `ask_user`.
-pub(crate) fn is_question(operation: &str) -> bool {
-    ensure_unreserved(operation).is_ok()
+pub(crate) fn is_question(item: &Attention) -> bool {
+    let hand_checks = item.operation_id.starts_with(HAND_CHECK_PREFIX);
+    ensure_unreserved(&item.operation_id).is_ok() || (hand_checks && !item.is_hand_check())
 }
 /// Refuses an Inbox id only the host may use: its check-ins and notices, and the approvals it
 /// draws with Approve and Deny, which an agent could otherwise raise in its own words.
@@ -520,6 +521,7 @@ impl Host {
         host.end_interrupted_publishes()?;
         host.end_interrupted_merges()?;
         host.end_interrupted_retargets()?;
+        host.withdraw_orphaned_hand_checks()?;
         host.end_keeper_work()?;
         host.migrate_opus_defaults()?;
         host.migrate_model_selection()?;
@@ -2189,7 +2191,7 @@ impl Host {
             Command::DismissModelNotes => serde_json::to_value(self.dismiss_model_notes()?)?,
             Command::ResolveAttention { id, answer } => {
                 let item = self.answer_attention(&id, &answer)?;
-                if is_question(&item.operation_id) {
+                if is_question(&item) {
                     let contact = HumanContact::Answered;
                     self.tell_parent_of_human(&item.session_id, contact, &item.id, &answer);
                 }

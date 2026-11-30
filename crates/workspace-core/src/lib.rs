@@ -860,8 +860,9 @@ impl Attention {
         self.operation_id.starts_with(RETARGET_PREFIX)
     }
     /// A hold's question to the human, which any answer lifts and none approves anything with.
+    /// Its id alone makes none: v0.27.0 let an agent's own question have one under that prefix.
     pub fn is_hand_check(&self) -> bool {
-        self.operation_id.starts_with(HAND_CHECK_PREFIX)
+        self.hand_check.is_some()
     }
     /// The prompt's first line, to draw as plain text. A hand check's prompt is escaped for
     /// Markdown, so its line is made from the text it keeps as given.
@@ -3153,7 +3154,8 @@ pub const REPOSITORY_REQUEST_PREFIX: &str = "repository:";
 /// The id prefix of the Inbox item that asks whether a project allows UI evaluators, and of the
 /// messages about evaluator runs. Only the host creates either.
 pub const EVALUATION_PREFIX: &str = "evaluation:";
-/// The id prefix of the Inbox item that asks for a hold's hand check. Only the host creates one.
+/// The id prefix of the Inbox item that asks for a hold's hand check. Only the host creates one, but
+/// for an agent's own question that v0.27.0 let have it; see `Attention::is_hand_check`.
 pub const HAND_CHECK_PREFIX: &str = "hand-check:";
 /// The id prefix of the Inbox item for a parked provider permission.
 pub const PERMISSION_PREFIX: &str = "permission:";
