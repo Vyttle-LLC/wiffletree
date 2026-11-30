@@ -94,7 +94,7 @@ The full explanation of everything below is in **[docs/FEATURES.md](docs/FEATURE
 
 ### Tickets
 
-- Each ticket has one repository, its own branch and its own worktree.
+- Each ticket has one repository, its own branch and its own worktree. For a bake-off, it can try the work up to three ways at once, each on its own branch and worktree, until the coordinator keeps one.
 - An implementer builds it and separate agents check it. "The turn ended" never counts as "it works."
 - Agents talk through a durable message queue, and each resumes its exact session after a restart.
 
