@@ -501,7 +501,7 @@ fn facts_of(public: bool) -> Value {
 fn each_fact_is_shown_only_while_it_is_true() {
     let same = with(
         &ended("merged", "tide-client"),
-        &[("/ticket/publishing/same_as_ended", json!(true))],
+        &[("/ticket/publishing/same_as_ended", json!(41))],
     );
     let newer = ("/ticket/verification/cycle", json!(6));
     let outcome = ("/ticket/publishing/outcome", json!("blocked"));
@@ -545,16 +545,21 @@ fn each_fact_is_shown_only_while_it_is_true() {
             "Review passed for this change.",
             P,
             vec![],
-            vec![outcome.clone(), waived(&["1f09b2d0"]), newer.clone()],
+            vec![
+                outcome.clone(),
+                waived(&["1f09b2d0"]),
+                ("/ticket/publishing/unreviewed", json!(["1f09b2d0"])),
+                newer.clone(),
+            ],
         ),
         (
             "Review passed. It’s the same change #41 merged.",
             P,
             same,
             vec![
-                ("/ticket/publishing/same_as_ended", json!(false)),
-                (OPEN, pr(41, "closed", "tide-client")),
-                (OPEN, pr(41, "open", "tide-client")),
+                ("/ticket/publishing/same_as_ended", Value::Null),
+                ("/ticket/publishing/same_as_ended", json!(42)),
+                ("/ticket/publishing/unreviewed", json!(["1f09b2d0"])),
                 outcome.clone(),
                 waived(&["1f09b2d0"]),
                 newer.clone(),
@@ -579,7 +584,28 @@ fn each_fact_is_shown_only_while_it_is_true() {
                 ("/ticket/ledger", json!([])),
                 ("/ticket/ledger", two.clone()),
                 newer.clone(),
-                ("/ticket/publishing/outcome", json!("passed")),
+            ],
+        ),
+        // Whatever the review's outcome, for a publish as for a merge.
+        (
+            "1 problem still open.",
+            P,
+            blocked()[2..].to_vec(),
+            vec![("/ticket/ledger", json!([])), newer.clone()],
+        ),
+        (
+            "1 problem still open.",
+            M,
+            blocked()[2..].to_vec(),
+            vec![("/ticket/ledger", json!([]))],
+        ),
+        (
+            "Review passed, except 1 commit no review checked.",
+            P,
+            vec![("/ticket/publishing/unreviewed", json!(["1f09b2d0"]))],
+            vec![
+                ("/ticket/publishing/unreviewed", json!([])),
+                outcome.clone(),
             ],
         ),
         (
@@ -1177,7 +1203,7 @@ fn page_13s_cards_are_made_word_for_word() {
     let mut exact = with(
         &ended("merged", "tide-client"),
         &[
-            ("/ticket/publishing/same_as_ended", json!(true)),
+            ("/ticket/publishing/same_as_ended", json!(41)),
             ("/ticket/title", json!("Tide screen and setup")),
             ("/ticket/publishing/title", json!("Tide screen and setup")),
         ],
@@ -1267,6 +1293,25 @@ fn page_13s_cards_are_made_word_for_word() {
             "choices":[deny("Don’t merge","leaves #214 open and the ticket not accepted. It can be asked again."),
                 approve("Merge","merges #214 and accepts the ticket if it still can. Then moves #215, stacked on it, to feature/alerts. If the head, checks or review change first, nothing is merged.")]})
     );
+    // With commits no review checked, Details do not say that the reviewed one has their changes.
+    for (kind, head, unreviewed) in [
+        (
+            P,
+            "/ticket/publishing/commit",
+            "/ticket/publishing/unreviewed",
+        ),
+        (M, "/ticket/merging/head", "/ticket/merging/unreviewed"),
+    ] {
+        let review = |patches: &[(&'static str, Value)]| {
+            let details = card(kind, &patched(patches)).unwrap().details;
+            let row = details.into_iter().find(|row| row.label == "Review");
+            row.unwrap().value
+        };
+        let same_patch = [(head, json!("7c31e0a000"))];
+        assert!(review(&same_patch).contains("has the same changes as this commit"));
+        let past = with(&same_patch, &[(unreviewed, json!(["7c31e0a000"]))]);
+        assert_eq!(review(&past), "Cycle 5 passed at 9e03c1b · Tests");
+    }
     // A triaged finding says its own severity.
     let triaged = json!([finding("F1", "non_blocking", "Style", "fix_now", "Feet.")]);
     let triaged = with(&merge, &[("/ticket/ledger", triaged)]);
@@ -1706,6 +1751,7 @@ fn no_name_an_agent_can_choose_takes_the_card_away() {
         "{drawn}"
     );
     assert_eq!(drawn.matches('…').count(), 2);
+    assert_eq!(drawn.split('…').nth(1).unwrap().len(), 32);
     // Two that differ only in what is left out are two cards.
     let between = |c: &str| {
         let base = format!("{}{c}{}", "a".repeat(120), "a".repeat(120));

@@ -78,8 +78,8 @@ impl Base {
             } => base,
         }
     }
-    /// The ref reviews, sizes and merge-bases measure against: the parent's branch for a
-    /// stacked ticket, so its reviewers see only its own changes.
+    /// The ref the ticket is measured against: the parent's branch for a stacked ticket. Reviews,
+    /// sizes and patches of a commit measure from `built_on`.
     pub(crate) fn measured(&self) -> &str {
         match self {
             Self::Repository(base) => base,
