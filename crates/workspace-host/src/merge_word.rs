@@ -259,15 +259,24 @@ fn given_lift(lift: &Value) -> Option<GivenLift<'_>> {
 fn is_full_commit(text: &str) -> bool {
     text.len() == 40 && text.bytes().all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f'))
 }
-/// The head of the ticket's latest review, if it passed.
-fn passed_head(ticket: &Ticket) -> Option<&str> {
-    (ticket.verification.as_ref())
+/// The head of each of the ticket's reviews that passed.
+fn passed_heads(ticket: &Ticket) -> HashSet<&str> {
+    (ticket.previous_cycles.iter().chain(&ticket.verification))
         .filter(|review| review.outcome == VerificationOutcome::Passed)
-        .and_then(Verification::verified_commit)
+        .filter_map(Verification::verified_commit)
+        .collect()
 }
 
 /// A ticket's row without what only its history needs, which is most of it. Never saved back.
 const SLIM: &str = "json_remove(json_set(t.data,'$.brief',''),'$.ledger','$.previous_cycles')";
+
+/// A message to a ticket's coordinator about its word.
+struct Wake {
+    id: String,
+    body: String,
+    /// It is told while a rule fails, so another follows once the head meets every rule.
+    wake_when_met: bool,
+}
 
 /// What a named pull request's records on this Mac say.
 enum Named {
@@ -518,7 +527,7 @@ impl Host {
                     "PR #{} has no mark to withdraw",
                     pr.number
                 );
-                self.store_word(&ticket, pr, None)?;
+                self.take_back(&ticket, pr)?;
                 return self.marked(&ticket, pr, "withdrawn", false);
             }
             "ready" => {
@@ -565,8 +574,9 @@ impl Host {
                 .map(|review| review.cycle),
             lifts,
             look_again: vec![],
+            wake_when_met: false,
         };
-        self.store_word(&ticket, pr, Some(word))?;
+        self.store_word(&ticket, pr, Some(word), None)?;
         let sending = (ticket.merging.as_ref()).is_some_and(|m| m.stage == MergeStage::Merging);
         if kind == WordKind::Held {
             let mut ticket = self.ticket(&ticket.id)?;
@@ -661,7 +671,8 @@ impl Host {
         }
     }
 
-    /// What Git must be asked before the call can be decided: about each re-check's commit.
+    /// What Git must be asked before the call can be decided: whether it has each re-check's
+    /// commit, and whether a head that already passed contains it.
     pub(crate) fn mark_questions(&self, caller: &str, args: &Value) -> Vec<Question> {
         let Ok(ticket) = (args["ticket_id"].as_str().context("Missing ticket_id"))
             .and_then(|id| self.owned_ticket(caller, id))
@@ -669,13 +680,18 @@ impl Host {
             return vec![];
         };
         let given = args["lifts"].as_array().map_or(&[][..], Vec::as_slice);
-        (given.iter().take(MAX_LIFTS))
-            .filter_map(|lift| match given_lift(lift)? {
-                GivenLift::Recheck(id, Some(commit)) if is_full_commit(commit) => {
-                    let named = self.own_open_ticket(&ticket, id)?;
-                    self.question(&named, passed_head(&named), commit).ok()
-                }
-                _ => None,
+        let named = (given.iter().take(MAX_LIFTS)).filter_map(|lift| match given_lift(lift)? {
+            GivenLift::Recheck(id, Some(commit)) if is_full_commit(commit) => {
+                Some((self.own_open_ticket(&ticket, id)?, commit))
+            }
+            _ => None,
+        });
+        named
+            .flat_map(|(named, commit)| {
+                let heads = passed_heads(&named).into_iter().map(Some);
+                (heads.chain([None]))
+                    .filter_map(|head| self.question(&named, head, commit).ok())
+                    .collect::<Vec<_>>()
             })
             .collect()
     }
@@ -708,19 +724,24 @@ impl Host {
                 is_full_commit(commit),
                 "contains is a full commit, 40 lowercase hexadecimal digits. Nothing was marked"
             );
-            let question = self.question(&named, passed_head(&named), commit)?;
-            match answers.get(&question) {
-                Some(ancestry::Answer::Without) => {}
-                Some(ancestry::Answer::Contains) => bail!(
-                    "That re-check already passed on a head that contains the commit, so it can't lift the hold. Nothing was marked"
-                ),
-                Some(ancestry::Answer::Unknown(_)) => bail!(
+            let answer = |head| anyhow::Ok(answers.get(&self.question(&named, head, commit)?));
+            if let Some(ancestry::Answer::Unknown(_)) = answer(None)? {
+                bail!(
                     "contains is not a commit this Mac has in that ticket's repository; fetch it there first. Nothing was marked"
-                ),
-                // Its review changed while Git was asked, or Git gave no answer.
-                Some(ancestry::Answer::Failed) | None => bail!(
-                    "Whether that re-check already passed could not be told; call mark_ticket again. Nothing was marked"
-                ),
+                );
+            }
+            for head in passed_heads(&named).into_iter().map(Some).chain([None]) {
+                match answer(head)? {
+                    // A head this Mac no longer has contains nothing that can be told.
+                    Some(ancestry::Answer::Without | ancestry::Answer::Unknown(_)) => {}
+                    Some(ancestry::Answer::Contains) => bail!(
+                        "That re-check already passed on a head that contains the commit, so it can't lift the hold. Nothing was marked"
+                    ),
+                    // Its review changed while Git was asked, or Git gave no answer.
+                    Some(ancestry::Answer::Failed) | None => bail!(
+                        "Whether that re-check already passed could not be told; call mark_ticket again. Nothing was marked"
+                    ),
+                }
             }
         }
         let after_cycle = (named.verification.as_ref()).map_or(0, |review| {
@@ -837,14 +858,29 @@ impl Host {
 
     /// Where the coordinator's own word is set or taken back. The sweep and the move to another
     /// coordinator (`flatten`) only add causes to it, as a save does.
-    fn store_word(&self, ticket: &Ticket, pr: &PullRequest, word: Option<MergeWord>) -> Result<()> {
+    fn store_word(
+        &self,
+        ticket: &Ticket,
+        pr: &PullRequest,
+        word: Option<MergeWord>,
+        wake_when_met: Option<String>,
+    ) -> Result<()> {
         let mut ticket = self.ticket(&ticket.id)?;
         ticket.merge_word = word;
         ticket.word_head = Some(WordHead {
             number: pr.number,
             head: pr.head.clone(),
+            wake_when_met,
         });
         self.write_ticket(&ticket)
+    }
+
+    /// Takes the word back, noting whether the head still has to meet a rule.
+    fn take_back(&self, ticket: &Ticket, pr: &PullRequest) -> Result<()> {
+        let known = self.known(self.reads_of([&ticket.id], now()), now())?;
+        let failing = self.failing(ticket, pr, &known)?;
+        let taken = ticket.merge_word.as_ref().map(|word| word.id.clone());
+        self.store_word(ticket, pr, None, taken.filter(|_| failing.is_some()))
     }
 
     fn write_ticket(&self, ticket: &Ticket) -> Result<()> {
@@ -960,14 +996,29 @@ impl Host {
         let Some(pr) = ticket.open_pull_request() else {
             return Ok(changed);
         };
-        for (id, body) in self.word_wakes(&ticket, pr, known, waiting)? {
-            match self.send(&id, None, &ticket.coordinator_id, &body) {
-                Ok(_) => changed = true,
+        for wake in self.word_wakes(&ticket, pr, known, waiting)? {
+            match self.send_wake(&ticket, &wake) {
+                Ok(()) => changed = true,
                 // Such as a full queue. Nothing records it as sent, so the next sweep sends it.
-                Err(e) => eprintln!("Workspace marks: {id}: {e:#}"),
+                Err(e) => eprintln!("Workspace marks: {}: {e:#}", wake.id),
             }
         }
         Ok(changed)
+    }
+
+    /// Sends a wake, with what it leaves owed in the same write.
+    fn send_wake(&mut self, ticket: &Ticket, wake: &Wake) -> Result<()> {
+        self.atomically(|host| {
+            host.send(&wake.id, None, &ticket.coordinator_id, &wake.body)?;
+            let mut stored = host.ticket(&ticket.id)?;
+            match &mut stored.merge_word {
+                Some(word) if word.wake_when_met != wake.wake_when_met => {
+                    word.wake_when_met = wake.wake_when_met;
+                    host.write_ticket(&stored)
+                }
+                _ => Ok(()),
+            }
+        })
     }
 
     /// The wakes about the ticket's word that are due and were never sent. `waiting` gets a new
@@ -978,28 +1029,39 @@ impl Host {
         pr: &PullRequest,
         known: &Known,
         waiting: &mut Waiting,
-    ) -> Result<Vec<(String, String)>> {
+    ) -> Result<Vec<Wake>> {
         let named = format!(
             "PR #{} for ticket \"{}\" ({})",
             pr.number, ticket.title, ticket.id
         );
-        let head = short_sha(&pr.head);
+        let met = || Ok::<_, anyhow::Error>(self.failing(ticket, pr, known)?.is_none());
+        let met_again =
+            |word: &str| format!("{PR_NOTICE_PREFIX}{}:met:{word}:{}", ticket.id, pr.head);
+        let say = format!(
+            "{named} meets every rule for the human to merge it at head {}, except your word. Say ready or held for this head with mark_ticket. Nobody merges it on your word alone.",
+            short_sha(&pr.head)
+        );
         let Some(word) = &ticket.merge_word else {
             let said = (ticket.word_head.as_ref())
-                .is_some_and(|said| said.number == pr.number && said.head == pr.head);
-            let id = format!(
-                "{PR_NOTICE_PREFIX}{}:word:{}:{}",
-                ticket.id, pr.number, pr.head
-            );
-            if said || self.message_exists(&id)? || self.failing(ticket, pr, known)?.is_some() {
+                .filter(|said| said.number == pr.number && said.head == pr.head);
+            let id = match said {
+                None => format!(
+                    "{PR_NOTICE_PREFIX}{}:word:{}:{}",
+                    ticket.id, pr.number, pr.head
+                ),
+                Some(said) => match &said.wake_when_met {
+                    Some(word) => met_again(word),
+                    None => return Ok(vec![]),
+                },
+            };
+            if self.message_exists(&id)? || !met()? {
                 return Ok(vec![]);
             }
-            return Ok(vec![(
+            return Ok(vec![Wake {
                 id,
-                format!(
-                    "{named} meets every rule for the human to merge it at head {head}, except your word. Say ready or held for this head with mark_ticket. Nobody merges it on your word alone."
-                ),
-            )]);
+                body: say,
+                wake_when_met: false,
+            }]);
         };
         let id = |look: &LookAgain| {
             format!(
@@ -1013,10 +1075,22 @@ impl Host {
                 untold.push(look);
             }
         }
+        if untold.is_empty() {
+            let id = met_again(&word.id);
+            if !word.wake_when_met || self.message_exists(&id)? || !met()? {
+                return Ok(vec![]);
+            }
+            return Ok(vec![Wake {
+                id,
+                body: say,
+                wake_when_met: false,
+            }]);
+        }
+        let met = met()?;
         // Checks of a new head take a while, in which ready would be refused.
         if let ([look], WordKind::Ready) = (&untold[..], word.kind)
             && matches!(look.cause, Cause::Head(_))
-            && self.failing(ticket, pr, known)?.is_some()
+            && !met
             && let Some(wait) = self.head_waits(word, look, known.at)
         {
             waiting.insert((word.id.clone(), look.n), wait);
@@ -1024,13 +1098,14 @@ impl Host {
         }
         untold.sort_by_key(|look| look.n);
         Ok((untold.into_iter())
-            .map(|look| {
-                let body = format!(
+            .map(|look| Wake {
+                id: id(look),
+                body: format!(
                     "{named}: your mark ({}) needs another look, because {}. Until you mark it again with mark_ticket it counts as neither ready nor held, and merge_ticket refuses it.",
                     word.kind.label(),
                     word.change(&look.cause)
-                );
-                (id(look), body)
+                ),
+                wake_when_met: !met,
             })
             .collect())
     }

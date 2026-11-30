@@ -7371,6 +7371,114 @@ echo '{"type":"result","subtype":"success","is_error":false,"result":"SECRET REP
     }
 
     #[test]
+    fn a_wake_the_sweep_queues_runs_the_scheduler_after_an_event_that_does_not() {
+        let mut f = publish::tests::fixture();
+        publish::tests::watch_open_pr(&mut f, 45);
+        let (ticket, coordinator) = (f.ticket(), f.coordinator.clone());
+        let publish::tests::Fixture {
+            host, home: _home, ..
+        } = f;
+        // Never started, so no provider runs.
+        let paused = "UPDATE sessions SET data=json_set(data,'$.status','paused') WHERE id=?1";
+        host.db.execute(paused, [&coordinator.id]).unwrap();
+        let (mut actor, _, _) = idle_actor(host);
+        let pr = ticket.pull_request.clone().unwrap();
+        let args = json!({"ticket_id": ticket.id, "word": "held", "number": pr.number,
+            "head": pr.head, "base": pr.base, "reason": "It waits",
+            "lifts": [{"recheck": ticket.id}]});
+        merge_word::tests::mark(&mut actor.host, &coordinator.id, args).unwrap();
+        actor.process(Event::GitHub(Default::default()));
+        let runs = actor.schedule_runs;
+        actor.process(Event::GitHub(Default::default()));
+        assert_eq!(actor.schedule_runs, runs, "nothing to tell");
+        let mut moved = actor.host.ticket(&ticket.id).unwrap();
+        moved.pull_request.as_mut().unwrap().base = "release".into();
+        actor.host.save_ticket(&moved).unwrap();
+        actor.process(Event::GitHub(Default::default()));
+        assert_eq!(actor.schedule_runs, runs + 1);
+    }
+
+    #[test]
+    fn every_wrong_caller_that_calls_mark_ticket_is_refused() {
+        let mut f = publish::tests::fixture();
+        publish::tests::watch_open_pr(&mut f, 45);
+        let project = f.host.create_project("Elsewhere").unwrap();
+        let other = (f.host.sessions().unwrap().into_iter())
+            .find(|s| s.project_id == project.id)
+            .unwrap();
+        let (ticket, own, worker) = (f.ticket(), f.coordinator.clone(), f.implementer.clone());
+        let publish::tests::Fixture {
+            host, home: _home, ..
+        } = f;
+        let (mut actor, _, _) = idle_actor(host);
+        let pr = ticket.pull_request.clone().unwrap();
+        let refused = |actor: &mut Actor, token: &str, word: &str| {
+            let (reply, answered) = async_channel::bounded(1);
+            actor.handle(Event::Tool {
+                token: token.into(),
+                name: "mark_ticket".into(),
+                args: json!({"ticket_id": ticket.id, "word": word, "number": pr.number,
+                    "head": pr.head, "base": pr.base, "reason": "It waits",
+                    "lifts": [{"recheck": ticket.id}]}),
+                reply,
+            });
+            answered.try_recv().unwrap().unwrap_err()
+        };
+        let in_turn = |actor: &mut Actor, session: &Session, role: Role| {
+            let session = Session {
+                role,
+                ..session.clone()
+            };
+            let saved = "UPDATE sessions SET data=?2 WHERE id=?1";
+            let data = serde_json::to_string(&session).unwrap();
+            (actor.host.db)
+                .execute(saved, [&session.id, &data])
+                .unwrap();
+            let mut turn = active_turn("run", vec![]);
+            turn.token = session.id.clone();
+            actor.active.insert(session.id, turn);
+        };
+        let not_its_own = "Only the project coordinator that owns the ticket marks it";
+        for word in ["ready", "held", "withdraw"] {
+            // The owner itself, while none of its turns runs.
+            let error = refused(&mut actor, &own.id, word);
+            assert_eq!(error, "Expired or invalid session credential");
+            in_turn(&mut actor, &other, Role::ProjectOrchestrator);
+            assert_eq!(refused(&mut actor, &other.id, word), not_its_own);
+            for role in [
+                Role::TaskOrchestrator,
+                Role::Implementer,
+                Role::Tester,
+                Role::Reviewer,
+                Role::Keeper,
+            ] {
+                in_turn(&mut actor, &worker, role);
+                assert_eq!(
+                    refused(&mut actor, &worker.id, word),
+                    not_its_own,
+                    "{role:?}"
+                );
+            }
+            // Each is refused before the tool, which its kind of session has not.
+            for role in [
+                Role::Assistant,
+                Role::JobRun,
+                Role::Conversation,
+                Role::Compiler,
+                Role::Evaluator,
+            ] {
+                in_turn(&mut actor, &worker, role);
+                assert_ne!(
+                    refused(&mut actor, &worker.id, word),
+                    not_its_own,
+                    "{role:?}"
+                );
+            }
+        }
+        assert!(actor.host.ticket(&ticket.id).unwrap().merge_word.is_none());
+    }
+
+    #[test]
     fn a_pass_is_numbered_when_it_is_sent_and_what_is_not_watched_is_dropped() {
         let (_home, host, ticket, _) = ticket_fixture();
         let (mut actor, changes, _) = idle_actor(host);

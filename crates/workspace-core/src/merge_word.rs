@@ -43,6 +43,10 @@ pub struct MergeWord {
     /// look, for good: only a new word takes its place.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub look_again: Vec<LookAgain>,
+    /// A look was told while a rule failed, so the coordinator is woken once the head meets
+    /// every rule.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub wake_when_met: bool,
 }
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
@@ -171,6 +175,10 @@ impl MergeWord {
 pub struct WordHead {
     pub number: u64,
     pub head: String,
+    /// The word that was taken back while a rule failed, so the coordinator is woken once this
+    /// head meets every rule.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub wake_when_met: Option<String>,
 }
 
 /// Whether an open pull request waits for the human's merge.

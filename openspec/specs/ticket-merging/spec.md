@@ -189,11 +189,19 @@ The host SHALL offer one tool, `mark_ticket`, listed for and accepted only from 
 - **THEN** it is refused, and told to give a re-check that contains the merge
 
 ### Requirement: A mark looks again
-A mark SHALL become look again when the pull request's head or base changes, a review ends, its number changes, it ends, its ticket moves to another coordinator, or a lift happens or no longer can, and SHALL stay so until the coordinator marks it again or withdraws it. The host SHALL record a change of the ticket's own facts in the save that changes them. It SHALL wake the ticket's coordinator, unless archived, once per cause, over a restart and a full queue. A ready mark's new head that is its only untold cause SHALL instead wake when it first meets every other rule, or after 60 minutes. When a pull request into a protected base first meets every other rule and has no mark, the host SHALL wake the coordinator once per head.
+A mark SHALL become look again when the pull request's head or base changes, a review ends, its number changes, it ends, its ticket moves to another coordinator, or a lift happens or no longer can, and SHALL stay so until the coordinator marks it again or withdraws it. The host SHALL record a change of the ticket's own facts in the save that changes them. It SHALL wake the ticket's coordinator, unless archived, once per cause, over a restart and a full queue. A ready mark's new head that is its only untold cause SHALL instead wake when it first meets every other rule, or after 60 minutes. When a pull request into a protected base first meets every other rule and has no mark, the host SHALL wake the coordinator once per head. When a look was told, or the mark withdrawn, while a rule failed, the host SHALL wake the coordinator once more when the head meets every other rule, at most once per mark and head, over a restart and a full queue; a wake told while every rule holds SHALL owe no other, and a new mark SHALL end what was owed.
 
 #### Scenario: The keeper rebases a ready pull request
 - **WHEN** the PR keeper pushes a rebase of a pull request marked ready, and its checks pass
 - **THEN** it looks again from the rebase on, and its coordinator gets one message once the checks pass
+
+#### Scenario: A lift happens while checks run
+- **WHEN** what a hold waits for happens while its pull request's checks run, and they then pass
+- **THEN** its coordinator gets one message about the lift, and one when every other rule holds
+
+#### Scenario: Withdrawn while checks run
+- **WHEN** the coordinator withdraws a mark while the checks run, and they pass, fail and pass again
+- **THEN** it gets one message, the first time every other rule holds
 
 #### Scenario: The old head returns
 - **WHEN** the head moves and then returns to the marked one

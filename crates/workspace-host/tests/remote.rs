@@ -600,6 +600,34 @@ fn view_only_reads_but_refuses_a_send_and_stores_nothing() {
 }
 
 #[test]
+fn a_control_device_cannot_call_mark_ticket() {
+    let studio = Studio::start(0);
+    studio.on();
+    let device = KeyPair::generate().unwrap();
+    studio.pair(&device, "iPhone");
+    let mut client = studio.connect(&device).unwrap();
+    let arguments = serde_json::json!({"ticket_id": "t", "word": "ready", "number": 4,
+        "head": "h", "base": "main"});
+    let coordinator = &studio.coordinator;
+    for command in [
+        serde_json::json!({"type": "mark_ticket", "ticket_id": "t", "word": "ready"}),
+        serde_json::json!({"type": "tool", "token": coordinator, "name": "mark_ticket",
+            "args": arguments}),
+        serde_json::json!({"type": "agent_tool", "session_id": coordinator,
+            "name": "mark_ticket", "arguments": arguments}),
+    ] {
+        let call = serde_json::json!({"version": 2, "id": "x", "command": command});
+        client.socket.send(&call).unwrap();
+        let answer: Value = client.socket.receive().unwrap();
+        let error = answer["error"].as_str().unwrap();
+        assert!(
+            error.starts_with("Invalid command: unknown variant"),
+            "{error}"
+        );
+    }
+}
+
+#[test]
 fn no_remote_device_can_grant_access_or_stop_the_host() {
     let studio = Studio::start(0);
     studio.on();
