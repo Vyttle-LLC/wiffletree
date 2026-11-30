@@ -4,7 +4,7 @@
 use super::*;
 use conversation::{COLUMN, Conversation};
 use gpui_component::ActiveTheme;
-use ui::{hint, icon, ticket_state_color};
+use ui::{hint, icon, pill, ticket_state_color};
 use wording::ticket_state_label;
 
 /// A coordinator's tickets split into the rows the table lists and the ones it counts as done.
@@ -88,6 +88,18 @@ pub(super) fn pr_label(ticket: &Ticket) -> String {
     format!("#{} {state}", pr.number)
 }
 
+/// The warning under a ticket whose latest cycle has a verifier that did not sign off: each such
+/// verifier's line, such as "Codex held back: wants the CI plan", and whether one didn't run.
+pub(super) fn verifier_alert(ticket: &Ticket, down: &DownCauses) -> Option<(String, bool)> {
+    let not_signed_off = ticket.verification.as_ref()?.not_signed_off(down);
+    if not_signed_off.is_empty() {
+        return None;
+    }
+    let lines: Vec<String> = not_signed_off.iter().map(NotSignedOff::pin_line).collect();
+    let didnt_run = (not_signed_off.iter()).any(|v| matches!(v, NotSignedOff::DidNotRun { .. }));
+    Some((lines.join(" · "), didnt_run))
+}
+
 impl Conversation {
     /// Pinned at the top of the selected coordinator's conversation while it has tickets.
     pub(super) fn ticket_table(
@@ -147,8 +159,12 @@ impl Conversation {
             .bg(p.surface)
             .text_size(px(font::MESSAGE))
             .child(head);
+        let row = |ticket: &&Ticket| {
+            let alert = verifier_alert(ticket, &index.down_causes(ticket));
+            ticket_row(ticket, alert, p, link)
+        };
         if !collapsed {
-            body = body.children(table.in_progress.iter().map(|t| ticket_row(t, p, link)));
+            body = body.children(table.in_progress.iter().map(row));
             if table.done_count > 0 {
                 let open = self.done_tickets_open;
                 body = body.child(
@@ -179,7 +195,7 @@ impl Conversation {
                         })),
                 );
                 if open {
-                    body = body.children(table.done.iter().map(|t| ticket_row(t, p, link)));
+                    body = body.children(table.done.iter().map(row));
                 }
             }
         }
@@ -196,8 +212,10 @@ impl Conversation {
 }
 
 /// One ticket: its title, its status in its state's color and its PR, linked when it has one.
-/// The arrow after a PR link marks that it leaves the app.
-fn ticket_row(ticket: &Ticket, p: Palette, link: Hsla) -> Div {
+/// The arrow after a PR link marks that it leaves the app. A verifier `alert` from
+/// `verifier_alert` adds a second line with a red "Verifier down" pill when one didn't run, or
+/// a yellow "Blocked" pill when one held back.
+fn ticket_row(ticket: &Ticket, alert: Option<(String, bool)>, p: Palette, link: Hsla) -> Div {
     let pr = div().w(px(110.)).flex_none();
     let pr = match &ticket.pull_request {
         Some(pull_request) => {
@@ -235,7 +253,7 @@ fn ticket_row(ticket: &Ticket, p: Palette, link: Hsla) -> Div {
             .text_color(p.subtle)
             .child(pr_label(ticket)),
     };
-    div()
+    let line = div()
         .flex()
         .items_center()
         .gap_3()
@@ -254,17 +272,62 @@ fn ticket_row(ticket: &Ticket, p: Palette, link: Hsla) -> Div {
                 .text_color(ticket_state_color(ticket, p))
                 .child(status(ticket)),
         )
-        .child(pr)
+        .child(pr);
+    let alert = alert.map(|(text, didnt_run)| {
+        div()
+            .flex()
+            .items_center()
+            .gap_3()
+            .child(
+                hint(text, p)
+                    .flex_1()
+                    .min_w_0()
+                    .text_size(px(font::CAPTION))
+                    .text_ellipsis(),
+            )
+            .child(match didnt_run {
+                true => pill("Verifier down", p.red),
+                false => pill("Blocked", p.yellow),
+            })
+    });
+    div().flex().flex_col().child(line).children(alert)
 }
 
 #[cfg(test)]
 mod tests {
-    use super::{TicketTable, palette, pr_label, status, ticket_row, ticket_state_color};
+    use super::{
+        TicketTable, palette, pr_label, status, ticket_row, ticket_state_color, verifier_alert,
+    };
     use gpui::{
         Context, IntoElement, Modifiers, ParentElement as _, Render, Styled as _, TestAppContext,
         Window, div, point, px,
     };
-    use workspace_core::{MergeState, PrState, PullRequest, Ticket, TicketState};
+    use workspace_core::{DownCauses, MergeState, PrState, PullRequest, Ticket, TicketState};
+
+    #[test]
+    fn the_pin_warns_while_a_cycle_runs_of_a_verifier_that_held_back_or_is_down() {
+        let mut ticket = ticket("t", TicketState::Verifying);
+        let cycle = r#"{"cycle":1,"max_rounds":2,"outcome":"running","rounds":[{"round":1,"commit":"a","verifiers":[
+            {"session_id":"codex","role":"reviewer","focus":"Codex","message_id":"m","result":"blocked","blocked_on":"wants the CI plan"},
+            {"session_id":"claude","role":"reviewer","focus":"Claude","message_id":"m","result":"pending"}]}]}"#;
+        ticket.verification = Some(serde_json::from_str(cycle).unwrap());
+        assert_eq!(
+            verifier_alert(&ticket, &DownCauses::new()),
+            Some(("Codex held back: wants the CI plan".into(), false))
+        );
+        let down = DownCauses::from([("claude".into(), "it was archived".into())]);
+        assert_eq!(
+            verifier_alert(&ticket, &down),
+            Some((
+                "Codex held back: wants the CI plan · Claude didn't run: it was archived".into(),
+                true
+            ))
+        );
+        ticket.verification.as_mut().unwrap().rounds[0]
+            .verifiers
+            .remove(0);
+        assert_eq!(verifier_alert(&ticket, &DownCauses::new()), None);
+    }
 
     fn ticket(id: &str, state: TicketState) -> Ticket {
         let stored = r#"{"id":"","coordinator_id":"c","title":"","brief":"","worktree":"","branch":"","state":"planned"}"#;
@@ -367,7 +430,9 @@ mod tests {
     impl Render for Row {
         fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
             let p = palette(false);
-            div().w(px(600.)).child(ticket_row(&self.0, p, p.focus))
+            div()
+                .w(px(600.))
+                .child(ticket_row(&self.0, None, p, p.focus))
         }
     }
 

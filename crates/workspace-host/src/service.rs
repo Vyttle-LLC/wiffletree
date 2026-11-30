@@ -2709,6 +2709,7 @@ impl Actor {
                                 args["title"].as_str(),
                                 args["body"].as_str(),
                                 args["waived"].as_str(),
+                                args["reason"].as_str(),
                             )
                         });
                         let result = result.map(|(status, step)| {
@@ -3441,11 +3442,18 @@ impl Actor {
                             return Ok(None);
                         }
                         "merge_ticket" => {
-                            only_arguments("merge_ticket", &args, &["ticket_id", "waived"])?;
+                            only_arguments(
+                                "merge_ticket",
+                                &args,
+                                &["ticket_id", "waived", "reason"],
+                            )?;
                             let ticket = args["ticket_id"].as_str().context("Missing ticket_id")?;
-                            let job =
-                                self.host
-                                    .merge_ticket(&id, ticket, args["waived"].as_str())?;
+                            let job = self.host.merge_ticket(
+                                &id,
+                                ticket,
+                                args["waived"].as_str(),
+                                args["reason"].as_str(),
+                            )?;
                             self.run_merge_job(job, Some(reply.clone()));
                             return Ok(None);
                         }
@@ -3490,7 +3498,7 @@ impl Actor {
                             only_arguments(
                                 "publish_ticket",
                                 &args,
-                                &["ticket_id", "title", "body", "waived"],
+                                &["ticket_id", "title", "body", "waived", "reason"],
                             )?;
                             let ticket = args["ticket_id"].as_str().context("Missing ticket_id")?;
                             self.inspect_publication(
@@ -7057,7 +7065,7 @@ echo '{"type":"result","subtype":"success","is_error":false,"result":"SECRET REP
         let (ticket, caller) = (f.ticket(), f.coordinator.id.clone());
         let (_, push) =
             (f.host
-                .publish_ticket(&caller, &ticket.id, Some("Fix it"), Some("Why"), None))
+                .publish_ticket(&caller, &ticket.id, Some("Fix it"), Some("Why"), None, None))
             .unwrap();
         let mut idle = f.ticket();
         idle.publishing = None;
@@ -7086,6 +7094,7 @@ echo '{"type":"result","subtype":"success","is_error":false,"result":"SECRET REP
                 head: "h".into(),
                 cycle: 1,
                 waived: None,
+                reason: None,
                 needs_approval: false,
                 approved: false,
                 method: None,
@@ -7207,6 +7216,7 @@ echo '{"type":"result","subtype":"success","is_error":false,"result":"SECRET REP
             head: "h".into(),
             cycle: 1,
             waived: None,
+            reason: None,
             needs_approval: false,
             approved: false,
             method: None,
@@ -15091,6 +15101,7 @@ echo '{"type":"result","subtype":"success","is_error":false,"result":"SECRET REP
                     result: VerifierResult::Failed,
                     report_id: None,
                     reason: None,
+                    blocked_on: None,
                 }],
             }],
         });

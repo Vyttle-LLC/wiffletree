@@ -1012,6 +1012,7 @@ impl Host {
                     string("body")?,
                     string("message_id")?,
                     &findings,
+                    args.get("blocked_on").and_then(Value::as_str),
                 )?;
                 // The Assistant's work is done when its coordinator reports it completed, unless
                 // the human stopped it first; the report is already stored either way.

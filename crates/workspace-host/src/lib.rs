@@ -531,6 +531,7 @@ impl Host {
         host.refresh_starter_guide()?;
         sync::remove_staging(&host.home)?;
         host.backfill_usage()?;
+        host.backfill_blocked_on()?;
         if let Err(error) = host.skills().record_new_stock_versions() {
             eprintln!("Recording new stock versions of skills: {error:#}");
         }

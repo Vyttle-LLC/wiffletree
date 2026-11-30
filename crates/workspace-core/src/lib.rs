@@ -2617,6 +2617,15 @@ pub struct PublishRequest {
     /// each step asks the human even in an allowed owner's repository.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub always_ask: bool,
+    /// Why the human decides, in the caller's words, after a blocked review without a waiver.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub reason: Option<CallerReason>,
+}
+/// One line an agent wrote for the human, with the role of the agent that wrote it.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct CallerReason {
+    pub by: Role,
+    pub text: String,
 }
 /// One accepted `set_ticket_base` call: the ticket moves to `base`, and so does its open pull
 /// request on GitHub, if it has one elsewhere. Only the host changes it.
@@ -2663,6 +2672,10 @@ pub struct MergeRequest {
     /// without one, the reason the host records.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub waived: Option<String>,
+    /// Why the human decides, in the coordinator's words, after a blocked review without a
+    /// waiver.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub reason: Option<String>,
     /// The review ended blocked, or the head stands on commits no review checked, so the human
     /// approves the merge first.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
@@ -3267,17 +3280,44 @@ impl Verification {
     pub fn verified_commit(&self) -> Option<&str> {
         self.current_round().map(|r| r.commit.as_str())
     }
-    /// The verifiers that did not check: they reported they could not verify, or never reported.
-    pub fn unchecked(&self) -> Vec<&str> {
+    /// The verifiers that did not sign off, in configured order: each that held back, and each
+    /// that didn't run. While the cycle runs, a verifier yet to report counts only once `down`
+    /// has a cause for it.
+    pub fn not_signed_off(&self, down: &DownCauses) -> Vec<NotSignedOff> {
+        let running = self.outcome == VerificationOutcome::Running;
         self.latest_results()
             .into_iter()
-            .filter(|run| {
-                matches!(
-                    run.result,
-                    VerifierResult::Blocked | VerifierResult::Pending
-                )
+            .filter_map(|run| match run.result {
+                VerifierResult::Blocked => Some(NotSignedOff::HeldBack {
+                    focus: run.focus.clone(),
+                    blocked_on: run.blocked_on.clone().unwrap_or(NO_REASON_GIVEN.into()),
+                }),
+                VerifierResult::Pending => match down.get(&run.session_id) {
+                    None if running => None,
+                    cause => Some(NotSignedOff::DidNotRun {
+                        focus: run.focus.clone(),
+                        cause: cause.cloned(),
+                    }),
+                },
+                _ => None,
             })
-            .map(|run| run.focus.as_str())
+            .collect()
+    }
+    /// Why each verifier yet to report has not, by session id, from what `find` gives for a
+    /// session id: the session and its runtime.
+    pub fn down_causes(
+        &self,
+        find: impl Fn(&str) -> Option<(Session, Option<SessionRuntime>)>,
+    ) -> DownCauses {
+        let running = self.outcome == VerificationOutcome::Running;
+        self.latest_results()
+            .into_iter()
+            .filter(|run| run.result == VerifierResult::Pending)
+            .filter_map(|run| {
+                let (session, runtime) = find(&run.session_id)?;
+                let cause = down_cause(&session, runtime.as_ref(), running)?;
+                Some((run.session_id.clone(), cause))
+            })
             .collect()
     }
     /// Such as "Cycle 2 · Light re-check by the PR keeper", or "Cycle 1" for a cycle recorded
@@ -3318,8 +3358,8 @@ impl Verification {
         )
     }
     /// How the review ended for `commit`, such as "Cycle 2 · Light re-check passed at this
-    /// commit · Correctness" or "Cycle 2 · Full ended blocked at c81f04d, after 3 of 3 rounds ·
-    /// Tests passed, Correctness failed".
+    /// commit · Correctness" or "Cycle 2 · Full at c81f04d, 3 of 3 rounds · Tests, Style passed
+    /// · Correctness failed · Codex held back".
     pub fn review_line(&self, commit: &str) -> String {
         let verified = self.verified_commit().unwrap_or_default();
         let results = self.latest_results();
@@ -3341,24 +3381,96 @@ impl Verification {
                 )
             }
             _ => {
-                let results: Vec<String> = results
-                    .iter()
-                    .map(|run| match run.result {
-                        VerifierResult::Blocked => format!("{} could not check", run.focus),
-                        VerifierResult::Pending => format!("{} never reported", run.focus),
-                        result => format!("{} {}", run.focus, result.label()),
-                    })
-                    .collect();
+                let groups: Vec<String> = [
+                    (VerifierResult::Passed, "passed"),
+                    (VerifierResult::Failed, "failed"),
+                    (VerifierResult::Blocked, "held back"),
+                    (VerifierResult::Pending, "didn't run"),
+                ]
+                .into_iter()
+                .filter_map(|(result, words)| {
+                    let focuses: Vec<&str> = (results.iter())
+                        .filter(|run| run.result == result)
+                        .map(|run| run.focus.as_str())
+                        .collect();
+                    (!focuses.is_empty()).then(|| format!("{} {words}", focuses.join(", ")))
+                })
+                .collect();
                 format!(
-                    "{cycle} ended blocked at {}, after {} of {} rounds · {}",
+                    "{cycle} at {}, {} of {} rounds · {}",
                     short_sha(verified),
                     self.rounds.len(),
                     self.max_rounds,
-                    results.join(", ")
+                    groups.join(" · ")
                 )
             }
         }
     }
+}
+/// What a held-back verifier's card row and pin say when it gave no `blocked_on` and its report
+/// had no first line to stand in.
+pub const NO_REASON_GIVEN: &str = "no reason given";
+/// Why each of a cycle's verifiers yet to report has not, by session id.
+pub type DownCauses = BTreeMap<String, String>;
+/// A verifier of a cycle that did not sign off.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum NotSignedOff {
+    /// It reported blocked, saying in its own words what it needs first.
+    HeldBack { focus: String, blocked_on: String },
+    /// It never reported, for the cause the host knows, if any.
+    DidNotRun {
+        focus: String,
+        cause: Option<String>,
+    },
+}
+impl NotSignedOff {
+    pub fn focus(&self) -> &str {
+        match self {
+            Self::HeldBack { focus, .. } | Self::DidNotRun { focus, .. } => focus,
+        }
+    }
+    /// The ticket pin's line, such as "Codex held back: wants the CI plan" or "Codex didn't run:
+    /// never reported".
+    pub fn pin_line(&self) -> String {
+        match self {
+            Self::HeldBack { focus, blocked_on } => format!("{focus} held back: {blocked_on}"),
+            Self::DidNotRun { focus, cause } => format!(
+                "{focus} didn't run: {}",
+                cause.as_deref().unwrap_or("never reported")
+            ),
+        }
+    }
+}
+/// Why a verifier that has not reported cannot, as its session and runtime record it, such as
+/// "its turn failed: Codex is not signed in on this Mac"; `None` while nothing stops it. An
+/// archived session counts only while its cycle is `running`: the host archives every verifier
+/// once the cycle ends.
+pub fn down_cause(
+    session: &Session,
+    runtime: Option<&SessionRuntime>,
+    running: bool,
+) -> Option<String> {
+    let provider = session.provider.label();
+    if let Some(runtime) = runtime {
+        if runtime.limit_retry.is_some() {
+            return Some(format!(
+                "its turn hit {provider}'s usage limit and waits for the reset"
+            ));
+        }
+        if runtime.waiting {
+            return Some("every model its row allows is spent until a reset".into());
+        }
+        if let Some(error) = &runtime.last_error {
+            return Some(format!("its turn failed: {}", first_line(error, 160)));
+        }
+        if runtime.held {
+            return Some("its input is held".into());
+        }
+    }
+    if session.status == Status::Paused {
+        return Some("it was stopped".into());
+    }
+    (session.archived && running).then(|| "it was archived".into())
 }
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
@@ -3389,6 +3501,9 @@ pub struct VerifierRun {
     /// Set by the host when it overrides the reported result.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub reason: Option<String>,
+    /// What a verifier that reported blocked needs before it can sign off, in its own words.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub blocked_on: Option<String>,
 }
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]

@@ -84,6 +84,7 @@ fn a_ticket_stored_before_publishing_decodes_and_a_request_round_trips() {
         approvals: 1,
         keeper: false,
         always_ask: false,
+        reason: None,
     };
     ticket.publishing = Some(request.clone());
     ticket.pushed = Some("9e03c1b".into());
@@ -156,6 +157,7 @@ fn run(focus: &str, result: VerifierResult) -> VerifierRun {
         result,
         report_id: None,
         reason: None,
+        blocked_on: None,
     }
 }
 
@@ -220,7 +222,7 @@ fn a_review_says_how_it_ended_and_which_verifiers_did_not_check() {
         passed.review_line("4c2a9f1000"),
         "Cycle 1 passed at 9e03c1b, which has the same changes as this commit · Tests, Correctness"
     );
-    assert!(passed.unchecked().is_empty());
+    assert!(passed.not_signed_off(&DownCauses::new()).is_empty());
     let blocked = Verification {
         cycle: 2,
         level: None,
@@ -246,9 +248,300 @@ fn a_review_says_how_it_ended_and_which_verifiers_did_not_check() {
     };
     assert_eq!(
         blocked.review_line("c81f04d9"),
-        "Cycle 2 ended blocked at c81f04d, after 2 of 3 rounds · Tests passed, Correctness failed, Regressions could not check, Style never reported"
+        "Cycle 2 at c81f04d, 2 of 3 rounds · Tests passed · Correctness failed · Regressions held back · Style didn't run"
     );
-    assert_eq!(blocked.unchecked(), ["Regressions", "Style"]);
+    let down = DownCauses::from([("Style".into(), "it was archived".into())]);
+    assert_eq!(
+        blocked.not_signed_off(&DownCauses::new()),
+        [
+            NotSignedOff::HeldBack {
+                focus: "Regressions".into(),
+                blocked_on: NO_REASON_GIVEN.into()
+            },
+            NotSignedOff::DidNotRun {
+                focus: "Style".into(),
+                cause: None
+            },
+        ]
+    );
+    assert_eq!(
+        blocked.not_signed_off(&down)[1].pin_line(),
+        "Style didn't run: it was archived"
+    );
+}
+
+#[test]
+fn while_a_cycle_runs_only_a_verifier_with_a_known_cause_counts_as_down() {
+    let mut held_back = run("Codex", VerifierResult::Blocked);
+    held_back.blocked_on = Some("wants the CI plan".into());
+    let running = Verification {
+        cycle: 1,
+        level: None,
+        max_rounds: 2,
+        queued_at: None,
+        small: false,
+        keeper: false,
+        skipped: vec![],
+        outcome: VerificationOutcome::Running,
+        rounds: vec![VerificationRound {
+            round: 1,
+            commit: "55f70fa0".into(),
+            verifiers: vec![
+                held_back,
+                run("Claude", VerifierResult::Pending),
+                run("Style", VerifierResult::Pending),
+            ],
+        }],
+    };
+    let down = DownCauses::from([("Style".into(), "its input is held".into())]);
+    let lines: Vec<String> = (running.not_signed_off(&down).iter())
+        .map(NotSignedOff::pin_line)
+        .collect();
+    assert_eq!(
+        lines,
+        [
+            "Codex held back: wants the CI plan",
+            "Style didn't run: its input is held"
+        ]
+    );
+}
+
+#[test]
+fn a_verifier_is_down_for_the_cause_its_session_records() {
+    let session: Session = serde_json::from_value(json!({
+        "id":"s","project_id":"p","parent_id":"c","repository_id":"r","name":"Codex",
+        "role":"reviewer","provider":"codex","status":"working"
+    }))
+    .unwrap();
+    let runtime: SessionRuntime = serde_json::from_value(json!({
+        "session_id":"s","provider_session_id":null,"profile":null,"ticket_id":"t",
+        "workdir":null,"last_error":null,"last_started_at":null,"last_finished_at":null
+    }))
+    .unwrap();
+    assert_eq!(down_cause(&session, Some(&runtime), true), None);
+    let failed = SessionRuntime {
+        last_error: Some("Codex is not signed in on this Mac\nRun codex login".into()),
+        ..runtime.clone()
+    };
+    assert_eq!(
+        down_cause(&session, Some(&failed), true).as_deref(),
+        Some("its turn failed: Codex is not signed in on this Mac")
+    );
+    let limited = SessionRuntime {
+        limit_retry: Some(LimitRetry {
+            failed_at: 1,
+            resets_at: None,
+        }),
+        ..failed
+    };
+    assert_eq!(
+        down_cause(&session, Some(&limited), true).as_deref(),
+        Some("its turn hit Codex's usage limit and waits for the reset")
+    );
+    // The host archives every verifier once a cycle ends, so only a running cycle counts it.
+    let archived = Session {
+        archived: true,
+        ..session
+    };
+    assert_eq!(
+        down_cause(&archived, Some(&runtime), true).as_deref(),
+        Some("it was archived")
+    );
+    assert_eq!(down_cause(&archived, Some(&runtime), false), None);
+}
+
+/// The waiting ticket's cycle ended blocked in an allowed owner's repository, with `verifiers`
+/// as its round, `blocking` open blocking findings and the coordinator's reason.
+fn blocked_card(verifiers: Vec<VerifierRun>, blocking: usize, down: &DownCauses) -> ApprovalCard {
+    let (mut ticket, repository) = waiting_ticket("push", "blocked");
+    ticket.verification.as_mut().unwrap().rounds[0].verifiers = verifiers;
+    ticket.ledger = (0..blocking)
+        .map(|n| {
+            let mut entry = entry(&format!("F{n}"), EntryStatus::Open);
+            entry.finding.severity = Severity::Blocking;
+            entry
+        })
+        .collect();
+    let request = ticket.publishing.as_mut().unwrap();
+    request.reason = Some(CallerReason {
+        by: Role::ProjectOrchestrator,
+        text: "CI runs the plan only once the PR is open".into(),
+    });
+    let request = ticket.publishing.as_ref().unwrap();
+    publish_card(
+        &ticket,
+        request,
+        &repository,
+        PublishAsk::BlockedReview,
+        down,
+    )
+}
+
+#[test]
+fn a_held_back_verifier_is_shown_in_its_own_words_and_the_title_names_it() {
+    let mut codex = run("Codex", VerifierResult::Blocked);
+    codex.blocked_on = Some("Found no defects; wants the CI plan".into());
+    let card = blocked_card(
+        vec![run("Tests", VerifierResult::Passed), codex],
+        0,
+        &DownCauses::new(),
+    );
+    assert_eq!(card.title, "Publish without sign-off from Codex?");
+    assert_eq!(
+        row(&card, "Review").as_deref(),
+        Some("Cycle 1 at 9e03c1b, 1 of 3 rounds · Tests passed · Codex held back")
+    );
+    let value = |label: &str| {
+        card.rows
+            .iter()
+            .find(|(l, _)| *l == label)
+            .unwrap()
+            .1
+            .clone()
+    };
+    assert_eq!(
+        value("Held back"),
+        CardValue::Said {
+            who: "Codex, in its own words".into(),
+            words: "Found no defects; wants the CI plan".into()
+        }
+    );
+    assert_eq!(
+        value("Why you"),
+        CardValue::Said {
+            who: "The coordinator, in its own words".into(),
+            words: "CI runs the plan only once the PR is open".into()
+        }
+    );
+    assert_eq!(
+        card.note,
+        "Wiffletree asks because a verifier didn't sign off, so the coordinator can't waive it. Approving covers this commit only."
+    );
+    assert!(row(&card, "Didn't run").is_none() && row(&card, "Did not check").is_none());
+    assert!(
+        card.text()
+            .contains("Held back: Codex, in its own words: “Found no defects; wants the CI plan”")
+    );
+}
+
+#[test]
+fn a_verifier_that_didnt_run_is_an_error_with_its_cause() {
+    let down = DownCauses::from([(
+        "Codex".into(),
+        "its turn failed: not signed in to Codex".into(),
+    )]);
+    let card = blocked_card(
+        vec![
+            run("Tests", VerifierResult::Passed),
+            run("Codex", VerifierResult::Pending),
+            run("Style", VerifierResult::Pending),
+        ],
+        0,
+        &down,
+    );
+    assert_eq!(card.title, "Publish without sign-off from Codex and Style?");
+    let errors: Vec<&CardValue> = (card.rows.iter())
+        .filter(|(label, _)| *label == "Didn't run")
+        .map(|(_, value)| value)
+        .collect();
+    assert_eq!(
+        errors,
+        [
+            &CardValue::Error(
+                "Codex never reported · its turn failed: not signed in to Codex".into()
+            ),
+            &CardValue::Error("Style never reported".into()),
+        ]
+    );
+}
+
+#[test]
+fn findings_alone_name_their_count_and_keep_the_blocked_review_note() {
+    let card = blocked_card(
+        vec![run("Correctness", VerifierResult::Failed)],
+        1,
+        &DownCauses::new(),
+    );
+    assert_eq!(card.title, "Publish with 1 blocking finding open?");
+    assert_eq!(
+        card.note,
+        "Wiffletree asks because the review did not pass, even though the owner is allowed. Approving covers this commit only."
+    );
+    let plural = blocked_card(
+        vec![run("Correctness", VerifierResult::Failed)],
+        2,
+        &DownCauses::new(),
+    );
+    assert_eq!(plural.title, "Publish with 2 blocking findings open?");
+}
+
+#[test]
+fn a_verifier_without_sign_off_and_open_findings_are_both_named() {
+    let card = blocked_card(
+        vec![
+            run("Correctness", VerifierResult::Failed),
+            run("Codex", VerifierResult::Blocked),
+        ],
+        2,
+        &DownCauses::new(),
+    );
+    assert_eq!(
+        card.title,
+        "Publish without sign-off from Codex and with 2 blocking findings open?"
+    );
+    // A run recorded before blocked_on, whose report had no first line to stand in.
+    assert_eq!(
+        row(&card, "Held back").as_deref(),
+        Some("Codex, in its own words: “no reason given”")
+    );
+}
+
+#[test]
+fn a_merge_card_after_a_blocked_review_names_what_is_missing_and_why_you() {
+    let (mut ticket, repository) = waiting_ticket("push", "blocked");
+    ticket.verification.as_mut().unwrap().rounds[0].verifiers =
+        vec![run("Codex", VerifierResult::Pending)];
+    let request: MergeRequest = serde_json::from_value(json!({
+        "id":"m","caller":"c","repository":"celadon-theme/website","number":180,
+        "branch":"wiffletree/fix-palette-contrast","base":"feature/spaces","head":"9e03c1b000",
+        "cycle":1,"needs_approval":true,"reason":"Codex never started; Tests and Style passed",
+        "stage":{"kind":"checking"}
+    }))
+    .unwrap();
+    let card = merge_card(&ticket, &request, &repository, &DownCauses::new());
+    assert_eq!(
+        card.title,
+        "Merge PR #180 into feature/spaces without sign-off from Codex?"
+    );
+    assert_eq!(
+        row(&card, "Why you").as_deref(),
+        Some("The coordinator, in its own words: “Codex never started; Tests and Style passed”")
+    );
+    assert_eq!(
+        row(&card, "Didn't run").as_deref(),
+        Some("Codex never reported")
+    );
+    assert!(card.note.starts_with(NOT_SIGNED_OFF_NOTE));
+    // A merge request recorded before reasons loads without one.
+    let mut before = serde_json::to_value(&request).unwrap();
+    before.as_object_mut().unwrap().remove("reason");
+    let before: MergeRequest = serde_json::from_value(before).unwrap();
+    assert_eq!(before.reason, None);
+}
+
+#[test]
+fn a_verifier_run_recorded_before_blocked_on_loads() {
+    let stored: VerifierRun = serde_json::from_value(json!({
+        "session_id":"s","role":"reviewer","focus":"Codex","message_id":"m","result":"blocked",
+        "report_id":"r"
+    }))
+    .unwrap();
+    assert_eq!(stored.blocked_on, None);
+    assert!(
+        !serde_json::to_string(&stored)
+            .unwrap()
+            .contains("blocked_on")
+    );
 }
 
 /// A reviewed ticket with a waiting request, in `celadon-theme/website`.
@@ -283,7 +576,7 @@ fn card(ticket: &Ticket, repository: &Repository, allowed: &[&str]) -> ApprovalC
     let allowed: Vec<String> = allowed.iter().map(|a| (*a).to_owned()).collect();
     let request = ticket.publishing.as_ref().unwrap();
     let ask = publish_ask(ticket, request, repository, &allowed).unwrap();
-    publish_card(ticket, request, repository, ask)
+    publish_card(ticket, request, repository, ask, &DownCauses::new())
 }
 
 #[test]
@@ -292,7 +585,7 @@ fn the_push_card_names_the_repository_branch_commit_and_review() {
     let card = card(&ticket, &repository, &[]);
     assert_eq!(card.title, "Push this branch to celadon-theme/website?");
     assert_eq!(
-        card.rows,
+        texts(&card),
         [
             (
                 "Repository",
@@ -323,9 +616,16 @@ fn the_push_card_names_the_repository_branch_commit_and_review() {
     let (mut ticket, repository) = waiting_ticket("push", "passed");
     ticket.pushed = Some("4c2a9f1000".into());
     assert_eq!(
-        self::card(&ticket, &repository, &[]).rows[1],
+        texts(&self::card(&ticket, &repository, &[]))[1],
         ("Branch", "wiffletree/fix-palette-contrast".to_owned())
     );
+}
+
+/// Each row's label and its value as the Inbox item's text.
+fn texts(card: &ApprovalCard) -> Vec<(&'static str, String)> {
+    (card.rows.iter())
+        .map(|(label, value)| (*label, value.text()))
+        .collect()
 }
 
 fn pull_request(number: u64, state: &str) -> PullRequest {
@@ -346,6 +646,7 @@ fn a_waiting_push_card_says_whether_the_pull_request_will_ask() {
             ticket.publishing.as_ref().unwrap(),
             &repository,
             allowed,
+            &DownCauses::new(),
         )
         .note
     };
@@ -357,13 +658,14 @@ fn a_waiting_push_card_says_whether_the_pull_request_will_ask() {
         ticket.publishing.as_ref().unwrap(),
         &repository,
         &allowed,
+        &DownCauses::new(),
     );
     assert_eq!(
         ticked.note,
         "Wiffletree runs the push itself, for exactly this commit. If the branch has moved by the time you answer, nothing is pushed. Wiffletree then opens the pull request without asking again."
     );
     assert_eq!(
-        ticked.rows[0].1,
+        ticked.rows[0].1.text(),
         "celadon-theme/website · public · celadon-theme is an allowed owner"
     );
     assert_eq!(ticked.approve, "Push once");
@@ -381,14 +683,14 @@ fn the_pull_request_card_shows_the_title_and_description_in_full() {
         "Open this pull request in celadon-theme/website?"
     );
     assert_eq!(
-        card.rows[1],
+        texts(&card)[1],
         (
             "Branches",
             "wiffletree/fix-palette-contrast → main".to_owned()
         )
     );
     assert_eq!(
-        card.rows[3],
+        texts(&card)[3],
         ("Title", "Fix palette contrast in dark mode".to_owned())
     );
     assert_eq!(
@@ -410,7 +712,7 @@ fn a_later_push_card_names_the_pull_request_it_updates() {
     let card = card(&ticket, &repository, &[]);
     assert_eq!(card.title, "Push 2 new commits to celadon-theme/website?");
     assert_eq!(
-        card.rows[1],
+        texts(&card)[1],
         (
             "Updates",
             "PR #212 · wiffletree/fix-palette-contrast".to_owned()
@@ -438,7 +740,10 @@ fn a_card_that_moves_the_pull_requests_base_names_where_it_moves() {
         card.title,
         "Change the base of PR #731 in celadon-theme/website?"
     );
-    assert_eq!(row(&card, "Moves base"), Some("wiffletree/parent → main"));
+    assert_eq!(
+        row(&card, "Moves base").as_deref(),
+        Some("wiffletree/parent → main")
+    );
     assert_eq!(
         card.note,
         "The pull request then opens into main; nothing is merged."
@@ -470,12 +775,15 @@ fn the_blocked_review_card_lists_the_open_findings_and_what_one_approval_would_s
         "Publish this ticket although its review ended blocked?"
     );
     assert_eq!(
-        card.rows[0].1,
+        card.rows[0].1.text(),
         "celadon-theme/website · public · celadon-theme is an allowed owner"
     );
     assert_eq!(
-        card.rows.last().unwrap(),
-        &("Review", "Cycle 1 ended blocked at 9e03c1b, after 1 of 3 rounds · Tests passed, Correctness failed".to_owned())
+        texts(&card).last().unwrap(),
+        &(
+            "Review",
+            "Cycle 1 at 9e03c1b, 1 of 3 rounds · Tests passed · Correctness failed".to_owned()
+        )
     );
     assert_eq!(
         card.findings,
@@ -532,11 +840,11 @@ fn rechecked_ticket(outcome: &str) -> (Ticket, Repository) {
     (ticket, repository)
 }
 
-fn row<'a>(card: &'a ApprovalCard, label: &str) -> Option<&'a str> {
+fn row(card: &ApprovalCard, label: &str) -> Option<String> {
     card.rows
         .iter()
         .find(|(name, _)| *name == label)
-        .map(|(_, value)| value.as_str())
+        .map(|(_, value)| value.text())
 }
 
 #[test]
@@ -549,7 +857,7 @@ fn the_review_row_names_the_level_and_a_re_check_shows_the_full_review_it_rests_
     ticket.publishing.as_mut().unwrap().commit = "9e03c1b000".into();
     let full = card(&ticket, &repository, &[]);
     assert_eq!(
-        row(&full, "Review"),
+        row(&full, "Review").as_deref(),
         Some("Cycle 1 · Full passed at this commit · Tests, Correctness, Regressions")
     );
     assert_eq!(row(&full, "Last full review"), None);
@@ -558,9 +866,9 @@ fn the_review_row_names_the_level_and_a_re_check_shows_the_full_review_it_rests_
     let (ticket, repository) = rechecked_ticket("passed");
     assert_eq!(ticket.verification, recheck);
     let rechecked = card(&ticket, &repository, &[]);
-    let rows: Vec<_> = rechecked.rows.iter().rev().take(2).rev().collect();
+    let rows = texts(&rechecked);
     assert_eq!(
-        rows,
+        rows[rows.len() - 2..].iter().collect::<Vec<_>>(),
         [
             &(
                 "Review",
@@ -580,7 +888,7 @@ fn the_review_row_names_the_level_and_a_re_check_shows_the_full_review_it_rests_
     let (ticket, repository) = waiting_ticket("push", "passed");
     let before = card(&ticket, &repository, &[]);
     assert_eq!(
-        row(&before, "Review"),
+        row(&before, "Review").as_deref(),
         Some("Cycle 1 passed at this commit · Tests, Correctness")
     );
     assert_eq!(row(&before, "Last full review"), None);
@@ -603,13 +911,11 @@ fn a_blocked_re_check_asks_at_every_level_and_shows_the_last_full_review() {
         "Publish this ticket although its review ended blocked?"
     );
     assert_eq!(
-        row(&card, "Review"),
-        Some(
-            "Cycle 2 · Light re-check ended blocked at b41d2aa, after 1 of 3 rounds · Correctness failed"
-        )
+        row(&card, "Review").as_deref(),
+        Some("Cycle 2 · Light re-check at b41d2aa, 1 of 3 rounds · Correctness failed")
     );
     assert_eq!(
-        row(&card, "Last full review"),
+        row(&card, "Last full review").as_deref(),
         Some("Cycle 1 · Full passed at 9e03c1b · Tests, Correctness, Regressions")
     );
     assert_eq!(card.findings.len(), 1);

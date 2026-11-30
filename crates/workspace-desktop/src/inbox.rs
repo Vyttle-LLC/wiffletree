@@ -1076,6 +1076,7 @@ impl Inbox {
                     request,
                     repository_of(ticket)?,
                     allowed,
+                    &index.down_causes(ticket),
                 ));
             }
             let request = ticket.merging.as_ref()?;
@@ -1085,7 +1086,12 @@ impl Inbox {
             if request.stage != waiting_here {
                 return None;
             }
-            Some(merge_card(ticket, request, repository_of(ticket)?))
+            Some(merge_card(
+                ticket,
+                request,
+                repository_of(ticket)?,
+                &index.down_causes(ticket),
+            ))
         })
     }
 }
@@ -1280,7 +1286,7 @@ fn approval_card(
     let row = |label, value| approval_row(label, value, p);
     let mut rows = div().flex().flex_col().gap_1();
     for (label, value) in card.rows {
-        rows = rows.child(row(label, value.into_any_element()));
+        rows = rows.child(row(label, card_value(value, p)));
     }
     if !card.findings.is_empty() {
         let mut shown = div().flex().flex_col().gap_1p5();
@@ -1307,6 +1313,30 @@ fn approval_card(
         .child(rows)
         .child(hint(card.note, p));
     (body, approval_actions(id, card.approve, host, cx))
+}
+
+/// A row's value: plain text, an agent's words under a caption saying whose they are, or an
+/// error in red.
+fn card_value(value: CardValue, p: Palette) -> AnyElement {
+    match value {
+        CardValue::Text(text) => text.into_any_element(),
+        CardValue::Said { who, words } => div()
+            .child(
+                div()
+                    .text_size(px(font::CAPTION))
+                    .text_color(p.subtle)
+                    .child(who),
+            )
+            .child(words)
+            .into_any_element(),
+        CardValue::Error(text) => div()
+            .border_l_2()
+            .border_color(p.red)
+            .pl_2()
+            .text_color(p.red)
+            .child(text)
+            .into_any_element(),
+    }
 }
 
 /// Deny and the request's approve button, which answer the item `id` and nothing else.

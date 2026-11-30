@@ -545,6 +545,7 @@ fn latest_results_keep_each_verifiers_last_round() {
         result,
         report_id: None,
         reason: None,
+        blocked_on: None,
     };
     let verification = Verification {
         cycle: 1,

@@ -374,7 +374,14 @@ mod tests {
         let child = reviewed_child(&mut f);
         let coordinator = f.coordinator.id.clone();
         let publish = |f: &mut Fixture| {
-            (f.host).publish_ticket(&coordinator, &child.id, Some("Child"), Some("Why"), None)
+            (f.host).publish_ticket(
+                &coordinator,
+                &child.id,
+                Some("Child"),
+                Some("Why"),
+                None,
+                None,
+            )
         };
         let error = publish(&mut f).expect_err("published before its parent");
         assert!(format!("{error:#}").contains("Publish that ticket first"));
@@ -491,7 +498,7 @@ mod tests {
         f.host.save_ticket(&ticket).unwrap();
         let coordinator = f.coordinator.id.clone();
         let (_, job) = (f.host)
-            .publish_ticket(&coordinator, &ticket.id, Some("T"), Some("Why"), None)
+            .publish_ticket(&coordinator, &ticket.id, Some("T"), Some("Why"), None, None)
             .unwrap();
         assert_eq!(job.unwrap().request.base, "release");
 
@@ -575,7 +582,7 @@ mod tests {
         assert!(checks.iter().all(|(_, c)| c.base == "origin/main"));
         let coordinator = f.coordinator.id.clone();
         let (_, job) = (f.host)
-            .publish_ticket(&coordinator, &ticket.id, None, None, None)
+            .publish_ticket(&coordinator, &ticket.id, None, None, None, None)
             .unwrap();
         let request = job.unwrap().request;
         assert_eq!((request.base.as_str(), request.retargets), ("main", false));
@@ -668,7 +675,7 @@ mod tests {
             Some(&parent.id)
         );
         let (_, job) = (f.host)
-            .publish_ticket(&coordinator, &child.id, None, None, None)
+            .publish_ticket(&coordinator, &child.id, None, None, None, None)
             .unwrap();
         crate::publish::tests::drive(&mut f, &r, job);
         let edited = r.github.lock().unwrap().edited.clone();
@@ -706,7 +713,7 @@ mod tests {
             Some(parent.id)
         );
         let (_, job) = (f.host)
-            .publish_ticket(&coordinator, &child.id, None, None, None)
+            .publish_ticket(&coordinator, &child.id, None, None, None, None)
             .unwrap();
         crate::publish::tests::drive(&mut f, &r, job);
         let edited = r.github.lock().unwrap().edited.clone();

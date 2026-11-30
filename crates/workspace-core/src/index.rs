@@ -1,6 +1,8 @@
 //! The workspace as views read it: the live snapshot and the archive joined once, when either
 //! arrives, so that looking something up never searches a list.
-use crate::{Archive, Project, Role, Session, SessionRuntime, Snapshot, Status, Ticket};
+use crate::{
+    Archive, DownCauses, Project, Role, Session, SessionRuntime, Snapshot, Status, Ticket,
+};
 use std::{
     collections::{HashMap, HashSet},
     rc::Rc,
@@ -145,6 +147,15 @@ impl WorkspaceIndex {
             At::Live(i) => &self.snapshot.runtimes[i],
             At::Archived(i) => &self.archive.runtimes[i],
         })
+    }
+    /// Why each verifier of the ticket's latest cycle yet to report has not, as its session and
+    /// runtime record it.
+    pub fn down_causes(&self, ticket: &Ticket) -> DownCauses {
+        (ticket.verification.as_ref())
+            .map(|cycle| {
+                cycle.down_causes(|id| Some((self.session(id)?.clone(), self.runtime(id).cloned())))
+            })
+            .unwrap_or_default()
     }
     /// A ticket agent's short name: its role, plus the focus its runtime records.
     pub fn agent_label(&self, session: &Session) -> String {

@@ -273,7 +273,7 @@ fn publishing_is_one_tool_only_merge_ticket_merges_and_none_approves_closes_or_c
     let properties = merge["inputSchema"]["properties"].as_object().unwrap();
     let mut arguments: Vec<&str> = properties.keys().map(String::as_str).collect();
     arguments.sort_unstable();
-    assert_eq!(arguments, ["ticket_id", "waived"]);
+    assert_eq!(arguments, ["reason", "ticket_id", "waived"]);
     let publish = tools
         .iter()
         .find(|t| t["name"] == "publish_ticket")
@@ -282,7 +282,10 @@ fn publishing_is_one_tool_only_merge_ticket_merges_and_none_approves_closes_or_c
     let properties = publish["inputSchema"]["properties"].as_object().unwrap();
     let mut arguments: Vec<&str> = properties.keys().map(String::as_str).collect();
     arguments.sort_unstable();
-    assert_eq!(arguments, ["body", "ticket_id", "title", "waived"]);
+    assert_eq!(
+        arguments,
+        ["body", "reason", "ticket_id", "title", "waived"]
+    );
     assert_eq!(
         publish["inputSchema"]["required"],
         serde_json::json!(["ticket_id"])
@@ -427,7 +430,7 @@ fn bundled_instructions_describe_the_flat_hierarchy() {
         }
     }
     let coordinator = core(Role::ProjectOrchestrator);
-    assert!(coordinator.contains("Project coordinator core — v24"));
+    assert!(coordinator.contains("Project coordinator core — v25"));
     // A coordinator may name a provider, never a model.
     assert!(coordinator.contains("You never choose a model, though you may name a provider."));
     assert!(coordinator.contains("pass provider: claude or codex to assign_ticket"));
@@ -777,7 +780,7 @@ fn the_pr_keeper_has_its_own_instructions_and_works_outside_the_worktree() {
 fn verifiers_report_located_evidenced_findings_without_patches() {
     for role in [Role::Tester, Role::Reviewer] {
         let core = core(role);
-        assert!(core.contains("Verifier core — v2"));
+        assert!(core.contains("Verifier core — v3"));
         for phrase in [
             "severity, `path:line` location",
             "trigger and the evidence",
