@@ -1567,7 +1567,6 @@ fn ways() -> [(&'static str, &'static [&'static str], Way); 5] {
         ),
     ]
 }
-/// The device's key, for `pair_again`.
 fn pair_again(studio: &Studio, id: &str) -> Result<Value, String> {
     let device = DEVICES.with(|devices| {
         let devices = devices.borrow();
@@ -1582,6 +1581,7 @@ fn pair_again(studio: &Studio, id: &str) -> Result<Value, String> {
         .map_err(|error| error.to_string())
 }
 thread_local! {
+    /// The devices' own keys, for `pair_again`, which is given only an id.
     static DEVICES: std::cell::RefCell<Vec<KeyPair>> = const { std::cell::RefCell::new(vec![]) };
 }
 
@@ -2096,7 +2096,7 @@ fn dump_of(store: &Store, table: &str) -> String {
     });
     format!("{made:?} {rows:?}")
 }
-/// The one row, if there is one, with the tag that this host would make for it.
+/// The one row, if there is one, with the tag that is stored.
 type SwitchRow = (i64, String, Vec<u8>, Vec<u8>, Vec<u8>);
 fn switch_row(studio: &Studio) -> Option<SwitchRow> {
     let sql = "SELECT id, state, number, change, tag FROM control_switch";

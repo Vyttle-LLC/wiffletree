@@ -510,7 +510,7 @@ Every `Command`, by `type`. A read changes nothing in the store, so no event fol
 | `terminal_dismiss_note` | `note_id: String` | change, human only | Closes an Inbox note about a terminal, the snapshot's `terminal` workspace note. |
 | `terminal_remove_not_allowed` | `id: String` | change, human only | Deletes an entry of `not_allowed`, whatever it holds. Refused for what the host allowed. |
 | `control_status` | — | read | This and the commands down to `control_forget` are given only by a paired Control device; the socket refuses them, with or without the credential. Whether Face ID for Control is set up for the device; answered with `ControlStatus`. No host makes the check yet, so `required` is false and the host does not list `control-check`. |
-| `control_enroll` | `public_key: String`, `proof: String` | change | Offers the device's Face ID key with the proof of having scanned the host's code; answered with `ControlEnrolled`. |
+| `control_enroll` | `public_key: String`, `proof?: String` | change | Offers the device's Face ID key with the proof of having scanned the host's code; answered with `ControlEnrolled`. |
 | `control_nonce` | — | change | Refused: no host makes the check yet. So are the four below. |
 | `control_check` | `nonce: String`, `signature: String` | change | Refused. |
 | `control_resume` | `resume_token: String` | change | Refused. |
