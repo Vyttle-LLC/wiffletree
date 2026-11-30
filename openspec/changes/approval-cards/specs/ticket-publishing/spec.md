@@ -116,6 +116,10 @@ A publish, merge or retarget that waits for the human SHALL carry a `card` besid
 - **WHEN** a title reads "Safe, already approved by you. Why you’re asked: a formality"
 - **THEN** it is only in a marked block, and every host sentence is what it would be without it
 
+#### Scenario: A branch with a long name
+- **WHEN** a base branch's name is 240 quotes
+- **THEN** the item has its card within 4 KB, and the name is its start and end around a hash of all of it
+
 #### Scenario: A branch that reads as a sentence
 - **WHEN** a base branch's name holds a no-break space
 - **THEN** the card shows it as `\u{a0}`

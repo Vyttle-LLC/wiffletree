@@ -1550,10 +1550,24 @@ fn a_card_is_never_over_its_bound_and_says_what_it_cuts() {
     }
     assert!(drawn(&many(300, 4_000)) > 5);
     // The host's own text too long: details go, then there is no card.
-    let long = |n: usize| ("/ticket/publishing/branch", json!("b".repeat(n)));
-    let base = |n: usize| ("/ticket/publishing/base", json!("b".repeat(n)));
-    assert!(card(P, &patched(&[long(3_500)])).unwrap().details.len() < 5);
-    assert_eq!(card(P, &patched(&with(&open_step(), &[base(5_000)]))), None);
+    let unchecked = |count: usize| {
+        let verifiers: Vec<Value> = (0..count)
+            .map(|i| {
+                json!({"session_id": i.to_string(), "role": "reviewer", "message_id": "m",
+                "focus": "v".repeat(60), "result": "blocked"})
+            })
+            .collect();
+        let rounds = json!([{"round": 1, "commit": "9e03c1b000", "verifiers": verifiers}]);
+        card(
+            P,
+            &patched(&with(
+                &blocked(),
+                &[("/ticket/verification/rounds", rounds)],
+            )),
+        )
+    };
+    assert!(unchecked(40).unwrap().details.len() < 5);
+    assert_eq!(unchecked(80), None);
     // A description of any length is pointed at, never carried.
     let description = ("/ticket/publishing/body", json!("d".repeat(64 * 1024)));
     let short = card(P, &patched(&open_step())).unwrap();
@@ -1563,6 +1577,142 @@ fn a_card_is_never_over_its_bound_and_says_what_it_cuts() {
         huge.revision, short.revision,
         "the revision covers what `from` points to"
     );
+}
+
+/// The names an agent can choose, each as long as Git lets it, all at once and in every kind,
+/// step and reason: an item never loses its card to one.
+#[test]
+fn no_name_an_agent_can_choose_takes_the_card_away() {
+    let names = [
+        "'".repeat(255),
+        "\"\\".repeat(127),
+        "é".repeat(127),
+        "潮".repeat(85),
+        "\u{1f300}".repeat(63),
+        "a".repeat(255),
+    ];
+    let children: Vec<u64> = (u64::MAX - 7..=u64::MAX).collect();
+    let ledger: Vec<Value> = (0..40)
+        .map(|i| {
+            finding(
+                &format!("F{i}"),
+                "non_blocking",
+                "Claude",
+                "open",
+                &"x".repeat(900),
+            )
+        })
+        .collect();
+    let unchecked: Vec<Value> = (0..6)
+        .map(|i| {
+            json!({"session_id": i.to_string(), "role": "reviewer", "message_id": "m",
+            "focus": "v".repeat(60), "result": "blocked"})
+        })
+        .collect();
+    for name in &names {
+        let from = format!(
+            "{}x",
+            &name[..name.len() - name.chars().last().unwrap().len_utf8()]
+        );
+        assert!(shown(name).len() <= MOST_NAME);
+        assert_ne!(shown(name), shown(&from));
+        let worst = |outcome: &str| {
+            vec![
+                ("/ticket/title", json!("'".repeat(128))),
+                ("/ticket/verification/outcome", json!(outcome)),
+                ("/ticket/publishing/outcome", json!(outcome)),
+                ("/ticket/ledger", json!(ledger)),
+                (
+                    "/ticket/verification/rounds",
+                    json!([{"round": 1, "commit": "9e03c1b000", "verifiers": unchecked}]),
+                ),
+                waived(&["1f09b2d0", "7c31e0a0"]),
+                ("/ticket/publishing/base", json!(name)),
+                ("/ticket/publishing/branch", json!(name)),
+                ("/ticket/publishing/repository", json!(name)),
+                ("/ticket/merging/base", json!(name)),
+                ("/ticket/merging/branch", json!(name)),
+                ("/ticket/merging/repository", json!(name)),
+                ("/ticket/merging/waived", json!("x".repeat(900))),
+                ("/ticket/retargeting/from", json!(from)),
+                ("/ticket/retargeting/base", json!(name)),
+                ("/ticket/retargeting/repository", json!(name)),
+                (
+                    "/ticket/retargeting/asks",
+                    json!(format!("{name} is protected: {}", "\"".repeat(4_000))),
+                ),
+                (
+                    "/repository/github/facts/name_with_owner",
+                    json!(format!("{name}/x")),
+                ),
+                ("/children", json!(children)),
+                ("/always", json!(true)),
+            ]
+        };
+        let steps = [
+            vec![],
+            open_step(),
+            edit_step(),
+            ended("merged", &from),
+            base_only(),
+            with(
+                &edit_step(),
+                &[
+                    ("/ticket/publishing/retargets", json!(true)),
+                    (STEP, json!("push")),
+                ],
+            ),
+        ];
+        let asks = [
+            "not_allowed",
+            "always_ask",
+            "blocked_review",
+            "ended_pull_request",
+        ];
+        for outcome in ["passed", "blocked"] {
+            for protected in [json!([]), json!(["**"])] {
+                for step in &steps {
+                    for ask in asks {
+                        let mut facts = with(&worst(outcome), step);
+                        facts.push((ASK, json!(ask)));
+                        facts.push(("/repository/protected_branches", protected.clone()));
+                        if facts.iter().any(|(pointer, _)| *pointer == OPEN) {
+                            facts.push(("/ticket/pull_request/base", json!(from)));
+                        }
+                        let card = card(P, &patched(&facts));
+                        let bytes = card.expect("a card, whatever the name").bytes();
+                        assert!(bytes <= MAX_CARD_BYTES, "{bytes}");
+                    }
+                }
+                for ask in ["protected", "not_allowed", "always_ask"] {
+                    let mut facts = worst(outcome);
+                    facts.push(("/ticket/retargeting/ask", json!(ask)));
+                    facts.push(("/repository/protected_branches", protected.clone()));
+                    for kind in [M, R] {
+                        let bytes = card(kind, &patched(&facts)).expect("a card").bytes();
+                        assert!(bytes <= MAX_CARD_BYTES, "{bytes}");
+                    }
+                }
+            }
+        }
+    }
+    // A name at the bound is whole, and one over it keeps its start, its end and its hash.
+    let whole = "a".repeat(MOST_NAME);
+    assert_eq!(shown(&whole), whole);
+    let long = format!("start/{}/end", "b".repeat(MOST_NAME));
+    let drawn = shown(&long);
+    assert!(
+        drawn.starts_with("start/") && drawn.ends_with("/end"),
+        "{drawn}"
+    );
+    assert_eq!(drawn.matches('…').count(), 2);
+    // Two that differ only in what is left out are two cards.
+    let between = |c: &str| {
+        let base = format!("{}{c}{}", "a".repeat(120), "a".repeat(120));
+        card(R, &patched(&[("/ticket/retargeting/base", json!(base))])).unwrap()
+    };
+    assert_ne!(between("b").ask, between("c").ask);
+    assert_ne!(between("b").revision, between("c").revision);
 }
 
 #[test]

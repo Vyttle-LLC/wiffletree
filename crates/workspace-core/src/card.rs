@@ -334,10 +334,7 @@ impl Card {
     fn hash(&self, texts: &[&str]) -> String {
         let drawn = serde_json::to_vec(&(self, texts)).unwrap_or_default();
         let hash = Sha256::digest(&drawn);
-        hash[..16]
-            .iter()
-            .map(|byte| format!("{byte:02x}"))
-            .collect()
+        hex(&hash[..16])
     }
 }
 
@@ -373,35 +370,69 @@ fn cut_words(mut entry: CardEntry, share: usize) -> CardEntry {
     } = &mut entry
         && escaped(text) > share
     {
-        let mut room = share.saturating_sub(CUT.len_utf8());
-        let mut kept = String::new();
-        for c in text.chars() {
-            let Some(left) = room.checked_sub(escaped(c.encode_utf8(&mut [0; 4]))) else {
-                break;
-            };
-            room = left;
-            kept.push(c);
-        }
-        kept.push(CUT);
-        *text = kept;
+        *text = cut_text(text, share);
         *cut = true;
     }
     entry
 }
+/// The text, cut at a character to at most `room` bytes inside a JSON string.
+fn cut_text(text: &str, room: usize) -> String {
+    if escaped(text) <= room {
+        return text.to_owned();
+    }
+    let mut room = room.saturating_sub(CUT.len_utf8());
+    let mut kept = String::new();
+    for c in text.chars() {
+        let Some(left) = room.checked_sub(escaped(c.encode_utf8(&mut [0; 4]))) else {
+            break;
+        };
+        room = left;
+        kept.push(c);
+    }
+    kept.push(CUT);
+    kept
+}
+
+/// The most a name takes in a host sentence, inside a JSON string: the sentences that repeat a
+/// name must fit the card whatever name an agent chooses.
+const MOST_NAME: usize = 160;
+const NAME_START: usize = 90;
+const NAME_END: usize = 40;
 
 /// A name an agent can choose, as it stands in the host's own sentences: Git lets a branch hold
 /// spaces that are not ASCII, quotes and direction marks, with which it could read as one of
-/// those sentences, so anything else than visible ASCII is drawn as its code.
+/// those sentences, so anything else than visible ASCII is drawn as its code. A long name is its
+/// start and end around a hash of all of it, so that two names are never drawn alike.
 pub fn shown(name: &str) -> String {
-    let mut shown = String::new();
-    for c in name.chars() {
-        match c {
-            '\\' | '"' | '\'' => shown.push_str(&format!("\\u{{{:x}}}", c as u32)),
-            c if c.is_ascii_graphic() => shown.push(c),
-            c => shown.push_str(&format!("\\u{{{:x}}}", c as u32)),
-        }
+    let drawn: Vec<String> = (name.chars())
+        .map(|c| match c {
+            '\\' | '"' | '\'' => format!("\\u{{{:x}}}", c as u32),
+            c if c.is_ascii_graphic() => c.to_string(),
+            c => format!("\\u{{{:x}}}", c as u32),
+        })
+        .collect();
+    let lengths: Vec<usize> = drawn.iter().map(|c| escaped(c)).collect();
+    if lengths.iter().sum::<usize>() <= MOST_NAME {
+        return drawn.concat();
     }
-    shown
+    // How many characters fit, so that none is cut inside its code.
+    let fit = |lengths: &mut dyn Iterator<Item = &usize>, room: usize| {
+        let mut used = 0;
+        lengths
+            .take_while(|length| {
+                used += **length;
+                used <= room
+            })
+            .count()
+    };
+    let start = fit(&mut lengths.iter(), NAME_START);
+    let end = fit(&mut lengths.iter().rev(), NAME_END);
+    let (start, end) = (&drawn[..start], &drawn[drawn.len() - end..]);
+    let hash = hex(&Sha256::digest(name)[..8]);
+    format!("{}{CUT}{hash}{CUT}{}", start.concat(), end.concat())
+}
+fn hex(bytes: &[u8]) -> String {
+    bytes.iter().map(|byte| format!("{byte:02x}")).collect()
 }
 /// An agent's text without control and direction characters, as for device names. It keeps its
 /// lines and tabs.
