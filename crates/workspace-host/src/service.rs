@@ -7849,7 +7849,7 @@ echo '{"type":"result","subtype":"success","is_error":false,"result":"SECRET REP
         );
         assert_eq!(
             aimed.unwrap_err(),
-            "publish_ticket takes ticket_id, title, body, waived, not branch"
+            "publish_ticket takes ticket_id, title, body, waived, reason, not branch"
         );
         let status = call_tool(
             &mut actor,
