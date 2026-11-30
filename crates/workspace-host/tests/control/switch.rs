@@ -1113,25 +1113,6 @@ fn the_cascade_alone_writes_the_row_too() {
     assert_eq!(studio.devices().len(), 1);
 }
 
-/// So does the cascade of the row that pairing again replaces: what its own delete took a trigger
-/// puts back, and takes the switch's row in its place.
-#[test]
-fn the_cascade_of_pairing_again_writes_the_row_too() {
-    let (studio, phone) = without_row(0);
-    DEVICES.with(|devices| devices.borrow_mut().push(phone.device.clone()));
-    leave_only(&studio, "control_keys");
-    tamper(
-        &studio,
-        "CREATE TRIGGER back AFTER DELETE ON control_keys
-         WHEN (SELECT count(*) FROM devices WHERE id = OLD.device_id) > 0 BEGIN
-         INSERT INTO control_keys VALUES (OLD.device_id, OLD.public_key, OLD.tag, OLD.code_tag);
-         DELETE FROM control_switch; END",
-    );
-    pair_again(&studio, &phone.id()).unwrap();
-    assert_eq!(given(&studio), (0, 0), "the cascade took it");
-    assert_eq!(stored(&studio), Some(("required".into(), 9)));
-}
-
 #[test]
 fn with_no_row_and_no_key_of_the_hosts_a_delete_is_not_saved() {
     let studio = studio();
@@ -2090,24 +2071,225 @@ fn way_5_off_the_row_alone_lost_once_no_key_or_exemption_is_left() {
     }
 }
 
-#[test]
-fn way_6_off_a_trigger_that_ignores_the_row_where_there_was_none_and_the_last_key_gone() {
+/// Objects in the table's place that have its five columns and keep no row, each not an ordinary
+/// table of those columns alone.
+fn other_tables() -> [(&'static str, &'static str); 3] {
+    [
+        (
+            "a generated column",
+            "DROP TABLE control_switch;
+             CREATE TABLE control_switch (id INTEGER PRIMARY KEY, state TEXT NOT NULL,
+                 number BLOB NOT NULL, change BLOB NOT NULL, tag BLOB NOT NULL,
+                 more AS (NULL) NOT NULL ON CONFLICT IGNORE);",
+        ),
+        (
+            "a virtual table with hidden columns",
+            "DROP TABLE control_switch;
+             CREATE VIRTUAL TABLE control_switch
+             USING fts5(id, state, number, change, tag, content='other');",
+        ),
+        (
+            "a virtual table with none",
+            "DROP TABLE control_switch;
+             CREATE VIRTUAL TABLE control_switch USING rtree(id, state, number, change, tag);",
+        ),
+    ]
+}
+/// Triggers that take the switch's row as it is written, or with the delete of a key or exemption.
+fn taking_triggers() -> [(&'static str, String); 3] {
+    let ignored = "CREATE TRIGGER no BEFORE INSERT ON control_switch
+                   BEGIN SELECT RAISE(IGNORE); END;";
+    let with_delete = ["control_keys", "control_exempt"].map(|table| {
+        format!(
+            "CREATE TRIGGER no_{table} AFTER DELETE ON {table}
+             BEGIN DELETE FROM control_switch; END;"
+        )
+    });
+    let with_delete = with_delete.concat();
+    [
+        ("the write ignored", format!("{NO_ROW} {ignored}")),
+        ("with the delete", with_delete.clone()),
+        (
+            "with the delete, the row gone",
+            NO_ROW.to_owned() + &with_delete,
+        ),
+    ]
+}
+const MEND: &str = "DROP TRIGGER IF EXISTS no; DROP TRIGGER IF EXISTS no_control_keys;
+                    DROP TRIGGER IF EXISTS no_control_exempt;";
+fn forgets_itself(studio: &Studio, phone: &mut Phone) -> Result<(), String> {
+    phone.check(studio);
+    phone.call(json!({"type": "control_forget"})).map(drop)
+}
+/// What takes away, the phone's own Forget too.
+fn all_takes() -> Vec<(&'static str, &'static str, Change)> {
+    let own: Change = forgets_itself;
+    let own = ("control_forget", "control_keys", own);
+    takes().into_iter().chain([own]).collect()
+}
+/// A host that is on, whose one device has only what is in the table.
+fn on_with_only(table: &str) -> (Studio, Phone) {
     let studio = studio();
-    let phone = required(&studio, "iPhone");
-    let mut other = Phone::pair(&studio, "iPad");
-    tamper(
-        &studio,
-        "DELETE FROM control_switch; CREATE TRIGGER no BEFORE INSERT ON control_switch
-         BEGIN SELECT RAISE(IGNORE); END;",
-    );
-    forget(&studio, &phone.id()).unwrap();
-    assert_eq!(
-        on_and_why(&studio),
-        (true, None),
-        "a write that reports success is believed"
-    );
-    let studio = restart(studio);
-    assert_off_unseen(&studio, &mut other, "way 6");
+    let mut phone = required(&studio, "iPhone");
+    exempt(&studio, &phone.id(), true).unwrap();
+    if table == "control_exempt" {
+        forget(&studio, &phone.id()).unwrap();
+    } else {
+        exempt(&studio, &phone.id(), false).unwrap();
+    }
+    phone.reconnect(&studio);
+    (studio, phone)
+}
+
+/// What was way 6 of the contract's section 10, and the trigger that was one of way 5.
+#[test]
+fn a_change_whose_row_is_not_there_at_its_end_has_not_happened() {
+    std::thread::scope(|scope| {
+        for (what, damage) in taking_triggers() {
+            scope.spawn(move || {
+                for (name, table, take) in all_takes() {
+                    let what = format!("{what}: {name} {table}");
+                    let (studio, mut phone) = on_with_only(table);
+                    tamper(&studio, &damage);
+                    let refused = take(&studio, &mut phone).expect_err(&what);
+                    assert!(refused.contains(NOT_SAVED), "{what}: {refused}");
+                    assert_eq!(count(&studio, table), 1, "{what}: it has not happened");
+                    assert_eq!(noted(&studio, ControlChangeKind::NotSaved), 1, "{what}");
+                    if studio.devices().len() == 1
+                        && studio.devices()[0].level == AccessLevel::Control
+                    {
+                        let standing = device(&studio, &phone.id()).standing;
+                        assert_eq!(standing, ControlStanding::NoKey, "{what}: denied");
+                    }
+                    let studio = restart(studio);
+                    assert!(on_and_why(&studio).0, "{what}: after a restart");
+                    // Once the trigger is gone, it is taken and the row stays.
+                    tamper(&studio, MEND);
+                    let _ = forget(&studio, &phone.id());
+                    let _ = exempt(&studio, &phone.id(), false);
+                    assert_eq!(given(&studio), (0, 0), "{what}");
+                    let studio = restart(studio);
+                    assert!(on_and_why(&studio).0, "{what}: with none left");
+                }
+            });
+        }
+    });
+}
+
+/// The delete that the device's row takes along, alone.
+#[test]
+fn a_cascade_that_takes_the_row_has_not_happened() {
+    for pairs in [true, false] {
+        let (studio, phone) = on_with_only("control_keys");
+        tamper(
+            &studio,
+            "CREATE TRIGGER no BEFORE DELETE ON control_keys
+             WHEN (SELECT count(*) FROM devices WHERE id = OLD.device_id) > 0
+             BEGIN SELECT RAISE(IGNORE); END;
+             CREATE TRIGGER taken AFTER DELETE ON control_keys
+             BEGIN DELETE FROM control_switch; END;",
+        );
+        let refused = match pairs {
+            true => {
+                DEVICES.with(|devices| devices.borrow_mut().push(phone.device.clone()));
+                pair_again(&studio, &phone.id()).map(drop)
+            }
+            false => remove(&studio, &phone.id()).map(drop),
+        };
+        refused.expect_err("it takes the row");
+        assert_eq!(given(&studio), (1, 0), "pairs: {pairs}");
+        let studio = restart(studio);
+        assert_eq!(on_and_why(&studio), (true, None), "pairs: {pairs}");
+    }
+}
+
+#[test]
+fn what_gives_stores_nothing_where_the_row_it_writes_is_not_there_at_its_end() {
+    for (name, change) in gives() {
+        let (studio, mut phone) = without_row(0);
+        let (_, damage) = &taking_triggers()[0];
+        tamper(&studio, damage);
+        if name == "exemption" {
+            tamper(&studio, "DELETE FROM control_exempt");
+        }
+        let stored = |studio: &Studio| (rows_in_keys(studio), rows_of(studio, "control_exempt"));
+        let before = stored(&studio);
+        change(&studio, &mut phone).expect_err(name);
+        assert_eq!(stored(&studio), before, "{name}");
+        assert_eq!(switch_row(&studio), None, "{name}");
+    }
+}
+/// The keys, without their codes.
+fn rows_in_keys(studio: &Studio) -> Vec<(String, Vec<u8>)> {
+    let store = store(studio);
+    let mut statement = store
+        .prepare("SELECT device_id, public_key FROM control_keys")
+        .unwrap();
+    let rows = statement.query_map([], |row| Ok((row.get(0)?, row.get(1)?)));
+    rows.unwrap().map(Result::unwrap).collect()
+}
+
+/// What is written in place of the row is not the row.
+#[test]
+fn a_row_changed_as_it_is_written_is_not_the_one_that_was_written() {
+    for (what, instead) in [
+        (
+            "not sealed",
+            (|_| "UPDATE control_switch SET tag = x'00';".into()) as fn(&KeyPair) -> String,
+        ),
+        ("an older good row", |key| numbered(key, "required", 3)),
+        ("the same one, off", |key| numbered(key, "not_required", 9)),
+    ] {
+        let (studio, phone) = without_row(0);
+        let instead = instead(&studio.key);
+        tamper(
+            &studio,
+            &format!("CREATE TRIGGER no AFTER INSERT ON control_switch BEGIN {instead} END;"),
+        );
+        let refused = forget(&studio, &phone.id()).expect_err(what);
+        assert!(refused.contains(NOT_SAVED), "{what}: {refused}");
+        assert_eq!(given(&studio), (1, 1), "{what}");
+    }
+}
+
+/// They are left like any other columns, so what is changed over them is saved and the next start
+/// is on.
+#[test]
+fn a_table_with_more_than_its_columns_is_on_and_off_works_over_it() {
+    std::thread::scope(|scope| {
+        for (what, damage) in other_tables() {
+            scope.spawn(move || {
+                for (name, table, take) in all_takes() {
+                    let what = format!("{what}: {name} {table}");
+                    let (studio, mut phone) = on_with_only(table);
+                    tamper(&studio, damage);
+                    take(&studio, &mut phone).unwrap_or_else(|e| panic!("{what}: {e}"));
+                    assert_eq!(given(&studio), (0, 0), "{what}");
+                    let studio = restart(studio);
+                    assert_eq!(on_and_why(&studio), (true, Some(Unreadable)), "{what}");
+                }
+                // At a start, with a key and with nothing, and off from there.
+                for left in ["", "DELETE FROM control_keys;"] {
+                    let studio = studio();
+                    Phone::enrolled(&studio, "iPhone");
+                    let studio = edited(studio, sql(format!("{damage} {left}")));
+                    let on = (true, Some(Unreadable));
+                    assert_eq!(on_and_why(&studio), on, "{what}, {left}");
+                    set(&studio, false).unwrap_or_else(|e| panic!("{what}: {e}"));
+                    assert_eq!(stored(&studio), Some(("not_required".into(), 1)), "{what}");
+                    let studio = restart(studio);
+                    assert_eq!(on_and_why(&studio), (false, None), "{what}, {left}");
+                }
+                // And in the place of a row that was read.
+                let studio = studio();
+                required(&studio, "iPhone");
+                tamper(&studio, damage);
+                set(&studio, false).unwrap_or_else(|e| panic!("{what}: {e}"));
+                let studio = restart(studio);
+                assert_eq!(on_and_why(&studio), (false, None), "{what}");
+            });
+        }
+    });
 }
 
 #[test]

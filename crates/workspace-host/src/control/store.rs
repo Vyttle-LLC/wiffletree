@@ -268,8 +268,10 @@ impl Host {
     ) -> Result<Option<Held>> {
         let transaction = self.immediate()?;
         let host = Some(host);
-        let kept = self.keep_control_switch(&Seal { host, switch })?;
+        let seal = Seal { host, switch };
+        let kept = self.keep_control_switch(&seal)?;
         write()?;
+        self.ensure_control_switch_kept(&seal, kept.as_ref())?;
         transaction.commit()?;
         Ok(kept)
     }
@@ -297,6 +299,19 @@ impl Host {
         self.make_control_switch()?;
         self.insert_control_switch(host, seal.switch.state_to_keep(), &row)?;
         Ok(Some(row))
+    }
+    /// At the end of such a transaction: the row is there, and if it was written, it is that one.
+    /// A trigger, or what is in the table's place, may have taken it meanwhile without an error.
+    fn ensure_control_switch_kept(&self, seal: &Seal, written: Option<&Held>) -> Result<()> {
+        let kept = match (self.stored_control_switch(seal.host), written) {
+            (StoredSwitch::Good { required, row }, Some(written)) => {
+                switch::state_name(required) == seal.switch.state_to_keep() && row == *written
+            }
+            (StoredSwitch::Missing, _) | (_, Some(_)) => false,
+            (_, None) => true,
+        };
+        ensure!(kept, "The store did not keep the switch's row");
+        Ok(())
     }
     fn make_control_switch(&self) -> Result<()> {
         Ok(self.db.execute_batch(&format!(
@@ -388,9 +403,11 @@ impl Host {
         if (self.db).query_row(gone, [], |row| row.get(0))? {
             return Ok(StoredSwitch::Missing);
         }
-        let ours = "SELECT (SELECT type FROM sqlite_schema
-             WHERE type != 'trigger' AND name = 'control_switch') IS 'table' AND ?1 IS (SELECT group_concat(name, ',') FROM
-             (SELECT name FROM pragma_table_info('control_switch') ORDER BY cid))";
+        // An ordinary table, so no virtual one, with no hidden or generated column beside its own.
+        let ours = "SELECT (SELECT type FROM pragma_table_list('control_switch')
+             WHERE schema = 'main' AND name = 'control_switch') IS 'table'
+             AND ?1 IS (SELECT group_concat(name, ',') FROM
+             (SELECT name FROM pragma_table_xinfo('control_switch') ORDER BY cid))";
         let ours: bool = (self.db).query_row(ours, [SWITCH_COLUMNS], |row| row.get(0))?;
         ensure!(ours, "The switch's table is not this host's");
         let sql = format!("SELECT {SWITCH_COLUMNS} FROM control_switch LIMIT 2");
@@ -468,6 +485,7 @@ impl Host {
         let transaction = self.immediate()?;
         let kept = self.keep_control_switch(seal)?;
         let deleted = self.db.execute(&sql, [device])?;
+        self.ensure_control_switch_kept(seal, kept.as_ref())?;
         transaction.commit()?;
         Ok((deleted > 0, kept))
     }
@@ -487,6 +505,9 @@ impl Host {
             false => None,
         };
         let written = write()?;
+        if takes {
+            self.ensure_control_switch_kept(seal, kept.as_ref())?;
+        }
         transaction.commit()?;
         Ok((written, kept))
     }
@@ -580,10 +601,11 @@ impl Host {
         // What is spent is what was looked at: no one else writes in between.
         let transaction = self.immediate()?;
         let device = self.recoverable_control(host, device_id, code, public_key, terminal_key)?;
-        let kept = self.keep_control_switch(&Seal {
+        let seal = Seal {
             host: Some(host),
             switch,
-        })?;
+        };
+        let kept = self.keep_control_switch(&seal)?;
         self.set_control_key(host, &device, public_key)?;
         let record = Record::Change {
             kind: ControlChangeKind::Recovered,
@@ -591,6 +613,7 @@ impl Host {
             place: Place::Both,
         };
         self.add_control_record(&record, at)?;
+        self.ensure_control_switch_kept(&seal, kept.as_ref())?;
         transaction.commit()?;
         Ok((pairing::key_id(public_key), kept))
     }
