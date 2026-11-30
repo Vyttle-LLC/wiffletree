@@ -5,7 +5,7 @@ An approval's prompt lists facts and never says why the human is asked or what e
 ## What Changes
 
 - **`Attention.card`.** Beside an unchanged `prompt`: the question, the reason, the risks and what each choice does, as fixed sentences chosen by stored facts. An agent's words are only in its marked blocks. An approval's card is made again for each snapshot and is not stored.
-- **The reason is frozen.** A publish request stores why its item was raised, and a retarget the kind of its reason. An answer covers every step only when the frozen reason and the rules of now both say so, and a step the card promised to ask for asks again even when nothing would ask by then. This is the one place where an approval covers less than before.
+- **The reason is frozen.** A publish request stores why its item was raised, and a retarget the kind of its reason. An answer covers every step only when the frozen reason and the rules of now both say so, and a step the card promised to ask for asks again even when nothing would ask by then. These are the two places where an approval covers less than before, and a change of owner can only make an answer cover less.
 - **A revision.** `ResolveAttention` gains an optional `revision`. An approval that names another card than the item has is refused and resolves nothing. A denial never is, and an answer without a revision is taken as before.
 - **What changes while it waits** changes the card: a newer review and a branch with other changes take the approving button away. The branch is looked at off the host thread, with the check the answer makes.
 - **A note** tells the human that something they approved did not happen, or may or may not have.
