@@ -23,6 +23,7 @@ mod issues;
 pub mod job;
 mod launch;
 pub mod login_shell;
+mod merge_word;
 mod merging;
 mod messages;
 mod models;
@@ -57,6 +58,7 @@ pub use host::*;
 pub use index::WorkspaceIndex;
 pub use issues::*;
 pub use launch::*;
+pub use merge_word::*;
 pub use merging::*;
 pub use messages::*;
 pub use models::*;
@@ -1087,6 +1089,10 @@ pub struct Snapshot {
     /// out.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub pull_requests_unwatched: Option<BTreeMap<String, u64>>,
+    /// The open pull requests of open projects that only the human can merge, or that have the
+    /// coordinator's word, each with the host's answer. Older hosts leave it out.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub pull_request_answers: Option<Vec<PullRequestAnswer>>,
     /// Sessions with a `blocked` report their parent has not answered.
     #[serde(default)]
     pub questions_waiting: Vec<QuestionsWaiting>,
@@ -2340,9 +2346,20 @@ pub struct Ticket {
     /// PR keeper's pushes leave it alone.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub published_cycle: Option<u32>,
+    /// The verification cycle whose review the last push was checked against, the PR keeper's
+    /// pushes included. Not set by older hosts, for which `published_cycle` stands in.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub pushed_cycle: Option<u32>,
     /// What the PR keeper did to the ticket's branch.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub keeper: Option<Keeper>,
+    /// The coordinator's word on merging the pull request. Only `mark_ticket` sets it; a save of
+    /// the ticket keeps the stored one and adds what makes it look again.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub merge_word: Option<MergeWord>,
+    /// Where the coordinator last gave or took back its word, so it is not asked there.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub word_head: Option<WordHead>,
 }
 /// The PR keeper's record of a ticket.
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]

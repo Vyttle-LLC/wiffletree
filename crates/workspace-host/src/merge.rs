@@ -365,6 +365,9 @@ fn recheck_stored(job: &Job) -> Result<()> {
     });
     ensure!(running, "This merge request was withdrawn");
     ensure!(ticket.is_open(), "The ticket is now {}", ticket.state);
+    if let Some(why) = merge_word::stops_merge(&ticket) {
+        bail!("{}", capitalized(&why));
+    }
     ensure!(
         ticket.running_cycle().is_none()
             && ticket.verification.as_ref().map(|v| v.cycle) == Some(job.request.cycle),
@@ -556,6 +559,7 @@ impl Host {
             ticket.retargeting.is_none(),
             "A change of this ticket's base runs or waits for the human; merge it once that ends. Nothing was merged"
         );
+        merge_word::refuse_merge(&ticket)?;
         let waived = waived.map(one_line_reason).transpose()?;
         let checked = self.merge_checks(&ticket, waived)?;
         ticket.merging = Some(MergeRequest {
@@ -583,6 +587,9 @@ impl Host {
     /// overrides them.
     fn merge_checks(&self, ticket: &Ticket, waived: Option<&str>) -> Result<Checked> {
         ensure!(ticket.is_open(), "Ticket is already {}", ticket.state);
+        if let Some(why) = merge_word::stops_merge(ticket) {
+            bail!("{why}. Nothing was merged");
+        }
         let pr = ticket.open_pull_request().context(
             "The ticket has no open pull request; publish it with publish_ticket first. Nothing was merged",
         )?;
@@ -715,6 +722,7 @@ impl Host {
                 && matches!(request.stage, MergeStage::Checking | MergeStage::Rechecking)
                 && request.may_merge()
                 && ticket.is_open()
+                && merge_word::stops_merge(&ticket).is_none()
                 && ticket.verification.as_ref().map(|v| v.cycle) == Some(request.cycle)
         });
         let Some(request) = ready else {
@@ -764,6 +772,7 @@ impl Host {
             _ if ticket.verification.as_ref().map(|v| v.cycle) != Some(request.cycle) => {
                 "a new verification cycle started".into()
             }
+            _ if let Some(why) = merge_word::stops_merge(&ticket) => why,
             Decided::HeadMoved(head) => match self.follow_head(&ticket, &request, &head) {
                 Ok(()) => {
                     request.head = head;
@@ -2190,6 +2199,221 @@ mod tests {
             assert_eq!(statuses, ["open", "merged"], "accepted: {accepted}");
             assert_eq!(state(&f.host, &issue), IssueState::Done);
         }
+    }
+
+    const HELD: &str = "It waits for the other half";
+    /// Marks PR #180 held by its coordinator.
+    fn hold(f: &mut Fixture) -> Value {
+        let ticket = f.ticket();
+        let pr = ticket.pull_request.unwrap();
+        let args = json!({"ticket_id": ticket.id, "word": "held", "number": pr.number,
+            "head": pr.head, "base": pr.base, "reason": HELD, "lifts": [{"recheck": ticket.id}]});
+        let caller = coordinator(f);
+        merge_word::tests::mark(&mut f.host, &caller, args).unwrap()
+    }
+
+    #[test]
+    fn a_held_or_look_again_pull_request_is_refused_and_only_its_coordinator_is_told_the_reason() {
+        let (mut f, fake) = ready();
+        hold(&mut f);
+        let result = merge(&mut f, &fake, None);
+        refused(
+            &f,
+            &fake,
+            result,
+            &format!("Your reason for holding it: {HELD}"),
+        );
+        let implementer = f.implementer.id.clone();
+        let error = merge_as(&mut f, &fake, &implementer, None).unwrap_err();
+        assert!(!format!("{error:#}").contains(HELD));
+        // Look again, whatever it was, is neither held nor free.
+        let mut ticket = f.ticket();
+        ticket.pull_request.as_mut().unwrap().base = "elsewhere".into();
+        f.host.save_ticket(&ticket).unwrap();
+        ticket.pull_request.as_mut().unwrap().base = BASE.into();
+        f.host.save_ticket(&ticket).unwrap();
+        let result = merge(&mut f, &fake, None);
+        refused(
+            &f,
+            &fake,
+            result,
+            "needs another look, because its base changed",
+        );
+        // The marks the human's own merge needs stop it too, once they no longer stand.
+        let mut word = f.ticket();
+        let mark = word.merge_word.as_mut().unwrap();
+        (mark.kind, mark.reason) = (WordKind::Ready, None);
+        let data = serde_json::to_string(&word).unwrap();
+        (f.host.db)
+            .execute("UPDATE tickets SET data=?2 WHERE id=?1", [&word.id, &data])
+            .unwrap();
+        let result = merge(&mut f, &fake, None);
+        refused(&f, &fake, result, "needs another look");
+        let pr = f.ticket().pull_request.unwrap();
+        let args = json!({"ticket_id": f.ticket, "word": "withdraw", "number": pr.number,
+            "head": pr.head, "base": pr.base});
+        {
+            let caller = coordinator(&f);
+            merge_word::tests::mark(&mut f.host, &caller, args).unwrap();
+        }
+        assert_eq!(merge(&mut f, &fake, None).unwrap()["status"], "merged");
+    }
+
+    #[test]
+    fn a_hold_set_while_github_is_read_ends_the_request() {
+        for waits in [false, true] {
+            let (mut f, fake) = ready();
+            if waits {
+                fake.set(180, "mergeStateStatus", json!("UNKNOWN"));
+            }
+            let job = (f.host)
+                .merge_ticket(&coordinator(&f), &f.ticket.clone(), None)
+                .unwrap();
+            let outcome = run(&job, &fake.tools);
+            assert_eq!(hold(&mut f).get("note"), None);
+            let error = f.host.record_merge(outcome, true).err().unwrap();
+            let error = format!("{error:#}");
+            assert!(error.contains("the coordinator holds PR #180"), "{error}");
+            assert!(!error.contains(HELD), "{error}");
+            assert!(f.ticket().merging.is_none());
+            assert!(fake.merges().is_empty());
+        }
+    }
+
+    #[test]
+    fn a_hold_withdraws_a_request_that_waits_and_its_card() {
+        // For its checks.
+        let (mut f, fake) = ready();
+        fake.set(180, "mergeStateStatus", json!("UNKNOWN"));
+        merge(&mut f, &fake, None).unwrap();
+        hold(&mut f);
+        assert!(f.ticket().merging.is_none());
+        fake.set(180, "mergeStateStatus", json!("CLEAN"));
+        pass(&mut f, &fake);
+        assert!(fake.merges().is_empty());
+        let told = messages(&f.host);
+        assert_eq!(told.len(), 1);
+        assert!(told[0].contains("the coordinator held the pull request"));
+        assert!(!told[0].contains(HELD));
+        // For the human.
+        let (mut f, fake) = ready();
+        f.review(VerificationOutcome::Blocked);
+        merge(&mut f, &fake, None).unwrap();
+        let item = f.open_items().remove(0);
+        let waiting = f.ticket().merging;
+        hold(&mut f);
+        assert!(f.open_items().is_empty());
+        assert!(f.ticket().merging.is_none());
+        // An answer that was on its way merges nothing either.
+        let mut ticket = f.ticket();
+        ticket.merging = waiting;
+        f.host.save_ticket(&ticket).unwrap();
+        assert!(f.host.answer_merge(&item.id, true).unwrap().is_none());
+        assert!(fake.merges().is_empty());
+    }
+
+    #[test]
+    fn a_hold_set_before_the_merge_is_sent_stops_it_and_one_set_after_says_so() {
+        let (mut f, fake) = ready();
+        let sending = ready_to_send(&mut f, &fake);
+        let marked = hold(&mut f);
+        assert!(
+            marked["note"]
+                .as_str()
+                .unwrap()
+                .contains("may have been sent")
+        );
+        let error = settle(&mut f, &fake, &sending, true).unwrap_err();
+        assert!(format!("{error:#}").contains("holds PR #180"), "{error:#}");
+        assert!(fake.merges().is_empty());
+        assert!(f.ticket().merging.is_none());
+
+        let (mut f, fake) = ready();
+        let sending = ready_to_send(&mut f, &fake);
+        let outcome = run(&sending, &fake.tools);
+        hold(&mut f);
+        let (merged, _) = f.host.record_merge(outcome, true).unwrap();
+        assert_eq!(merged["status"], "merged");
+        assert_eq!(fake.merges().len(), 1);
+    }
+
+    #[test]
+    fn a_look_again_set_before_the_merge_is_sent_stops_it() {
+        let (mut f, fake) = ready();
+        let sending = ready_to_send(&mut f, &fake);
+        hold(&mut f);
+        let mut ticket = f.ticket();
+        ticket.pull_request.as_mut().unwrap().base = "elsewhere".into();
+        f.host.save_ticket(&ticket).unwrap();
+        ticket.pull_request.as_mut().unwrap().base = BASE.into();
+        f.host.save_ticket(&ticket).unwrap();
+        let error = settle(&mut f, &fake, &sending, true).unwrap_err();
+        assert!(
+            format!("{error:#}").contains("needs another look"),
+            "{error:#}"
+        );
+        assert!(fake.merges().is_empty());
+    }
+
+    #[test]
+    fn a_restart_keeps_a_hold_over_a_merge_that_was_decided_or_waited() {
+        for stage in [MergeStage::Merging, MergeStage::Rechecking] {
+            let (mut f, fake) = ready();
+            ready_to_send(&mut f, &fake);
+            hold(&mut f);
+            let mut ticket = f.ticket();
+            ticket.merging.as_mut().unwrap().stage = stage;
+            f.host.save_ticket(&ticket).unwrap();
+            let mut f = restart(f);
+            let jobs = f.host.interrupted_merges().unwrap();
+            for job in jobs {
+                settle(&mut f, &fake, &job, false).unwrap();
+            }
+            pass(&mut f, &fake);
+            assert!(fake.merges().is_empty());
+            assert!(f.ticket().merging.is_none());
+            let result = merge(&mut f, &fake, None);
+            refused(&f, &fake, result, HELD);
+        }
+    }
+
+    #[test]
+    fn a_parents_merge_moves_a_held_child_to_look_again_in_the_same_save() {
+        let (mut f, fake) = ready();
+        let parent = f.ticket();
+        let child = (f.host)
+            .create_stacked_ticket(
+                &coordinator(&f),
+                &parent.repository_id,
+                "Child",
+                "Do",
+                Some(&parent.id),
+            )
+            .unwrap();
+        let mut stacked = child.clone();
+        stacked.pull_request = parent.pull_request.clone();
+        let pr = stacked.pull_request.as_mut().unwrap();
+        (pr.number, pr.base) = (181, parent.branch.clone());
+        f.host.save_ticket(&stacked).unwrap();
+        (fake.github.lock().unwrap().prs).insert(181, pr_json("c81f04d", &parent.branch));
+        let args = json!({"ticket_id": child.id, "word": "held", "number": 181, "head": f.head(),
+            "base": parent.branch, "reason": HELD, "lifts": [{"recheck": child.id}]});
+        {
+            let caller = coordinator(&f);
+            merge_word::tests::mark(&mut f.host, &caller, args).unwrap();
+        }
+        merge(&mut f, &fake, None).unwrap();
+        let word = f.host.ticket(&child.id).unwrap().merge_word.unwrap();
+        assert_eq!(word.look_again[0].cause, Cause::Base(BASE.into()));
+        let error = f
+            .host
+            .merge_ticket(&coordinator(&f), &child.id, None)
+            .err()
+            .unwrap();
+        assert!(
+            format!("{error:#}").contains("its base changed"),
+            "{error:#}"
+        );
     }
 
     #[test]

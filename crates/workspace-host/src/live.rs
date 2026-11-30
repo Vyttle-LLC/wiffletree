@@ -205,13 +205,6 @@ impl Host {
             })
             .context("Ticket not found")
     }
-    pub(crate) fn save_ticket(&self, ticket: &Ticket) -> Result<()> {
-        self.db.execute(
-            "UPDATE tickets SET data=?2 WHERE id=?1",
-            params![ticket.id, encode(ticket)?],
-        )?;
-        Ok(())
-    }
     pub fn assign_ticket(
         &mut self,
         ticket_id: &str,

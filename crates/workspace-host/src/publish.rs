@@ -939,6 +939,7 @@ impl Host {
         let result = match outcome.result {
             StepResult::Pushed { already } => {
                 ticket.pushed = Some(request.commit.clone());
+                ticket.pushed_cycle = Some(request.cycle);
                 if !request.keeper {
                     ticket.published_cycle = Some(request.cycle);
                 }

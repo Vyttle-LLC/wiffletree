@@ -406,7 +406,10 @@ impl Creation {
             retargeting: None,
             pushed: None,
             published_cycle: None,
+            pushed_cycle: None,
             keeper: None,
+            merge_word: None,
+            word_head: None,
         };
 
         let reserved = ReservedCreation {

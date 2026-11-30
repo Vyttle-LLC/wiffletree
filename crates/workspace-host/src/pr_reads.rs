@@ -113,6 +113,12 @@ impl Reads {
             state.discount(&names);
         }
     }
+    /// The ticket's read, if its age can be told.
+    pub(crate) fn read(&self, ticket: &str, at: i64) -> Option<PullRequestRead> {
+        let state = self.state();
+        let entry = state.entries.get(ticket)?;
+        entry.read.clone().filter(|_| entry.sent.held(at))
+    }
     /// Removes the row's entries, as a pass does before it saves.
     pub(crate) fn forget(&self, repository: &str) {
         self.state()

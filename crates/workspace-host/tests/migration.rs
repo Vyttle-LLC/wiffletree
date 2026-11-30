@@ -746,3 +746,23 @@ fn a_store_from_a_newer_application_is_refused() {
     assert!(Host::open_set_up(directory.path()).is_err());
     assert_eq!(version(directory.path()), 11);
 }
+
+#[test]
+fn a_mark_moves_with_its_ticket_to_look_again() {
+    let f = fixture();
+    let db = Connection::open(f.home.join("workspace.sqlite3")).unwrap();
+    let word = serde_json::json!({"id": "w", "kind": "held", "number": 4, "head": "h",
+        "base": "main", "reason": "It waits", "at": 1, "lifts": [{"merged": "o/r#3"}]});
+    db.execute(
+        "UPDATE tickets SET data=json_set(data,'$.merge_word',json(?2)) WHERE id=?1",
+        params![f.open.id, word.to_string()],
+    )
+    .unwrap();
+    drop(db);
+    let host = Host::open_set_up(&f.home).unwrap();
+    let moved = host.ticket(&f.open.id).unwrap().merge_word.unwrap();
+    let causes: Vec<_> = moved.look_again.into_iter().map(|l| l.cause).collect();
+    assert_eq!(causes, [workspace_core::Cause::Moved]);
+    assert_eq!(moved.reason.as_deref(), Some("It waits"));
+    assert!(host.ticket(&f.closed.id).unwrap().merge_word.is_none());
+}

@@ -101,6 +101,15 @@ fn retire(db: &Connection, sessions: &[Session], retired: &Session) -> Result<()
         "UPDATE tickets SET coordinator_id=?2,data=json_set(data,'$.coordinator_id',?2,'$.repository_id',?3) WHERE coordinator_id=?1",
         params![retired.id, main.id, repository],
     )?;
+    for mut ticket in tickets.iter().cloned() {
+        if let Some(word) = &mut ticket.merge_word {
+            word.look(Cause::Moved, now());
+            db.execute(
+                "UPDATE tickets SET data=json_set(data,'$.merge_word',json(?2)) WHERE id=?1",
+                params![ticket.id, encode(word)?],
+            )?;
+        }
+    }
     let children: Vec<&Session> = sessions
         .iter()
         .filter(|s| s.parent_id.as_ref() == Some(&retired.id))

@@ -101,6 +101,7 @@ fn the_tool_list_offers_ticket_tools_and_no_repository_coordinator_tools() {
             "accept_ticket",
             "publish_ticket",
             "merge_ticket",
+            "mark_ticket",
             "set_ticket_base",
             "close_ticket",
             "list_issues",
@@ -426,7 +427,7 @@ fn bundled_instructions_describe_the_flat_hierarchy() {
         }
     }
     let coordinator = core(Role::ProjectOrchestrator);
-    assert!(coordinator.contains("Project coordinator core — v22"));
+    assert!(coordinator.contains("Project coordinator core — v23"));
     // Naming and filing rules, and the parent's duty to escalate what it has no decision for.
     for rule in [
         "Prefer adding a ticket to your own project",
