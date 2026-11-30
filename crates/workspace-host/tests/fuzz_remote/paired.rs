@@ -195,7 +195,7 @@ const VIEW_ONLY: [&str; 56] = [
     "list_folder",
 ];
 /// What no device may ask for.
-const ONLY_THE_HOST: [&str; 22] = [
+const ONLY_THE_HOST: [&str; 34] = [
     "remote_access",
     "set_remote_access",
     "open_pairing",
@@ -218,6 +218,32 @@ const ONLY_THE_HOST: [&str; 22] = [
     "terminal_set_network",
     "terminal_dismiss_note",
     "terminal_remove_not_allowed",
+    "control_access",
+    "control_history",
+    "control_enroll_open",
+    "control_enroll_close",
+    "control_allow",
+    "control_decline",
+    "control_disable",
+    "control_exempt",
+    "control_make_code",
+    "control_set_required",
+    "control_dismiss_note",
+    "control_remove_not_allowed",
+];
+const NO_CHECK: &str = "Face ID for Control is not available in this version of Wiffletree";
+/// What a Control device may give and is still refused, with why: no setup code is ever shown
+/// here, and no host makes the check yet.
+const REFUSED_AT_CONTROL: [(&str, &str); 6] = [
+    (
+        "control_enroll",
+        "That code no longer works. Show a new one on Studio Mac",
+    ),
+    ("control_nonce", NO_CHECK),
+    ("control_check", NO_CHECK),
+    ("control_resume", NO_CHECK),
+    ("control_recover", NO_CHECK),
+    ("control_forget", NO_CHECK),
 ];
 /// The refusals `docs/remote-protocol.md` gives. A command that ran and then failed says
 /// something else.
@@ -241,6 +267,15 @@ fn allowed(tag: &str, level: AccessLevel) -> bool {
     match level {
         AccessLevel::ViewOnly => VIEW_ONLY.contains(&tag),
         AccessLevel::Control => !ONLY_THE_HOST.contains(&tag),
+    }
+}
+/// Whether the answer is the refusal the command gets at `level`, for one that gets one always.
+fn refused_as_listed(tag: &str, level: AccessLevel, answer: &Value) -> bool {
+    let listed = (REFUSED_AT_CONTROL.iter())
+        .find(|(listed, _)| *listed == tag && level == AccessLevel::Control);
+    match listed {
+        Some((_, why)) => answer["error"] == *why,
+        None => allowed(tag, level) || refused(answer),
     }
 }
 fn tag_of(command: &Command) -> String {
@@ -467,8 +502,12 @@ fn commands(target: &str, level: AccessLevel) {
                     request,
                     answer
                 );
-                if versioned && !allowed(&tag_of(&parsed.command), level) {
-                    prop_assert!(refused(&answer), "{request} was not refused: {answer}");
+                if versioned {
+                    let tag = tag_of(&parsed.command);
+                    prop_assert!(
+                        refused_as_listed(&tag, level, &answer),
+                        "{request} was not refused: {answer}"
+                    );
                 }
             }
             // Reading the state starts programs, so most cases leave it to a later one.
@@ -524,7 +563,12 @@ fn every_command_is_allowed_or_refused_as_the_access_table_says() {
     sandbox();
     let studio = Studio::start(0);
     studio.on();
-    for tag in VIEW_ONLY.iter().chain(&ONLY_THE_HOST) {
+    let refused_at_control = REFUSED_AT_CONTROL.iter().map(|(tag, _)| tag);
+    for tag in VIEW_ONLY
+        .iter()
+        .chain(&ONLY_THE_HOST)
+        .chain(refused_at_control.clone())
+    {
         assert!(
             samples::tags().iter().any(|t| t == tag),
             "{tag} is not a command"
@@ -535,14 +579,19 @@ fn every_command_is_allowed_or_refused_as_the_access_table_says() {
         let mut device = paired(&studio, &key, level);
         for tag in samples::tags() {
             let allowed = allowed(&tag, level);
-            // At Control, what is allowed runs in the fuzz target.
-            if allowed && level == AccessLevel::Control {
+            // At Control, what is allowed and not always refused runs in the fuzz target.
+            let always_refused = refused_at_control.clone().any(|refused| *refused == tag);
+            if allowed && level == AccessLevel::Control && !always_refused {
                 continue;
             }
             let sample = samples::sample(&tag, &device.ids).unwrap();
             let answer = reply(&mut device.connection, edited(&sample, &[])).unwrap();
             let answer = answer.expect("the connection stays open");
             assert_eq!(!refused(&answer), allowed, "{level:?} {tag}: {answer}");
+            assert!(
+                refused_as_listed(&tag, level, &answer),
+                "{level:?} {tag}: {answer}"
+            );
         }
     }
 }
