@@ -427,7 +427,10 @@ fn bundled_instructions_describe_the_flat_hierarchy() {
         }
     }
     let coordinator = core(Role::ProjectOrchestrator);
-    assert!(coordinator.contains("Project coordinator core — v23"));
+    assert!(coordinator.contains("Project coordinator core — v24"));
+    // A coordinator may name a provider, never a model.
+    assert!(coordinator.contains("You never choose a model, though you may name a provider."));
+    assert!(coordinator.contains("pass provider: claude or codex to assign_ticket"));
     // Naming and filing rules, and the parent's duty to escalate what it has no decision for.
     for rule in [
         "Prefer adding a ticket to your own project",
@@ -470,7 +473,12 @@ fn bundled_instructions_describe_the_flat_hierarchy() {
     }
     for role in agent_roles() {
         let core = core(role);
-        assert!(core.contains("Wiffletree communication contract — v14"));
+        assert!(core.contains("Wiffletree communication contract — v15"));
+        assert!(
+            core.contains(
+                "a coordinator may name a provider for an agent it assigns, never a model"
+            )
+        );
         // Every role is told to send a file as a Markdown link to its absolute path.
         assert!(core.contains(
             "When you point the human to a file, write a Markdown link to its absolute path, such as [mockup.html](/Users/me/project/mockup.html), wrapping a path with spaces in angle brackets. Never write a shell command to open it, a code block or a file:// URL."
@@ -625,7 +633,7 @@ fn the_assignment_tools_ask_for_a_job_and_small_work_never_a_model() {
     for schema in [&assign, &verify] {
         let properties = &schema["inputSchema"]["properties"];
         assert_eq!(properties["small"]["type"], "boolean");
-        for removed in ["profile", "reason", "verifiers"] {
+        for removed in ["profile", "verifiers"] {
             assert!(properties.get(removed).is_none(), "{removed}");
         }
         let description = schema["description"].as_str().unwrap();
@@ -635,6 +643,24 @@ fn the_assignment_tools_ask_for_a_job_and_small_work_never_a_model() {
     assert_eq!(
         assign["inputSchema"]["properties"]["like"]["type"],
         "string"
+    );
+    // A coordinator may name a provider, with its reason, only on assign_ticket.
+    assert_eq!(
+        assign["inputSchema"]["properties"]["provider"]["enum"],
+        json!(["claude", "codex"])
+    );
+    assert_eq!(
+        assign["inputSchema"]["properties"]["reason"]["type"],
+        "string"
+    );
+    for argument in ["provider", "reason"] {
+        assert!(verify["inputSchema"]["properties"].get(argument).is_none());
+    }
+    assert!(
+        verify["description"]
+            .as_str()
+            .unwrap()
+            .contains("It takes no provider: name one on assign_ticket or through a council.")
     );
     assert!(
         assign["description"]
@@ -651,7 +677,7 @@ fn the_assignment_tools_ask_for_a_job_and_small_work_never_a_model() {
     );
     // The coordinator's fixed core says the same, and no longer asks for exact models.
     let core = core(Role::ProjectOrchestrator);
-    assert!(core.contains("You never choose models."), "{core}");
+    assert!(core.contains("You never choose a model"), "{core}");
     assert!(!core.contains("pass them as profile"));
     let coordinating = provider::skill(Role::ProjectOrchestrator);
     assert!(!coordinating.contains("give a reason that names the deciding factor"));

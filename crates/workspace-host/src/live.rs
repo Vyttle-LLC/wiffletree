@@ -79,6 +79,7 @@ impl Host {
             reason: "Chosen by you".into(),
             revision: self.model_selection()?.revision,
             at: now(),
+            requested: None,
         });
         self.db.execute(
             "UPDATE sessions SET data=?2 WHERE id=?1",
@@ -962,10 +963,8 @@ impl Host {
                     role != Role::Keeper,
                     "Only Wiffletree starts PR keeper agents"
                 );
-                refuse_model_arguments(
-                    &args,
-                    &["profile", "reason", "size", "complexity", "provider"],
-                )?;
+                refuse_model_arguments(&args, &["profile", "size", "complexity"])?;
+                let request = requested_provider(&args)?;
                 let small = small_work(&args)?;
                 let focus = args["focus"].as_str();
                 if let Some(existing) = self.existing_assignment(&ticket.id, role, focus)? {
@@ -973,7 +972,10 @@ impl Host {
                 }
                 let job = self.assignment_job(role, focus, args["like"].as_str())?;
                 let space = self.project_space(&session.project_id)?;
-                let pick = self.resolve_job(Some(&space), &job, small, false)?;
+                let pick = match &request {
+                    Some(request) => self.resolve_requested(Some(&space), &job, small, request)?,
+                    None => self.resolve_job(Some(&space), &job, small, false)?,
+                };
                 let instruction = string("instruction")?;
                 // The agent, its instruction and the ticket update exist only with the agent's
                 // model and reason, or not at all.
@@ -986,6 +988,13 @@ impl Host {
                         focus,
                     )?;
                     host.pin_pick(&worker, &pick)?;
+                    if let Some(request) = &request {
+                        let mut runtime = host.session_runtime(&worker.id)?;
+                        (runtime.selection.as_mut())
+                            .context("A pick records its selection")?
+                            .requested = Some(request.provider);
+                        host.save_runtime(&runtime)?;
+                    }
                     Ok(worker)
                 })?;
                 self.assignment_result(&worker)
@@ -1026,6 +1035,10 @@ impl Host {
             "query_brain" => self.query_brain(&session, &args),
             "verify_ticket" => {
                 let ticket = self.owned_ticket(id, string("ticket_id")?)?;
+                ensure!(
+                    args.get("provider").is_none(),
+                    "verify_ticket takes no `provider`: name one on assign_ticket or through a council"
+                );
                 refuse_model_arguments(&args, &["verifiers", "profile", "reason"])?;
                 let small = small_work(&args)?;
                 let level = args["level"]
@@ -1168,10 +1181,28 @@ fn refuse_model_arguments(args: &Value, removed: &[&str]) -> Result<()> {
     for removed in removed {
         ensure!(
             args.get(removed).is_none(),
-            "`{removed}` was removed: Wiffletree picks the model from Models → Who runs what. Pass small: true for small work."
+            "`{removed}` was removed: Wiffletree picks the model from Models → Who runs what, and a coordinator may name only a provider, on assign_ticket. Pass small: true for small work."
         );
     }
     Ok(())
+}
+/// The optional `provider` the coordinator asked for, which needs a one-line `reason`; a
+/// `reason` alone is refused.
+fn requested_provider(args: &Value) -> Result<Option<ProviderRequest>> {
+    let given = |key: &str| args.get(key).filter(|value| !value.is_null());
+    match (given("provider"), given("reason")) {
+        (None, None) => Ok(None),
+        (None, Some(_)) => bail!(
+            "A `reason` goes with a `provider`: Wiffletree picks the model from Models → Who runs what, and a coordinator may name only a provider, claude or codex, with a one-line reason."
+        ),
+        (Some(_), None) => bail!("A `provider` needs a one-line `reason`"),
+        (Some(provider), Some(reason)) => Ok(Some(ProviderRequest {
+            provider: serde_json::from_value(provider.clone())
+                .ok()
+                .context("provider must be claude or codex")?,
+            reason: one_line_reason(reason.as_str().context("reason must be text")?)?.into(),
+        })),
+    }
 }
 /// The optional `small` flag: whether the coordinator asked for small work.
 fn small_work(args: &Value) -> Result<bool> {

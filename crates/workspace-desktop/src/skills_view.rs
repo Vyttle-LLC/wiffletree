@@ -2493,8 +2493,8 @@ mod tests {
         assert_eq!(
             tabs,
             [
-                "Contract v14",
-                "Coordinator v23",
+                "Contract v15",
+                "Coordinator v24",
                 "Implementer v6",
                 "Verifier v2",
                 "PR keeper v1",
