@@ -23,5 +23,5 @@ An approval's prompt lists facts and never says why the human is asked or what e
 
 - `workspace-core`: `card.rs`, `Attention.card`, `PublishRequest` (`ask`, `approved`, `counts`, `same_as_ended`, `unreviewed`), `RetargetRequest.ask`, `ResolveAttention.revision`.
 - `workspace-host`: `cards.rs`, `publish.rs`, `merge.rs`, `retarget.rs`, one event of the actor.
-- Neither app draws a card yet. An older app ignores the field and sends no revision; a newer one against an older host finds no card. An older store loads unchanged, and a request from before has no card and is answered as before.
+- Neither app draws a card yet. An older app ignores the field and sends no revision; a newer one against an older host finds no card. An older store loads unchanged, and a request from before has no card and is answered as before. v0.27.0 reads everything this stores and sends; a save there drops what it does not know, and the request is then one from before. The note is a question to v0.27.0: it can be dismissed there, and also answered, or closed by its coordinator.
 - Permission, repository, evaluators, questions and Wiffletree's other notes get their cards in their own change.
