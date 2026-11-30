@@ -497,6 +497,8 @@ struct Pace {
     failures: u32,
     /// The last pass failed or left too little of GitHub's rate limit, so the next one waits.
     held_back: bool,
+    /// `check_soon` was called during the running pass.
+    soon: bool,
     /// `check_now` was called during the running pass, which may have read too early.
     again: bool,
 }
@@ -521,12 +523,11 @@ impl Watch {
     /// `check_now` after a step that changed nothing that shows, whose reads are unknown until the
     /// next pass: not while the repository backs off or waits for GitHub's rate limit.
     pub(crate) fn check_soon(&mut self, repository: &str) {
-        if !self
-            .repositories
-            .get(repository)
-            .is_some_and(|pace| pace.held_back)
-        {
-            self.check_now(repository);
+        match self.repositories.get_mut(repository) {
+            // Whether the next pass waits is for the running one to say.
+            Some(pace) if pace.running => pace.soon = true,
+            Some(pace) if pace.held_back => {}
+            _ => self.check_now(repository),
         }
     }
     /// Marks the repositories due at `at` with no pass running as running, and returns them.
@@ -574,7 +575,8 @@ impl Watch {
                 }
             }
         };
-        if std::mem::take(&mut pace.again) {
+        let soon = std::mem::take(&mut pace.soon) && !pace.held_back;
+        if std::mem::take(&mut pace.again) || soon {
             pace.due_at = at;
         }
         Some(pace.due_at)
@@ -1522,6 +1524,14 @@ pub(crate) mod tests {
             watch.finish("r", 0, &pass(4000));
             watch.check_soon("r");
             assert_eq!(watch.next_due(), Some(0), "the wait ended");
+            // While a pass runs, that pass decides whether the next one waits.
+            watch.start_due(0);
+            watch.check_soon("r");
+            let due = watch.finish("r", 0, &outcome);
+            assert_eq!(due == Some(0), soon);
+            // It asked for one early pass only.
+            watch.start_due(i64::MAX);
+            assert!(watch.finish("r", 0, &pass(4000)) > Some(0));
         }
     }
 

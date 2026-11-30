@@ -2208,7 +2208,8 @@ mod tests {
         let pr = ticket.pull_request.unwrap();
         let args = json!({"ticket_id": ticket.id, "word": "held", "number": pr.number,
             "head": pr.head, "base": pr.base, "reason": HELD, "lifts": [{"recheck": ticket.id}]});
-        (f.host.agent_tool(&coordinator(f), "mark_ticket", args)).unwrap()
+        let caller = coordinator(f);
+        merge_word::tests::mark(&mut f.host, &caller, args).unwrap()
     }
 
     #[test]
@@ -2251,7 +2252,10 @@ mod tests {
         let pr = f.ticket().pull_request.unwrap();
         let args = json!({"ticket_id": f.ticket, "word": "withdraw", "number": pr.number,
             "head": pr.head, "base": pr.base});
-        (f.host.agent_tool(&coordinator(&f), "mark_ticket", args)).unwrap();
+        {
+            let caller = coordinator(&f);
+            merge_word::tests::mark(&mut f.host, &caller, args).unwrap();
+        }
         assert_eq!(merge(&mut f, &fake, None).unwrap()["status"], "merged");
     }
 
@@ -2394,7 +2398,10 @@ mod tests {
         (fake.github.lock().unwrap().prs).insert(181, pr_json("c81f04d", &parent.branch));
         let args = json!({"ticket_id": child.id, "word": "held", "number": 181, "head": f.head(),
             "base": parent.branch, "reason": HELD, "lifts": [{"recheck": child.id}]});
-        (f.host.agent_tool(&coordinator(&f), "mark_ticket", args)).unwrap();
+        {
+            let caller = coordinator(&f);
+            merge_word::tests::mark(&mut f.host, &caller, args).unwrap();
+        }
         merge(&mut f, &fake, None).unwrap();
         let word = f.host.ticket(&child.id).unwrap().merge_word.unwrap();
         assert_eq!(word.look_again[0].cause, Cause::Base(BASE.into()));

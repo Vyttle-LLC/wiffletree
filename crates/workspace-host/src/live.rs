@@ -1045,7 +1045,6 @@ impl Host {
                     self.triage_findings(&ticket.id, &decisions)?,
                 )?)
             }
-            "mark_ticket" => self.mark_ticket(id, &args),
             "accept_ticket" => {
                 let ticket = self.owned_ticket(id, string("ticket_id")?)?;
                 let accepted = self.accept_ticket(&ticket.id, args["waived"].as_str())?;

@@ -92,7 +92,23 @@ fn own_recheck(ticket: &Ticket) -> Value {
 }
 fn call(f: &mut Fixture, args: Value) -> Result<Value> {
     let caller = f.coordinator.id.clone();
-    f.host.agent_tool(&caller, "mark_ticket", args)
+    mark(&mut f.host, &caller, args)
+}
+/// Calls `mark_ticket` as the service does, with Git asked in between.
+pub(crate) fn mark(host: &mut Host, caller: &str, args: Value) -> Result<Value> {
+    let questions = host.mark_questions(caller, &args);
+    let answers = ancestry::ask(&questions, &publish::Tools::default().git);
+    host.mark_ticket(caller, &args, &answers)
+}
+/// Asks Git what the last sweep wanted, as the service does, and says how much that was.
+fn ask_git(f: &mut Fixture) -> usize {
+    let questions = f.host.words.take_questions();
+    let asked = questions.len();
+    if asked > 0 {
+        let answers = ancestry::ask(&questions, &publish::Tools::default().git);
+        f.host.words.answered(answers);
+    }
+    asked
 }
 fn ready(f: &mut Fixture) {
     let args = args(&f.ticket(), "ready");
@@ -141,6 +157,9 @@ fn wakes(f: &Fixture) -> Vec<String> {
 fn sweep(f: &mut Fixture) -> Vec<String> {
     let before = wakes(f).len();
     f.host.sweep_words();
+    while ask_git(f) > 0 {
+        f.host.sweep_words();
+    }
     wakes(f).split_off(before)
 }
 fn word(f: &Fixture) -> MergeWord {
@@ -168,8 +187,8 @@ fn set_state(f: &Fixture, id: &str, state: PrState) {
     f.host.save_ticket(&ticket).unwrap();
 }
 
-/// Breaks exactly one rule: its name, what breaks it, the rule, whether that is unknown and
-/// what the answer says.
+/// Breaks exactly one rule: the rule, whether it is then unknown, what the answer says and what
+/// breaks it.
 type Break = (u8, bool, &'static str, fn(&mut Fixture));
 fn breaks() -> Vec<Break> {
     fn verdict(f: &mut Fixture, outcome: VerificationOutcome) {
@@ -580,9 +599,7 @@ fn only_the_tickets_own_coordinator_marks_it() {
     }
     for word in ["ready", "held", "withdraw"] {
         for caller in &callers {
-            let error = (f.host)
-                .agent_tool(caller, "mark_ticket", args(&ticket, word))
-                .unwrap_err();
+            let error = mark(&mut f.host, caller, args(&ticket, word)).unwrap_err();
             assert_eq!(
                 format!("{error:#}"),
                 "Only the project coordinator that owns the ticket marks it"
@@ -593,7 +610,7 @@ fn only_the_tickets_own_coordinator_marks_it() {
     // Another coordinator learns nothing of whether the ticket exists.
     let mut unknown = args(&ticket, "ready");
     unknown["ticket_id"] = json!("no-such-ticket");
-    let error = f.host.agent_tool(&callers[1], "mark_ticket", unknown);
+    let error = mark(&mut f.host, &callers[1], unknown);
     assert!(format!("{:#}", error.unwrap_err()).starts_with("Only the project coordinator"));
 }
 
@@ -838,7 +855,7 @@ fn another_projects_pull_request_may_lift_a_hold_and_tells_nothing_of_itself() {
     f.host.save_ticket(&secret).unwrap();
     let ticket = f.ticket();
     let own = held(&secret, json!([{"recheck": secret.id}]));
-    (f.host.agent_tool(&coordinator.id, "mark_ticket", own)).unwrap();
+    mark(&mut f.host, &coordinator.id, own).unwrap();
 
     // Its ticket can't be named for a re-check.
     let error = refused(&mut f, held(&ticket, json!([{"recheck": secret.id}])));
@@ -1197,10 +1214,10 @@ fn the_first_of_several_lifts_asks_and_each_later_one_too() {
     set_state(&f, &one.id, PrState::Closed);
     assert_eq!(sweep(&mut f).len(), 1);
     assert_eq!(causes(&f), [Cause::Lifted(1), Cause::Impossible(0)]);
-    // It opened again and merged after all.
+    // Neither is looked at again, even when it opened again and merged after all.
     set_state(&f, &one.id, PrState::Merged);
-    assert_eq!(sweep(&mut f).len(), 1);
-    assert_eq!(causes(&f), [Cause::Lifted(1), Cause::Lifted(0)]);
+    assert!(sweep(&mut f).is_empty());
+    assert_eq!(causes(&f), [Cause::Lifted(1), Cause::Impossible(0)]);
 }
 
 #[test]
@@ -1436,7 +1453,7 @@ fn two_projects_in_one_repository_each_keep_their_own_word() {
     f.host.save_ticket(&other).unwrap();
     hold(&mut f);
     read(&f, &other, 0, true);
-    let sent = (f.host).agent_tool(&second.id, "mark_ticket", args(&other, "ready"));
+    let sent = mark(&mut f.host, &second.id, args(&other, "ready"));
     assert_eq!(sent.unwrap()["status"], "ready");
     let answers: Vec<(String, Answer)> = rows(&f)
         .into_iter()
@@ -1542,6 +1559,7 @@ fn a_row_holds_what_it_shows_clipped_with_an_address_built_from_stored_facts() {
 #[test]
 fn thirteen_rows_stay_small() {
     let mut f = met();
+    let wanted = elsewhere(&f, "elsewhere");
     let mut largest = 0;
     for (i, kind) in ["ready", "not_yet", "held", "look"].into_iter().enumerate() {
         let number = 100 + i as u64;
@@ -1562,7 +1580,7 @@ fn thirteen_rows_stay_small() {
             _ => {
                 let mut held = held(
                     &ticket,
-                    json!([{"merged": "allowed-org/app#45"}, {"recheck": ticket.id, "contains": OTHER}]),
+                    json!([{"merged": "allowed-org/app#45"}, {"recheck": ticket.id, "contains": wanted}]),
                 );
                 held["reason"] = json!("x".repeat(200));
                 call(&mut f, held).unwrap();
@@ -1617,4 +1635,315 @@ fn a_day_of_thirteen_tickets_rebased_twice_wakes_twice_a_ticket() {
         }
     }
     assert_eq!(day, 26);
+}
+
+/// A commit of the ticket's repository that its branch does not have.
+fn elsewhere(f: &Fixture, message: &str) -> String {
+    let commit = ["commit", "-q", "--allow-empty", "-m", message];
+    git(&f.repository, &commit);
+    git(&f.repository, &["rev-parse", "HEAD"])
+}
+
+#[test]
+fn a_lift_field_of_the_wrong_type_or_two_kinds_in_one_lift_refuses_the_whole_call() {
+    let mut f = met();
+    another(&mut f, "Other", 46, "release");
+    let ticket = f.ticket();
+    let good = json!({"recheck": ticket.id});
+    let wrong = [
+        json!(5),
+        json!([OTHER]),
+        json!({"a": OTHER}),
+        json!(true),
+        Value::Null,
+    ];
+    let mut bad = vec![
+        json!({"merged": "allowed-org/app#46", "recheck": ticket.id}),
+        json!({"merged": "allowed-org/app#46", "contains": OTHER}),
+        json!({"contains": OTHER}),
+        json!({}),
+    ];
+    for value in &wrong {
+        bad.push(value.clone());
+        bad.push(json!({"merged": value}));
+        bad.push(json!({"recheck": value}));
+        bad.push(json!({"recheck": ticket.id, "contains": value}));
+        bad.push(json!({"recheck": ticket.id, "merged": value}));
+        bad.push(json!({"merged": "allowed-org/app#46", "recheck": value}));
+        bad.push(json!({"merged": "allowed-org/app#46", "contains": value}));
+        bad.push(json!({"recheck": ticket.id, "hand_check": value}));
+    }
+    for lift in bad {
+        for lifts in [json!([lift]), json!([good, lift])] {
+            let error = refused(&mut f, held(&ticket, lifts));
+            assert!(
+                error.ends_with("Nothing was marked") || error.contains("A lift takes"),
+                "{lift}: {error}"
+            );
+        }
+    }
+    assert!(f.ticket().merge_word.is_none());
+}
+
+#[test]
+fn a_reason_with_any_hidden_character_is_refused() {
+    let mut f = met();
+    let ticket = f.ticket();
+    for hidden in [
+        0xad, 0x600, 0x605, 0x61c, 0x6dd, 0x70f, 0x890, 0x891, 0x8e2, 0x115f, 0x1160, 0x180b,
+        0x180e, 0x180f, 0x200b, 0x200f, 0x2028, 0x202e, 0x2060, 0x206f, 0x3164, 0xfe00, 0xfe0f,
+        0xfeff, 0xffa0, 0xfff9, 0xfffb, 0x110bd, 0x110cd, 0x13430, 0x1343f, 0x1bca0, 0x1bca3,
+        0x1d173, 0x1d17a, 0xe0001, 0xe0020, 0xe0041, 0xe007f, 0xe0100, 0xe01ef,
+    ] {
+        let mut args = held(&ticket, own_recheck(&ticket));
+        args["reason"] = json!(format!("It {} waits", char::from_u32(hidden).unwrap()));
+        let error = refused(&mut f, args);
+        assert!(
+            error.contains("invisible or direction characters"),
+            "{hidden:x}: {error}"
+        );
+    }
+    let mut args = held(&ticket, own_recheck(&ticket));
+    args["reason"] = json!("Größe, 日本語, עברית and 👍 wait");
+    call(&mut f, args).unwrap();
+}
+
+#[test]
+fn rule_1_needs_an_open_pull_request() {
+    for state in [PrState::Closed, PrState::Merged] {
+        let mut f = met();
+        pr(&mut f, |pr| pr.state = state);
+        let args = args(&f.ticket(), "ready");
+        let error = refused(&mut f, args);
+        assert!(error.contains("rule 1, it is not open"), "{error}");
+    }
+}
+
+#[test]
+fn a_rows_waiver_is_clipped() {
+    let mut f = met();
+    change(&mut f, |t| {
+        t.verification.as_mut().unwrap().outcome = VerificationOutcome::Blocked;
+        t.waiver = Some("w".repeat(300));
+    });
+    assert_eq!(row(&f).waiver.unwrap().chars().count(), 201);
+}
+
+#[test]
+fn a_commit_this_mac_does_not_have_is_refused_and_so_is_a_call_git_did_not_answer() {
+    let mut f = met();
+    let ticket = f.ticket();
+    let tree = git(&f.repository, &["rev-parse", "HEAD^{tree}"]);
+    for unknown in [OTHER.to_owned(), tree] {
+        let lifts = json!([{"recheck": ticket.id, "contains": unknown}]);
+        let error = refused(&mut f, held(&ticket, lifts));
+        assert!(error.contains("not a commit this Mac has"), "{error}");
+    }
+    // A ticket no review of which passed asks only whether the commit is there.
+    change(&mut f, |t| t.verification = None);
+    let lifts = json!([{"recheck": ticket.id, "contains": OTHER}]);
+    let error = refused(&mut f, held(&ticket, lifts));
+    assert!(error.contains("not a commit this Mac has"), "{error}");
+    let wanted = elsewhere(&f, "elsewhere");
+    let args = held(&ticket, json!([{"recheck": ticket.id, "contains": wanted}]));
+    let caller = f.coordinator.id.clone();
+    for answers in [
+        Default::default(),
+        ancestry::unanswered(&f.host.mark_questions(&caller, &args)),
+    ] {
+        let error = f.host.mark_ticket(&caller, &args, &answers).unwrap_err();
+        assert!(
+            format!("{error:#}").contains("call mark_ticket again"),
+            "{error:#}"
+        );
+    }
+    assert!(f.ticket().merge_word.is_none());
+    call(&mut f, args).unwrap();
+}
+
+#[test]
+fn a_commit_that_becomes_unknown_lifts_nothing_and_is_asked_again_only_once_objects_change() {
+    let mut f = met();
+    let ticket = f.ticket();
+    let wanted = elsewhere(&f, "elsewhere");
+    let lifts = json!([{"recheck": ticket.id, "contains": wanted}]);
+    call(&mut f, held(&ticket, lifts)).unwrap();
+    let object = f
+        .repository
+        .join(".git/objects")
+        .join(&wanted[..2])
+        .join(&wanted[2..]);
+    let kept = f.home.path().join("kept");
+    fs::rename(&object, &kept).unwrap();
+    f.review(VerificationOutcome::Passed);
+    f.host.sweep_words();
+    assert_eq!(ask_git(&mut f), 1);
+    for _ in 0..3 {
+        f.host.words.pass_ended();
+        f.host.sweep_words();
+        assert_eq!(ask_git(&mut f), 0, "unknown, and nothing changed");
+    }
+    assert_eq!(causes(&f), [Cause::Review(2)], "it lifts nothing and stays");
+    fs::rename(&kept, &object).unwrap();
+    f.host.words.changed();
+    f.host.sweep_words();
+    assert_eq!(ask_git(&mut f), 1);
+    // It is known again, and not in the head: nothing more is asked.
+    f.host.sweep_words();
+    assert_eq!(ask_git(&mut f), 0);
+    elsewhere(&f, "more");
+    f.host.words.changed();
+    f.host.sweep_words();
+    assert_eq!(ask_git(&mut f), 0, "a known answer never changes");
+    assert_eq!(causes(&f), [Cause::Review(2)]);
+    // Once the ticket is finished, it can no longer happen.
+    change(&mut f, |t| t.state = TicketState::Closed);
+    sweep(&mut f);
+    assert_eq!(causes(&f), [Cause::Review(2), Cause::Impossible(0)]);
+}
+
+#[test]
+fn git_that_gave_no_answer_is_asked_again_after_the_next_pass_and_ends_no_wait() {
+    let mut f = met();
+    let ticket = f.ticket();
+    let wanted = elsewhere(&f, "elsewhere");
+    call(
+        &mut f,
+        held(&ticket, json!([{"recheck": ticket.id, "contains": wanted}])),
+    )
+    .unwrap();
+    f.review(VerificationOutcome::Passed);
+    change(&mut f, |t| t.state = TicketState::Accepted);
+    f.host.sweep_words();
+    let asked = f.host.words.take_questions();
+    assert_eq!(asked.len(), 1);
+    // While Git is asked, nothing else is.
+    f.host.words.changed();
+    f.host.sweep_words();
+    assert!(f.host.words.take_questions().is_empty());
+    let broken: publish::GitTool = std::sync::Arc::new(|_, _| bail!("no git"));
+    let answers = ancestry::ask(&asked, &broken);
+    assert_eq!(answers, ancestry::unanswered(&asked));
+    f.host.words.answered(answers);
+    f.host.sweep_words();
+    f.host.words.changed();
+    f.host.sweep_words();
+    assert_eq!(ask_git(&mut f), 0);
+    assert_eq!(
+        causes(&f),
+        [Cause::Review(2)],
+        "the finished ticket's lift still waits"
+    );
+    f.host.words.pass_ended();
+    f.host.sweep_words();
+    assert_eq!(ask_git(&mut f), 1);
+}
+
+#[test]
+fn a_hold_hears_of_a_merge_that_ended_its_own_mark_and_an_ended_mark_loses_no_lift() {
+    let mut f = met();
+    let other = another(&mut f, "Other", 46, "main");
+    call(&mut f, held(&other, own_recheck(&other))).unwrap();
+    let ticket = f.ticket();
+    call(
+        &mut f,
+        held(&ticket, json!([{"merged": "allowed-org/app#46"}])),
+    )
+    .unwrap();
+    // What #45 waits for merges, with a mark of its own.
+    set_state(&f, &other.id, PrState::Merged);
+    assert_eq!(sweep(&mut f).len(), 1);
+    assert_eq!(causes(&f), [Cause::Lifted(0)]);
+    // #45's own lift happens while it is closed, and is told once it opens again.
+    let mut f = met();
+    let other = another(&mut f, "Other", 46, "release");
+    let ticket = f.ticket();
+    call(
+        &mut f,
+        held(&ticket, json!([{"merged": "allowed-org/app#46"}])),
+    )
+    .unwrap();
+    pr(&mut f, |pr| pr.state = PrState::Closed);
+    set_state(&f, &other.id, PrState::Merged);
+    assert!(sweep(&mut f).is_empty());
+    pr(&mut f, |pr| pr.state = PrState::Open);
+    assert_eq!(sweep(&mut f).len(), 2);
+    assert_eq!(causes(&f), [Cause::Ended, Cause::Lifted(0)]);
+}
+
+#[test]
+fn a_sweep_reads_only_open_pull_requests_through_the_index_and_asks_git_nothing() {
+    let mut f = met();
+    let waits_for = another(&mut f, "Waited for", 900, "release");
+    let template = f.ticket();
+    let mark = |f: &mut Fixture, n: u64, state: PrState| {
+        let mut ticket = template.clone();
+        ticket.id = format!("t{n}");
+        ticket.brief = "b".repeat(30_000);
+        let pr = ticket.pull_request.as_mut().unwrap();
+        (pr.number, pr.state, pr.base) = (n, state, "release".into());
+        let mut word: MergeWord = serde_json::from_value(json!({"id": format!("w{n}"),
+            "kind": "held", "number": n, "head": pr.head, "base": pr.base, "reason": REASON,
+            "at": 1, "cycle": 1}))
+        .unwrap();
+        word.lifts = vec![Lift::Recheck {
+            ticket: waits_for.id.clone(),
+            after_cycle: 1,
+            contains: Some(OTHER.into()),
+        }];
+        ticket.merge_word = Some(word);
+        (f.host.db)
+            .execute(
+                "INSERT INTO tickets(id,coordinator_id,data) VALUES(?1,?2,?3)",
+                params![ticket.id, ticket.coordinator_id, encode(&ticket).unwrap()],
+            )
+            .unwrap();
+    };
+    for n in 1000..1200 {
+        mark(&mut f, n, PrState::Merged);
+    }
+    for n in 1200..1213 {
+        mark(&mut f, n, PrState::Open);
+    }
+    // A merged row that is no ticket would fail the sweep that decoded it.
+    let broken = "UPDATE tickets SET data=json_remove(data,'$.title') WHERE id='t1000'";
+    f.host.db.execute(broken, []).unwrap();
+    let mut passed = f.host.ticket(&waits_for.id).unwrap();
+    passed.verification.as_mut().unwrap().cycle = 2;
+    f.host.save_ticket(&passed).unwrap();
+    f.host.sweep_words();
+    assert_eq!(
+        f.host.words.take_questions().len(),
+        1,
+        "one commit in one head"
+    );
+    let started = Instant::now();
+    for _ in 0..20 {
+        f.host.words.changed();
+        f.host.sweep_words();
+    }
+    eprintln!("a sweep: {:?}", started.elapsed() / 20);
+    // Git's answer, to come, is all that an open one's lift waits for.
+    f.host.words.answered(Default::default());
+    let changed = "UPDATE tickets SET data=json_remove(data,'$.merge_word.lifts') WHERE id='t1200'";
+    f.host.db.execute(changed, []).unwrap();
+    for sql in [
+        "SELECT data FROM tickets WHERE json_extract(data,'$.pull_request.state')='open'",
+        "SELECT data FROM tickets t WHERE json_extract(t.data,'$.pull_request.number')=5",
+    ] {
+        let plan: String = (f.host.db)
+            .query_row(&format!("EXPLAIN QUERY PLAN {sql}"), [], |r| r.get(3))
+            .unwrap();
+        assert!(plan.contains("USING INDEX tickets_pull_request"), "{plan}");
+    }
+    // What a sweep records leaves the rest of the row as it was.
+    let mut finished = f.host.ticket(&waits_for.id).unwrap();
+    finished.state = TicketState::Closed;
+    finished.verification.as_mut().unwrap().outcome = VerificationOutcome::Blocked;
+    f.host.save_ticket(&finished).unwrap();
+    f.host.sweep_words();
+    let swept = f.host.ticket("t1201").unwrap();
+    let looks = swept.merge_word.unwrap().look_again;
+    assert_eq!(looks[0].cause, Cause::Impossible(0));
+    assert_eq!(swept.brief.len(), 30_000);
 }

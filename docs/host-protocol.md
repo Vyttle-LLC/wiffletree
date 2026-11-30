@@ -172,7 +172,7 @@ Events say only what to fetch again, never workspace state, so a missed event ca
 
 A change counts for the repository on GitHub, so in every clone of it on the Repositories page, whichever one it ran through. Clones are matched by the name in `origin` and by GitHub's own name, ignoring case; after a rename on GitHub, two clones with different names in `origin` match once GitHub has answered for both. A clone the change didn't run through is read again at its own next pass.
 
-A step that ends with nothing changed, such as an edited description or a failed push, makes the repository due at once, as one that changed something does, so its rows are unknown for seconds and not until the next interval. It costs one query and wakes nobody. It doesn't while the repository backs off or waits for GitHub's rate limit, nor when a merge that was being sent goes back to waiting, as the pass would decide it again.
+A step that ends with nothing changed, such as an edited description or a failed push, makes the repository due at once, as one that changed something does, so its rows are unknown for seconds and not until the next interval. It costs one query and wakes nobody. It doesn't while the repository backs off or waits for GitHub's rate limit, nor when a running pass then sets such a wait, nor when a merge that was being sent goes back to waiting, as the pass would decide it again.
 
 The whole repository's entries go, as one change reaches several pull requests: a merge moves the base under the others. A change made elsewhere, such as by a person or an agent's own push, is known only from the next pass, and GitHub may answer a moment late after any change.
 
@@ -192,12 +192,12 @@ A successful pass that changes nothing else sends no event, and neither does an 
 
 The coordinator of a ticket says whether the human may merge its pull request, with the `mark_ticket` tool. **A mark is advice.** It approves and merges nothing, and no host check reads it as permission. Only the ticket's own coordinator can set it: no command does, so no device can, and the tool is listed for coordinators alone and refuses every other caller.
 
-`mark_ticket` takes `ticket_id`, `word` (`ready`, `held` or `withdraw`), and the `number`, `head` (in full) and `base` of the ticket's pull request as the host recorded it; anything else is refused. `held` also takes `reason`, one line of at most 200 characters without invisible or direction characters, and 1 to 8 `lifts`:
+`mark_ticket` takes `ticket_id`, `word` (`ready`, `held` or `withdraw`), and the `number`, `head` (in full) and `base` of the ticket's pull request as the host recorded it; anything else is refused. `held` also takes `reason`, one line of at most 200 characters without characters of Unicode's category Cf, separators, fillers or variation selectors, and 1 to 8 `lifts`:
 
 | Lift | Happens when | Refused when |
 | --- | --- | --- |
 | `{merged: "owner/name#number"}` | A ticket on this Mac, of any project, records that pull request as merged | It already merged, was closed, isn't watched, or is the ticket's own. Nothing else about another project's is told |
-| `{recheck: ticket, contains?: commit}` | A later review of that ticket passes, on a head that contains the commit if one is named | It isn't the coordinator's own open ticket, or its latest review already passed on such a head |
+| `{recheck: ticket, contains?: commit}` | A later review of that ticket passes, on a head that contains the commit if one is named | It isn't the coordinator's own open ticket, its latest review already passed on such a head, or the commit isn't one this Mac has in that ticket's repository |
 | `{hand_check: text}` | | Always, with "not available yet" |
 
 **The rule.** `ready` is refused, naming the rule, while one of these fails; rule 3 is the mark itself:
@@ -211,7 +211,7 @@ The coordinator of a ticket says whether the human may merge its pull request, w
 
 **The answer** is worked out in one place, on each read, in this order: `look_again`; `held`; `unknown`, when rule 2's branches or rule 7 isn't known; `not_yet`, with the first rule that fails; `not_said`, with no mark; `ready`. A mark that looks again is never `ready` or `held`, so held always wins. A client that isn't connected shows no `ready`; that rule is its own.
 
-**Look again.** A mark looks again, for good, when the head or base differs from its own, a review ends, the ticket's pull request is another one, it ends, the ticket moves to another coordinator, or a lift happens or no longer can. The save that records the change records the cause with it, and keeps the stored mark whatever the saved copy says. Lifts are found by a sweep from what is stored, so a restart loses none. A mark keeps the newest cause of each sort. Only `mark_ticket` ends it. A pull request that ended is told of only if it opens again.
+**Look again.** A mark looks again, for good, when the head or base differs from its own, a review ends, the ticket's pull request is another one, it ends, the ticket moves to another coordinator, or a lift happens or no longer can. The save that records the change records the cause with it, and keeps the stored mark whatever the saved copy says. Lifts are found by a sweep from what is stored, so a restart loses none. A mark keeps the newest cause of each sort. Only `mark_ticket` ends it. A pull request that ended keeps its mark and is swept no more, so nothing of it is lost: what happened to it or its lifts is found and told if it opens again. A hold that waits for it is another pull request's, and is told as before. A lift that happened or no longer can isn't looked at again. Git is asked off the host thread whether a head contains a commit. When it doesn't know one of them, the lift stays and is asked again only once a file was added to the repository's objects; a ticket that is finished makes it impossible. Git that gave no answer is asked again after the next pass. Each lift field is a string and each lift has one kind, or the whole call is refused.
 
 **Wakes**, to the ticket's coordinator unless it is archived, for an accepted or closed ticket too:
 

@@ -5,6 +5,8 @@
 //! facts alone, so a restart or a full queue only delays them.
 use crate::*;
 use std::cell::{Cell, RefCell};
+pub(crate) mod ancestry;
+use ancestry::{Answers, Question};
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::time::{Duration, Instant};
 
@@ -22,8 +24,13 @@ pub(crate) struct Memory {
     due: Option<Instant>,
     /// By word and cause, when this host first saw a new head that waits.
     seen: HashMap<(String, u32), Instant>,
-    /// Heads known not to contain a commit, as (head, commit); a head's history never changes.
-    without: RefCell<HashSet<(String, String)>>,
+    /// What Git answered about the lifts that wait for a commit.
+    answers: Answers,
+    /// What the sweeps must ask Git, and what they used of its answers.
+    wanted: RefCell<HashSet<Question>>,
+    used: RefCell<HashSet<Question>>,
+    /// Git is being asked.
+    asking: bool,
 }
 impl Default for Memory {
     fn default() -> Self {
@@ -31,7 +38,10 @@ impl Default for Memory {
             stale: Cell::new(true),
             due: None,
             seen: HashMap::new(),
-            without: RefCell::default(),
+            answers: Answers::default(),
+            wanted: RefCell::default(),
+            used: RefCell::default(),
+            asking: false,
         }
     }
 }
@@ -46,6 +56,37 @@ impl Memory {
     #[cfg(test)]
     pub(crate) fn due_in(&mut self, wait: Duration) {
         self.due = Some(Instant::now() + wait);
+    }
+    /// A pass ended: a retry of what could not be sent, or asked of Git, is due.
+    pub(crate) fn pass_ended(&mut self) {
+        self.answers.retain(|_, a| *a != ancestry::Answer::Failed);
+        self.changed();
+    }
+    /// The questions to ask Git off the host thread now; their answers come to `answered`.
+    pub(crate) fn take_questions(&mut self) -> Vec<Question> {
+        if self.asking || self.wanted.get_mut().is_empty() {
+            return vec![];
+        }
+        self.asking = true;
+        self.wanted.take().into_iter().collect()
+    }
+    pub(crate) fn answered(&mut self, answers: Answers) {
+        self.asking = false;
+        self.wanted.get_mut().retain(|q| !answers.contains_key(q));
+        self.answers.extend(answers);
+        self.changed();
+    }
+    /// What Git answered, if it needs no asking again.
+    fn answer(&self, question: &Question) -> Option<&ancestry::Answer> {
+        let answer = self.answers.get(question).filter(|answer| match answer {
+            ancestry::Answer::Unknown(objects) => !objects.may_have_changed(),
+            _ => true,
+        });
+        self.used.borrow_mut().insert(question.clone());
+        if answer.is_none() {
+            self.wanted.borrow_mut().insert(question.clone());
+        }
+        answer
     }
     /// When the sweep must run even if nothing happens.
     pub(crate) fn due_in_ms(&self) -> Option<i64> {
@@ -175,19 +216,58 @@ fn pull_request_name(text: &str) -> Option<(String, u64)> {
     Some((repos::key(repository), number))
 }
 
+/// Whether a character shows nothing, or changes how the text around it shows: Unicode's category
+/// Cf, the line and paragraph separators, the fillers and the variation selectors. The block of
+/// tags is refused whole.
+fn is_hidden(c: char) -> bool {
+    matches!(c, '\u{ad}' | '\u{600}'..='\u{605}' | '\u{61c}' | '\u{6dd}' | '\u{70f}'
+        | '\u{890}'..='\u{891}' | '\u{8e2}' | '\u{115f}'..='\u{1160}' | '\u{180b}'..='\u{180f}'
+        | '\u{200b}'..='\u{200f}' | '\u{2028}'..='\u{202e}' | '\u{2060}'..='\u{206f}'
+        | '\u{3164}' | '\u{fe00}'..='\u{fe0f}' | '\u{feff}' | '\u{ffa0}'
+        | '\u{fff9}'..='\u{fffb}' | '\u{110bd}' | '\u{110cd}' | '\u{13430}'..='\u{1343f}'
+        | '\u{1bca0}'..='\u{1bca3}' | '\u{1d173}'..='\u{1d17a}' | '\u{e0000}'..='\u{e0fff}')
+}
+
 /// A hold's reason, which is shown to people: one line, without what could reorder or hide text.
 fn shown_reason(reason: &str) -> Result<&str> {
     let reason = one_line_reason(reason)?;
-    let hidden = |c: char| {
-        matches!(c, '\u{200b}'..='\u{200f}' | '\u{2028}'..='\u{202e}' | '\u{2060}'..='\u{206f}'
-            | '\u{feff}' | '\u{61c}')
-    };
     ensure!(
-        !reason.chars().any(hidden),
+        !reason.chars().any(is_hidden),
         "The reason must not hold invisible or direction characters"
     );
     Ok(reason)
 }
+
+/// A lift's fields as the tool was given them, or nothing unless each is a string and they name
+/// one kind of lift.
+enum GivenLift<'a> {
+    Merged(&'a str),
+    Recheck(&'a str, Option<&'a str>),
+}
+fn given_lift(lift: &Value) -> Option<GivenLift<'_>> {
+    let mut fields = BTreeMap::new();
+    for (key, value) in lift.as_object()? {
+        fields.insert(key.as_str(), value.as_str()?);
+    }
+    let contains = fields.remove("contains");
+    match (fields.remove("merged"), fields.remove("recheck"), contains) {
+        (Some(name), None, None) => Some(GivenLift::Merged(name)),
+        (None, Some(ticket), contains) => Some(GivenLift::Recheck(ticket, contains)),
+        _ => None,
+    }
+}
+fn is_full_commit(text: &str) -> bool {
+    text.len() == 40 && text.bytes().all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f'))
+}
+/// The head of the ticket's latest review, if it passed.
+fn passed_head(ticket: &Ticket) -> Option<&str> {
+    (ticket.verification.as_ref())
+        .filter(|review| review.outcome == VerificationOutcome::Passed)
+        .and_then(Verification::verified_commit)
+}
+
+/// A ticket's row without what only its history needs, which is most of it. Never saved back.
+const SLIM: &str = "json_remove(json_set(t.data,'$.brief',''),'$.ledger','$.previous_cycles')";
 
 /// What a named pull request's records on this Mac say.
 enum Named {
@@ -300,12 +380,12 @@ impl Host {
         // Without what a row never shows, which is most of a ticket.
         let tickets: Vec<(String, Ticket)> = self
             .db
-            .prepare(
-                "SELECT s.project_id, json_remove(json_set(t.data,'$.brief',''),'$.ledger','$.previous_cycles')
+            .prepare(&format!(
+                "SELECT s.project_id, {SLIM}
                  FROM tickets t JOIN sessions s ON s.id=t.coordinator_id
                  WHERE s.project_id IS NOT NULL AND coalesce(json_extract(s.data,'$.archived'),0)=0
                    AND json_extract(t.data,'$.pull_request.state')='open' ORDER BY t.rowid"
-            )?
+            ))?
             .query_map([], |r| Ok((r.get(0)?, decode(r, 1)?)))?
             .collect::<rusqlite::Result<_>>()?;
         let mut rows = vec![];
@@ -387,7 +467,14 @@ impl Host {
 
     /// `mark_ticket`: the coordinator's word on its ticket's pull request, or taking it back. It
     /// names the pull request, head and base it is about, and nothing else can be marked.
-    pub(crate) fn mark_ticket(&mut self, caller: &str, args: &Value) -> Result<Value> {
+    ///
+    /// `answers` are Git's to `mark_questions` of the same call.
+    pub(crate) fn mark_ticket(
+        &mut self,
+        caller: &str,
+        args: &Value,
+        answers: &Answers,
+    ) -> Result<Value> {
         service::only_arguments(
             "mark_ticket",
             args,
@@ -436,7 +523,7 @@ impl Host {
             }
             "ready" => {
                 ensure!(bare, "reason and lifts are for held; nothing was marked");
-                let known = self.known(self.pull_request_reads()?.reads, now())?;
+                let known = self.known(self.reads_of([&ticket.id], now()), now())?;
                 if let Some(failing) = self.failing(&ticket, pr, &known)? {
                     bail!(
                         "PR #{} can't be marked ready: rule {}, {}. Nothing was marked",
@@ -457,7 +544,11 @@ impl Host {
                     .as_str()
                     .context("Give reason: why it is held, in one line. Nothing was marked")?;
                 let reason = shown_reason(reason)?.to_owned();
-                (WordKind::Held, Some(reason), self.lifts(&ticket, pr, args)?)
+                (
+                    WordKind::Held,
+                    Some(reason),
+                    self.lifts(&ticket, pr, args, answers)?,
+                )
             }
             _ => bail!("word is ready, held or withdraw; nothing was marked"),
         };
@@ -512,7 +603,13 @@ impl Host {
     }
 
     /// A hold's lifts from the tool's arguments, refusing those that can never happen.
-    fn lifts(&self, ticket: &Ticket, pr: &PullRequest, args: &Value) -> Result<Vec<Lift>> {
+    fn lifts(
+        &self,
+        ticket: &Ticket,
+        pr: &PullRequest,
+        args: &Value,
+        answers: &Answers,
+    ) -> Result<Vec<Lift>> {
         let given = args["lifts"].as_array().map_or(&[][..], Vec::as_slice);
         ensure!(
             (1..=MAX_LIFTS).contains(&given.len()),
@@ -529,19 +626,15 @@ impl Host {
                 lift.get("hand_check").is_none(),
                 "hand_check is not available yet. Nothing was marked"
             );
-            lifts.push(
-                match (lift["merged"].as_str(), lift["recheck"].as_str()) {
-                    (Some(name), None) if lift.get("contains").is_none() => {
-                        self.merged_lift(ticket, pr, name)?
-                    }
-                    (None, Some(id)) => {
-                        self.recheck_lift(ticket, id, lift["contains"].as_str())?
-                    }
-                    _ => bail!(
-                        "Each lift is merged, as owner/name#number, or recheck, a ticket id, with contains, a full commit, if you want. Nothing was marked"
-                    ),
-                },
-            );
+            lifts.push(match given_lift(lift) {
+                Some(GivenLift::Merged(name)) => self.merged_lift(ticket, pr, name)?,
+                Some(GivenLift::Recheck(id, contains)) => {
+                    self.recheck_lift(ticket, id, contains, answers)?
+                }
+                None => bail!(
+                    "Each lift is merged, as owner/name#number, or recheck, a ticket id, with contains, a full commit, if you want, each a string. Nothing was marked"
+                ),
+            });
         }
         Ok(lifts)
     }
@@ -568,27 +661,67 @@ impl Host {
         }
     }
 
-    fn recheck_lift(&self, ticket: &Ticket, id: &str, contains: Option<&str>) -> Result<Lift> {
+    /// What Git must be asked before the call can be decided: about each re-check's commit.
+    pub(crate) fn mark_questions(&self, caller: &str, args: &Value) -> Vec<Question> {
+        let Ok(ticket) = (args["ticket_id"].as_str().context("Missing ticket_id"))
+            .and_then(|id| self.owned_ticket(caller, id))
+        else {
+            return vec![];
+        };
+        let given = args["lifts"].as_array().map_or(&[][..], Vec::as_slice);
+        (given.iter().take(MAX_LIFTS))
+            .filter_map(|lift| match given_lift(lift)? {
+                GivenLift::Recheck(id, Some(commit)) if is_full_commit(commit) => {
+                    let named = self.own_open_ticket(&ticket, id)?;
+                    self.question(&named, passed_head(&named), commit).ok()
+                }
+                _ => None,
+            })
+            .collect()
+    }
+
+    fn question(&self, ticket: &Ticket, head: Option<&str>, commit: &str) -> Result<Question> {
+        Ok(Question {
+            repository: self.ticket_repository(ticket)?.path.into(),
+            head: head.map(Into::into),
+            commit: commit.into(),
+        })
+    }
+
+    fn own_open_ticket(&self, ticket: &Ticket, id: &str) -> Option<Ticket> {
+        let named = self.ticket(id).ok()?;
+        (named.coordinator_id == ticket.coordinator_id && named.is_open()).then_some(named)
+    }
+
+    fn recheck_lift(
+        &self,
+        ticket: &Ticket,
+        id: &str,
+        contains: Option<&str>,
+        answers: &Answers,
+    ) -> Result<Lift> {
         let named = self
-            .ticket(id)
-            .ok()
-            .filter(|named| named.coordinator_id == ticket.coordinator_id && named.is_open())
+            .own_open_ticket(ticket, id)
             .context("recheck names one of your own open tickets, by id. Nothing was marked")?;
         if let Some(commit) = contains {
             ensure!(
-                commit.len() == 40
-                    && commit
-                        .bytes()
-                        .all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f')),
+                is_full_commit(commit),
                 "contains is a full commit, 40 lowercase hexadecimal digits. Nothing was marked"
             );
-            let reviewed = (named.verification.as_ref())
-                .filter(|review| review.outcome == VerificationOutcome::Passed)
-                .and_then(Verification::verified_commit);
-            ensure!(
-                !reviewed.is_some_and(|head| self.contains(&named, head, commit)),
-                "That re-check already passed on a head that contains the commit, so it can't lift the hold. Nothing was marked"
-            );
+            let question = self.question(&named, passed_head(&named), commit)?;
+            match answers.get(&question) {
+                Some(ancestry::Answer::Without) => {}
+                Some(ancestry::Answer::Contains) => bail!(
+                    "That re-check already passed on a head that contains the commit, so it can't lift the hold. Nothing was marked"
+                ),
+                Some(ancestry::Answer::Unknown(_)) => bail!(
+                    "contains is not a commit this Mac has in that ticket's repository; fetch it there first. Nothing was marked"
+                ),
+                // Its review changed while Git was asked, or Git gave no answer.
+                Some(ancestry::Answer::Failed) | None => bail!(
+                    "Whether that re-check already passed could not be told; call mark_ticket again. Nothing was marked"
+                ),
+            }
         }
         let after_cycle = (named.verification.as_ref()).map_or(0, |review| {
             // One that runs now has not ended, so it may lift the hold.
@@ -602,25 +735,6 @@ impl Host {
             after_cycle,
             contains: contains.map(Into::into),
         })
-    }
-
-    /// Whether `head`, a commit a review checked, contains `commit`.
-    fn contains(&self, ticket: &Ticket, head: &str, commit: &str) -> bool {
-        let pair = (head.to_owned(), commit.to_owned());
-        if self.words.without.borrow().contains(&pair) {
-            return false;
-        }
-        let Ok(repository) = self.ticket_repository(ticket) else {
-            return false;
-        };
-        let args = ["merge-base", "--is-ancestor", commit, head];
-        match runtime::git_answer(Path::new(&repository.path), &args) {
-            Ok(answer) if answer.status.code() == Some(1) => {
-                self.words.without.borrow_mut().insert(pair);
-                false
-            }
-            answer => answer.is_ok_and(|answer| answer.status.success()),
-        }
     }
 
     /// What this Mac's tickets, of any project, record of a pull request.
@@ -673,28 +787,56 @@ impl Host {
                 after_cycle,
                 contains,
             } => {
-                let Ok(ticket) = self.ticket(ticket) else {
+                let Some(ticket) = self.reviews(ticket)? else {
                     return Ok(Some(Cause::Impossible(at)));
                 };
-                let passed = (ticket.previous_cycles.iter().chain(&ticket.verification))
-                    .filter(|review| {
-                        review.cycle > *after_cycle && review.outcome == VerificationOutcome::Passed
-                    })
-                    .filter_map(Verification::verified_commit)
-                    .any(|head| match contains {
-                        Some(commit) => self.contains(&ticket, head, commit),
-                        None => true,
-                    });
-                Ok(match passed {
-                    true => Some(Cause::Lifted(at)),
-                    false if !ticket.is_open() => Some(Cause::Impossible(at)),
-                    false => None,
+                let (mut passed, mut waits) = (false, false);
+                let reviews = ticket.previous_cycles.iter().chain(&ticket.verification);
+                for review in reviews.filter(|review| review.cycle > *after_cycle) {
+                    let Some(head) = (review.verified_commit())
+                        .filter(|_| review.outcome == VerificationOutcome::Passed)
+                    else {
+                        continue;
+                    };
+                    let Some(commit) = contains else {
+                        passed = true;
+                        continue;
+                    };
+                    match (self.words).answer(&self.question(&ticket, Some(head), commit)?) {
+                        Some(ancestry::Answer::Contains) => passed = true,
+                        // Neither lifts the hold nor ends its wait.
+                        None | Some(ancestry::Answer::Failed) => waits = true,
+                        Some(ancestry::Answer::Without | ancestry::Answer::Unknown(_)) => {}
+                    }
+                }
+                Ok(match (passed, waits || ticket.is_open()) {
+                    (true, _) => Some(Cause::Lifted(at)),
+                    (false, true) => None,
+                    (false, false) => Some(Cause::Impossible(at)),
                 })
             }
         }
     }
 
-    /// The only way a word is stored, changed or removed, apart from what a save adds to it.
+    /// The ticket with its reviews and nothing else of its history.
+    fn reviews(&self, id: &str) -> Result<Option<Ticket>> {
+        let row =
+            "SELECT json_remove(json_set(data,'$.brief',''),'$.ledger') FROM tickets WHERE id=?1";
+        Ok(self.db.query_row(row, [id], |r| decode(r, 0)).optional()?)
+    }
+
+    fn reads_of<'a>(
+        &self,
+        tickets: impl IntoIterator<Item = &'a String>,
+        at: i64,
+    ) -> BTreeMap<String, PullRequestRead> {
+        (tickets.into_iter())
+            .filter_map(|id| Some((id.clone(), self.pr_reads.read(id, at)?)))
+            .collect()
+    }
+
+    /// Where the coordinator's own word is set or taken back. The sweep and the move to another
+    /// coordinator (`flatten`) only add causes to it, as a save does.
     fn store_word(&self, ticket: &Ticket, pr: &PullRequest, word: Option<MergeWord>) -> Result<()> {
         let mut ticket = self.ticket(&ticket.id)?;
         ticket.merge_word = word;
@@ -739,7 +881,8 @@ impl Host {
 
     /// Records the lifts that happened, and sends the wakes that are due and were not sent. Runs
     /// on the host thread before a turn may start, so one change's messages reach one turn.
-    /// Returns whether it changed or sent anything.
+    /// Returns whether it changed or sent anything. It reads only open pull requests: an ended
+    /// one's mark stays, so what happens meanwhile is found and told if it opens again.
     pub(crate) fn sweep_words(&mut self) -> bool {
         let due = self.words.due.is_some_and(|due| due <= Instant::now());
         if !self.words.stale.replace(false) && !due {
@@ -757,9 +900,8 @@ impl Host {
     fn sweep(&mut self) -> Result<bool> {
         let tickets: Vec<Ticket> = self.list_data(
             &format!(
-                "SELECT data FROM tickets
-                 WHERE (json_extract(data,'$.pull_request.state')='open'
-                        OR json_extract(data,'$.merge_word') IS NOT NULL)
+                "SELECT {SLIM} FROM tickets t
+                 WHERE json_extract(data,'$.pull_request.state')='open'
                    AND coordinator_id NOT IN (SELECT id FROM sessions WHERE {ARCHIVED_FLAG}=1)
                  ORDER BY rowid"
             ),
@@ -769,9 +911,11 @@ impl Host {
         let mut waiting = Waiting::new();
         if tickets.is_empty() {
             self.words.seen.clear();
+            self.words.answers.clear();
             return Ok(false);
         }
-        let known = self.known(self.pull_request_reads()?.reads, now())?;
+        let at = now();
+        let known = self.known(self.reads_of(tickets.iter().map(|t| &t.id), at), at)?;
         let mut changed = false;
         for ticket in tickets {
             match self.sweep_ticket(ticket, &known, &mut waiting) {
@@ -783,6 +927,8 @@ impl Host {
         self.words.seen = (waiting.into_iter())
             .map(|(key, (seen, _))| (key, seen))
             .collect();
+        let used = self.words.used.take();
+        self.words.answers.retain(|asked, _| used.contains(asked));
         // What the sweep itself wrote needs no sweep.
         self.words.stale.set(false);
         Ok(changed)
@@ -798,15 +944,17 @@ impl Host {
         if let Some(mut word) = ticket.merge_word.take() {
             let lifts = word.lifts.clone();
             for (at, lift) in lifts.iter().enumerate() {
-                let cause = Cause::Lifted(at);
-                let happened = word.look_again.iter().any(|look| look.cause == cause);
-                if !happened && let Some(cause) = self.lifted(at, lift)? {
+                let settled = [Cause::Lifted(at), Cause::Impossible(at)];
+                let ended = word.look_again.iter().any(|l| settled.contains(&l.cause));
+                if !ended && let Some(cause) = self.lifted(at, lift)? {
                     changed |= word.look(cause, known.at);
                 }
             }
             ticket.merge_word = Some(word);
             if changed {
-                self.write_ticket(&ticket)?;
+                let mut whole = self.ticket(&ticket.id)?;
+                whole.merge_word = ticket.merge_word.clone();
+                self.write_ticket(&whole)?;
             }
         }
         let Some(pr) = ticket.open_pull_request() else {
@@ -943,4 +1091,4 @@ pub(crate) fn refuse_merge(ticket: &Ticket) -> Result<()> {
 }
 
 #[cfg(test)]
-mod tests;
+pub(crate) mod tests;
