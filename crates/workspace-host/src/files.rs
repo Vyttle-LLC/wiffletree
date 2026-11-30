@@ -8,10 +8,10 @@ use std::{borrow::Cow, collections::BTreeMap};
 /// Untracked files larger than this are listed as changed without a line count.
 const MAX_COUNTED_FILE: u64 = 1024 * 1024;
 
-/// Where Git reads a ticket's changes: its worktree, and the base it branched from.
+/// Where Git reads a ticket's changes: its worktree, and the ticket's base.
 pub(crate) struct Checkout {
     pub worktree: PathBuf,
-    pub base: String,
+    pub base: stacks::Base,
 }
 
 impl Host {
@@ -97,7 +97,7 @@ impl Host {
             let Ok(repository) = self.repository(&ticket.repository_id) else {
                 continue;
             };
-            let base = self.ticket_base(&ticket)?.measured().to_owned();
+            let base = self.ticket_base(&ticket)?;
             let on_ticket = |s: &&Session| {
                 runtimes
                     .iter()
@@ -154,8 +154,8 @@ pub(crate) fn with_git(report: Vec<(TicketFiles, Checkout)>, whole_tree: bool) -
         .collect()
 }
 
-/// `+N −M` per file against the merge-base with the ticket base: committed and uncommitted
-/// changes to tracked files, and new files Git does not track yet.
+/// `+N −M` per file against the merge-base with what the ticket's HEAD was built on: committed
+/// and uncommitted changes to tracked files, and new files Git does not track yet.
 fn line_counts(checkout: &Checkout) -> Result<Vec<LineCount>> {
     let worktree = &checkout.worktree;
     let diff = runtime::git_output(
@@ -166,7 +166,7 @@ fn line_counts(checkout: &Checkout) -> Result<Vec<LineCount>> {
             "--no-renames",
             "-z",
             "--merge-base",
-            &checkout.base,
+            &checkout.base.built_on(worktree, "HEAD"),
         ],
     )?;
     // Each record is "added<TAB>removed<TAB>path"; a binary file has "-" for both counts.

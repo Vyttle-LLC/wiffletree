@@ -94,8 +94,8 @@ pub(crate) struct Job {
 pub(crate) struct Checked {
     size: Option<String>,
     repository: Repository,
-    /// The ref the ticket's size is measured against.
-    measured: String,
+    /// What the commit was built on, which its size is measured against.
+    built_on: String,
     /// GitHub's `owner/name`, or the URL's until GitHub has answered.
     name: String,
     push_url: String,
@@ -118,7 +118,7 @@ pub(crate) fn is_ancestor(worktree: &Path, older: &str, commit: &str) -> bool {
 }
 
 /// The commit's size against the older commit GitHub already has from the host, or else against
-/// the ticket's base: such as "2 commits · 3 files changed, 41 insertions(+), 7 deletions(-)".
+/// `base`, what it was built on: such as "2 commits · 3 files changed, 41 insertions(+), 7 deletions(-)".
 fn commit_size(worktree: &Path, base: &str, pushed: Option<&str>, commit: &str) -> Result<String> {
     let earlier = |pushed: &&str| *pushed != commit && is_ancestor(worktree, pushed, commit);
     let from = match pushed.filter(earlier) {
@@ -440,7 +440,7 @@ pub(crate) fn check_with_size(
     let mut checked = check(ticket, repository, base, waived)?;
     checked.size = Some(commit_size(
         Path::new(&ticket.worktree),
-        &checked.measured,
+        &checked.built_on,
         ticket.pushed.as_deref(),
         &checked.commit,
     )?);
@@ -633,7 +633,7 @@ impl Host {
             Some(size) => size,
             None => commit_size(
                 worktree,
-                &checked.measured,
+                &checked.built_on,
                 ticket.pushed.as_deref(),
                 &checked.commit,
             )?,
@@ -813,9 +813,10 @@ pub(crate) fn check(
         })?;
     ensure_not_rewritten(worktree, &push_url)?;
     let pull_request_base = base.pull_request_base()?;
+    let commit = verification::head(ticket)?;
     Ok(Checked {
         size: None,
-        measured: base.measured().to_owned(),
+        built_on: base.built_on(worktree, &commit),
         name: match &recorded.facts {
             Some(facts) => facts.name_with_owner.clone(),
             None => format!("{owner}/{name}"),
@@ -823,7 +824,7 @@ pub(crate) fn check(
         push_url,
         branch: ticket.branch.clone(),
         base: pull_request_base,
-        commit: verification::head(ticket)?,
+        commit,
         cycle: review.cycle,
         outcome: review.outcome,
         waived: waived

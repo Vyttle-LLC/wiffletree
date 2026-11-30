@@ -889,6 +889,7 @@ mod tests {
             "{lines}"
         );
         assert!(lines.ends_with("1 file changed, 1 insertion(+)"), "{lines}");
+        assert_counts_only_its_own_change(&mut f, &child);
 
         // The base moves on past the rebase with another unrelated commit: the review stands.
         git(repository, &["checkout", "-q", "merged"]);
@@ -901,5 +902,32 @@ mod tests {
         );
         git(repository, &["checkout", "-q", "main"]);
         f.host.check_verified_head(&child, &reviewed, None).unwrap();
+        assert_counts_only_its_own_change(&mut f, &child);
+    }
+
+    /// The publish's size, the changed files and the log entry's commits leave out what the
+    /// rebased child's base holds, its merged parent's change too.
+    fn assert_counts_only_its_own_change(f: &mut Fixture, child: &Ticket) {
+        let coordinator = f.coordinator.id.clone();
+        (f.host)
+            .publish_ticket(&coordinator, &child.id, Some("Child"), Some("Why"), None)
+            .unwrap();
+        let mut publishing = f.host.ticket(&child.id).unwrap();
+        assert_eq!(
+            publishing.publishing.as_ref().unwrap().size,
+            "1 commit · 1 file changed, 1 insertion(+)"
+        );
+        f.host.withdraw_request(&mut publishing, "a test").unwrap();
+
+        let files = crate::files::with_git(f.host.ticket_files(&coordinator).unwrap(), false);
+        let files = files.iter().find(|t| t.ticket_id == child.id).unwrap();
+        let changed: Vec<&str> = files.changes.iter().map(|c| c.path.as_str()).collect();
+        assert_eq!(changed, ["c.txt"]);
+
+        let head = git(Path::new(&child.worktree), &["rev-parse", "HEAD"]);
+        assert_eq!(
+            f.host.ticket_reference(child).unwrap(),
+            format!("{} @ {}", child.branch, short_sha(&head))
+        );
     }
 }
