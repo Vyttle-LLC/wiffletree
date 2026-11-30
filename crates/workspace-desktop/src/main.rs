@@ -1139,9 +1139,9 @@ impl Workspace {
         match page {
             Page::Usage => self.read_quotas(window, cx),
             Page::Repositories => self.refresh_repositories(true, window, cx),
-            Page::Behaviors => self.behaviors.update(cx, |behaviors, cx| {
-                behaviors.open_behaviors(window, cx)
-            }),
+            Page::Behaviors => self
+                .behaviors
+                .update(cx, |behaviors, cx| behaviors.open_behaviors(window, cx)),
             Page::Skills => self.behaviors.update(cx, |behaviors, cx| {
                 behaviors.open_skill(skills_view::SkillView::List, window, cx)
             }),

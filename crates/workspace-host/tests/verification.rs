@@ -3404,7 +3404,10 @@ fn installed() -> skills::installed::InstalledSkills {
     skills::installed::InstalledSkills {
         skills: vec![
             skill("nix", &[Provider::Claude]),
-            skill("openspec-apply-change", &[Provider::Claude, Provider::Codex]),
+            skill(
+                "openspec-apply-change",
+                &[Provider::Claude, Provider::Codex],
+            ),
             skill("reviso:style", &[Provider::Claude]),
         ],
         read_at: Some(1),
@@ -3439,7 +3442,11 @@ fn a_codex_verifier_naming_a_claude_only_skill_is_refused_and_marked_used_on_cod
     assert_eq!(f.host.sessions().unwrap(), agents);
     assert_eq!(f.current().state, TicketState::ReadyForTesting);
     let listed = f.host.snapshot().unwrap().installed_skills;
-    let style = listed.skills.iter().find(|s| s.name == "reviso:style").unwrap();
+    let style = listed
+        .skills
+        .iter()
+        .find(|s| s.name == "reviso:style")
+        .unwrap();
     assert_eq!(
         style.uses,
         [skills::installed::SkillUse {

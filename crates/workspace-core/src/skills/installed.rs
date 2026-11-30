@@ -108,7 +108,10 @@ mod tests {
         InstalledSkills {
             skills: vec![
                 skill("nix", &[Provider::Claude]),
-                skill("openspec-apply-change", &[Provider::Claude, Provider::Codex]),
+                skill(
+                    "openspec-apply-change",
+                    &[Provider::Claude, Provider::Codex],
+                ),
                 skill("reviso:style", &[Provider::Claude]),
                 skill("reviso:reviso", &[Provider::Claude, Provider::Codex]),
             ],
@@ -159,7 +162,10 @@ mod tests {
     fn a_skill_both_providers_have_starts_on_either() {
         let installed = installed();
         for provider in [Provider::Claude, Provider::Codex] {
-            assert_eq!(installed.refusal("Use `openspec-apply-change`", provider), None);
+            assert_eq!(
+                installed.refusal("Use `openspec-apply-change`", provider),
+                None
+            );
         }
     }
 }

@@ -38,20 +38,23 @@ impl BehaviorsPage {
         p: Palette,
         cx: &mut Context<Self>,
     ) -> Div {
-        let read = installed
-            .read_at
-            .map_or("Not read yet".into(), |at| format!("Read {}", wording::age(at)));
+        let read = installed.read_at.map_or("Not read yet".into(), |at| {
+            format!("Read {}", wording::age(at))
+        });
         let refresh = button("refresh-installed-skills")
             .ghost()
             .small()
             .label("Refresh")
             .on_click(cx.listener(|v, _, w, c| v.refresh_installed(w, c)));
-        let header = ui::section("Installed on this Mac · read-only, found in each CLI's skills", p)
-            .child(
-                (div().flex().items_center().gap_2())
-                    .child(hint(read, p).text_size(px(font::CAPTION)))
-                    .child(refresh),
-            );
+        let header = ui::section(
+            "Installed on this Mac · read-only, found in each CLI's skills",
+            p,
+        )
+        .child(
+            (div().flex().items_center().gap_2())
+                .child(hint(read, p).text_size(px(font::CAPTION)))
+                .child(refresh),
+        );
         let skills = ordered(installed);
         let hidden = match self.installed_unfolded {
             true => 0,
@@ -92,7 +95,11 @@ impl BehaviorsPage {
                 .when(!has, |d| d.opacity(0.45))
         };
         let what = [Some(skill.description.clone()), used_by(skill)];
-        let what: Vec<String> = what.into_iter().flatten().filter(|s| !s.is_empty()).collect();
+        let what: Vec<String> = what
+            .into_iter()
+            .flatten()
+            .filter(|s| !s.is_empty())
+            .collect();
         ui::card(p).child(
             (div().flex().items_center().gap_3())
                 .child(
@@ -156,7 +163,10 @@ mod tests {
             unreadable: vec![],
         };
 
-        let names: Vec<&str> = ordered(&installed).iter().map(|s| s.name.as_str()).collect();
+        let names: Vec<&str> = ordered(&installed)
+            .iter()
+            .map(|s| s.name.as_str())
+            .collect();
 
         assert_eq!(
             names,
@@ -164,7 +174,10 @@ mod tests {
         );
         let style = &installed.skills[2];
         assert_eq!(missing_mark(style).as_deref(), Some("used on Codex"));
-        assert_eq!(used_by(style).as_deref(), Some("Used by the Style verifier."));
+        assert_eq!(
+            used_by(style).as_deref(),
+            Some("Used by the Style verifier.")
+        );
         assert_eq!(missing_mark(&installed.skills[1]), None);
         assert_eq!(used_by(&installed.skills[0]), None);
     }

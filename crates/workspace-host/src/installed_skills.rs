@@ -241,8 +241,8 @@ impl Host {
             let job = Job::Verifier {
                 focus: verifier.focus.clone(),
             };
-            let provider = (self.resolve_job(None, &job, false, false).ok())
-                .map(|pick| pick.profile.provider);
+            let provider =
+                (self.resolve_job(None, &job, false, false).ok()).map(|pick| pick.profile.provider);
             for skill in (listing.skills.iter_mut()).filter(|s| named.contains(&s.name)) {
                 skill.uses.push(SkillUse {
                     by: format!("{} verifier", verifier.focus),
@@ -256,7 +256,10 @@ impl Host {
     /// `provider` does not have.
     pub(crate) fn check_named_skills(&self, text: &str, provider: Provider) -> Result<()> {
         match self.installed_skills.refusal(text, provider) {
-            Some(refusal) => bail!("{refusal}. Install it for {}, or name a skill it has.", provider.label()),
+            Some(refusal) => bail!(
+                "{refusal}. Install it for {}, or name a skill it has.",
+                provider.label()
+            ),
             None => Ok(()),
         }
     }
@@ -299,11 +302,17 @@ mod tests {
         fs::create_dir_all(home.join(".claude/skills")).unwrap();
         symlink(sources.join("nix"), home.join(".claude/skills/nix")).unwrap();
         skill(&home.join(".claude/skills/both"), "Both have it");
-        write(&home.join(".claude/commands/opsx/apply.md"), "---\ndescription: Apply\n---\n");
+        write(
+            &home.join(".claude/commands/opsx/apply.md"),
+            "---\ndescription: Apply\n---\n",
+        );
         // A Claude plugin, enabled, with a skill and a command; and one not enabled.
         let reviso = home.join("cache/reviso/0.14.0");
         skill(&reviso.join("skills/reviso"), "Review");
-        write(&reviso.join("commands/style.md"), "---\ndescription: Style review\n---\n");
+        write(
+            &reviso.join("commands/style.md"),
+            "---\ndescription: Style review\n---\n",
+        );
         skill(&home.join("cache/off/1.0/skills/off"), "Disabled");
         write(
             &home.join(".claude/settings.json"),
@@ -320,7 +329,10 @@ mod tests {
         // Codex: ~/.agents/skills, its own skills with the bundled .system ones, and a plugin.
         skill(&home.join(".agents/skills/both"), "Both have it");
         skill(&home.join(".codex/skills/.system/imagegen"), "Images");
-        skill(&home.join(".codex/plugins/cache/openai/pdf/26.1/skills/pdf"), "PDFs");
+        skill(
+            &home.join(".codex/plugins/cache/openai/pdf/26.1/skills/pdf"),
+            "PDFs",
+        );
         write(
             &home.join(".codex/config.toml"),
             "[plugins.\"pdf@openai\"]\nenabled = true\n",
@@ -358,7 +370,10 @@ mod tests {
         let installed = read(&folders(home), 1);
         fs::set_permissions(&locked, fs::Permissions::from_mode(0o755)).unwrap();
 
-        assert_eq!(providers(&installed), [("nix".into(), vec![Provider::Claude])]);
+        assert_eq!(
+            providers(&installed),
+            [("nix".into(), vec![Provider::Claude])]
+        );
         assert_eq!(installed.unreadable.len(), 1);
         assert!(installed.unreadable[0].starts_with(&locked.display().to_string()));
     }

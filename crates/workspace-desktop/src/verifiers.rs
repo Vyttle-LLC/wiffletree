@@ -678,11 +678,11 @@ impl VerifierEditor {
                     ),
             );
             let warnings = skill_warnings(&self.installed, &verifier.focus);
-            list = list.children(warnings.into_iter().map(|warning| {
-                hint(warning, p)
-                    .pl(px(192.))
-                    .text_color(p.yellow)
-            }));
+            list = list.children(
+                warnings
+                    .into_iter()
+                    .map(|warning| hint(warning, p).pl(px(192.)).text_color(p.yellow)),
+            );
         }
         let draft = &self.draft;
         let mut roles = div().flex().gap_1();
@@ -802,7 +802,9 @@ mod tests {
 
         assert_eq!(
             skill_warnings(&installed, "Style"),
-            ["Codex doesn't have reviso:style on this Mac, and Claude does. A review with this verifier is refused until it's installed for Codex, or its row moves."]
+            [
+                "Codex doesn't have reviso:style on this Mac, and Claude does. A review with this verifier is refused until it's installed for Codex, or its row moves."
+            ]
         );
         assert!(skill_warnings(&installed, "Tests").is_empty());
     }
