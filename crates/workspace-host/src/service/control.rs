@@ -662,11 +662,13 @@ impl Actor {
                 ControlChangeKind::ExemptionEnded,
             ),
         };
+        let had = matches!(self.host.control_row(table, device), Ok(Some(_)));
         let taken = self.with_switch(|store, seal| store.take_control(table, device, seal));
         // Without the device's row too: what is still stored counts again once that is back.
         self.saved(change, taken.is_ok());
         let changed = !matches!(taken, Ok(false));
-        if changed {
+        // What the store could not be asked about is not said to have been there.
+        if matches!(taken, Ok(true)) || (taken.is_err() && had) {
             self.record_control(kind, device, Place::History);
         }
         (changed, taken.context(NOT_SAVED).map(drop))

@@ -157,7 +157,6 @@ fn one_connection_of_a_device_is_checked_and_a_resume_moves_it_and_extends_nothi
     assert_eq!(on(&mut rig, &first), needed(), "a check moves it too");
 }
 
-/// Resume and a command that follows without waiting: the actor takes them in order.
 #[test]
 fn a_token_is_no_other_devices_and_a_wrong_check_ends_no_right_one() {
     let mut rig = Rig::new();

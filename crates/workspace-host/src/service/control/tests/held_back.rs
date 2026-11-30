@@ -2,7 +2,7 @@
 //! device meanwhile keeps it from running, however long it waits.
 use super::*;
 
-/// A command that waits while any checkout is reserved, what it did, and its answer.
+/// The answer of a command that waits while a checkout is reserved.
 struct Held {
     answer: async_channel::Receiver<std::result::Result<Value, String>>,
 }

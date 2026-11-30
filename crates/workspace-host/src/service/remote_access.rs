@@ -51,11 +51,11 @@ impl Actor {
                     self.end_control(device_id);
                 }
                 self.remote.close_device(device_id);
-                let mut forgotten = Ok(());
+                let (mut forgotten, mut taken) = (Ok(()), Ok(()));
                 if lowered {
                     self.read_key_for_control();
                     forgotten = self.forget_device(device_id, None, ended).1;
-                    forgotten = forgotten.and(self.take_all_control(device_id));
+                    taken = self.take_all_control(device_id);
                 }
                 let set = self.host.set_device_level(device_id, *level);
                 let saved = self.row_saved(device_id, &set);
@@ -68,29 +68,31 @@ impl Actor {
                     self.saved(Unsaved::Row(device_id.clone()), true);
                 }
                 // Naming what failed only where that leaves something refused in memory.
-                match lowered && !saved {
-                    true => set.context(NOT_SAVED)?,
-                    false => set?,
+                match set {
+                    Err(error) if lowered && !saved => return Err(error.context(NOT_SAVED)),
+                    // The row is gone, but not what stood beside it.
+                    Err(error) => return taken.and(Err(error)),
+                    Ok(()) => forgotten.and(taken)?,
                 }
-                forgotten?;
             }
             Command::RemoveDevice { device_id } => {
                 let ended = self.end_device(device_id);
                 self.end_control(device_id);
                 self.remote.close_device(device_id);
                 self.read_key_for_control();
-                let (_, forgotten) = self.forget_device(device_id, None, ended);
-                let forgotten = forgotten.and(self.take_all_control(device_id));
+                // With the row removed, what became of these does not matter.
+                let _ = self.forget_device(device_id, None, ended);
+                let taken = self.take_all_control(device_id);
                 let removed = self
                     .with_switch(|store, seal| store.remove_device_and_control(device_id, seal));
                 let saved = self.row_saved(device_id, &removed);
                 self.saved(Unsaved::Row(device_id.clone()), saved);
-                match saved {
-                    true => removed?,
-                    false => removed.context(NOT_SAVED)?,
+                match removed {
+                    Err(error) if !saved => return Err(error.context(NOT_SAVED)),
+                    // The row is gone, but not what stood beside it.
+                    Err(error) => return taken.and(Err(error)),
+                    Ok(()) => self.saved_with_row(device_id),
                 }
-                self.saved_with_row(device_id);
-                drop(forgotten);
             }
             command if command.is_control_access() => return self.control_access_command(command),
             command => return self.terminal_access_command(command),

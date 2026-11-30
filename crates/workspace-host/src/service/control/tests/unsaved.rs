@@ -89,6 +89,69 @@ fn a_row_that_is_gone_drops_no_denial_of_what_is_still_stored() {
     }
 }
 
+/// Nothing says that a device had what the store could not be asked about.
+#[test]
+fn a_take_from_a_table_that_cannot_be_read_is_denied_and_noted_and_not_recorded_as_one() {
+    let takes: [Step; 3] = [
+        ("Forget", |rig, phone| {
+            let forget = json!({"type": "control_disable", "device_id": phone.id()});
+            rig.host(forget).unwrap_err();
+        }),
+        ("an exemption ended", |rig, phone| {
+            drop(rig.exempt(phone, false).unwrap_err())
+        }),
+        ("pairing", |rig, phone| {
+            let (reply, stored) = async_channel::bounded(1);
+            rig.actor.remote_message(ToActor::Paired {
+                key: phone.device.public_key(),
+                name: "iPhone".into(),
+                by_qr: false,
+                reply,
+            });
+            stored.try_recv().unwrap().unwrap_err();
+        }),
+    ];
+    for (what, take) in &takes {
+        // A device the host does not know: the id is made up.
+        let mut rig = Rig::new();
+        let unknown = {
+            let elsewhere = Rig::new();
+            Phone::pair(&elsewhere, 1)
+        };
+        let damage = "ALTER TABLE control_keys RENAME TO gone_keys;
+                      ALTER TABLE control_exempt RENAME TO gone_exempt;";
+        rig.store().execute_batch(damage).unwrap();
+        take(&mut rig, &unknown);
+        assert!(
+            rig.actor.terminals.denies_control(&unknown.id()),
+            "{what}: it may have had it"
+        );
+        let history = rig.host(json!({"type": "control_history"})).unwrap();
+        let kinds: Vec<_> = (history["changes"].as_array().unwrap().iter())
+            .map(|change| change["kind"].as_str().unwrap().to_owned())
+            .collect();
+        assert_eq!(kinds, ["not_saved"], "{what}");
+        let notes = "SELECT count(*) FROM control_notes WHERE kind = 'not_saved'";
+        let notes: i64 = (rig.store())
+            .query_row(notes, [], |row| row.get(0))
+            .unwrap();
+        assert_eq!(notes, 1, "{what}");
+    }
+}
+
+/// Where it is known that there was one, that is recorded though it is not saved.
+#[test]
+fn a_take_of_a_row_that_was_there_is_recorded_though_the_store_refused_it() {
+    let mut rig = Rig::new();
+    let phone = Phone::enrolled(&mut rig, 1);
+    fail_deletes(&rig, &["control_keys"]);
+    let forget = json!({"type": "control_disable", "device_id": phone.id()});
+    rig.host(forget).unwrap_err();
+    let history = rig.host(json!({"type": "control_history"})).unwrap();
+    let changes = history["changes"].as_array().unwrap();
+    assert!(changes.iter().any(|change| change["kind"] == "forgotten"));
+}
+
 /// The row is gone before anything is taken, so nothing was denied with it.
 #[test]
 fn what_could_not_be_taken_while_the_row_is_gone_is_denied_once_it_is_back() {
@@ -98,12 +161,14 @@ fn what_could_not_be_taken_while_the_row_is_gone_is_denied_once_it_is_back() {
         }),
         ("Remove", |rig, phone| {
             let remove = json!({"type": "remove_device", "device_id": phone.id()});
-            let _ = rig.host(remove);
+            let refused = rig.host(remove).unwrap_err();
+            assert!(refused.contains(NOT_SAVED), "Remove: {refused}");
         }),
         ("View only", |rig, phone| {
             let set = json!({"type": "set_device_level", "device_id": phone.id(),
                              "level": "view_only"});
-            rig.host(set).unwrap_err();
+            let refused = rig.host(set).unwrap_err();
+            assert!(refused.contains(NOT_SAVED), "View only: {refused}");
         }),
         ("paired again", |rig, phone| {
             let (reply, stored) = async_channel::bounded(1);

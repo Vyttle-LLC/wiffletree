@@ -42,9 +42,11 @@ pub enum ControlStanding {
 pub struct ControlStatus {
     pub required: bool,
     /// The number of the switch's row, for the device to compare. It is 0 while the host holds
-    /// none.
+    /// none, and from a host from before the switch, which sends neither this nor the next.
+    #[serde(default)]
     pub switch_number: u64,
     /// That row's change id, as hex.
+    #[serde(default)]
     pub switch_change: Option<String>,
     pub available: bool,
     pub standing: ControlStanding,
@@ -156,6 +158,7 @@ impl std::fmt::Debug for ControlCode {
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ControlAccess {
     pub required: bool,
+    #[serde(default)]
     pub switch_problem: Option<ControlSwitchProblem>,
     pub available: bool,
     pub devices: Vec<ControlDevice>,
@@ -326,6 +329,22 @@ mod tests {
     fn a_release_does_not_set_face_id_up_and_a_local_build_does() {
         assert!(!control_available(true));
         assert!(control_available(false));
+    }
+
+    /// What a host from before the switch answers, as 0.27.0 does.
+    #[test]
+    fn a_status_and_an_access_from_before_the_switch_are_read_as_having_none() {
+        let status = r#"{"required":false,"available":false,"standing":"face_id","key_id":"0a",
+                         "pending_key_id":null,"ends_in_ms":null,"code_made":true}"#;
+        let status: ControlStatus = serde_json::from_str(status).unwrap();
+        assert_eq!((status.switch_number, status.switch_change), (0, None));
+        let access = r#"{"required":false,"available":false,"devices":[],"not_allowed":[],
+                         "not_allowed_more":0}"#;
+        let access: ControlAccess = serde_json::from_str(access).unwrap();
+        assert_eq!(access.switch_problem, None);
+        let refused = r#"{"version":2,"id":"r","result":null,"error":"No"}"#;
+        let refused: crate::Response = serde_json::from_str(refused).unwrap();
+        assert_eq!(refused.code, None);
     }
 
     #[test]

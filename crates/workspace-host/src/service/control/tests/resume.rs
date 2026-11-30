@@ -45,7 +45,12 @@ fn a_resume_without_a_key_in_force_moves_nothing_and_ends_nothing() {
         rig.store().execute_batch(&edit).unwrap();
         let line = phone.another(2);
         let needed = json!({"face_id_needed": {}});
+        // The edit is noted the first time it is looked at, which announces the state by itself.
+        rig.answer(&line, json!({"type": "control_status"}));
+        rig.actor.save_terminals();
+        rig.actor.changes.state = false;
         assert_eq!(phone.resume(&mut rig, &line, &token), needed, "{what}");
+        assert!(!rig.actor.changes.state, "{what}: no `state` event");
         let checks = &rig.actor.remote.control.checks;
         let now = rig.actor.terminals.now();
         assert!(
