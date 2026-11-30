@@ -94,6 +94,10 @@ fn what_could_be_markdown_or_a_link_is_escaped_in_the_prompt_alone() {
         r"Try #45 by hand: \[x\](https\:\/\/e\.vil) \`a\` \*b\* \<i\> \~c\~ \/etc\/a a\@b\.c \| \& \$d\$ \\"
     );
     assert_eq!(item.hand_check.unwrap().text, text);
+    pr(&mut f, |pr| pr.base = "a_b/[c]".into());
+    asked(&mut f);
+    let prompt = question(&f).unwrap().prompt;
+    assert!(prompt.contains(r"into a\_b\/\[c\]."), "{prompt}");
 }
 
 #[test]
@@ -188,7 +192,8 @@ fn with_other_lifts_it_is_shown_and_not_asked_until_it_is_held_for_alone() {
 
 #[test]
 fn what_makes_the_mark_look_again_withdraws_the_question_in_the_same_save() {
-    let happens: [(&str, fn(&mut Fixture)); 5] = [
+    type Happen = fn(&mut Fixture);
+    let happens: [(&str, Happen); 5] = [
         ("head", |f| pr(f, |pr| pr.head = OTHER.into())),
         ("base", |f| pr(f, |pr| pr.base = "release".into())),
         ("number", |f| pr(f, |pr| pr.number = 46)),
@@ -444,6 +449,19 @@ fn a_failed_question_leaves_no_mark() {
     let args = held(&f.ticket(), json!([{"hand_check": TEXT}]));
     refused(&mut f, args);
     assert!(f.ticket().merge_word.is_none());
+}
+
+#[test]
+fn a_save_that_fails_withdraws_nothing() {
+    let mut f = met();
+    let item = asked(&mut f);
+    let refuse = "CREATE TRIGGER no_saves BEFORE UPDATE ON tickets
+                  BEGIN SELECT RAISE(ABORT,'no'); END";
+    f.host.db.execute_batch(refuse).unwrap();
+    let mut moved = f.ticket();
+    moved.pull_request.as_mut().unwrap().head = OTHER.into();
+    assert!(f.host.save_ticket(&moved).is_err());
+    assert_eq!(question(&f).unwrap().id, item.id);
 }
 
 #[test]

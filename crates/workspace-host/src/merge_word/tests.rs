@@ -1769,6 +1769,9 @@ fn a_mark_taken_back_at_a_head_that_fails_a_rule_wakes_once_when_it_meets_them()
     ready(&mut f);
     withdraw(&mut f);
     never_again(&mut f);
+    // The next head is asked about as any other.
+    rebase(&mut f, OTHER);
+    wakes_once_when_met(&mut f);
     // Nor while a mark stands.
     let mut f = met();
     checks(&mut f, CheckState::Pending);
@@ -1815,7 +1818,20 @@ fn each_mark_at_a_head_has_a_wake_of_its_own() {
         pr(&mut f, |pr| pr.base = "release".into());
         assert_eq!(sweep(&mut f).len(), 1);
         pr(&mut f, |pr| pr.base = base);
+        checks(&mut f, CheckState::Success);
+        assert!(!f.host.sweep_words(), "nothing is sent again");
         never_again(&mut f);
+    }
+}
+
+#[test]
+fn each_head_a_mark_looks_at_has_a_wake_of_its_own() {
+    let mut f = met();
+    hold(&mut f);
+    for head in [OTHER, THIRD] {
+        rebase(&mut f, head);
+        assert_eq!(sweep(&mut f).len(), 1);
+        wakes_once_when_met(&mut f);
     }
 }
 
