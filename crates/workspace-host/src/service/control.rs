@@ -1,5 +1,8 @@
 //! The actor's side of Face ID for Control: a device's setup, and the host's own commands about
 //! it. No build has the switch or makes the check yet.
+#[cfg(test)]
+mod tests;
+
 use super::Actor;
 use super::terminals::NOT_SAVED;
 use crate::control::store::{About, Record, Row, Table, USE_A_NEW_KEY};

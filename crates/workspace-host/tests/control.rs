@@ -291,6 +291,35 @@ fn admin_commands() -> Vec<Value> {
     ]
 }
 
+/// Every command, as the wire names it, read from the enum's source.
+fn every_command() -> Vec<String> {
+    let source = include_str!("../../workspace-core/src/lib.rs");
+    let start = source.find("pub enum Command {").unwrap();
+    let end = start + source[start..].find("\nimpl Command {").unwrap();
+    let snake = |name: &str| {
+        let mut snake = String::new();
+        for letter in name.chars() {
+            if letter.is_ascii_uppercase() && !snake.is_empty() {
+                snake.push('_');
+            }
+            snake.push(letter.to_ascii_lowercase());
+        }
+        snake
+    };
+    source[start..end]
+        .lines()
+        .filter(|line| line.starts_with("    ") && !line.starts_with("     "))
+        .map(str::trim)
+        .filter(|line| line.starts_with(|c: char| c.is_ascii_uppercase()))
+        .map(|line| snake(line.trim_end_matches([',', '{', ' '])))
+        .collect()
+}
+fn control_commands() -> Vec<String> {
+    let mut commands = every_command();
+    commands.retain(|name| name.starts_with("control_"));
+    commands
+}
+
 /// A client on the host's own socket.
 struct Local {
     reader: BufReader<UnixStream>,
@@ -373,7 +402,13 @@ fn the_hosts_own_socket_refuses_a_devices_commands_and_the_hosts_own_need_the_cr
         let refused = host(&studio, command).unwrap_err();
         assert_eq!(refused, CONTROL_ONLY_FROM_A_DEVICE);
     }
-    assert_eq!(device_commands().len() + admin_commands().len(), 19);
+    let mut tried: Vec<_> = (device_commands().iter().chain(&admin_commands()))
+        .map(|command| command["type"].as_str().unwrap().to_owned())
+        .collect();
+    tried.sort();
+    let mut all = control_commands();
+    all.sort();
+    assert_eq!(tried, all, "every command of Control's is tried");
 }
 
 #[test]
@@ -886,6 +921,53 @@ fn nothing_of_terminals_setup_is_valid_for_control_or_the_reverse() {
     assert_eq!(phone.status().pending_key_id, Some(face.id()));
 }
 
+/// The same key for both, as a modified app could have it, so that the label alone tells them
+/// apart.
+#[test]
+fn a_signature_for_control_opens_no_terminal() {
+    let studio = studio();
+    let mut phone = Phone::enrolled(&studio, "iPhone");
+    let network = json!({"type": "terminal_set_network", "network": "127.0.0.1", "allowed": true});
+    host(&studio, network).unwrap();
+    let face = phone.face.clone();
+    allow_terminal(&studio, &mut phone, &face);
+    for (label, action, opens) in [
+        (CONTROL_SIGNATURE_LABEL, CONTROL_CHECK, false),
+        (CONTROL_SIGNATURE_LABEL, TERMINAL_OPEN, false),
+        (TERMINAL_SIGNATURE_LABEL, CONTROL_CHECK, false),
+        (TERMINAL_SIGNATURE_LABEL, TERMINAL_OPEN, true),
+    ] {
+        let reply = phone.call(json!({"type": "terminal_nonce"})).unwrap();
+        let nonce = BASE64.decode(reply["nonce"].as_str().unwrap()).unwrap();
+        let host = studio.key.id();
+        let message =
+            face_id::signed_message(label, action, &nonce, &host, &phone.id(), "").unwrap();
+        let answer = phone.call(json!({
+            "type": "terminal_open", "nonce": BASE64.encode(nonce),
+            "signature": BASE64.encode(face.sign(&message)), "cols": 80, "rows": 24,
+        }));
+        let refused = answer.unwrap() == json!({"face_id_needed": {}});
+        assert_eq!(!refused, opens, "{label}, {action}");
+    }
+}
+
+/// One that was planted is not an exemption already, so exempting the device is a change.
+#[test]
+fn exempting_a_device_whose_row_was_planted_is_noted() {
+    let studio = studio();
+    let mut phone = Phone::pair(&studio, "iPhone");
+    let wrong = phone.exempt_tag(&KeyPair::generate().unwrap());
+    for (at, tag) in [None, Some(wrong.as_slice())].into_iter().enumerate() {
+        plant_exemption(&studio, &phone.id(), tag);
+        assert_eq!(phone.status().standing, ControlStanding::NoKey);
+        exempt(&studio, &phone.id(), true).unwrap();
+        assert_eq!(phone.status().standing, ControlStanding::NotRequired);
+        let kind = ControlChangeKind::Exempted;
+        assert_eq!(noted(&studio, kind), 1);
+        assert_eq!(recorded(&studio, kind), at + 1, "each is a change");
+    }
+}
+
 #[test]
 fn a_key_of_one_use_is_none_of_the_others_in_the_store() {
     let studio = studio();
@@ -914,14 +996,24 @@ fn a_key_of_one_use_is_none_of_the_others_in_the_store() {
 
 #[test]
 fn an_allow_the_store_refuses_leaves_the_old_key_and_its_code_and_denies_nothing() {
-    for damage in [
-        "CREATE TRIGGER no BEFORE INSERT ON control_keys BEGIN SELECT RAISE(ABORT, 'no'); END",
-        "BEGIN IMMEDIATE",
+    let trigger =
+        "CREATE TRIGGER no BEFORE INSERT ON control_keys BEGIN SELECT RAISE(ABORT, 'no'); END";
+    for (damage, mend) in [
+        (trigger, "DROP TRIGGER no"),
+        ("BEGIN IMMEDIATE", "ROLLBACK"),
+        (
+            "ALTER TABLE control_keys RENAME COLUMN tag TO other",
+            "ALTER TABLE control_keys RENAME COLUMN other TO tag",
+        ),
+        (
+            "ALTER TABLE control_keys RENAME TO gone",
+            "ALTER TABLE gone RENAME TO control_keys",
+        ),
     ] {
         let studio = studio();
         let mut phone = Phone::enrolled(&studio, "iPhone");
         make_code(&studio, &phone.id()).unwrap();
-        let before = dump(&studio, "control_keys");
+        let before = rows_of(&studio, "control_keys");
         let old = phone.face.id();
         phone.face = KeyPair::generate().unwrap();
         phone.request(&studio);
@@ -930,9 +1022,8 @@ fn an_allow_the_store_refuses_leaves_the_old_key_and_its_code_and_denies_nothing
         damaged.execute_batch(damage).unwrap();
         let refused = allow(&studio, &phone.id(), &phone.face.id()).unwrap_err();
         assert!(!refused.contains(NOT_SAVED), "{refused}");
-        let _ = damaged.execute_batch("ROLLBACK");
-        damaged.execute_batch("DROP TRIGGER IF EXISTS no").unwrap();
-        assert_eq!(dump(&studio, "control_keys"), before, "{damage}");
+        damaged.execute_batch(mend).unwrap();
+        assert_eq!(rows_of(&studio, "control_keys"), before, "{damage}");
         let status = phone.status();
         assert_eq!(status.standing, ControlStanding::FaceId, "{damage}");
         assert_eq!(status.key_id, Some(old), "{damage}");
@@ -1913,7 +2004,7 @@ fn what_is_denied_of_one_use_leaves_the_other_alone() {
 }
 
 #[test]
-fn remote_access_off_ends_setup_and_a_closed_connection_is_told_so() {
+fn remote_access_off_ends_setup() {
     let studio = studio();
     let mut phone = Phone::pair(&studio, "iPhone");
     phone.request(&studio);
@@ -1985,32 +2076,74 @@ fn each_change_raises_its_note_once_and_only_the_host_dismisses_it() {
 
 #[test]
 fn a_note_the_store_refuses_undoes_nothing_and_comes_once_it_takes_it() {
+    let no = |table| {
+        format!(
+            "CREATE TRIGGER no_{table} BEFORE INSERT ON {table}
+             BEGIN SELECT RAISE(ABORT, 'no'); END;"
+        )
+    };
+    let triggers = no("control_notes") + &no("control_changes");
+    for (damage, mend) in [
+        (
+            triggers.as_str(),
+            "DROP TRIGGER no_control_notes; DROP TRIGGER no_control_changes",
+        ),
+        (
+            "ALTER TABLE control_notes RENAME COLUMN kind TO other",
+            "ALTER TABLE control_notes RENAME COLUMN other TO kind",
+        ),
+        (
+            "ALTER TABLE control_changes RENAME COLUMN kind TO other",
+            "ALTER TABLE control_changes RENAME COLUMN other TO kind",
+        ),
+    ] {
+        let studio = studio();
+        let mut phone = Phone::pair(&studio, "iPhone");
+        store(&studio).execute_batch(damage).unwrap();
+        phone.enrol(&studio);
+        exempt(&studio, &phone.id(), true).unwrap();
+        let status = phone.status();
+        let stands = ControlStanding::NotRequired;
+        assert_eq!(status.standing, stands, "{damage}: the change stands");
+        assert_eq!(status.key_id, Some(phone.face.id()), "{damage}");
+        let told = (
+            count(&studio, "control_notes"),
+            count(&studio, "control_changes"),
+        );
+        assert_eq!(told, (0, 0), "{damage}: all of it, or none");
+        store(&studio).execute_batch(mend).unwrap();
+        until_within(Duration::from_secs(20), "the notes", || {
+            notes(&studio).len() == 2
+        });
+        assert_eq!(history(&studio).len(), 2, "{damage}");
+    }
+}
+
+/// A lock keeps the change itself from being made, so its note is tried under one that comes
+/// after it: a trigger that only fails what the note writes holds it back till then.
+#[test]
+fn a_note_that_meets_a_locked_store_comes_once_the_lock_is_gone() {
     let studio = studio();
     let mut phone = Phone::pair(&studio, "iPhone");
-    let damaged = store(&studio);
-    for table in ["control_notes", "control_changes"] {
-        let trigger = format!(
-            "CREATE TRIGGER no_{table} BEFORE INSERT ON {table}
-             BEGIN SELECT RAISE(ABORT, 'no'); END"
-        );
-        damaged.execute_batch(&trigger).unwrap();
-    }
+    let locked = store(&studio);
+    locked
+        .execute_batch(
+            "CREATE TRIGGER no BEFORE INSERT ON control_changes
+             BEGIN SELECT RAISE(ABORT, 'no'); END",
+        )
+        .unwrap();
     phone.enrol(&studio);
-    exempt(&studio, &phone.id(), true).unwrap();
-    assert!(notes(&studio).is_empty() && history(&studio).is_empty());
-    let status = phone.status();
-    assert_eq!(
-        status.standing,
-        ControlStanding::NotRequired,
-        "the change stands"
-    );
-    assert_eq!(status.key_id, Some(phone.face.id()));
-    let mend = "DROP TRIGGER no_control_notes; DROP TRIGGER no_control_changes";
-    damaged.execute_batch(mend).unwrap();
-    until_within(Duration::from_secs(20), "the notes", || {
-        notes(&studio).len() == 2
+    locked
+        .execute_batch("DROP TRIGGER no; BEGIN IMMEDIATE")
+        .unwrap();
+    std::thread::sleep(Duration::from_secs(6));
+    assert_eq!(noted(&studio, ControlChangeKind::KeyAllowed), 0);
+    assert_eq!(phone.status().standing, ControlStanding::FaceId);
+    locked.execute_batch("ROLLBACK").unwrap();
+    until_within(Duration::from_secs(20), "the note", || {
+        noted(&studio, ControlChangeKind::KeyAllowed) == 1
     });
-    assert_eq!(history(&studio).len(), 2);
+    assert_eq!(recorded(&studio, ControlChangeKind::KeyAllowed), 1);
 }
 
 #[test]
@@ -2084,6 +2217,13 @@ fn dump_of(store: &Store, table: &str) -> String {
     let made: Option<String> = (store.query_row(made, [table], |row| row.get(0)))
         .optional()
         .unwrap();
+    format!("{made:?} {}", rows_in(store, table))
+}
+/// The values alone, with their types, however the table is made by now.
+fn rows_of(studio: &Studio, table: &str) -> String {
+    rows_in(&store(studio), table)
+}
+fn rows_in(store: &Store, table: &str) -> String {
     let sql = format!("SELECT * FROM {table}");
     let rows = store.prepare(&sql).and_then(|mut statement| {
         let columns = statement.column_count();
@@ -2094,7 +2234,7 @@ fn dump_of(store: &Store, table: &str) -> String {
         })?;
         rows.collect::<rusqlite::Result<Vec<_>>>()
     });
-    format!("{made:?} {rows:?}")
+    format!("{rows:?}")
 }
 /// The one row, if there is one, with the tag that is stored.
 type SwitchRow = (i64, String, Vec<u8>, Vec<u8>, Vec<u8>);

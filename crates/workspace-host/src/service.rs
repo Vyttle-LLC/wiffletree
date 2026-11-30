@@ -6602,7 +6602,7 @@ echo '{"type":"result","subtype":"success","is_error":false,"result":"SECRET REP
         )
     }
 
-    fn idle_actor(host: Host) -> (Actor, Receiver<()>, Receiver<()>) {
+    pub(super) fn idle_actor(host: Host) -> (Actor, Receiver<()>, Receiver<()>) {
         let (sender, _) = async_channel::bounded(1);
         let events = EventLog::default();
         let pings = events.pings();

@@ -236,8 +236,8 @@ pub fn read_recovery_code(typed: &str) -> Option<[u8; RECOVERY_CODE_BYTES]> {
 mod tests {
     use super::*;
     use crate::{
-        TERMINAL_OPEN, TERMINAL_SETUP_LABEL, TERMINAL_SIGNATURE_LABEL, TerminalQrPayload,
-        WorkspaceNote, face_id,
+        TERMINAL_ATTACH, TERMINAL_OPEN, TERMINAL_SETUP_LABEL, TERMINAL_SIGNATURE_LABEL,
+        TerminalQrPayload, WorkspaceNote, face_id,
         pairing::{KeyPair, hex, unhex, verify},
     };
     use base64::{Engine as _, engine::general_purpose::STANDARD as BASE64};
@@ -472,6 +472,18 @@ mod tests {
         {
             let signature = unhex(wrong["signature"].as_str().unwrap()).unwrap();
             assert!(!verify(&control.public_key(), &check, &signature), "{name}");
+        }
+        // Nor is a check's signature, or the one with its other `s`, one over a Terminal message.
+        for action in [TERMINAL_OPEN, TERMINAL_ATTACH, CONTROL_CHECK] {
+            let (host, device) = (host.id(), device.id());
+            let label = TERMINAL_SIGNATURE_LABEL;
+            let terminal = face_id::signed_message(label, action, &nonce, &host, &device, "");
+            let terminal = terminal.unwrap();
+            for signature in ["signature", "signature_with_the_other_s"] {
+                let signature = unhex(recorded["check"][signature].as_str().unwrap()).unwrap();
+                let public = control.public_key();
+                assert!(!verify(&public, &terminal, &signature), "{action}");
+            }
         }
         let tags = &recorded["switch"]["tags_that_must_not_count"];
         for (name, wrong) in tags.as_object().unwrap() {
