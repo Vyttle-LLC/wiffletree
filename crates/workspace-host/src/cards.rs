@@ -216,6 +216,7 @@ impl Host {
                 request: ticket.retargeting.as_ref()?,
                 repository: &repository(ticket)?,
                 allowed,
+                always_asks_now: self.always_asks_before_publishing(ticket).ok()?,
             });
         }
         None

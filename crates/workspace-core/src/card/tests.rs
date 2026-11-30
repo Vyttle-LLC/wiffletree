@@ -92,6 +92,7 @@ fn card(kind: Kind, facts: &Value) -> Option<Card> {
             request: ticket.retargeting.as_ref().unwrap(),
             repository: &repository,
             allowed: &allowed,
+            always_asks_now: facts["always"].as_bool().unwrap(),
         }),
     }
 }
@@ -376,14 +377,19 @@ fn each_why_is_shown_only_by_its_facts() {
             vec![
                 (ASK, json!("always_ask")),
                 ("/allowed", json!(["harbor-labs"])),
+                ("/always", json!(true)),
             ],
-            vec![(ASK, json!("ended_pull_request"))],
+            vec![("/always", json!(false))],
         ),
         (
             always,
             R,
-            vec![("/ticket/retargeting/ask", json!("always_ask"))],
             vec![
+                ("/ticket/retargeting/ask", json!("always_ask")),
+                ("/always", json!(true)),
+            ],
+            vec![
+                ("/always", json!(false)),
                 ("/ticket/retargeting/ask", json!("protected")),
                 ("/ticket/retargeting/ask", json!("not_allowed")),
             ],
@@ -1069,6 +1075,63 @@ fn each_consequence_is_shown_only_by_its_facts() {
 #[test]
 fn the_unlisted_sentences_are_shown_only_by_their_facts() {
     let later = with(&blocked_ask(), &open_step());
+    // With nothing left to say there is no why, and the order of the rest is as it was.
+    for (kind, ask, says) in [
+        (P, ASK, "This wouldn’t ask now."),
+        (R, "/ticket/retargeting/ask", ""),
+    ] {
+        let off = [
+            (ask, json!("always_ask")),
+            ("/allowed", json!(["harbor-labs"])),
+        ];
+        let on = with(&off, &[("/always", json!(true))]);
+        let (off, on) = (
+            card(kind, &patched(&off)).unwrap(),
+            card(kind, &patched(&on)).unwrap(),
+        );
+        assert_eq!(off.why, None);
+        assert!(on.why.is_some() && on.bytes() <= MAX_CARD_BYTES);
+        let kept: Vec<_> = (off.body.iter())
+            .filter(|entry| !matches!(entry, CardEntry::Fact { text, .. } if text == says))
+            .collect();
+        assert_eq!(kept, on.body.iter().collect::<Vec<_>>());
+        assert_ne!(off.revision, on.revision);
+    }
+    // Without the numbers a blocked review's card is whole, and no size is made up.
+    let none = ("/ticket/publishing/counts", Value::Null);
+    let updates = with(
+        &blocked_ask(),
+        &[
+            (OPEN, pr(221, "open", "main")),
+            ("/ticket/publishing/edits", json!(221)),
+            none.clone(),
+        ],
+    );
+    let opens = with(&blocked_ask(), &[none]);
+    let stored = json!({"commits":12,"files":9,"insertions":640,"deletions":31});
+    for shown in [&opens, &updates] {
+        let card = card(P, &patched(shown)).unwrap();
+        assert!(card.can_approve());
+        assert!(
+            !host_text(&card).contains("commits, "),
+            "{}",
+            host_text(&card)
+        );
+    }
+    check(vec![
+        (
+            "Publish anyway: pushes this commit and opens a pull request into main, without asking again. Nothing is merged.",
+            P,
+            opens,
+            vec![("/ticket/publishing/counts", stored.clone())],
+        ),
+        (
+            "Update anyway: updates #221 to this commit and changes its title and description, without asking again. Nothing is merged.",
+            P,
+            updates,
+            vec![("/ticket/publishing/counts", stored)],
+        ),
+    ]);
     let push_then_edit = vec![
         (OPEN, pr(221, "open", "main")),
         ("/ticket/publishing/edits", json!(221)),
