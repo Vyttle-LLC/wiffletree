@@ -32,7 +32,7 @@ mod folder;
 mod github_access;
 pub mod guard;
 pub mod host_files;
-pub mod installed_skills;
+mod installed_skills;
 mod issue_inbox;
 mod issue_work;
 mod issues_sync;
