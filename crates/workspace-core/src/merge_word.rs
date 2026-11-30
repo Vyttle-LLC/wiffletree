@@ -61,6 +61,9 @@ pub enum Lift {
         #[serde(default, skip_serializing_if = "Option::is_none")]
         contains: Option<String>,
     },
+    /// The human answers the question the host puts in the Inbox: what to try, in the
+    /// coordinator's own words. Asked only when it is the hold's only lift.
+    HandCheck(String),
 }
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct LookAgain {
@@ -86,15 +89,20 @@ pub enum Cause {
     Lifted(usize),
     /// The lift at this place can no longer happen.
     Impossible(usize),
+    /// The human dismissed the question of the hand check at this place.
+    Dismissed(usize),
 }
 impl Cause {
+    /// The place of the lift it is about.
+    pub fn lift(&self) -> Option<usize> {
+        match self {
+            Self::Lifted(at) | Self::Impossible(at) | Self::Dismissed(at) => Some(*at),
+            _ => None,
+        }
+    }
     /// Whether both are of one sort, of which a word keeps only the newest.
     fn same_sort(&self, other: &Self) -> bool {
-        let lift = |cause: &Self| match cause {
-            Self::Lifted(i) | Self::Impossible(i) => Some(*i),
-            _ => None,
-        };
-        match (lift(self), lift(other)) {
+        match (self.lift(), other.lift()) {
             (None, None) => std::mem::discriminant(self) == std::mem::discriminant(other),
             (one, two) => one == two,
         }
@@ -137,6 +145,13 @@ impl MergeWord {
             self.look(Cause::Ended, at);
         }
     }
+    /// What the human is to try, while the hold stands and waits for nothing else.
+    pub fn asks(&self) -> Option<&str> {
+        match &self.lifts[..] {
+            [Lift::HandCheck(text)] if self.look_again.is_empty() => Some(text),
+            _ => None,
+        }
+    }
     /// What happened, in the host's own words and the lifts' names, newest first.
     pub fn changes(&self) -> String {
         let mut looks: Vec<&LookAgain> = self.look_again.iter().collect();
@@ -147,6 +162,7 @@ impl MergeWord {
     pub fn change(&self, cause: &Cause) -> String {
         let lift = |at: &usize| match self.lifts.get(*at) {
             Some(Lift::Merged(name)) => name.clone(),
+            Some(Lift::HandCheck(_)) => "its hand check".into(),
             _ => "a re-check".into(),
         };
         match cause {
@@ -162,11 +178,13 @@ impl MergeWord {
             Cause::Moved => "its ticket has another coordinator".into(),
             Cause::Lifted(at) => match self.lifts.get(*at) {
                 Some(Lift::Merged(name)) => format!("{name} merged"),
+                Some(Lift::HandCheck(_)) => "the human answered its hand check".into(),
                 _ => "the re-check it waited for passed".into(),
             },
             Cause::Impossible(at) => {
                 format!("{}, which it waited for, can no longer happen", lift(at))
             }
+            Cause::Dismissed(_) => "its hand check was dismissed, not answered".into(),
         }
     }
 }
@@ -179,6 +197,28 @@ pub struct WordHead {
     /// head meets every rule.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub wake_when_met: Option<String>,
+}
+
+/// What an Inbox item asks the human to try, for a hold that waits for nothing else.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct HandCheck {
+    pub ticket_id: String,
+    pub number: u64,
+    pub head: String,
+    pub base: String,
+    /// The coordinator's own words, as it gave them: data wherever they are shown.
+    pub text: String,
+    /// Why it was settled, when the human did not answer it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub unanswered: Option<Unanswered>,
+}
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum Unanswered {
+    /// By the human.
+    Dismissed,
+    /// By the host, as its mark or its coordinator no longer stands.
+    Withdrawn,
 }
 
 /// Whether an open pull request waits for the human's merge.

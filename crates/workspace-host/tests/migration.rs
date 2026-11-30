@@ -195,6 +195,7 @@ fn fixture() -> Fixture {
         options: vec![],
         answer: None,
         repository_request: None,
+        hand_check: None,
         route: Default::default(),
     };
     db.execute(
@@ -758,9 +759,29 @@ fn a_mark_moves_with_its_ticket_to_look_again() {
         params![f.open.id, word.to_string()],
     )
     .unwrap();
+    // The fixture's open question, as a hold's hand check.
+    let check = serde_json::json!({"ticket_id": f.open.id, "number": 4, "head": "h",
+        "base": "main", "text": "Try it"});
+    db.execute(
+        "UPDATE attention SET data=json_set(data,'$.hand_check',json(?1)) WHERE id='permission-1'",
+        [check.to_string()],
+    )
+    .unwrap();
     drop(db);
     let host = Host::open_set_up(&f.home).unwrap();
     let moved = host.ticket(&f.open.id).unwrap().merge_word.unwrap();
+    let settled: String = Connection::open(f.home.join("workspace.sqlite3"))
+        .unwrap()
+        .query_row(
+            "SELECT data FROM attention WHERE id='permission-1'",
+            [],
+            |r| r.get(0),
+        )
+        .unwrap();
+    let settled: Attention = serde_json::from_str(&settled).unwrap();
+    assert!(settled.answer.is_some());
+    let unanswered = settled.hand_check.unwrap().unanswered;
+    assert_eq!(unanswered, Some(workspace_core::Unanswered::Withdrawn));
     let causes: Vec<_> = moved.look_again.into_iter().map(|l| l.cause).collect();
     assert_eq!(causes, [workspace_core::Cause::Moved]);
     assert_eq!(moved.reason.as_deref(), Some("It waits"));

@@ -735,13 +735,14 @@ fn every_other_refusal_says_why() {
         (lifts(json!([])), "Give lifts"),
         (lifts(json!(nine)), "Give lifts"),
         (
-            lifts(json!([{"hand_check": "Try it"}])),
-            "hand_check is not available yet",
+            lifts(json!([{"hand_check": "Try it"}, {"hand_check": "Again"}])),
+            "at most one hand_check",
         ),
         (
-            lifts(json!([{"recheck": ticket.id}, {"hand_check": "Try it"}])),
-            "hand_check is not available yet",
+            lifts(json!([{"hand_check": "Try it", "recheck": ticket.id}])),
+            "Each lift is merged",
         ),
+        (lifts(json!([{"hand_check": 4}])), "Each lift is merged"),
         (lifts(json!([{}])), "Each lift is merged"),
         (lifts(json!(["soon"])), "Each lift is merged"),
         (
@@ -2293,3 +2294,5 @@ fn a_sweep_reads_only_open_pull_requests_through_the_index_and_asks_git_nothing(
     assert_eq!(looks[0].cause, Cause::Impossible(0));
     assert_eq!(swept.brief.len(), 30_000);
 }
+
+mod hand_checks;

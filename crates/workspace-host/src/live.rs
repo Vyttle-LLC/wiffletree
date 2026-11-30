@@ -719,7 +719,10 @@ impl Host {
             .open_attention(&session.project_id)?
             .into_iter()
             .filter(|a| {
-                a.session_id == session.id && !a.is_permission() && !is_check_in(&a.operation_id)
+                a.session_id == session.id
+                    && !a.is_permission()
+                    && !a.is_hand_check()
+                    && !is_check_in(&a.operation_id)
             })
             .collect())
     }
@@ -1116,6 +1119,10 @@ impl Host {
                 ensure!(
                     !attention.is_permission(),
                     "Permission requests close when the human decides"
+                );
+                ensure!(
+                    !attention.is_hand_check(),
+                    "Only the human answers a hand check; withdraw the mark with mark_ticket"
                 );
                 ensure!(
                     !is_check_in(&attention.operation_id),

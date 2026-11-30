@@ -3299,6 +3299,8 @@ impl Actor {
                             let _ = permission.reply.try_send(Ok(decision));
                         } else if attention.operation_id.starts_with(EVALUATION_PREFIX) {
                             // Answered in `execute`, with its own result.
+                        } else if attention.is_hand_check() {
+                            // The mark's look-again wake carries it.
                         } else if attention.is_repository_request() {
                             // Answered in `execute`, with its own result. A new repository has
                             // no GitHub facts yet.
@@ -7396,6 +7398,60 @@ echo '{"type":"result","subtype":"success","is_error":false,"result":"SECRET REP
         actor.host.save_ticket(&moved).unwrap();
         actor.process(Event::GitHub(Default::default()));
         assert_eq!(actor.schedule_runs, runs + 1);
+    }
+
+    #[test]
+    fn a_hand_checks_answer_reaches_its_coordinator_once_and_as_no_message_from_the_human() {
+        for answer in [Some("It works"), None] {
+            let mut f = publish::tests::fixture();
+            publish::tests::watch_open_pr(&mut f, 45);
+            let (ticket, coordinator) = (f.ticket(), f.coordinator.clone());
+            let publish::tests::Fixture {
+                host, home: _home, ..
+            } = f;
+            // Never started, so no provider runs.
+            let paused = "UPDATE sessions SET data=json_set(data,'$.status','paused')";
+            host.db.execute(paused, []).unwrap();
+            let (mut actor, _, _) = idle_actor(host);
+            let pr = ticket.pull_request.clone().unwrap();
+            let args = json!({"ticket_id": ticket.id, "word": "held", "number": pr.number,
+                "head": pr.head, "base": pr.base, "reason": "It waits",
+                "lifts": [{"hand_check": "does it open?"}]});
+            merge_word::tests::mark(&mut actor.host, &coordinator.id, args).unwrap();
+            let inbox = actor.host.open_attention(&coordinator.project_id).unwrap();
+            let before = actor.host.messages(&coordinator.id, None, 100).unwrap();
+            let heard = |actor: &Actor| -> i64 {
+                let count = "SELECT count(*) FROM activity WHERE kind=?1";
+                let said = [HUMAN_MESSAGED];
+                actor.host.db.query_row(count, said, |r| r.get(0)).unwrap()
+            };
+            let human = heard(&actor);
+            let id = inbox[0].id.clone();
+            let settled = match answer {
+                Some(answer) => Command::ResolveAttention {
+                    id,
+                    answer: answer.into(),
+                },
+                None => Command::DismissAttention { id },
+            };
+            let (reply, replied) = async_channel::bounded(1);
+            actor.process(Event::Command(settled, reply));
+            replied.try_recv().unwrap().unwrap();
+            let messages = actor.host.messages(&coordinator.id, None, 100).unwrap();
+            let new: Vec<_> = (messages.iter())
+                .filter(|m| before.iter().all(|b| b.id != m.id))
+                .collect();
+            let [wake] = &new[..] else {
+                panic!("{new:?}");
+            };
+            assert!(wake.id.contains(":look:"), "{wake:?}");
+            let said = match answer {
+                Some(_) => "answered its hand check: \"It works\"",
+                None => "dismissed, not answered",
+            };
+            assert!(wake.body.contains(said), "{wake:?}");
+            assert_eq!(heard(&actor), human);
+        }
     }
 
     #[test]

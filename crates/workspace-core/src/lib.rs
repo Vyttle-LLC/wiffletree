@@ -788,6 +788,9 @@ pub struct Attention {
     /// What a coordinator's repository request asks for; see `is_repository_request`.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub repository_request: Option<RepositoryRequest>,
+    /// What the human is to try by hand; see `is_hand_check`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub hand_check: Option<HandCheck>,
     /// Where the item waits. An item from a store older than parent projects is the human's.
     #[serde(default, skip_serializing_if = "QuestionRoute::is_direct")]
     pub route: QuestionRoute,
@@ -855,6 +858,10 @@ impl Attention {
     /// A coordinator's `set_ticket_base` retarget waiting for the human's approval.
     pub fn is_retarget(&self) -> bool {
         self.operation_id.starts_with(RETARGET_PREFIX)
+    }
+    /// A hold's question to the human, which any answer lifts and none approves anything with.
+    pub fn is_hand_check(&self) -> bool {
+        self.operation_id.starts_with(HAND_CHECK_PREFIX)
     }
     /// A step of a ticket's publish request waiting for the human's approval.
     pub fn is_publish(&self) -> bool {
@@ -3137,6 +3144,8 @@ pub const REPOSITORY_REQUEST_PREFIX: &str = "repository:";
 /// The id prefix of the Inbox item that asks whether a project allows UI evaluators, and of the
 /// messages about evaluator runs. Only the host creates either.
 pub const EVALUATION_PREFIX: &str = "evaluation:";
+/// The id prefix of the Inbox item that asks for a hold's hand check. Only the host creates one.
+pub const HAND_CHECK_PREFIX: &str = "hand-check:";
 /// The id prefix of the Inbox item for a parked provider permission.
 pub const PERMISSION_PREFIX: &str = "permission:";
 /// The id prefix of the notices about the processes an agent left running and the ones the

@@ -628,6 +628,56 @@ fn a_control_device_cannot_call_mark_ticket() {
 }
 
 #[test]
+fn only_a_device_at_control_settles_a_hand_check() {
+    let studio = Studio::start(0);
+    let coordinator = studio.coordinator.clone();
+    let Studio { data, service, .. } = studio;
+    drop(service);
+    let mut host = workspace_host::Host::open_set_up(data.path()).unwrap();
+    let ids: Vec<String> = ["hand-check:t:1", "hand-check:t:2"]
+        .map(|operation| {
+            let raised = host.request_attention(&coordinator, "local", operation, "Try it", &[]);
+            raised.unwrap().id
+        })
+        .into();
+    drop(host);
+    let studio = Studio::from(data, 0, coordinator);
+    studio.on();
+    let device = KeyPair::generate().unwrap();
+    studio.pair(&device, "iPhone");
+    let settles = || {
+        let answer = Command::ResolveAttention {
+            id: ids[0].clone(),
+            answer: "It works".into(),
+        };
+        let dismiss = Command::DismissAttention { id: ids[1].clone() };
+        [answer, dismiss]
+    };
+    studio.level(&device, AccessLevel::ViewOnly);
+    let mut client = studio.connect(&device).unwrap();
+    for command in settles() {
+        let refused = client.call(command).unwrap_err();
+        assert!(refused.starts_with("View only"), "{refused}");
+    }
+    let open = |studio: &Studio| {
+        let snapshot = studio.host(Command::Snapshot).unwrap();
+        ids.iter()
+            .filter(|id| snapshot["attention"].to_string().contains(id.as_str()))
+            .count()
+    };
+    assert_eq!(open(&studio), 2);
+    // Not paired at all.
+    let stranger = KeyPair::generate().unwrap();
+    assert!(studio.connect(&stranger).is_err());
+    studio.level(&device, AccessLevel::Control);
+    let mut client = studio.connect(&device).unwrap();
+    for command in settles() {
+        client.call(command).unwrap();
+    }
+    assert_eq!(open(&studio), 0);
+}
+
+#[test]
 fn no_remote_device_can_grant_access_or_stop_the_host() {
     let studio = Studio::start(0);
     studio.on();

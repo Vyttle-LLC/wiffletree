@@ -2809,6 +2809,7 @@ mod tests {
             options: Vec::new(),
             answer: None,
             repository_request: None,
+            hand_check: None,
             route,
         };
         let sent_on = asked(
@@ -2867,6 +2868,7 @@ mod tests {
             options: Vec::new(),
             answer: None,
             repository_request: None,
+            hand_check: None,
             route: Default::default(),
         };
         let note = WorkspaceNote::Paused(workspace_core::PausedSetting {
