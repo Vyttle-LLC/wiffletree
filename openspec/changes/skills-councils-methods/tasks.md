@@ -19,13 +19,13 @@ Each stage ships on its own, in this order.
 
 ## 3. Councils
 
-- [ ] 3.1 The Council row: table rules, loading an older table, the suggested setup, the Models page row with No model, Space overrides.
-- [ ] 3.2 Council skills: the header parser, stock Code council and Second opinion, the human's own councils, the store, history and the council editor.
-- [ ] 3.3 The council member core and `reply_to_council` with its checks.
-- [ ] 3.4 `convene_council`: refusals, detached read-only worktrees, members on `claude`, `codex` and `other`, wait and skip, rounds mode, the five-member and one-at-a-time caps.
-- [ ] 3.5 Combining, the `CouncilResult` record, restart, the coordinator's message and the Tickets panel's council view.
-- [ ] 3.6 Tests: each refusal; a member that commits is discarded; ignored build output kept; a reply missing a criterion; a member with no reply; majority, ties and dissent in compare; rank order and its tie-breaks, including three members ranking A, B, C and two ranking B, C, A giving A first, and A, B, C / B, C, A / C, A, B giving A, B, C by letter; rounds; wait and skip; a restart mid-council; `accept_ticket` and `publish_ticket` unaffected by any result.
-- [ ] 3.7 Docs: the PRD's councils passage, `docs/host-protocol.md`, `docs/FEATURES.md`.
+- [x] 3.1 The Council row: table rules, loading an older table, the suggested setup, the Models page row with No model, Space overrides.
+- [x] 3.2 Council skills: the header parser, stock Code council and Second opinion, the human's own councils, the store, history and the council editor.
+- [x] 3.3 The council member core and `reply_to_council` with its checks.
+- [x] 3.4 `convene_council`: refusals, detached read-only worktrees, members on `claude`, `codex` and `other`, wait and skip, rounds mode, the five-member and one-at-a-time caps.
+- [x] 3.5 Combining, the `CouncilResult` record, restart, the coordinator's message and the Tickets panel's council view.
+- [x] 3.6 Tests: each refusal; a member that commits is discarded; ignored build output kept; a reply missing a criterion; a member with no reply; majority, ties and dissent in compare; rank order and its tie-breaks, including three members ranking A, B, C and two ranking B, C, A giving A first, and A, B, C / B, C, A / C, A, B giving A, B, C by letter; rounds; wait and skip; a restart mid-council; `accept_ticket` and `publish_ticket` unaffected by any result.
+- [x] 3.7 Docs: the PRD's councils passage, `docs/host-protocol.md`, `docs/FEATURES.md`.
 
 ## 4. Attempts, Bake-off and Hill climb
 

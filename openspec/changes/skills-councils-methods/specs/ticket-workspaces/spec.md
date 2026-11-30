@@ -40,12 +40,17 @@ A ticket SHALL have one attempt, A, which is its own branch and worktree. The pr
 ## MODIFIED Requirements
 
 ### Requirement: A ticket is a workspace
-A ticket SHALL belong to one project coordinator and one repository that the project uses, and SHALL own one worktree and one branch, its own, at a time, plus those of its other open attempts until one is kept (see "A ticket may have up to three attempts"). `create_ticket` SHALL take `title`, `brief`, `repository_id`, an optional `stack_on` and an optional `base`, create the worktree and branch from the repository's base, from the `stack_on` ticket's branch tip, or from `origin/<base>` when given, and store `repository_id` on the ticket. Every agent assigned to the ticket SHALL work in its worktree, or in the worktree of the attempt it was assigned to, and no other operation SHALL create a worktree for it except `create_attempt` and re-creating the same path from the same branch on restore. Repeating `create_ticket` with the same coordinator, repository and title SHALL return the existing ticket.
+A ticket SHALL belong to one project coordinator and one repository that the project uses, and SHALL own one worktree and one branch, its own, at a time, plus those of its other open attempts until one is kept (see "A ticket may have up to three attempts"). `create_ticket` SHALL take `title`, `brief`, `repository_id`, an optional `stack_on` and an optional `base`, create the worktree and branch from the repository's base, from the `stack_on` ticket's branch tip, or from `origin/<base>` when given, and store `repository_id` on the ticket. Every agent assigned to the ticket SHALL work in its worktree, or in the worktree of the attempt it was assigned to; a council member SHALL work only in its council's worktrees. No other operation SHALL create a worktree for it except `create_attempt`, `convene_council`'s detached, read-only worktrees at the subject commits, which the council removes when it ends (see councils), and re-creating the same path from the same branch on restore. Repeating `create_ticket` with the same coordinator, repository and title SHALL return the existing ticket.
 
 #### Scenario: One worktree per ticket
 - **WHEN** a single-repository, single-ticket task (SH-1171-sized) with no added attempt runs from `create_ticket` through implementation, verification by three verifiers and `accept_ticket`
 - **THEN** exactly one worktree was registered for the ticket in its repository (`git worktree list` shows the ticket's `worktree` path and no other path on its `branch`)
 - **AND** the implementer's and every verifier's runtime `workdir` equals the ticket's `worktree`
+
+#### Scenario: A council's worktrees
+- **WHEN** the coordinator convenes a council on two commits of a ticket
+- **THEN** the host adds one detached worktree at each commit, on no branch and apart from the ticket's worktree, and its members work only there
+- **AND** once the council ends, both worktrees are removed and the ticket's worktree and branch are unchanged
 
 #### Scenario: Repository outside the project
 - **WHEN** the coordinator of project Billing, in the Vyttle Space, calls `create_ticket` with `wiffletree`, which the project does not use
