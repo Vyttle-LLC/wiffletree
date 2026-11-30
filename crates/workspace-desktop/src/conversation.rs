@@ -1036,6 +1036,7 @@ mod tests {
             repository_request: None,
             hand_check: None,
             route: Default::default(),
+            card: None,
         }
     }
 

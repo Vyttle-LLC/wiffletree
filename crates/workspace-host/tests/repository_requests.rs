@@ -93,6 +93,7 @@ impl Fixture {
         let answered = self.host.execute(Command::ResolveAttention {
             id,
             answer: answer.into(),
+            revision: None,
         });
         serde_json::from_value(answered.unwrap()).unwrap()
     }
@@ -253,6 +254,7 @@ fn an_answer_counts_once() {
     let second = f.host.execute(Command::ResolveAttention {
         id: denied.id.clone(),
         answer: "approved".into(),
+        revision: None,
     });
     assert!(second.is_err());
     assert!(f.used().is_empty());

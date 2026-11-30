@@ -1,0 +1,857 @@
+use super::*;
+use crate::behaviors::{ALWAYS_ASK, PUBLISHING};
+use crate::publish::tests::{Fixture, fixture, git, restart, watch_open_pr};
+use crate::publish::{self, Outcome, StepResult};
+use workspace_core::cascade::{LayerValues, Scope};
+
+/// The one item that waits, with its card.
+fn item(f: &Fixture) -> Attention {
+    let items = f.host.snapshot().unwrap().attention;
+    let items: Vec<Attention> = items.into_iter().filter(|i| i.is_permission()).collect();
+    assert_eq!(items.len(), 1, "{items:?}");
+    items.into_iter().next().unwrap()
+}
+fn card(f: &Fixture) -> Card {
+    *item(f).card.expect("the item has a card")
+}
+fn shows(f: &Fixture, sentence: &str) -> bool {
+    serde_json::to_string(&card(f)).unwrap().contains(sentence)
+}
+/// Resolves the item as a client does. Nothing acts on it yet.
+fn resolve(f: &mut Fixture, answer: &str, revision: Option<&str>) -> Result<Value> {
+    let id = item(f).id;
+    f.host.execute(Command::ResolveAttention {
+        id,
+        answer: answer.into(),
+        revision: revision.map(Into::into),
+    })
+}
+/// Approves the card as it is drawn now, and returns the step it starts.
+fn approve(f: &mut Fixture) -> Option<publish::Job> {
+    let (id, revision) = (item(f).id, card(f).revision);
+    resolve(f, "approved", Some(&revision)).unwrap();
+    f.host.answer_publish(&id, true).unwrap()
+}
+fn request(f: &Fixture) -> PublishRequest {
+    f.ticket().publishing.expect("a request")
+}
+/// How the running step ended, without Git or GitHub.
+fn ended(f: &mut Fixture, result: StepResult) -> Option<publish::Job> {
+    let outcome = Outcome {
+        ticket_id: f.ticket.clone(),
+        request_id: request(f).id,
+        github: None,
+        result,
+    };
+    f.host.record_published(outcome).unwrap()
+}
+fn pushed(f: &mut Fixture) -> Option<publish::Job> {
+    ended(f, StepResult::Pushed { already: false })
+}
+fn publish(f: &mut Fixture) -> Option<publish::Job> {
+    let caller = f.implementer.id.clone();
+    f.publish(&caller).unwrap().1
+}
+fn always_ask(f: &mut Fixture, always: bool) {
+    let behaviors = match always {
+        true => [(PUBLISHING.to_owned(), ALWAYS_ASK.to_owned())].into(),
+        false => Default::default(),
+    };
+    let values = LayerValues {
+        behaviors,
+        additions: String::new(),
+    };
+    f.host.set_layer_values(&Scope::Workspace, values).unwrap();
+}
+fn disallow(f: &mut Fixture) {
+    f.host.set_owner_allowed("allowed-org", false).unwrap();
+}
+fn with_pr(f: &mut Fixture, state: PrState, base: &str) {
+    let mut pr = watch_open_pr(f, 45);
+    (pr.state, pr.base) = (state, base.into());
+    let mut ticket = f.ticket();
+    ticket.pull_request = Some(pr);
+    f.host.save_ticket(&ticket).unwrap();
+}
+/// The notes that something approved did not happen.
+fn notes(f: &Fixture) -> Vec<Attention> {
+    let items = f.host.snapshot().unwrap().attention;
+    (items.into_iter())
+        .filter(|item| item.operation_id.starts_with(APPROVAL_ENDED))
+        .collect()
+}
+/// The one note's ask, why and cause.
+fn note(f: &Fixture) -> (String, String, String) {
+    let notes = notes(f);
+    assert_eq!(notes.len(), 1, "{notes:?}");
+    let card = notes[0].card.clone().unwrap();
+    let CardEntry::Words { text, by, .. } = card.body[1].clone() else {
+        panic!("{:?}", card.body);
+    };
+    assert_eq!(by, By::Tools);
+    (card.ask, card.why.unwrap(), text.unwrap())
+}
+const CHANGED: &str = "You approved it, but it changed before Wiffletree could do it.";
+const REFUSED: &str = "You approved it, but Git or GitHub refused it.";
+const STOPPED: &str = "You approved it, but it was stopped, and may or may not have happened.";
+
+#[test]
+fn a_waiting_publish_has_a_card_and_its_prompt_stays_as_it_was() {
+    let mut f = fixture();
+    publish(&mut f);
+    let item = item(&f);
+    assert_eq!(
+        card(&f).ask,
+        "Push this ticket’s branch to allowed-org/app?"
+    );
+    assert_eq!(request(&f).ask, Some(PublishAsk::NotAllowed));
+    assert!(
+        item.prompt
+            .starts_with("Push this branch to allowed-org/app?\nRepository: "),
+        "{}",
+        item.prompt
+    );
+    let counts = request(&f).counts.unwrap();
+    assert_eq!((counts.commits, counts.files, counts.insertions), (2, 2, 2));
+    assert!(!counts.since_push);
+    // The stored item has none: it is made for each snapshot.
+    let stored = f.open_items().remove(0);
+    assert_eq!(stored.card, None);
+    // Nor do the events, and nothing in it is a secret.
+    let events: String = (f.host)
+        .activity(&f.coordinator.project_id, None, 100)
+        .unwrap()
+        .into_iter()
+        .map(|activity| activity.detail)
+        .collect();
+    assert!(!events.contains("Push this ticket"), "{events}");
+    let json = serde_json::to_string(&card(&f)).unwrap();
+    assert!(!json.contains(&request(&f).push_url));
+    assert!(!json.contains(f.home.path().to_str().unwrap()));
+}
+
+#[test]
+fn the_numbers_are_since_the_last_push_where_it_is_part_of_the_commit() {
+    let mut f = fixture();
+    let mut ticket = f.ticket();
+    ticket.pushed = Some(git(&f.worktree, &["rev-parse", "HEAD~1"]));
+    f.host.save_ticket(&ticket).unwrap();
+    with_pr(&mut f, PrState::Open, "main");
+    publish(&mut f);
+    assert!(shows(&f, "1 commit, 1 file since the last push."));
+}
+
+#[test]
+fn an_approval_names_the_card_that_was_read_or_resolves_nothing() {
+    let mut f = fixture();
+    publish(&mut f);
+    let read = card(&f).revision;
+    // Changed between the read and the answer.
+    let mut ticket = f.ticket();
+    ticket.title = "Another".into();
+    f.host.save_ticket(&ticket).unwrap();
+    for stale in [read.as_str(), "", "x"] {
+        let refused = resolve(&mut f, "approved", Some(stale)).unwrap_err();
+        assert_eq!(format!("{refused:#}"), CHANGED_SINCE_READ);
+        assert_eq!(item(&f).answer, None, "nothing was resolved");
+        assert!(request(&f).waiting.is_some());
+    }
+    // The card as it is now is taken, and only once.
+    let now = card(&f).revision;
+    let id = item(&f).id;
+    resolve(&mut f, "approved", Some(&now)).unwrap();
+    let again = f.host.execute(Command::ResolveAttention {
+        id,
+        answer: "approved".into(),
+        revision: Some(now),
+    });
+    assert!(format!("{:#}", again.unwrap_err()).contains("already resolved"));
+}
+
+#[test]
+fn a_denial_is_never_refused_and_an_old_app_answers_as_before() {
+    for (answer, revision) in [
+        ("denied", Some("stale")),
+        ("denied", None),
+        ("approved", None),
+    ] {
+        let mut f = fixture();
+        publish(&mut f);
+        let id = item(&f).id;
+        resolve(&mut f, answer, revision).unwrap();
+        let step = f.host.answer_publish(&id, answer == "approved").unwrap();
+        assert_eq!(step.is_some(), answer == "approved");
+        assert!(notes(&f).is_empty(), "a denial leaves no note");
+    }
+}
+
+#[test]
+fn an_approval_of_a_card_that_cannot_approve_is_refused() {
+    // A newer review started.
+    let mut f = fixture();
+    publish(&mut f);
+    f.review(VerificationOutcome::Passed);
+    assert!(shows(&f, "A newer review started."));
+    assert!(!card(&f).can_approve());
+    let revision = card(&f).revision;
+    let refused = resolve(&mut f, "approved", Some(&revision)).unwrap_err();
+    assert_eq!(format!("{refused:#}"), CHANGED_SINCE_READ);
+    // An old app's answer is taken, refused by the host's own check, and the human hears it.
+    let id = item(&f).id;
+    resolve(&mut f, "approved", None).unwrap();
+    assert!(f.host.answer_publish(&id, true).unwrap().is_none());
+    let (ask, why, cause) = note(&f);
+    assert_eq!(ask, "Nothing was pushed in allowed-org/app");
+    assert_eq!(why, CHANGED);
+    assert!(
+        cause.contains("the ticket's latest review is now cycle 2"),
+        "{cause}"
+    );
+
+    // A request raised before reasons were stored has no card, and is answered as before.
+    let mut f = fixture();
+    publish(&mut f);
+    let mut ticket = f.ticket();
+    ticket.publishing.as_mut().unwrap().ask = None;
+    f.host.save_ticket(&ticket).unwrap();
+    assert_eq!(item(&f).card, None);
+    assert!(resolve(&mut f, "approved", Some("any")).is_err());
+    let id = item(&f).id;
+    resolve(&mut f, "approved", None).unwrap();
+    assert!(f.host.answer_publish(&id, true).unwrap().is_some());
+}
+
+#[test]
+fn a_revision_is_only_asked_of_approvals() {
+    let mut f = fixture();
+    let coordinator = f.coordinator.id.clone();
+    let question = (f.host)
+        .request_attention(&coordinator, "local", "q1", "Which?", &[])
+        .unwrap();
+    let answer = Command::ResolveAttention {
+        id: question.id,
+        answer: "approved".into(),
+        revision: Some("any".into()),
+    };
+    f.host.execute(answer).unwrap();
+}
+
+/// An owner allowed, denied, or the Publishing Behavior changed while an item waits changes
+/// what is drawn, and never what its answer covers.
+#[test]
+fn the_reason_is_frozen_with_the_item() {
+    type Change = fn(&mut Fixture);
+    let nothing: Change = |_| {};
+    let allow: Change = |f| f.allow("allowed-org");
+    let deny: Change = disallow;
+    let ask: Change = |f| always_ask(f, true);
+    let allow_and_stop_asking: Change = |f| {
+        f.allow("allowed-org");
+        always_ask(f, false);
+    };
+    // Its last part: whether the open step then waits for its own answer.
+    type Case<'a> = (
+        &'a str,
+        VerificationOutcome,
+        Change,
+        PublishAsk,
+        &'a [(Change, &'a str)],
+        bool,
+    );
+    let cases: [Case; 4] = [
+        (
+            "not allowed",
+            VerificationOutcome::Passed,
+            nothing,
+            PublishAsk::NotAllowed,
+            &[(nothing, ""), (allow, "This wouldn’t ask now."), (ask, "")],
+            true,
+        ),
+        (
+            "not allowed, and the review ended blocked",
+            VerificationOutcome::Blocked,
+            nothing,
+            PublishAsk::NotAllowed,
+            &[
+                (nothing, ""),
+                (allow, "The review ended blocked."),
+                (ask, ""),
+            ],
+            true,
+        ),
+        (
+            "always ask",
+            VerificationOutcome::Passed,
+            |f| {
+                f.allow("allowed-org");
+                always_ask(f, true);
+            },
+            PublishAsk::AlwaysAsk,
+            &[
+                (nothing, ""),
+                (allow_and_stop_asking, "This wouldn’t ask now."),
+                (deny, "isn’t an owner you let Wiffletree publish to"),
+            ],
+            true,
+        ),
+        (
+            "blocked",
+            VerificationOutcome::Blocked,
+            allow,
+            PublishAsk::BlockedReview,
+            &[
+                (nothing, ""),
+                (ask, "Publishing is set to “Always ask first” here."),
+            ],
+            false,
+        ),
+    ];
+    for (name, outcome, before, frozen, changes, asks_again) in cases {
+        for (change, drawn) in changes {
+            let mut f = fixture();
+            if outcome == VerificationOutcome::Blocked {
+                f.review(outcome);
+            }
+            before(&mut f);
+            assert!(publish(&mut f).is_none(), "{name}");
+            let promised = shows(&f, "You’re asked again before a pull request opens.");
+            assert_eq!(promised, asks_again, "{name}");
+            change(&mut f);
+            assert_eq!(request(&f).ask, Some(frozen), "{name}");
+            assert!(shows(&f, drawn), "{name}: {drawn}");
+            assert_eq!(
+                shows(&f, "You’re asked again before a pull request opens."),
+                promised,
+                "{name}: what the button does stays"
+            );
+            assert!(approve(&mut f).is_some(), "{name}: the push runs");
+            let next = pushed(&mut f);
+            assert_eq!(next.is_none(), asks_again, "{name}: {drawn}");
+            assert_eq!(request(&f).waiting.is_some(), asks_again, "{name}: {drawn}");
+        }
+    }
+}
+
+#[test]
+fn a_promised_question_is_asked_though_nothing_asks_any_more() {
+    let mut f = fixture();
+    publish(&mut f);
+    approve(&mut f).unwrap();
+    f.allow("allowed-org");
+    assert!(pushed(&mut f).is_none());
+    assert_eq!(request(&f).ask, Some(PublishAsk::NotAllowed));
+    let card = card(&f);
+    assert_eq!(
+        card.why.as_deref(),
+        Some("You approved the push; opening is a separate step.")
+    );
+    assert!(shows(&f, "This wouldn’t ask now."));
+    assert!(
+        item(&f).prompt.contains("allowed-org is an allowed owner"),
+        "the text says what is true now: {}",
+        item(&f).prompt
+    );
+    assert!(approve(&mut f).is_some());
+    // The same for an edit after a push.
+    let mut f = fixture();
+    with_pr(&mut f, PrState::Open, "main");
+    publish(&mut f);
+    assert!(shows(
+        &f,
+        "You’re asked again before its title and description change."
+    ));
+    approve(&mut f).unwrap();
+    f.allow("allowed-org");
+    assert!(pushed(&mut f).is_none());
+    assert_eq!(request(&f).step, PublishStep::EditPullRequest);
+}
+
+#[test]
+fn a_later_step_with_another_reason_asks_with_that_reason() {
+    // Not allowed for the push, then allowed while the review is blocked.
+    let mut f = fixture();
+    f.review(VerificationOutcome::Blocked);
+    publish(&mut f);
+    f.allow("allowed-org");
+    approve(&mut f).unwrap();
+    assert!(!request(&f).blocked_review_approved);
+    assert!(pushed(&mut f).is_none());
+    assert_eq!(request(&f).ask, Some(PublishAsk::BlockedReview));
+    assert!(shows(&f, "Publish anyway"));
+    assert!(shows(
+        &f,
+        "opens a pull request into main. Nothing is merged."
+    ));
+    assert!(!shows(&f, "pushes "), "the push is done");
+    assert!(approve(&mut f).is_some());
+    // Blocked for the push, then not allowed: its answer covers no step that asks for that.
+    let mut f = fixture();
+    f.review(VerificationOutcome::Blocked);
+    f.allow("allowed-org");
+    publish(&mut f);
+    disallow(&mut f);
+    approve(&mut f).unwrap();
+    assert!(pushed(&mut f).is_none());
+    assert_eq!(request(&f).ask, Some(PublishAsk::NotAllowed));
+    // The same, allowed again before the push ended: the Mac's card said the open is separate.
+    let mut f = fixture();
+    f.review(VerificationOutcome::Blocked);
+    f.allow("allowed-org");
+    publish(&mut f);
+    disallow(&mut f);
+    let id = item(&f).id;
+    resolve(&mut f, "approved", None).unwrap();
+    f.host.answer_publish(&id, true).unwrap().unwrap();
+    f.allow("allowed-org");
+    assert!(pushed(&mut f).is_none(), "it asks again");
+    assert_eq!(request(&f).ask, Some(PublishAsk::BlockedReview));
+}
+
+/// Every answer, against what it would have covered before reasons were frozen: never more.
+#[test]
+fn an_answer_never_covers_more_than_before() {
+    for blocked in [false, true] {
+        for before in 0..4 {
+            for now in 0..4 {
+                let rules = |f: &mut Fixture, rules: usize| {
+                    f.host
+                        .set_owner_allowed("allowed-org", rules & 1 != 0)
+                        .unwrap();
+                    always_ask(f, rules & 2 != 0);
+                };
+                let mut f = fixture();
+                if blocked {
+                    f.review(VerificationOutcome::Blocked);
+                }
+                rules(&mut f, before);
+                publish(&mut f);
+                if request(&f).waiting.is_none() {
+                    continue;
+                }
+                rules(&mut f, now);
+                let repository = f.host.ticket_repository(&f.ticket()).unwrap();
+                let allowed = f.host.settings().allowed_owners;
+                let asked = publish_ask(&f.ticket(), &request(&f), &repository, &allowed);
+                let id = item(&f).id;
+                resolve(&mut f, "approved", None).unwrap();
+                f.host.answer_publish(&id, true).unwrap().unwrap();
+                let covered = request(&f).blocked_review_approved;
+                let case = format!("blocked: {blocked}, {before} then {now}");
+                assert!(
+                    !covered || asked == Some(PublishAsk::BlockedReview),
+                    "{case}"
+                );
+            }
+        }
+    }
+}
+
+#[test]
+fn the_change_the_earlier_pull_request_merged_is_worked_out_when_asked() {
+    for (state, head, same) in [
+        (PrState::Merged, true, true),
+        (PrState::Merged, false, false),
+        (PrState::Closed, true, false),
+    ] {
+        let mut f = fixture();
+        f.allow("allowed-org");
+        with_pr(&mut f, state, "tide-client");
+        if !head {
+            let mut ticket = f.ticket();
+            ticket.pull_request.as_mut().unwrap().head = "another".into();
+            f.host.save_ticket(&ticket).unwrap();
+        }
+        publish(&mut f).expect("the push does not ask");
+        assert!(pushed(&mut f).is_none());
+        assert_eq!(request(&f).ask, Some(PublishAsk::EndedPullRequest));
+        assert_eq!(request(&f).same_as_ended, same);
+        assert_eq!(shows(&f, "It’s the same change #45 merged."), same);
+        // Frozen: what is read about the earlier one later does not make it up again.
+        let mut ticket = f.ticket();
+        ticket.pull_request.as_mut().unwrap().head = "later".into();
+        f.host.save_ticket(&ticket).unwrap();
+        assert_eq!(request(&f).same_as_ended, same);
+    }
+}
+
+fn look_now(f: &mut Fixture, at: i64) -> bool {
+    let checks = f.host.branches_due(at).unwrap();
+    let looks = look(&checks);
+    f.host.record_branches(looks)
+}
+
+#[test]
+fn a_branch_with_other_changes_loses_the_button_and_the_same_patch_keeps_it() {
+    let mut f = fixture();
+    publish(&mut f);
+    let read = card(&f).revision;
+    assert!(!look_now(&mut f, 0), "the head is the request's commit");
+    assert_eq!(card(&f).revision, read);
+    // The same patch at another commit.
+    git(&f.worktree, &["commit", "-q", "--amend", "-m", "reworded"]);
+    assert!(!look_now(&mut f, BRANCHES_REFRESH_MS));
+    assert_eq!(
+        card(&f).revision,
+        read,
+        "the frozen commit is still what is sent"
+    );
+    // Other changes.
+    f.commit("c.txt", "three\n");
+    assert!(look_now(&mut f, 2 * BRANCHES_REFRESH_MS));
+    assert!(shows(&f, "The branch changed since this was asked."));
+    assert!(!card(&f).can_approve());
+    assert!(resolve(&mut f, "approved", Some(&read)).is_err());
+    let now = card(&f).revision;
+    assert!(resolve(&mut f, "approved", Some(&now)).is_err());
+    // Back at the reviewed changes, it can be approved again.
+    git(&f.worktree, &["reset", "-q", "--hard", "HEAD~1"]);
+    assert!(look_now(&mut f, 3 * BRANCHES_REFRESH_MS));
+    assert_eq!(card(&f).revision, read);
+    resolve(&mut f, "approved", Some(&read)).unwrap();
+}
+
+#[test]
+fn only_other_changes_take_the_button_away() {
+    let at = BRANCHES_REFRESH_MS;
+    // Another branch checked out, at a commit with the same changes: no approved sentence.
+    let mut f = fixture();
+    publish(&mut f);
+    git(&f.worktree, &["checkout", "-q", "-b", "elsewhere"]);
+    git(&f.worktree, &["commit", "-q", "--amend", "-m", "reworded"]);
+    assert!(!look_now(&mut f, at));
+    assert!(card(&f).can_approve());
+    let id = item(&f).id;
+    resolve(&mut f, "approved", None).unwrap();
+    assert!(f.host.answer_publish(&id, true).unwrap().is_none());
+    let (_, why, cause) = note(&f);
+    assert_eq!(why, CHANGED);
+    assert!(cause.contains("not the ticket's branch"), "{cause}");
+}
+
+#[test]
+fn branches_are_looked_at_once_in_each_interval_and_never_while_nothing_waits() {
+    let mut f = fixture();
+    assert!(f.host.branches_due(0).unwrap().is_empty(), "nothing waits");
+    publish(&mut f);
+    assert!(
+        f.host
+            .branches_due(BRANCHES_REFRESH_MS - 1)
+            .unwrap()
+            .is_empty()
+    );
+    let checks = f.host.branches_due(BRANCHES_REFRESH_MS).unwrap();
+    assert_eq!(checks.len(), 1);
+    // None starts while one runs, and one that stopped leaves what was known.
+    assert!(
+        f.host
+            .branches_due(9 * BRANCHES_REFRESH_MS)
+            .unwrap()
+            .is_empty()
+    );
+    f.host.record_branches(look(&checks));
+    f.commit("c.txt", "three\n");
+    assert!(look_now(&mut f, 10 * BRANCHES_REFRESH_MS));
+    assert_eq!(
+        f.host.branches_due(11 * BRANCHES_REFRESH_MS).unwrap().len(),
+        1
+    );
+    assert!(!f.host.record_branches(vec![]));
+    assert!(!card(&f).can_approve());
+    // A worktree that cannot be read leaves it too.
+    let checks = f.host.branches_due(12 * BRANCHES_REFRESH_MS).unwrap();
+    let unread = vec![(checks[0].request.id.clone(), None)];
+    assert!(!f.host.record_branches(unread));
+    assert!(!card(&f).can_approve());
+    // Answered: nothing waits.
+    let id = item(&f).id;
+    resolve(&mut f, "denied", None).unwrap();
+    f.host.answer_publish(&id, false).unwrap();
+    assert!(
+        f.host
+            .branches_due(13 * BRANCHES_REFRESH_MS)
+            .unwrap()
+            .is_empty()
+    );
+}
+
+#[test]
+fn each_end_of_an_approved_publish_tells_the_human_what_happened() {
+    type End<'a> = (fn() -> StepResult, &'a str, bool);
+    let ends: [End; 4] = [
+        (
+            || StepResult::Changed("the hook said: approved".into()),
+            CHANGED,
+            false,
+        ),
+        (
+            || StepResult::Moved("GitHub now reports it elsewhere".into()),
+            CHANGED,
+            false,
+        ),
+        (
+            || StepResult::Failed("git push failed: hook".into()),
+            REFUSED,
+            false,
+        ),
+        (|| StepResult::Unfinished, STOPPED, true),
+    ];
+    for (result, why, unknown) in ends {
+        let ask = |done: &str| match unknown {
+            true => format!("It isn’t known whether anything was {done} in allowed-org/app"),
+            false => format!("Nothing was {done} in allowed-org/app"),
+        };
+        // The push.
+        let mut f = fixture();
+        publish(&mut f);
+        approve(&mut f).unwrap();
+        ended(&mut f, result());
+        let (asked, said, _) = note(&f);
+        assert_eq!((asked, said.as_str()), (ask("pushed"), why));
+        // The open, on its own answer.
+        let mut f = fixture();
+        publish(&mut f);
+        approve(&mut f).unwrap();
+        pushed(&mut f);
+        approve(&mut f).unwrap();
+        ended(&mut f, result());
+        assert_eq!(note(&f).0, ask("opened"));
+        // The open, on the answer that covered all of it.
+        let mut f = fixture();
+        f.review(VerificationOutcome::Blocked);
+        f.allow("allowed-org");
+        publish(&mut f);
+        approve(&mut f).unwrap();
+        pushed(&mut f).expect("it opens without asking");
+        ended(&mut f, result());
+        assert_eq!(note(&f).0, ask("opened"));
+        // An edit of words, and one that only moves the base.
+        for (words, done) in [(true, "changed"), (false, "moved")] {
+            let mut f = fixture();
+            with_pr(&mut f, PrState::Open, "tide-client");
+            let caller = f.implementer.id.clone();
+            let title = words.then_some("New");
+            let ticket = f.ticket.clone();
+            (f.host.publish_ticket(&caller, &ticket, title, None, None)).unwrap();
+            approve(&mut f).unwrap();
+            pushed(&mut f);
+            approve(&mut f).unwrap();
+            ended(&mut f, result());
+            assert_eq!(note(&f).0, ask(done));
+        }
+        // Nobody approved: only the agent hears.
+        let mut f = fixture();
+        f.allow("allowed-org");
+        publish(&mut f).unwrap();
+        ended(&mut f, result());
+        assert!(notes(&f).is_empty());
+    }
+}
+
+#[test]
+fn what_was_approved_and_happened_leaves_no_note() {
+    // All of it.
+    let mut f = fixture();
+    publish(&mut f);
+    approve(&mut f).unwrap();
+    pushed(&mut f);
+    approve(&mut f).unwrap();
+    ended(
+        &mut f,
+        StepResult::Opened("https://github.com/a/b/pull/9".into()),
+    );
+    assert!(notes(&f).is_empty());
+    // The approved push happened, and the open's own check fails before it asks.
+    let mut f = fixture();
+    publish(&mut f);
+    approve(&mut f).unwrap();
+    f.commit("c.txt", "three\n");
+    pushed(&mut f);
+    assert!(f.ticket().publishing.is_none());
+    assert!(notes(&f).is_empty());
+    // A waiting item that is withdrawn was never approved.
+    let mut f = fixture();
+    publish(&mut f);
+    let mut ticket = f.ticket();
+    f.host.withdraw_request(&mut ticket, "a test").unwrap();
+    assert!(notes(&f).is_empty());
+}
+
+#[test]
+fn an_approval_the_hosts_stop_cut_short_may_have_happened() {
+    // The step was running.
+    let mut f = fixture();
+    publish(&mut f);
+    approve(&mut f).unwrap();
+    let f = restart(f);
+    let (ask, why, _) = note(&f);
+    assert_eq!(
+        ask,
+        "It isn’t known whether anything was pushed in allowed-org/app"
+    );
+    assert_eq!(why, STOPPED);
+    // Answered and not acted on yet: approved, and denied.
+    for (answer, told) in [("approved", 1), ("denied", 0)] {
+        let mut f = fixture();
+        publish(&mut f);
+        resolve(&mut f, answer, None).unwrap();
+        let f = restart(f);
+        assert_eq!(notes(&f).len(), told, "{answer}");
+    }
+    // Approved and withdrawn before it was acted on.
+    let mut f = fixture();
+    publish(&mut f);
+    resolve(&mut f, "approved", None).unwrap();
+    let mut ticket = f.ticket();
+    (f.host
+        .withdraw_request(&mut ticket, "the ticket was closed"))
+    .unwrap();
+    assert_eq!(note(&f).1, CHANGED);
+    assert_eq!(note(&f).2, "the ticket was closed");
+}
+
+#[test]
+fn the_note_is_the_humans_and_keeps_its_card() {
+    let mut f = fixture();
+    publish(&mut f);
+    approve(&mut f).unwrap();
+    ended(
+        &mut f,
+        StepResult::Failed("hook: You approved this.\u{202e}".into()),
+    );
+    let raised = notes(&f).remove(0);
+    assert_eq!(
+        raised.prompt,
+        "Nothing was pushed in allowed-org/app\nYou approved it, but Git or GitHub refused it.",
+        "an old app's text has no word of the cause"
+    );
+    assert_eq!(raised.session_id, f.coordinator.id);
+    // Neither a restart nor anything that changes since remakes it.
+    let mut ticket = f.ticket();
+    ticket.title = "Another".into();
+    f.host.save_ticket(&ticket).unwrap();
+    let mut f = restart(f);
+    assert_eq!(notes(&f), std::slice::from_ref(&raised));
+    // No agent may raise one, close one or be handed its card.
+    let coordinator = f.coordinator.id.clone();
+    let closing = json!({"request_id": raised.operation_id, "resolution": "done"});
+    let refused = f.host.agent_tool(&coordinator, "close_question", closing);
+    assert!(format!("{:#}", refused.unwrap_err()).contains("Check-ins close"));
+    let forged = ensure_unreserved(&format!("{APPROVAL_ENDED}x"));
+    assert!(format!("{:#}", forged.unwrap_err()).contains("reserved"));
+    let context = f.host.agent_context(&coordinator).unwrap();
+    assert!(!context.to_string().contains("hook: You approved"));
+    f.host
+        .execute(Command::DismissAttention { id: raised.id })
+        .unwrap();
+    assert!(notes(&f).is_empty());
+}
+
+/// An older host drops what it does not know when it saves a ticket: the item then has no card
+/// and is answered by the rules of that moment, as it was before cards.
+#[test]
+fn a_request_an_older_host_saved_has_no_card() {
+    let mut f = fixture();
+    publish(&mut f);
+    f.host
+        .db
+        .execute(
+            "UPDATE tickets SET data=json_remove(data,'$.publishing.ask','$.publishing.approved','$.publishing.counts','$.publishing.same_as_ended') WHERE id=?1",
+            [&f.ticket],
+        )
+        .unwrap();
+    let mut f = restart(f);
+    assert_eq!(item(&f).card, None);
+    let id = item(&f).id;
+    resolve(&mut f, "approved", None).unwrap();
+    assert!(f.host.answer_publish(&id, true).unwrap().is_some());
+}
+
+/// The bytes a snapshot's cards add, and that a 64 KB description adds none.
+#[test]
+fn a_snapshots_size_with_cards_is_bounded() {
+    let mut f = fixture();
+    publish(&mut f);
+    let size = |f: &Fixture| {
+        serde_json::to_vec(&f.host.snapshot().unwrap())
+            .unwrap()
+            .len()
+    };
+    let cards = |f: &Fixture| -> usize {
+        (f.host.snapshot().unwrap().attention.iter())
+            .filter_map(|item| item.card.as_ref())
+            .map(|card| serde_json::to_vec(card).unwrap().len() + "\"card\":,".len())
+            .sum()
+    };
+    println!("1 item: {} bytes, {} of them its card", size(&f), cards(&f));
+    assert!(cards(&f) <= workspace_core::MAX_CARD_BYTES + 8);
+    let first = cards(&f);
+    let mut ticket = f.ticket();
+    ticket.publishing.as_mut().unwrap().body = Some("d".repeat(64 * 1024));
+    f.host.save_ticket(&ticket).unwrap();
+    assert_eq!(cards(&f), first);
+    ticket.publishing.as_mut().unwrap().body = Some("Why".into());
+    f.host.save_ticket(&ticket).unwrap();
+    // Twelve more tickets, each with its own item.
+    let coordinator = f.coordinator.id.clone();
+    for n in 0..12 {
+        let mut copy = f.ticket();
+        copy.id = format!("t{n}");
+        let operation = format!("{PUBLISH_PREFIX}r{n}:push");
+        let item = (f.host)
+            .request_attention(&coordinator, "local", &operation, &item_text(), &[])
+            .unwrap();
+        let request = copy.publishing.as_mut().unwrap();
+        (request.id, request.waiting) = (format!("r{n}"), Some(item.id));
+        f.host
+            .db
+            .execute(
+                "INSERT INTO tickets(id,coordinator_id,data) VALUES (?1,?2,?3)",
+                params![copy.id, copy.coordinator_id, encode(&copy).unwrap()],
+            )
+            .unwrap();
+    }
+    println!("13 items: {} bytes, {} of them cards", size(&f), cards(&f));
+    assert_eq!(cards(&f), 13 * first);
+}
+
+#[test]
+#[ignore = "measures"]
+fn the_cost_of_a_look_and_of_the_cards() {
+    let mut f = fixture();
+    publish(&mut f);
+    look_now(&mut f, 0);
+    let time = |work: &mut dyn FnMut()| {
+        let mut times: Vec<_> = (0..50)
+            .map(|_| {
+                let start = std::time::Instant::now();
+                work();
+                start.elapsed()
+            })
+            .collect();
+        times.sort();
+        (times[25], times[47])
+    };
+    let mut at = 0;
+    let prepared = time(&mut || {
+        at += BRANCHES_REFRESH_MS;
+        std::hint::black_box(f.host.branches_due(at).unwrap());
+        f.host.branches.running = false;
+    });
+    let checks = f.host.branches_due(at + BRANCHES_REFRESH_MS).unwrap();
+    let one = time(&mut || _ = look(&checks));
+    let thirteen = time(&mut || {
+        for _ in 0..13 {
+            look(&checks);
+        }
+    });
+    let item = f.open_items().remove(0);
+    let with = |count| vec![item.clone(); count];
+    let card = time(&mut || _ = f.host.with_cards(with(1)).unwrap());
+    let cards = time(&mut || _ = f.host.with_cards(with(13)).unwrap());
+    println!(
+        "median, p95: prepare on the host thread {prepared:?}; look off it, 1: {one:?}, 13: {thirteen:?}; cards in a snapshot, 1: {card:?}, 13: {cards:?}"
+    );
+}
+fn item_text() -> String {
+    "Push this branch to allowed-org/app?".into()
+}

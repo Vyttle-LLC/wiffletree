@@ -276,6 +276,7 @@ fn latency(dir: &Path, seconds: u64, join: bool) -> Result<()> {
             2 => questions.pop().map(|id| Command::ResolveAttention {
                 id,
                 answer: "Carry on".into(),
+                revision: None,
             }),
             3 => questions.pop().map(|id| Command::DismissAttention { id }),
             4 => Some(Command::SettlePausedFile {
