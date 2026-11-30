@@ -7455,6 +7455,50 @@ echo '{"type":"result","subtype":"success","is_error":false,"result":"SECRET REP
     }
 
     #[test]
+    fn a_coordinator_archived_during_its_turn_raises_no_hand_check() {
+        let mut f = publish::tests::fixture();
+        publish::tests::watch_open_pr(&mut f, 45);
+        let (mut ticket, coordinator) = (f.ticket(), f.coordinator.clone());
+        ticket.state = TicketState::Accepted;
+        f.host.save_ticket(&ticket).unwrap();
+        let publish::tests::Fixture {
+            host, home: _home, ..
+        } = f;
+        let paused = "UPDATE sessions SET data=json_set(data,'$.status','paused')";
+        host.db.execute(paused, []).unwrap();
+        let (mut actor, _, _) = idle_actor(host);
+        let mut turn = active_turn("run", vec![]);
+        turn.token = coordinator.id.clone();
+        actor.active.insert(coordinator.id.clone(), turn);
+        let pr = ticket.pull_request.clone().unwrap();
+        let mark = |actor: &mut Actor| {
+            let (reply, answered) = async_channel::bounded(1);
+            actor.handle(Event::Tool {
+                token: coordinator.id.clone(),
+                name: "mark_ticket".into(),
+                args: json!({"ticket_id": ticket.id, "word": "held", "number": pr.number,
+                    "head": pr.head, "base": pr.base, "reason": "It waits",
+                    "lifts": [{"hand_check": "does it open?"}]}),
+                reply,
+            });
+            answered.try_recv().unwrap()
+        };
+        let open = |actor: &Actor| {
+            let open = actor.host.open_attention(&coordinator.project_id);
+            open.unwrap().iter().filter(|i| i.is_hand_check()).count()
+        };
+        actor.host.set_archived(&coordinator.id, true).unwrap();
+        let error = mark(&mut actor).unwrap_err();
+        assert!(error.contains("Your project is archived"), "{error}");
+        assert_eq!(open(&actor), 0);
+        assert!(actor.host.ticket(&ticket.id).unwrap().merge_word.is_none());
+        // The same call is taken once it is restored.
+        actor.host.set_archived(&coordinator.id, false).unwrap();
+        mark(&mut actor).unwrap();
+        assert_eq!(open(&actor), 1);
+    }
+
+    #[test]
     fn every_wrong_caller_that_calls_mark_ticket_is_refused() {
         let mut f = publish::tests::fixture();
         publish::tests::watch_open_pr(&mut f, 45);

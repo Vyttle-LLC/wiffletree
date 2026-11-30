@@ -2372,7 +2372,8 @@ pub struct Ticket {
     /// the ticket keeps the stored one and adds what makes it look again.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub merge_word: Option<MergeWord>,
-    /// Where the coordinator last gave or took back its word, so it is not asked there.
+    /// Where the coordinator last gave or took back its word, so it is asked there only when
+    /// `wake_when_met`.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub word_head: Option<WordHead>,
 }
@@ -3924,7 +3925,7 @@ pub enum Command {
         id: String,
         answer: String,
     },
-    /// Clears a question from the inbox without answering or waking its asker.
+    /// Clears a question from the inbox without answering it or, except for a hand check, waking its asker.
     DismissAttention {
         id: String,
     },

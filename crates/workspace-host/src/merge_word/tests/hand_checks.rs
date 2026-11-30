@@ -179,12 +179,17 @@ fn a_dismissal_wakes_once_as_dismissed_and_not_answered() {
 fn with_other_lifts_it_is_shown_and_not_asked_until_it_is_held_for_alone() {
     let mut f = met();
     let other = another(&mut f, "Other", 46, "release");
-    let lifts = json!([{"hand_check": TEXT}, {"merged": "allowed-org/app#46"}]);
-    let args = held(&f.ticket(), lifts.clone());
-    let marked = call(&mut f, args).unwrap();
-    assert!(marked["hand_check"].as_str().unwrap().contains("Not asked"));
-    assert_eq!(serde_json::to_value(row(&f).lifts).unwrap(), lifts);
-    assert!(open(&f).is_empty());
+    let (check, merge) = (
+        json!({"hand_check": TEXT}),
+        json!({"merged": "allowed-org/app#46"}),
+    );
+    for lifts in [json!([check, merge]), json!([merge, check])] {
+        let args = held(&f.ticket(), lifts.clone());
+        let marked = call(&mut f, args).unwrap();
+        assert!(marked["hand_check"].as_str().unwrap().contains("Not asked"));
+        assert_eq!(serde_json::to_value(row(&f).lifts).unwrap(), lifts);
+        assert!(open(&f).is_empty());
+    }
     set_state(&f, &other.id, PrState::Merged);
     assert_eq!(sweep(&mut f).len(), 1);
     assert!(open(&f).is_empty(), "the coordinator looks first");

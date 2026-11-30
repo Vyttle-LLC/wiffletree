@@ -86,7 +86,14 @@ pub(crate) fn withdraw(
 
 impl Host {
     /// Puts the word's hand check in the human's Inbox, past any parent project.
+    ///
+    /// Refused for an archived coordinator, whose turn may still run: the answer would start its
+    /// closed project. Here, where the item is raised and the mark is rolled back with it.
     pub(super) fn ask_hand_check(&mut self, ticket: &Ticket, word: &MergeWord) -> Result<()> {
+        ensure!(
+            !self.session(&ticket.coordinator_id)?.archived,
+            "Your project is archived, so the human is asked nothing. Nothing was marked"
+        );
         let check = HandCheck {
             ticket_id: ticket.id.clone(),
             number: word.number,

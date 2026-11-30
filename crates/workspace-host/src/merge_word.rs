@@ -890,7 +890,8 @@ impl Host {
     }
 
     /// Where the coordinator's own word is set or taken back. The sweep and the move to another
-    /// coordinator (`flatten`) only add causes to it, as a save does.
+    /// coordinator (`flatten`) add causes to it, as a save does, and the sweep notes what a wake
+    /// leaves owed.
     fn store_word(
         &self,
         ticket: &Ticket,
@@ -916,8 +917,8 @@ impl Host {
         self.store_word(ticket, pr, None, taken.filter(|_| failing.is_some()))
     }
 
-    /// The one write of a ticket after its creation. A question its word no longer asks is
-    /// withdrawn with it.
+    /// Every write of a ticket after its creation but the migration's (`flatten`), which withdraws
+    /// its questions itself. A question its word no longer asks is withdrawn with it.
     fn write_ticket(&self, ticket: &Ticket) -> Result<()> {
         self.db.execute_batch("SAVEPOINT write_ticket")?;
         let written = self.write_with_question(ticket);
