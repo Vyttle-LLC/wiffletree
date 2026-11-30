@@ -1,0 +1,340 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<meta http-equiv="Content-Security-Policy" content="default-src 'none'; style-src 'unsafe-inline'; img-src data:">
+<title>Wiffletree · Skills, councils and methods study</title>
+<!-- Static study for a proposed skills-councils-methods change: no script, no network, simulated data. -->
+<style>
+:root{--base:#F3F2ED;--surface:#FFFDF7;--overlay:#E4E9E3;--text:#1A262D;--subtle:#526865;--muted:#748781;--edge:#C4CFCA;--accent:#902818;--focus:#2D5A5A;--green:#326348;--red:#A3213E;--yellow:#77551C;--blue:#365E78;color-scheme:light}
+@media(prefers-color-scheme:dark){:root{--base:#1A262D;--surface:#22373E;--overlay:#2A434A;--text:#F3F2ED;--subtle:#AFBFBC;--muted:#829B99;--edge:#496063;--accent:#E6977E;--focus:#86C1BC;--green:#A0CBB0;--red:#FFA6B8;--yellow:#E4C17A;--blue:#9AC4D8;color-scheme:dark}}
+*{box-sizing:border-box}
+body{margin:0;padding:28px;background:var(--base);color:var(--text);font:13px/1.5 -apple-system,BlinkMacSystemFont,"Segoe UI",sans-serif}
+h1{font:400 30px/1.1 Georgia,"Times New Roman",serif;letter-spacing:-.04em;margin:4px 0 8px}
+h2{font:400 20px/1.2 Georgia,"Times New Roman",serif;letter-spacing:-.02em;margin:0 0 4px}
+p{margin:0}
+.eyebrow{font:10px/1.6 ui-monospace,SFMono-Regular,monospace;text-transform:uppercase;letter-spacing:.12em;color:var(--subtle)}
+.subtle{color:var(--subtle)}
+.small{font-size:11px}
+.mono{font:11px/1.5 ui-monospace,SFMono-Regular,monospace;overflow-wrap:anywhere}
+.intro{max-width:860px;margin-bottom:24px}
+.intro p{color:var(--subtle);font-size:12.5px;margin-top:6px}
+.panel{background:var(--surface);border:1px solid var(--edge);border-radius:14px;padding:16px}
+.caption{margin:10px 2px 0;font-size:11.5px;color:var(--subtle);max-width:920px}
+.caption b{color:var(--text);font-weight:500}
+.stack{display:grid;gap:34px}
+.two{display:grid;grid-template-columns:minmax(0,1.15fr) minmax(0,1fr);gap:16px;align-items:start}
+.col{display:grid;gap:12px}
+.hint{font-size:12px;color:var(--subtle)}
+.section{display:flex;align-items:center;gap:10px;margin:14px 0 6px}
+.section:first-child{margin-top:0}
+.section .eyebrow{flex:1}
+.title{display:flex;align-items:baseline;gap:8px;margin-bottom:12px;flex-wrap:wrap}
+.title b{font-size:14px;font-weight:500}
+.pill{flex:none;padding:1px 7px;border-radius:20px;font-size:10.5px;font-weight:500;white-space:nowrap}
+.pill.subtle{color:var(--subtle);background:var(--overlay)}
+.pill.green{color:var(--green);background:color-mix(in srgb,var(--green) 12%,transparent)}
+.pill.yellow{color:var(--yellow);background:color-mix(in srgb,var(--yellow) 14%,transparent)}
+.pill.red{color:var(--red);background:color-mix(in srgb,var(--red) 10%,transparent)}
+.pill.blue{color:var(--blue);background:color-mix(in srgb,var(--blue) 12%,transparent)}
+.prov{display:inline-flex;align-items:center;gap:4px;font:10px ui-monospace,monospace;border:1px solid var(--edge);padding:1px 5px;border-radius:4px;color:var(--subtle);white-space:nowrap}
+.prov.off{border-style:dashed;color:var(--muted);text-decoration:line-through}
+.scope{display:inline-flex;gap:3px;margin-left:auto}
+.scope span{padding:2px 9px;border-radius:6px;font-size:11.5px;border:1px solid var(--edge);color:var(--subtle)}
+.scope span.on{background:var(--focus);border-color:var(--focus);color:var(--surface);font-weight:500}
+/* Skills page */
+.page{display:grid;grid-template-columns:150px minmax(0,1fr);gap:0;border:1px solid var(--edge);border-radius:12px;overflow:hidden;background:var(--base)}
+.side{background:var(--surface);border-right:1px solid var(--edge);padding:14px 8px;display:grid;gap:2px;align-content:start;font-size:12px}
+.side .eyebrow{padding:0 8px;margin:8px 0 4px}
+.side a{padding:6px 8px;border-radius:6px;color:var(--subtle);text-decoration:none;display:flex;justify-content:space-between}
+.side a.on{background:var(--overlay);color:var(--text)}
+.side a i{font-style:normal;font:10px ui-monospace,monospace;color:var(--muted)}
+.main{padding:16px 18px;min-width:0}
+.list{border:1px solid color-mix(in srgb,var(--edge) 55%,transparent);border-radius:10px;background:var(--surface)}
+.row{display:grid;grid-template-columns:minmax(0,1.1fr) minmax(0,1.7fr) auto;gap:12px;align-items:center;padding:8px 12px;border-bottom:1px solid color-mix(in srgb,var(--edge) 35%,transparent);font-size:12.5px}
+.row:last-child{border-bottom:0}
+.row .name b{font-weight:500}
+.row .name .mono{color:var(--subtle);font-size:10.5px}
+.row .what{color:var(--subtle);font-size:12px}
+.row .meta{display:flex;gap:5px;align-items:center;justify-content:flex-end;flex-wrap:wrap}
+.row.sel{box-shadow:inset 2px 0 0 var(--accent);background:color-mix(in srgb,var(--accent) 4%,transparent)}
+/* Editor */
+.field{border:1px solid var(--edge);border-radius:7px;padding:4px 8px;background:var(--surface);font-size:12px;min-height:27px}
+.field.ph{color:var(--muted)}
+.form{display:grid;grid-template-columns:120px minmax(0,1fr);gap:8px 12px;align-items:start}
+.form>label{font-size:12px;color:var(--subtle);padding-top:5px}
+.seg{display:inline-flex;gap:3px;flex-wrap:wrap}
+.seg span{padding:2px 9px;border-radius:6px;font-size:11.5px;border:1px solid var(--edge);color:var(--subtle)}
+.seg span.on{background:var(--focus);border-color:var(--focus);color:var(--surface);font-weight:500}
+.members{display:grid;gap:6px}
+.member{display:grid;grid-template-columns:22px 96px minmax(0,1fr) 150px;gap:8px;align-items:center;font-size:12px;border:1px solid color-mix(in srgb,var(--edge) 55%,transparent);border-radius:8px;padding:6px 8px;background:var(--base)}
+.member .n{font:10px ui-monospace,monospace;color:var(--muted);text-align:center}
+.member .now{font-size:11px;color:var(--subtle)}
+.warn{border-left:2px solid var(--yellow);padding:6px 10px;background:color-mix(in srgb,var(--yellow) 8%,transparent);border-radius:0 6px 6px 0;font-size:12px}
+.refused{border-left:2px solid var(--red);padding:6px 10px;background:color-mix(in srgb,var(--red) 6%,transparent);border-radius:0 6px 6px 0;font-size:12px}
+.okline{border-left:2px solid var(--green);padding:6px 10px;background:color-mix(in srgb,var(--green) 7%,transparent);border-radius:0 6px 6px 0;font-size:12px}
+.btn{padding:5px 12px;border-radius:7px;font-size:12px;font-weight:500;border:1px solid transparent;white-space:nowrap}
+.btn.ghost{color:var(--subtle);border-color:var(--edge)}
+.btn.primary{background:var(--focus);color:var(--surface)}
+.actions{display:flex;justify-content:flex-end;gap:8px;margin-top:12px}
+pre{margin:0;font:10.5px/1.6 ui-monospace,SFMono-Regular,monospace;color:var(--text);white-space:pre-wrap;overflow-wrap:anywhere;background:var(--base);border:1px solid color-mix(in srgb,var(--edge) 55%,transparent);border-radius:8px;padding:10px 12px}
+pre .c{color:var(--muted)}
+code{font:11px ui-monospace,monospace;background:var(--overlay);padding:1px 4px;border-radius:4px}
+/* Ticket */
+.card{border:1px solid color-mix(in srgb,var(--edge) 55%,transparent);background:var(--base);border-radius:10px;padding:12px;display:flex;flex-direction:column;gap:10px}
+.card-head{display:flex;align-items:center;gap:8px;flex-wrap:wrap}
+.card-head b{font-weight:500;font-size:13.5px}
+.card-head .grow{flex:1}
+.steps{display:flex;gap:4px;flex-wrap:wrap;font-size:11.5px}
+.steps span{padding:2px 8px;border-radius:20px;border:1px solid var(--edge);color:var(--subtle)}
+.steps span.done{color:var(--green);border-color:color-mix(in srgb,var(--green) 40%,transparent)}
+.steps span.now{background:var(--focus);color:var(--surface);border-color:var(--focus);font-weight:500}
+.rubric{display:grid;gap:3px;font-size:12px}
+.rubric div{display:grid;grid-template-columns:18px minmax(0,1fr);gap:4px}
+.rubric div i{font-style:normal;font:10px ui-monospace,monospace;color:var(--muted);padding-top:2px}
+table{border-collapse:collapse;width:100%;font-size:12px}
+th{font-weight:500;color:var(--subtle);font-size:11px;text-align:left;padding:5px 6px;border-bottom:1px solid var(--edge)}
+td{padding:6px;border-bottom:1px solid color-mix(in srgb,var(--edge) 35%,transparent);vertical-align:top}
+tr:last-child td{border-bottom:0}
+td.c,th.c{text-align:center}
+.up{color:var(--green);font-weight:600}
+.down{color:var(--red);font-weight:600}
+.same{color:var(--muted)}
+.dissent{font-size:10.5px;color:var(--yellow)}
+.kept{background:color-mix(in srgb,var(--green) 6%,transparent)}
+.attempts{display:grid;grid-template-columns:1fr 1fr 1fr;gap:8px}
+.attempt{border:1px solid var(--edge);border-radius:8px;padding:8px 10px;background:var(--surface);display:grid;gap:4px;font-size:12px}
+.attempt.win{border-color:color-mix(in srgb,var(--green) 55%,var(--edge));box-shadow:inset 0 2px 0 var(--green)}
+.attempt .top{display:flex;justify-content:space-between;align-items:center;gap:6px}
+.message{border:1px solid var(--edge);border-radius:12px;padding:12px 14px;background:var(--base);font-size:12.5px;display:grid;gap:6px}
+.message .from{display:flex;align-items:center;gap:7px;font-size:11px;color:var(--subtle)}
+.message .from b{color:var(--text);font-weight:500}
+.chosen{font-size:11.5px;color:var(--subtle);border-top:1px dashed var(--edge);padding-top:8px}
+.chosen b{color:var(--text);font-weight:500}
+.notes{max-width:900px;font-size:12.5px;color:var(--subtle)}
+.notes li{margin:5px 0}
+.notes b{color:var(--text);font-weight:500}
+.layers{display:grid;grid-template-columns:repeat(4,minmax(0,1fr));gap:10px}
+.layer{border:1px solid var(--edge);border-radius:10px;padding:10px 12px;background:var(--surface);display:grid;gap:4px;align-content:start;font-size:12px}
+.layer b{font-weight:500;font-size:13px}
+.layer .who{font-size:10.5px}
+@media(max-width:980px){.two,.layers,.attempts{grid-template-columns:minmax(0,1fr)}.page{grid-template-columns:minmax(0,1fr)}.side{display:none}body{padding:16px}.member{grid-template-columns:22px 80px minmax(0,1fr)}.member .now{display:none}}
+</style>
+</head>
+<body>
+
+<header class="intro">
+  <div class="eyebrow">Design study · Skills, councils and methods</div>
+  <h1>Pick the provider, the method and the council</h1>
+  <p>Static study for a proposed change. Today one row of Who runs what fixes the role, the way of working and the model together, so a coordinator can’t ask for Codex, run two attempts, or ask a council of reviewers which version is better. This study splits those apart.</p>
+  <p>It shows (a) the four layers, (b) the Skills page, (c) editing a council, (d) a coordinator asking for a provider and convening a council, (e) a ticket running a hill climb, and (f) a ticket running a bake-off. All sample data is simulated.</p>
+</header>
+
+<div class="stack">
+
+<!-- (a) Layers -->
+<section>
+  <div class="eyebrow">(a) Who decides what</div>
+  <div class="layers" style="margin-top:8px">
+    <div class="layer"><b>Wiffletree</b><span class="pill subtle who" style="justify-self:start">enforced by the host</span><span class="subtle">Starts sessions on a provider, creates attempts, keeps council members read-only, caps rounds, combines and stores results.</span></div>
+    <div class="layer"><b>Council skill</b><span class="pill blue who" style="justify-self:start">you, on the Skills page</span><span class="subtle">Who sits on the council (by provider), how they work, and what each member does. Wiffletree ships some, and you can add your own.</span></div>
+    <div class="layer"><b>Method skill</b><span class="pill blue who" style="justify-self:start">Wiffletree’s, with your rules</span><span class="subtle">Standard, Bake-off, Hill climb. Each says when to use it, when to convene which council, and what to do with the result.</span></div>
+    <div class="layer"><b>Rubric</b><span class="pill yellow who" style="justify-self:start">the coordinator, per run</span><span class="subtle">What “better” means this time, written from the brief, acceptance criteria and approved mockup. Frozen for the run.</span></div>
+  </div>
+  <p class="caption"><b>Your table still picks every model.</b> The coordinator and a council choose only a provider, Claude or Codex, and the row’s choice on that provider decides the model and effort.</p>
+</section>
+
+<!-- (b) Skills page -->
+<section>
+  <div class="eyebrow">(b) Skills page · beside Behaviors</div>
+  <div class="page" style="margin-top:8px" aria-label="Skills page">
+    <nav class="side">
+      <div class="eyebrow">Wiffletree</div>
+      <a class="on" href="#">Methods <i>3</i></a>
+      <a href="#">Councils <i>3</i></a>
+      <a href="#">Ways of working <i>4</i></a>
+      <a href="#">Brain procedures <i>4</i></a>
+      <div class="eyebrow">This Mac</div>
+      <a href="#">Installed <i>41</i></a>
+    </nav>
+    <div class="main">
+      <div class="title"><b>Skills</b><span class="hint">how agents work, and the councils and methods coordinators can use</span>
+        <span class="scope"><span class="on">Workspace</span><span>Vyttle ▾</span></span></div>
+
+      <div class="section"><div class="eyebrow">Methods · the coordinator picks one per ticket</div></div>
+      <div class="list">
+        <div class="row"><div class="name"><b>Standard</b> <span class="pill subtle">default</span></div><div class="what">One implementer, then the review level the coordinator names. Today’s flow.</div><div class="meta"><span class="pill subtle">stock</span></div></div>
+        <div class="row"><div class="name"><b>Bake-off</b></div><div class="what">Up to 3 attempts on different providers. A council ranks them; the winner goes on to the standard review.</div><div class="meta"><span class="pill subtle">stock</span><span class="pill blue">1 rule</span></div></div>
+        <div class="row"><div class="name"><b>Hill climb</b></div><div class="what">One implementer iterates. After each round a council compares it with the best so far; keep it or go back. Then the standard review.</div><div class="meta"><span class="pill subtle">stock</span></div></div>
+      </div>
+
+      <div class="section"><div class="eyebrow">Councils · convened by a method, with the coordinator’s rubric</div><span class="btn ghost">＋ New council</span></div>
+      <div class="list">
+        <div class="row sel"><div class="name"><b>UX council</b><br><span class="mono">ux-council.md</span></div><div class="what">Runs the app and judges what a person sees and feels: layout, copy, theme, flow.</div><div class="meta"><span class="prov">claude</span><span class="prov">claude</span><span class="prov">codex</span><span class="pill subtle">yours</span></div></div>
+        <div class="row"><div class="name"><b>Code council</b><br><span class="mono">code-council.md</span></div><div class="what">Reads the diff and judges structure, simplicity and risk.</div><div class="meta"><span class="prov">claude</span><span class="prov">codex</span><span class="pill subtle">stock</span></div></div>
+        <div class="row"><div class="name"><b>Second opinion</b><br><span class="mono">second-opinion.md</span></div><div class="what">One member on the other provider from the work’s author.</div><div class="meta"><span class="prov">other</span><span class="pill subtle">stock</span></div></div>
+      </div>
+
+      <div class="section"><div class="eyebrow">Installed on this Mac · read-only, found in each CLI’s skills</div><span class="hint small">Refreshed 2 min ago</span></div>
+      <div class="list">
+        <div class="row"><div class="name"><b>reviso:style</b></div><div class="what">Style-only review of base..HEAD. Used by the <b>Style</b> verifier.</div><div class="meta"><span class="prov">claude</span><span class="prov off">codex</span><span class="pill yellow">used on Codex</span></div></div>
+        <div class="row"><div class="name"><b>openspec-apply-change</b></div><div class="what">Implement tasks from an OpenSpec change.</div><div class="meta"><span class="prov">claude</span><span class="prov off">codex</span></div></div>
+        <div class="row"><div class="name"><b>claudex-review</b></div><div class="what">Independent Codex review of a plan.</div><div class="meta"><span class="prov">claude</span><span class="prov off">codex</span></div></div>
+        <div class="row"><div class="name subtle">38 more</div><div class="what"></div><div class="meta"><span class="btn ghost">Show all</span></div></div>
+      </div>
+    </div>
+  </div>
+  <p class="caption"><b>Two kinds of skills, one place to see them.</b> Wiffletree skills (methods, councils, ways of working, brain procedures) take your rules and rewrites, with history, as skills do today. Installed skills are listed read-only with the providers that have them. The yellow pill flags that the Style verifier asks Codex to run <span class="mono">reviso:style</span>, which Codex doesn’t have on this Mac. Behaviors goes back to being only Behaviors.</p>
+</section>
+
+<!-- (c) Council editor -->
+<section>
+  <div class="eyebrow">(c) Editing a council</div>
+  <div class="two" style="margin-top:8px">
+    <div class="panel" aria-label="Council editor">
+      <div class="title"><b>UX council</b><span class="pill subtle">yours</span><span class="hint">Workspace · saved in your shared settings</span></div>
+      <div class="form">
+        <label>Use it</label><div class="field">when the change is something a person sees: a page, a dialog, copy, theme or flow.</div>
+        <label>Members</label>
+        <div class="members">
+          <div class="member"><span class="n">1</span><span class="prov">claude</span><span>Runs the app and judges from screenshots, against the mockup.</span><span class="now">Opus · high right now</span></div>
+          <div class="member"><span class="n">2</span><span class="prov">claude</span><span>Reads the copy and layout code for plain language and consistency.</span><span class="now">Opus · high right now</span></div>
+          <div class="member"><span class="n">3</span><span class="prov">codex</span><span>Same as 1, on Codex, for a second view.</span><span class="now">GPT 6.1 Sol · high</span></div>
+          <span class="btn ghost" style="justify-self:start">＋ Member</span>
+        </div>
+        <label>How they work</label>
+        <div><span class="seg"><span class="on">Independently</span><span>In rounds, seeing each other’s notes</span></span>
+          <p class="hint small" style="margin-top:4px">Independent members can’t anchor on each other. Rounds cost more and converge faster.</p></div>
+        <label>They return</label>
+        <div><span class="seg"><span class="on">Fixed by Wiffletree</span></span>
+          <p class="hint small" style="margin-top:4px">For each criterion of the coordinator’s rubric: better, same or worse (or a ranking of attempts), with one line of reasoning, plus what to improve next. Wiffletree combines members by majority and keeps dissent.</p></div>
+        <label>If spent</label>
+        <div><span class="seg"><span class="on">Wait</span><span>Go ahead without that member</span></span></div>
+        <label>Instructions</label>
+        <pre><span class="c"># Every member gets this, then the rubric and the subject.</span>
+Judge only what the rubric asks. Open the app at the commit
+you were given and take your own screenshots; don't trust
+the implementer's. Compare with the best-so-far commit, not
+with your own idea of the ideal. Name one change that would
+help most.</pre>
+      </div>
+      <div class="actions"><span class="btn ghost">Cancel</span><span class="btn primary">Save</span></div>
+    </div>
+    <div class="col">
+      <div class="okline"><b>Members resolve on the new Council row</b> of Who runs what. Each member names only a provider: “claude” uses that row’s Claude choice and “codex” uses its Codex choice. A member never moves to the other provider.</div>
+      <div class="warn"><b>Member 3 names an installed skill Codex doesn’t have.</b> If an instruction says “run <span class="mono">reviso:style</span>”, Save shows this, and convening refuses until the skill is installed for Codex or the member moves to Claude.</div>
+      <div class="refused"><b>Refused:</b> a council with more than 5 members, or with every member on a provider that isn’t signed in on this Mac.</div>
+      <p class="caption" style="margin:0">A council skill is a Markdown file with a short header (members, how they work, if spent) and a body. Wiffletree’s stock councils take your rules and rewrites like any other skill. A Space can add its own councils later; this study keeps them in your shared settings.</p>
+    </div>
+  </div>
+</section>
+
+<!-- (d) Coordinator: provider + convene -->
+<section>
+  <div class="eyebrow">(d) What the coordinator asks for, and what you see</div>
+  <div class="two" style="margin-top:8px">
+    <div class="col">
+      <pre><span class="c"># Ask for a provider. The table picks the model.</span>
+assign_ticket(ticket, role: implementer,
+  provider: "codex",
+  reason: "Second attempt for the bake-off")
+
+<span class="c"># Start a method on a ticket.</span>
+start_method(ticket, method: "hill_climb",
+  council: "UX council", rounds: 4,
+  rubric: [
+    "A first-time user finds a council in one click",
+    "Which providers have a skill is obvious at a glance",
+    "Matches the Celadon spacing and type scale",
+    "Copy is plain and under 12 words per line item"
+  ])
+
+<span class="c"># Or convene a council once, on anything.</span>
+convene_council(council: "Code council",
+  subject: { commits: ["a41c9e2", "7d03b18"] },
+  mode: "rank", rubric: [...])</pre>
+      <div class="refused"><b>Refused:</b> <span class="mono">provider: "codex"</span> on the <b>Claude</b> verifier row: “That row has no Codex choice. Rows with one: Implementer, Tester, Tests, Style, Council.”</div>
+      <div class="warn"><b>Codex is past 95%.</b> A requested provider is strict: the agent waits for Codex’s reset at 14:20 instead of starting on Claude. Its parent is told once.</div>
+    </div>
+    <div class="message" aria-label="Implementer chat">
+      <div class="from"><b>Implementer B</b> · Codex · ticket “Skills page”</div>
+      <p class="subtle">…the agent’s conversation…</p>
+      <div class="chosen"><b>Chosen by Wiffletree:</b> the coordinator asked for Codex: “Second attempt for the bake-off”. Implementer row’s Codex choice: GPT 6.1 Sol · high.</div>
+      <div class="chosen"><b>Compare today:</b> “Chosen by Wiffletree: First choice.” A row’s first and then choices still apply when the coordinator doesn’t name a provider.</div>
+    </div>
+  </div>
+</section>
+
+<!-- (e) Hill climb ticket -->
+<section>
+  <div class="eyebrow">(e) A ticket running a hill climb · Tickets panel</div>
+  <div class="card" style="margin-top:8px" aria-label="Ticket card, hill climb">
+    <div class="card-head"><b>Skills page</b><span class="pill subtle">wiffletree</span><span class="pill blue">Hill climb · UX council</span><span class="grow"></span><span class="pill yellow">Round 3 of 4</span></div>
+    <div class="steps"><span class="done">Build</span><span class="done">Round 1</span><span class="done">Round 2</span><span class="now">Round 3</span><span>Round 4</span><span>Full review</span><span>Accept</span></div>
+    <div class="two">
+      <div>
+        <div class="eyebrow">Rubric · written by the coordinator, frozen for this run</div>
+        <div class="rubric" style="margin-top:4px">
+          <div><i>R1</i><span>A first-time user finds a council in one click</span></div>
+          <div><i>R2</i><span>Which providers have a skill is obvious at a glance</span></div>
+          <div><i>R3</i><span>Matches the Celadon spacing and type scale</span></div>
+          <div><i>R4</i><span>Copy is plain and under 12 words per line item</span></div>
+        </div>
+        <p class="hint small" style="margin-top:6px">Compared against: the best commit so far. Changing the rubric starts a new run.</p>
+      </div>
+      <div>
+        <div class="eyebrow">Next, from round 2’s council</div>
+        <p style="margin-top:4px;font-size:12px">“The provider chips read as tags, not availability. Show a missing provider struck through.” <span class="subtle">· 2 of 3 members</span></p>
+      </div>
+    </div>
+    <table>
+      <thead><tr><th>Round</th><th>Commit</th><th class="c">R1</th><th class="c">R2</th><th class="c">R3</th><th class="c">R4</th><th>Council</th><th>Result</th></tr></thead>
+      <tbody>
+        <tr><td>Build</td><td class="mono">3be17a0</td><td class="c same">–</td><td class="c same">–</td><td class="c same">–</td><td class="c same">–</td><td class="subtle">first version; becomes best</td><td><span class="pill subtle">baseline</span></td></tr>
+        <tr><td>1</td><td class="mono">a41c9e2</td><td class="c up">▲</td><td class="c same">＝</td><td class="c up">▲</td><td class="c same">＝</td><td>3 of 3 better</td><td><span class="pill green">kept</span></td></tr>
+        <tr><td>2</td><td class="mono">7d03b18</td><td class="c same">＝</td><td class="c down">▼</td><td class="c up">▲</td><td class="c up">▲</td><td>2 of 3 better <div class="dissent">Codex: R2 worse, “chips now unreadable in dark theme”</div></td><td><span class="pill green">kept</span></td></tr>
+        <tr class="kept"><td>3</td><td class="mono">c90f6d4</td><td colspan="5" class="subtle">Council convened · Claude 1 done, Claude 2 working, Codex working</td><td><span class="pill yellow">judging</span></td></tr>
+      </tbody>
+    </table>
+    <p class="hint small">Stops after round 4, or after a round the council doesn’t judge better. The best commit then goes through the Full review as today; council results never accept a ticket.</p>
+  </div>
+  <p class="caption"><b>Each cell is the council’s majority for that criterion</b> against the best commit so far: ▲ better, ＝ same, ▼ worse. Dissent stays visible under the result. A round judged worse overall is not kept, and the implementer starts the next round from the best commit.</p>
+</section>
+
+<!-- (f) Bake-off -->
+<section>
+  <div class="eyebrow">(f) A ticket running a bake-off</div>
+  <div class="card" style="margin-top:8px" aria-label="Ticket card, bake-off">
+    <div class="card-head"><b>Council results store</b><span class="pill subtle">wiffletree</span><span class="pill blue">Bake-off · Code council</span><span class="grow"></span><span class="pill green">Ranked · A chosen</span></div>
+    <div class="steps"><span class="done">Attempts</span><span class="done">Ranked</span><span class="now">Full review on A</span><span>Accept</span></div>
+    <div class="attempts">
+      <div class="attempt win"><div class="top"><b>A</b><span class="prov">claude</span></div><span class="mono">ticket/council-store-a @ 5e2a1f0</span><span>Rank <b>1</b> · R1 1st · R2 1st · R3 2nd</span><span class="pill green" style="justify-self:start">kept</span></div>
+      <div class="attempt"><div class="top"><b>B</b><span class="prov">codex</span></div><span class="mono">ticket/council-store-b @ 91cc0b7</span><span>Rank <b>2</b> · R1 2nd · R2 2nd · R3 1st</span><span class="pill subtle" style="justify-self:start">closed · branch kept</span></div>
+      <div class="attempt"><div class="top"><b>C</b><span class="prov off">codex</span></div><span class="subtle">Not started: up to 3 attempts, and the coordinator asked for 2.</span></div>
+    </div>
+    <div class="message">
+      <div class="from"><b>Wiffletree</b> · Code council ranked 2 attempts</div>
+      <p>A ranks first on 2 of 3 criteria. <span class="dissent">Codex member preferred B: “fewer tables, simpler migration”.</span> Next for A: “Fold the results table into the cycles table.”</p>
+    </div>
+  </div>
+  <p class="caption"><b>Attempts are branches on one ticket.</b> Each has its own worktree and implementer. The coordinator keeps one, and the others close with their branches kept. From there the kept attempt is an ordinary ticket: review, accept and publish work exactly as today.</p>
+</section>
+
+<!-- Notes -->
+<section class="notes">
+  <div class="eyebrow">What this study decides, and what is still open</div>
+  <ul>
+    <li><b>Three host features:</b> a strict <span class="mono">provider</span> request, attempts on a ticket, and <span class="mono">convene_council</span> with a fixed return format. Everything else is skills.</li>
+    <li><b>The table keeps picking models.</b> One new row, Council, gives members a Claude choice and a Codex choice. Rows whose then is “skip” or “wait” keep working as they do.</li>
+    <li><b>Methods improve; the review gates.</b> Council results choose what to keep and what to work on next. Accepting and publishing still need the latest review cycle to pass.</li>
+    <li><b>The first version ships Wiffletree’s three methods.</b> You can add councils now; methods you write yourself come later.</li>
+    <li><b>Open: should a Space ship its own councils</b> in its repository, so a team shares them? This study keeps them in your shared settings.</li>
+    <li><b>Open: should you approve a rubric</b> before a run starts? This study shows it on the ticket without waiting.</li>
+    <li><b>Later:</b> today’s <span class="mono">verify_ticket</span> could become a “gate council” whose result is pass or fail. It is out of scope here, but the council feature is designed so it can take that over.</li>
+  </ul>
+</section>
+
+</div>
+</body>
+</html>
