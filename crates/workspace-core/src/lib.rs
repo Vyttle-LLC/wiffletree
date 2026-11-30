@@ -1115,6 +1115,10 @@ pub struct Snapshot {
     /// The fixed core instructions of the running host, in the order it sends them.
     #[serde(default)]
     pub core_instructions: Vec<skills::CoreInstructions>,
+    /// The skills the Claude and Codex CLIs find on this Mac, each with the verifiers whose
+    /// instruction names it.
+    #[serde(default)]
+    pub installed_skills: skills::installed::InstalledSkills,
     /// What this machine still needs to run the shared settings, one line each.
     #[serde(default)]
     pub still_needs: Vec<StillNeed>,
@@ -4797,6 +4801,9 @@ pub enum Command {
     /// Read-only: the fixed core instructions the running host gives agents, each with its
     /// text; answered with `Vec<CoreText>`.
     CoreInstructions,
+    /// Reads the Claude and Codex CLIs' skill folders again, off the host's thread; answered
+    /// with `InstalledSkills` once read. The host also reads them as it starts.
+    RefreshInstalledSkills,
     /// Stops every running turn as a quit does, then ends the host; answered once the turns are
     /// stopped. Only the human's client sends it.
     StopAgentsAndQuit,
@@ -5104,6 +5111,7 @@ impl Command {
             | Self::ControlHistory => true,
             Self::ImportRepositories { .. }
             | Self::RefreshRepositories
+            | Self::RefreshInstalledSkills
             | Self::RemoveRepositoryRoot { .. }
             | Self::SetAddedRepositories { .. }
             | Self::RemoveRepository { .. }

@@ -220,6 +220,9 @@ impl Host {
             "Only Wiffletree starts PR keeper agents"
         );
         let mut ticket = self.ticket(ticket_id)?;
+        if self.existing_assignment(&ticket.id, role, focus)?.is_none() {
+            self.check_named_skills(instruction, provider)?;
+        }
         let (session, created) = self.ticket_agent(&ticket, role, provider, focus)?;
         if !created {
             return Ok(session);

@@ -727,6 +727,11 @@ enum Event {
     /// The models a provider's CLI listed, read on their own thread for a UI evaluator's check;
     /// none when it could not list them.
     ModelsListed(Provider, Vec<ModelOption>),
+    /// The CLIs' skill folders were read again on their own thread, at Refresh.
+    SkillsRead {
+        installed: workspace_core::skills::installed::InstalledSkills,
+        reply: Reply,
+    },
     /// A root scan finished on its own thread; adding what it found is quick.
     Discovered {
         found: Vec<repositories::ScannedRepository>,
@@ -1222,12 +1227,17 @@ impl Service {
                 // Which CLIs are signed in is known before any request is handled, so nothing
                 // is ever pinned to a provider that is not: each CLI's own status, read in
                 // parallel and without inference. The client is not held up meanwhile; its
-                // requests wait in the queue.
+                // requests wait in the queue. Their skill folders are read alongside, so the check
+                // of named skills holds from the first agent started.
                 let detected = PROVIDERS.map(|p| std::thread::spawn(move || detection::detect(p)));
+                let skills = std::thread::spawn(|| {
+                    installed_skills::read(&installed_skills::Folders::from_env(), now())
+                });
                 for (detecting, provider) in detected.into_iter().zip(PROVIDERS) {
                     let status = detecting.join().unwrap_or_default();
                     host.record_detection(provider, &status);
                 }
+                host.record_installed_skills(skills.join().unwrap_or_default());
                 let connections = Arc::new(AtomicUsize::new(0));
                 let socket_sender = worker.clone();
                 let stop_listener = Arc::new(AtomicBool::new(false));
@@ -1665,6 +1675,14 @@ impl Actor {
                         .and_then(|d| Ok(serde_json::to_value(d)?))
                         .map_err(|e| format!("{e:#}"));
                     let _ = reply.try_send(result);
+                });
+            }
+            Command::RefreshInstalledSkills => {
+                let (sender, reply) = (self.sender.clone(), reply.clone());
+                std::thread::spawn(move || {
+                    let folders = installed_skills::Folders::from_env();
+                    let installed = installed_skills::read(&folders, now());
+                    let _ = sender.send_blocking(Event::SkillsRead { installed, reply });
                 });
             }
             Command::RefreshRepositories => {
@@ -3009,6 +3027,13 @@ impl Actor {
                     result
                         .and_then(|quotas| Ok(serde_json::to_value(quotas)?))
                         .map_err(|e| format!("{e:#}")),
+                );
+                true
+            }
+            Event::SkillsRead { installed, reply } => {
+                self.host.record_installed_skills(installed);
+                let _ = reply.try_send(
+                    serde_json::to_value(self.host.installed_skills()).map_err(|e| e.to_string()),
                 );
                 true
             }

@@ -554,6 +554,9 @@ pub fn list_folder(path: PathBuf) -> Ask<FolderListing> {
 pub fn core_instructions() -> Ask<Vec<crate::skills::CoreText>> {
     Ask::new(Command::CoreInstructions)
 }
+pub fn refresh_installed_skills() -> Ask<crate::skills::installed::InstalledSkills> {
+    Ask::new(Command::RefreshInstalledSkills)
+}
 pub fn rename_thread(thread_id: String, title: String) -> Ask<assistant::Thread> {
     Ask::new(Command::RenameThread { thread_id, title })
 }
