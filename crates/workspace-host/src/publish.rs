@@ -4303,7 +4303,8 @@ pub(crate) mod tests {
     /// Reports `kind` from within `session`'s turn.
     pub(crate) fn report(host: &mut Host, session: &str, kind: &str) {
         take_input(host, session);
-        let report = json!({"message_id": format!("{kind}-{session}"), "kind": kind, "body": kind});
+        let report = json!({"message_id": format!("{kind}-{session}"), "kind": kind, "body": kind,
+            "blocked_on": "needs the CI plan"});
         host.agent_tool(session, "report", report).unwrap();
     }
 
@@ -4374,10 +4375,11 @@ pub(crate) mod tests {
         let (status, step) = f.publish(&coordinator).unwrap();
         assert!(step.is_none());
         assert_eq!(status["reason"], "the review ended blocked");
+        let prompt = waiting_item(&f).prompt;
         assert!(
-            waiting_item(&f)
-                .prompt
-                .starts_with("Publish this ticket although its review ended blocked?")
+            prompt.starts_with("Publish without sign-off from ")
+                && prompt.contains("in its own words: “needs the CI plan”"),
+            "{prompt}"
         );
         assert!(remote.branch(BRANCH).is_none() && pushes(&remote) == 0);
     }

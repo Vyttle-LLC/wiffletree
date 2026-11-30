@@ -1640,7 +1640,7 @@ impl Host {
                 .as_ref()
                 .map_or(String::new(), |r| format!(" ({r})"));
             let blocked_on = (run.blocked_on.as_ref())
-                .map_or(String::new(), |line| format!(" held back on: {line}"));
+                .map_or(":".into(), |line| format!(" held back on: {line}"));
             findings.push(format!(
                 "{} [{}{reason}]{blocked_on}\n{report}",
                 verifier_label(run),
