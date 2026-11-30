@@ -385,7 +385,7 @@ The switch's row is read and written as section 10 says with the gate open or cl
 
 **Before `FACE_ID_IN_RELEASES` may become `true`:** H1, H2 and H3 merged; H2's adversarial review passed at the merged commit; K1 and A2 in a build of the iPhone app; A3's checklist done on a real iPhone, including a change of faces, the recovery code and a setup over Screen Sharing; and Michael's yes to that change by itself.
 
-**Before `TERMINALS_IN_RELEASES` may:** all of that; Terminal's own iPhone and desktop parts done; and Michael's yes to that change by itself, which is another.
+**Before `TERMINALS_IN_RELEASES` may:** all of that; Terminal's own iPhone and desktop parts done; a release that carries Face ID for Control exists; and Michael was then asked again, about that change by itself, and said yes.
 
 Each is one commit that changes that line, the test that pins it, and nothing else.
 
