@@ -7,6 +7,8 @@ pub struct RetargetFacts<'a> {
     pub request: &'a RetargetRequest,
     pub repository: &'a Repository,
     pub allowed: &'a [String],
+    /// The ticket's Publishing Behavior says "always ask first" now.
+    pub always_asks_now: bool,
 }
 
 /// The card for a change of base that waits for the human. `None` for a request whose reason's
@@ -17,6 +19,7 @@ pub fn retarget_approval(facts: &RetargetFacts) -> Option<Card> {
         request,
         repository,
         allowed,
+        always_asks_now,
     } = facts;
     let number = request.number?;
     let (from, base) = (shown(&request.from), shown(&request.base));
@@ -30,7 +33,7 @@ pub fn retarget_approval(facts: &RetargetFacts) -> Option<Card> {
     card.why = match request.ask? {
         RetargetAsk::Protected => request.asks.as_deref().map(|why| protected(why, request)),
         RetargetAsk::NotAllowed => not_allowed(repository, allowed),
-        RetargetAsk::AlwaysAsk => Some(ALWAYS_ASK_FIRST.into()),
+        RetargetAsk::AlwaysAsk => always_asks_now.then(|| ALWAYS_ASK_FIRST.into()),
         RetargetAsk::Unknown => return None,
     };
     ticket_title(&mut card, ticket);

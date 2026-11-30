@@ -27,7 +27,7 @@ pub fn publish_approval(facts: &PublishFacts) -> Option<Card> {
     step.body(&mut card);
     card.choices.push(step.deny());
     if !step.newer_review && !facts.branch_changed {
-        card.choices.push(step.approve()?);
+        card.choices.push(step.approve());
     }
     card.read = step.read();
     step.details(&mut card);
@@ -133,7 +133,7 @@ impl<'a> Step<'a> {
     fn why(&self) -> Option<String> {
         let reason = match self.ask {
             PublishAsk::NotAllowed => not_allowed(self.facts.repository, self.facts.allowed),
-            PublishAsk::AlwaysAsk => Some(ALWAYS_ASK_FIRST.into()),
+            PublishAsk::AlwaysAsk => (self.facts.always_asks_now).then(|| ALWAYS_ASK_FIRST.into()),
             PublishAsk::BlockedReview => (self.request.waived.is_none())
                 .then(|| "The review ended blocked and nothing waives it.".into()),
             PublishAsk::EndedPullRequest => self.earlier(),
@@ -360,9 +360,9 @@ impl<'a> Step<'a> {
         (self.request.retargets)
             .then(|| format!("#{} opens into {} from then on.", self.edited(), self.base))
     }
-    fn approve(&self) -> Option<CardChoice> {
+    fn approve(&self) -> CardChoice {
         let mut does = match self.request.step {
-            PublishStep::Push => self.pushes()?,
+            PublishStep::Push => self.pushes(),
             PublishStep::OpenPullRequest if self.covers_all() => {
                 vec![unlisted::opens_a_pull_request(&self.base)]
             }
@@ -391,7 +391,7 @@ impl<'a> Step<'a> {
             (PublishStep::EditPullRequest, _) if self.changes_words() => "Update",
             (PublishStep::EditPullRequest, _) => "Move",
         };
-        Some(approve(label, &does))
+        approve(label, &does)
     }
     fn replaces(&self) -> String {
         let fields = match (&self.request.title, &self.request.body) {
@@ -401,9 +401,8 @@ impl<'a> Step<'a> {
         };
         format!("replaces the {fields} on GitHub.")
     }
-    /// What approving a push does. `None` when a blocked review's numbers are not stored, as
-    /// its sentence cannot do without them.
-    fn pushes(&self) -> Option<Vec<String>> {
+    /// What approving a push does. Its numbers are left out where they are not stored.
+    fn pushes(&self) -> Vec<String> {
         let size = self.size();
         let to_commit = |what: String| match &size {
             Some(size) => format!("{what}: {size}."),
@@ -412,24 +411,26 @@ impl<'a> Step<'a> {
         let updates = |number: u64| to_commit(format!("updates #{number} to this commit"));
         let puts = || to_commit("puts the branch on GitHub at this commit".into());
         if self.covers_all() && self.edits() {
-            let edits = format!(
-                "updates #{} to this commit: {}, and changes its {}, without asking again.",
-                self.edited(),
-                size?,
-                self.request.edited_fields()
-            );
-            return Some(
-                [Some(edits), self.opens_into()]
-                    .into_iter()
-                    .flatten()
-                    .collect(),
-            );
+            let (number, fields) = (self.edited(), self.request.edited_fields());
+            let edits = match &size {
+                Some(size) => format!(
+                    "updates #{number} to this commit: {size}, and changes its {fields}, without asking again."
+                ),
+                None => unlisted::updates_and_changes(number, fields),
+            };
+            return [Some(edits), self.opens_into()]
+                .into_iter()
+                .flatten()
+                .collect();
         }
         if self.covers_all() && self.opens() {
-            return Some(vec![format!(
-                "pushes {} and opens a pull request into {}, without asking again.",
-                size?, self.base
-            )]);
+            return vec![match &size {
+                Some(size) => format!(
+                    "pushes {size} and opens a pull request into {}, without asking again.",
+                    self.base
+                ),
+                None => unlisted::pushes_and_opens(&self.base),
+            }];
         }
         let each_step = matches!(self.ask, PublishAsk::NotAllowed | PublishAsk::AlwaysAsk);
         let again = match self.request.after_push() {
@@ -442,7 +443,7 @@ impl<'a> Step<'a> {
             _ => None,
         };
         let pushes = self.open.map_or_else(puts, |pr| updates(pr.number));
-        Some([Some(pushes), again].into_iter().flatten().collect())
+        [Some(pushes), again].into_iter().flatten().collect()
     }
 
     fn read(&self) -> Option<CardRead> {

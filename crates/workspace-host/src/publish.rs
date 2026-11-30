@@ -63,9 +63,9 @@ pub(crate) enum StepResult {
     Moved(String),
     /// What no longer matched the request when the step was about to send: nothing was sent.
     Changed(String),
-    /// The step's command was stopped at its deadline, so whether it reached GitHub is not
-    /// known.
-    Unfinished,
+    /// Whether the step reached GitHub is not known, and why, such as that its command was
+    /// stopped at its deadline.
+    Unfinished(String),
     /// Why the step sent nothing.
     Failed(String),
 }
@@ -93,7 +93,7 @@ pub(crate) struct Job {
 /// What a publish of the ticket would send now, read from its worktree and its repository.
 #[derive(Clone)]
 pub(crate) struct Checked {
-    size: Option<(String, CommitCounts)>,
+    size: Option<(String, Option<CommitCounts>)>,
     repository: Repository,
     /// What the commit was built on, which its size is measured against.
     built_on: String,
@@ -122,13 +122,15 @@ pub(crate) fn is_ancestor(worktree: &Path, older: &str, commit: &str) -> bool {
 
 /// The commit's size against the older commit GitHub already has from the host, or else against
 /// `base`, what it was built on: such as "2 commits · 3 files changed, 41 insertions(+), 7 deletions(-)".
-/// Its numbers come beside the text, so that nothing reads them out of it.
-fn commit_size(
+/// Its numbers come beside the text, so that nothing reads them out of it; they are only for
+/// the card, so a list of files over `bound` bytes, or that fails, leaves them out.
+pub(crate) fn commit_size(
     worktree: &Path,
     base: &str,
     pushed: Option<&str>,
     commit: &str,
-) -> Result<(String, CommitCounts)> {
+    bound: u64,
+) -> Result<(String, Option<CommitCounts>)> {
     let earlier = |pushed: &&str| *pushed != commit && is_ancestor(worktree, pushed, commit);
     let earlier = pushed.filter(earlier);
     let from = match earlier {
@@ -148,19 +150,22 @@ fn commit_size(
         worktrees::shortstat(worktree, &from, commit)?
     );
     // Each line is "added<TAB>removed<TAB>path"; a binary file has "-" for both.
-    let files = runtime::git_output(worktree, &["diff", "--numstat", &from, commit])?;
-    let lines = |column: usize| {
-        (files.lines())
-            .filter_map(|line| line.split('\t').nth(column)?.parse::<usize>().ok())
-            .sum()
-    };
-    let counts = CommitCounts {
-        commits: count.trim().parse()?,
-        files: files.lines().count(),
-        insertions: lines(0),
-        deletions: lines(1),
-        since_push: earlier.is_some(),
-    };
+    let files =
+        runtime::git_output_within(worktree, &["diff", "--numstat", &from, commit], bound).ok();
+    let counts = files.and_then(|files| {
+        let lines = |column: usize| {
+            (files.lines())
+                .filter_map(|line| line.split('\t').nth(column)?.parse::<usize>().ok())
+                .sum()
+        };
+        Some(CommitCounts {
+            commits: count.trim().parse().ok()?,
+            files: files.lines().count(),
+            insertions: lines(0),
+            deletions: lines(1),
+            since_push: earlier.is_some(),
+        })
+    });
     Ok((size, counts))
 }
 
@@ -322,7 +327,7 @@ fn push(job: &Job, tools: &Tools) -> StepResult {
     match (tools.git)(&job.worktree, &args) {
         Ok(pushed) if pushed.status.success() => StepResult::Pushed { already: false },
         Ok(pushed) => StepResult::Failed(format!("git push failed{}", pushed.reason())),
-        Err(error) => unanswered(&error),
+        Err(error) => unanswered(request, &error),
     }
 }
 
@@ -419,11 +424,15 @@ fn open_pull_request(job: &Job, tools: &Tools) -> StepResult {
                 .rfind(|line| line.starts_with("https://"));
             match url {
                 Some(url) => StepResult::Opened(url.to_owned()),
-                None => StepResult::Failed("gh pr create printed no pull request URL".into()),
+                // It succeeded, so it may have opened one.
+                None => StepResult::Unfinished(format!(
+                    "{} printed no pull request URL",
+                    doing(request)
+                )),
             }
         }
         Ok(answer) => StepResult::Failed(format!("gh pr create failed: {}", answer.error)),
-        Err(error) => unanswered(&error),
+        Err(error) => unanswered(request, &error),
     }
 }
 
@@ -449,7 +458,7 @@ fn edit_pull_request(job: &Job, tools: &Tools) -> StepResult {
     match (tools.gh)(&job.worktree, &args) {
         Ok(answer) if answer.status.success() => StepResult::Edited,
         Ok(answer) => StepResult::Failed(format!("gh pr edit failed: {}", answer.error)),
-        Err(error) => unanswered(&error),
+        Err(error) => unanswered(request, &error),
     }
 }
 
@@ -465,6 +474,7 @@ pub(crate) fn check_with_size(
         &checked.built_on,
         ticket.pushed.as_deref(),
         &checked.commit,
+        runtime::OUTPUT_BOUND,
     )?);
     Ok(checked)
 }
@@ -658,6 +668,7 @@ impl Host {
                 &checked.built_on,
                 ticket.pushed.as_deref(),
                 &checked.commit,
+                runtime::OUTPUT_BOUND,
             )?,
         };
         ticket.publishing = Some(PublishRequest {
@@ -686,7 +697,7 @@ impl Host {
             reason: checked.reason,
             ask: None,
             approved: None,
-            counts: Some(counts),
+            counts,
             same_as_ended: None,
             unreviewed: checked.unreviewed,
         });
@@ -971,10 +982,29 @@ pub(crate) fn branch_changed(
 
 /// How a step's command that gave no answer ended: one that never started sent nothing, and any
 /// other was stopped at its deadline.
-pub(crate) fn unanswered(error: &anyhow::Error) -> StepResult {
+pub(crate) fn unanswered(request: &PublishRequest, error: &anyhow::Error) -> StepResult {
     match runtime::never_started(error) {
         true => StepResult::Failed(format!("{error:#}")),
-        false => StepResult::Unfinished,
+        false => {
+            let limit = match request.step {
+                PublishStep::Push => "10 minutes",
+                PublishStep::OpenPullRequest | PublishStep::EditPullRequest => "30 seconds",
+            };
+            StepResult::Unfinished(format!(
+                "{} did not finish within {limit} and was stopped",
+                doing(request)
+            ))
+        }
+    }
+}
+
+/// The outcome of a step whose thread stopped before it reported, such as by a panic.
+pub(crate) fn stopped(job: &Job) -> Outcome {
+    Outcome {
+        ticket_id: job.ticket_id.clone(),
+        request_id: job.request.id.clone(),
+        github: None,
+        result: StepResult::Unfinished(format!("{} stopped unexpectedly", doing(&job.request))),
     }
 }
 
@@ -1074,7 +1104,7 @@ impl Host {
             short_sha(&request.commit),
             request.repository
         );
-        let how = how_it_ended(&request, &outcome.result);
+        let how = how_it_ended(&outcome.result);
         let result = match outcome.result {
             StepResult::Pushed { already } => {
                 ticket.pushed = Some(request.commit.clone());
@@ -1147,9 +1177,8 @@ impl Host {
                 )
             }
             StepResult::Changed(changed) => changed_notice(&request, &changed),
-            StepResult::Unfinished => format!(
-                "{}. {} Call publish_ticket again; repeating it is safe.",
-                stopped(&request),
+            StepResult::Unfinished(why) => format!(
+                "{why}. {} Call publish_ticket again; repeating it is safe.",
                 possibly_sent(&request)
             ),
             StepResult::Moved(moved) => format!(
@@ -1371,35 +1400,31 @@ impl Host {
 }
 
 /// How a step that did not do what it should ended.
-fn how_it_ended(request: &PublishRequest, result: &StepResult) -> cards::How {
+fn how_it_ended(result: &StepResult) -> cards::How {
     match result {
         StepResult::Pushed { .. } | StepResult::Opened(_) | StepResult::Edited => None,
         StepResult::Changed(why) | StepResult::Moved(why) => {
             Some((HowItEnded::Changed, why.clone()))
         }
         StepResult::Failed(why) => Some((HowItEnded::Refused, why.clone())),
-        StepResult::Unfinished => Some((HowItEnded::Stopped, stopped(request))),
+        StepResult::Unfinished(why) => Some((HowItEnded::Stopped, why.clone())),
     }
 }
 
-/// What a step that gave no answer by its deadline was doing.
-fn stopped(request: &PublishRequest) -> String {
-    let step = match request.step {
-        PublishStep::Push => format!(
-            "Pushing {} to {} did not finish within 10 minutes",
-            request.branch, request.repository
-        ),
+/// What the request's step does, such as "Pushing wiffletree/fix to owner/app".
+fn doing(request: &PublishRequest) -> String {
+    let repository = &request.repository;
+    match request.step {
+        PublishStep::Push => format!("Pushing {} to {repository}", request.branch),
         PublishStep::OpenPullRequest => format!(
-            "Opening the pull request for {} in {} did not finish within 30 seconds",
-            request.branch, request.repository
+            "Opening the pull request for {} in {repository}",
+            request.branch
         ),
         PublishStep::EditPullRequest => format!(
-            "Editing PR #{} in {} did not finish within 30 seconds",
-            request.edits.unwrap_or_default(),
-            request.repository
+            "Editing PR #{} in {repository}",
+            request.edits.unwrap_or_default()
         ),
-    };
-    format!("{step} and was stopped")
+    }
 }
 
 /// What a request that sends nothing more has sent so far.

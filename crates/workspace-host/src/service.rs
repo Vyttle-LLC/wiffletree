@@ -436,12 +436,7 @@ fn spawn_publish_step(sender: Sender<Event>, job: publish::Job, tools: publish::
         sender,
         job,
         move |job| publish::run(job, &tools),
-        |job| publish::Outcome {
-            ticket_id: job.ticket_id.clone(),
-            request_id: job.request.id.clone(),
-            github: None,
-            result: publish::StepResult::Failed("The publish step stopped unexpectedly".into()),
-        },
+        publish::stopped,
         |_, outcome| Event::Published(outcome),
     );
 }
@@ -7987,7 +7982,7 @@ echo '{"type":"result","subtype":"success","is_error":false,"result":"SECRET REP
         let results = publish::tests::results(&actor.host);
         assert_eq!(
             results[0].1,
-            "Publishing wiffletree/fix-contrast to allowed-org/app failed: The publish step stopped unexpectedly. Nothing was pushed."
+            "Pushing wiffletree/fix-contrast to allowed-org/app stopped unexpectedly. The push may or may not have reached GitHub. Call publish_ticket again; repeating it is safe."
         );
         assert!(remote.branch("wiffletree/fix-contrast").is_none());
         // The next call is a new request.

@@ -147,6 +147,13 @@ mod unlisted {
     pub fn opens_a_pull_request(base: &str) -> String {
         format!("opens a pull request into {base}.")
     }
+    /// What one approval after a blocked review does, where the numbers are not stored.
+    pub fn pushes_and_opens(base: &str) -> String {
+        format!("pushes this commit and opens a pull request into {base}, without asking again.")
+    }
+    pub fn updates_and_changes(number: u64, fields: &str) -> String {
+        format!("updates #{number} to this commit and changes its {fields}, without asking again.")
+    }
     /// A push that an edit follows, where the edit asks too.
     pub fn asked_again_before_an_edit(request: &PublishRequest) -> String {
         match request.edited_fields() {

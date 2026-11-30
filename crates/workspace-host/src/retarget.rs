@@ -102,12 +102,17 @@ fn protected_now(job: &Job, tools: &Tools) -> Result<Option<String>> {
     })
 }
 
-/// The outcome of a job whose thread stopped before it reported, such as by a panic.
+/// The outcome of a job whose thread stopped before it reported, such as by a panic. One
+/// without a pull request moves nothing on GitHub.
 pub(crate) fn stopped(job: &Job) -> Outcome {
+    let why = "the job stopped unexpectedly".to_owned();
     Outcome {
         ticket_id: job.ticket_id.clone(),
         request_id: job.request.id.clone(),
-        result: Moved::Unfinished("the job stopped unexpectedly".into()),
+        result: match job.request.number {
+            Some(_) => Moved::Unfinished(why),
+            None => Moved::Failed(why),
+        },
     }
 }
 
@@ -305,8 +310,12 @@ impl Host {
                 self.ask_human(&mut ticket, asks)?;
                 return Ok(None);
             }
-            Moved::Failed(why) | Moved::Unfinished(why) => format!(
+            Moved::Failed(why) => format!(
                 "Changing the base of {named} to {} failed: {why}. Nothing changed.",
+                request.base
+            ),
+            Moved::Unfinished(why) => format!(
+                "Changing the base of {named} to {} did not finish: {why}. The pull request may or may not have moved. If it did, the PR watcher makes that its base; otherwise call set_ticket_base again.",
                 request.base
             ),
             Moved::Done => {
@@ -738,6 +747,17 @@ pub(crate) mod tests {
         f.host.answer_retarget(item, true).unwrap()
     }
 
+    /// The agent hears what the note says: that nothing changed, or that it may have.
+    fn told_as_the_note(f: &Fixture, unknown: bool) {
+        let told = results(f).pop().unwrap();
+        assert_eq!(
+            told.contains("may or may not have moved"),
+            unknown,
+            "{told}"
+        );
+        assert_eq!(told.contains("Nothing changed."), !unknown, "{told}");
+    }
+
     #[test]
     fn each_end_of_an_approved_move_tells_the_human_what_happened() {
         let nothing = "Nothing was moved in allowed-org/app";
@@ -765,17 +785,17 @@ pub(crate) mod tests {
             let notes = notes(&f);
             assert_eq!(notes.len(), 1, "{notes:?}");
             assert!(notes[0].0 == ask && notes[0].1.contains(why), "{notes:?}");
-            assert!(
-                results(&f)[0].contains("failed"),
-                "the agent's message is as before"
-            );
+            told_as_the_note(&f, ask == unknown);
         }
         // The job stopped, and the pull request merged before it moved.
         let mut f = fixture();
         let item = asked_to_main(&mut f);
-        let job = approve(&mut f, &item).unwrap();
+        let mut job = approve(&mut f, &item).unwrap();
         f.host.record_retarget(stopped(&job)).unwrap();
         assert_eq!(notes(&f)[0].0, unknown);
+        told_as_the_note(&f, true);
+        job.request.number = None;
+        assert!(matches!(stopped(&job).result, Moved::Failed(_)));
         let mut f = fixture();
         let item = asked_to_main(&mut f);
         let mut ticket = f.ticket();
@@ -884,6 +904,40 @@ pub(crate) mod tests {
             why(&f),
             "release is protected: a GitHub ruleset protects it."
         );
+    }
+
+    #[test]
+    fn a_moves_card_says_always_ask_first_only_while_it_is_set() {
+        use workspace_core::cascade::{LayerValues, Scope};
+        let mut f = fixture();
+        f.allow("allowed-org");
+        watch_open_pr(&mut f, 45);
+        let always = |f: &mut Fixture, always: bool| {
+            let set = [(behaviors::PUBLISHING.into(), behaviors::ALWAYS_ASK.into())];
+            let behaviors = match always {
+                true => set.into(),
+                false => Default::default(),
+            };
+            let values = LayerValues {
+                behaviors,
+                additions: String::new(),
+            };
+            f.host.set_layer_values(&Scope::Workspace, values).unwrap();
+        };
+        always(&mut f, true);
+        let ticket = f.ticket.clone();
+        super::tests::set(&mut f, &ticket, "release").unwrap();
+        let card = |f: &Fixture| *f.host.snapshot().unwrap().attention.remove(0).card.unwrap();
+        let read = card(&f);
+        assert_eq!(
+            read.why.as_deref(),
+            Some("Publishing is set to “Always ask first” here.")
+        );
+        always(&mut f, false);
+        assert_eq!(card(&f).why, None);
+        assert_ne!(card(&f).revision, read.revision);
+        always(&mut f, true);
+        assert_eq!(card(&f), read);
     }
 
     #[test]

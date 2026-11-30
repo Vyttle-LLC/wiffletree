@@ -115,13 +115,18 @@ pub(crate) fn run(job: &Job, tools: &Tools) -> Outcome {
 }
 
 /// The outcome of a job whose thread stopped before it reported, such as by a panic. A request
-/// waiting for the human keeps its card; any other ends, as when GitHub cannot be read.
+/// waiting for the human keeps its card; any other ends, as when GitHub cannot be read. Only a
+/// `Merging` job sends a merge, so whether it merged is open for that one alone.
 pub(crate) fn stopped(job: &Job) -> Outcome {
+    let why = "the merge job stopped unexpectedly".to_owned();
     Outcome {
         ticket_id: job.ticket_id.clone(),
         request_id: job.request.id.clone(),
         stage: job.request.stage.clone(),
-        result: Decided::Stopped("the merge job stopped unexpectedly".into()),
+        result: match job.request.stage {
+            MergeStage::Merging => Decided::Stopped(why),
+            _ => Decided::Unread(why),
+        },
         children: vec![],
     }
 }
@@ -1272,12 +1277,11 @@ impl Host {
                 }
             };
             if interrupted {
-                let notice = format!(
-                    "Deciding the merge of {} was interrupted when Wiffletree stopped. Nothing was merged. Call merge_ticket again.",
-                    named(&ticket, &request)
-                );
-                let how = (HowItEnded::Stopped, cards::HOST_STOPPED.into());
-                self.end_merge(&mut ticket, &notice, Some(how))?;
+                let why = "was interrupted when Wiffletree stopped. Nothing was merged.";
+                let merge = format!("Deciding the merge of {}", named(&ticket, &request));
+                let notice = format!("{merge} {why} Call merge_ticket again.");
+                let how = changed_before(&format!("Deciding the merge {why}"));
+                self.end_merge(&mut ticket, &notice, how)?;
             }
         }
         Ok(())
@@ -2430,12 +2434,31 @@ mod tests {
             }
             let f = publish::tests::restart(f);
             assert_eq!(notes(&f).len(), told, "{answer}, acted: {acted}");
-            assert!(
-                notes(&f)
-                    .iter()
-                    .all(|note| note.1.contains("it was stopped"))
-            );
+            // None of these stages sends a merge, and the agent is told so too.
+            for (ask, why) in notes(&f) {
+                assert_eq!(ask, "Nothing was merged in allowed-org/app");
+                assert!(why.contains("it changed before"), "{why}");
+                let note = f.open_items().pop().unwrap().card.unwrap();
+                let cause = serde_json::to_string(&note.body).unwrap();
+                assert!(cause.contains("interrupted when Wiffletree stopped. Nothing was merged."));
+            }
+            let told = messages(&f.host).pop().unwrap();
+            assert!(told.contains("Nothing was merged."), "{told}");
         }
+        // A job that stopped before any merge was sent.
+        let (mut f, fake) = ready();
+        let item = asked(&mut f, &fake);
+        f.host.resolve_attention(&item.id, "approved").unwrap();
+        let job = f.host.answer_merge(&item.id, true).unwrap().unwrap();
+        f.host.record_merge(stopped(&job), false).unwrap();
+        assert_eq!(notes(&f)[0].0, "Nothing was merged in allowed-org/app");
+        let (mut f, fake) = ready();
+        let item = asked(&mut f, &fake);
+        f.host.resolve_attention(&item.id, "approved").unwrap();
+        let job = f.host.answer_merge(&item.id, true).unwrap().unwrap();
+        let (_, sending) = f.host.record_merge(run(&job, &fake.tools), false).unwrap();
+        (f.host.record_merge(stopped(&sending.unwrap()), false)).unwrap();
+        assert!(notes(&f)[0].0.starts_with("It isn’t known"));
     }
 
     #[test]

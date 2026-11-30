@@ -119,7 +119,7 @@ A publish, merge or retarget that waits carries an optional `card` beside its un
 
 A value of a newer release reads as follows, so a ticket, an item and a snapshot stay readable. An unknown reason in a request's `ask` is a reason still: the item has no card, its answer covers its own step only, and the next step asks again. An unknown `kind` or `tone` is `unknown`, an unknown `by` is `agent`, and a `body` entry of neither shape is left out. The next save stores these in the newer value's place (`unknown`, `agent`, nothing), and the rest as it was.
 
-A push, open or edit whose command could not start has sent nothing: the agent's message says what was not sent, and no longer that it may or may not have been. That is the third change in what an approval does or says, beside the two places above.
+A push, open or edit whose command could not start has sent nothing: the agent's message says what was not sent, and no longer that it may or may not have been. One whose end is not known, because its job stopped or `gh pr create` named no pull request, and a change of base whose `gh` was stopped at its deadline, are told the other way: that it may or may not have happened. That is the third change in what an approval does or says, beside the two places above.
 
 The note's `operation_id` is `approval-ended:<request id>`, which only the host creates. v0.27.0 did not reserve it, so an item under it that stores no card is that agent's own question; no agent can store a card. Where one stands under the request's id, the note's ends in `:` and an id of its own. It has no approval to answer; `dismiss_attention` clears it.
 

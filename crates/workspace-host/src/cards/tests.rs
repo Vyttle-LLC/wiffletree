@@ -333,6 +333,12 @@ fn the_reason_is_frozen_with_the_item() {
             for reason in ["isn’t an owner you let", "Publishing is set to"] {
                 assert!(json.matches(reason).count() <= 1, "{name}: {json}");
             }
+            // And only while it is so.
+            let always = f.host.always_asks_before_publishing(&f.ticket()).unwrap();
+            assert!(
+                always || !json.contains("Publishing is set to"),
+                "{name}: {json}"
+            );
             let drawn = drawn.unwrap_or("nothing");
             assert_eq!(
                 shows(&f, "You’re asked again before a pull request opens."),
@@ -591,9 +597,96 @@ fn a_command_that_never_started_sent_nothing() {
     let never = crate::runtime::gh_answer(Path::new("/nonexistent"), &["pr"])
         .err()
         .unwrap();
-    assert!(matches!(publish::unanswered(&never), StepResult::Failed(_)));
+    let mut f = fixture();
+    publish(&mut f);
+    let request = request(&f);
+    let end = |error| publish::unanswered(&request, error);
+    assert!(matches!(end(&never), StepResult::Failed(_)));
     let late = anyhow::anyhow!("Git query timed out");
-    assert!(matches!(publish::unanswered(&late), StepResult::Unfinished));
+    assert!(matches!(end(&late), StepResult::Unfinished(_)));
+}
+
+/// A step that stopped, and a `gh pr create` that succeeded and named no pull request, may have
+/// reached GitHub: the human and the agent are both told that it isn't known.
+#[test]
+fn a_step_whose_end_is_not_known_is_never_told_as_refused() {
+    let told = |f: &Fixture| publish::tests::results(&f.host).pop().unwrap().1;
+    for step in ["push", "open", "open without a URL", "edit"] {
+        let mut f = fixture();
+        if step == "edit" {
+            with_pr(&mut f, PrState::Open, "main");
+        }
+        publish(&mut f);
+        let mut job = approve(&mut f).unwrap();
+        if step != "push" {
+            pushed(&mut f);
+            job = approve(&mut f).unwrap();
+        }
+        let outcome = match step {
+            "open without a URL" => {
+                let gh = |_: &Path, args: &[&str]| {
+                    let output = match args[..2] {
+                        ["api", "graphql"] => json!({"data": {"r0":
+                            {"nameWithOwner": "allowed-org/app", "isFork": false,
+                            "visibility": "PRIVATE", "parent": null,
+                            "owner": {"__typename": "Organization"}}}})
+                        .to_string(),
+                        ["pr", "create"] => "Creating pull request\n".into(),
+                        _ => panic!("no other gh command runs: {args:?}"),
+                    };
+                    Ok(crate::runtime::GhAnswer {
+                        status: crate::publish::tests::exit(0),
+                        output,
+                        error: String::new(),
+                    })
+                };
+                let tools = publish::Tools {
+                    gh: std::sync::Arc::new(gh),
+                    git: std::sync::Arc::new(|_, args| panic!("no git runs: {args:?}")),
+                };
+                publish::run(&job, &tools)
+            }
+            _ => publish::stopped(&job),
+        };
+        f.host.record_published(outcome).unwrap();
+        let (ask, why, cause) = note(&f);
+        assert!(
+            ask.starts_with("It isn’t known whether anything was"),
+            "{ask}"
+        );
+        assert_eq!(why, STOPPED);
+        let said = told(&f);
+        assert!(said.starts_with(&cause), "{said}");
+        assert!(said.contains("may or may not have"), "{said}");
+        assert!(!said.contains("Nothing was") && !said.contains("no pull request was opened"));
+    }
+}
+
+/// The numbers are only for the card: a list of files over the bound, or one Git cannot make,
+/// leaves them out and refuses nothing.
+#[test]
+fn numbers_that_cannot_be_read_refuse_no_publish() {
+    let f = fixture();
+    let size = |bound| {
+        let head = f.head();
+        publish::commit_size(&f.worktree, "origin/main", None, &head, bound).unwrap()
+    };
+    let (text, counts) = size(crate::runtime::OUTPUT_BOUND);
+    assert_eq!(text, "2 commits · 2 files changed, 2 insertions(+)");
+    assert_eq!(counts.unwrap().files, 2);
+    assert_eq!(size(4), (text, None));
+
+    // Such a request has its card, without a size.
+    let mut f = fixture();
+    f.review(VerificationOutcome::Blocked);
+    f.allow("allowed-org");
+    publish(&mut f);
+    let mut ticket = f.ticket();
+    ticket.publishing.as_mut().unwrap().counts = None;
+    f.host.save_ticket(&ticket).unwrap();
+    assert!(card(&f).can_approve());
+    assert!(!shows(&f, "2 commits"));
+    assert!(approve(&mut f).is_some());
 }
 
 /// What the agent is told when `git push`, `gh pr create` or `gh pr edit` could not start, word
@@ -1045,7 +1138,7 @@ fn each_end_of_an_approved_publish_tells_the_human_what_happened() {
             REFUSED,
             false,
         ),
-        (|| StepResult::Unfinished, STOPPED, true),
+        (|| StepResult::Unfinished("late".into()), STOPPED, true),
     ];
     for (result, why, unknown) in ends {
         let ask = |done: &str| match unknown {
