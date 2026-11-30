@@ -13,8 +13,6 @@ use gpui_component::{
 use workspace_core::cascade::{self, Behavior, Choices, Layer, LayerValues, Resolved, Scope};
 
 const WORKSPACE_NOTE: &str = "How your agents work. Stock defaults, changed where you need them.";
-const ADVANCED: &str =
-    "Rewrite a role's stock text, its history and merges. Rewrites are Workspace-only.";
 
 /// What the Behaviors list shows and holds: the scope, the catalog and what each layer through
 /// the scope sets, as last read or saved.
@@ -26,7 +24,6 @@ pub(in crate::skills_view) struct Behaviors {
     additions: Entity<TextareaState>,
     /// The host's refusal of the last save, beside the Behavior it names or the additions.
     refusal: Option<(Refused, String)>,
-    advanced: bool,
 }
 
 /// What each layer through the scope sets, as last read or saved, and how many saves wait for
@@ -99,7 +96,6 @@ impl Behaviors {
             values: Layers::default(),
             additions,
             refusal: None,
-            advanced: false,
         }
     }
     fn saved(&self, scope: &Scope) -> Option<&LayerValues> {
@@ -292,7 +288,7 @@ fn role(skill: Skill) -> (&'static str, &'static str) {
 /// takes their place.
 fn workspace_additions(state: &SkillState) -> String {
     if state.rewrite.is_some() {
-        return "Rewritten; see Advanced".into();
+        return "Rewritten; see Skills".into();
     }
     match rule_count(&state.rules) {
         0 => "Nothing added".into(),
@@ -361,8 +357,8 @@ fn without_line(additions: &str, line: &str) -> String {
         .collect()
 }
 
-/// Advanced holds the rewrites, which are the Workspace's alone.
-fn shows_advanced(scope: &Scope) -> bool {
+/// At the Workspace each role's additions are its skill's rules, edited on the Skills page.
+fn shows_skill_rules(scope: &Scope) -> bool {
     *scope == Scope::Workspace
 }
 
@@ -377,7 +373,7 @@ impl BehaviorsPage {
             let text = (self.behaviors.values).additions(&self.behaviors.scope);
             (self.behaviors.additions).update(cx, |input, cx| input.set_value(text, window, cx));
         }
-        self.open_skill(SkillView::List, window, cx);
+        self.open_behaviors(window, cx);
     }
 
     /// Reads the catalog once, and what each layer through the scope sets.
@@ -614,8 +610,8 @@ impl BehaviorsPage {
         )
     }
 
-    /// The list at the scope: the scope bar, each role's Behaviors and additions, and, at the
-    /// Workspace, Advanced.
+    /// The list at the scope: the scope bar, each role's Behaviors and additions, and, at a Space
+    /// or repository, its additions editor.
     pub(in crate::skills_view) fn behaviors_list(&self, p: Palette, cx: &mut Context<Self>) -> Div {
         let scope = self.behaviors.scope.clone();
         let space = self
@@ -642,7 +638,7 @@ impl BehaviorsPage {
         let offer = self.additions_offer_banner(p, cx);
         let rows = rows(&self.behaviors.catalog, scope.layer(), &chain);
         let skills = Skill::ALL.into_iter().filter(|skill| {
-            shows_advanced(&scope) || rows.iter().any(|row| row.behavior.skill == *skill)
+            shows_skill_rules(&scope) || rows.iter().any(|row| row.behavior.skill == *skill)
         });
         let sections = skills.map(|skill| {
             let rows = rows.iter().filter(|row| row.behavior.skill == skill);
@@ -650,7 +646,7 @@ impl BehaviorsPage {
             let section = (div().flex().flex_col())
                 .child(Self::role_heading(role(skill).0, p))
                 .children(rows);
-            match shows_advanced(&scope) {
+            match shows_skill_rules(&scope) {
                 true => section.children(self.workspace_additions_line(skill, p, cx)),
                 false => section,
             }
@@ -664,7 +660,7 @@ impl BehaviorsPage {
             ))
             .children(tightening_note(&rows, scope.layer()).map(|note| hint(note, p).pt_1()));
         match &scope {
-            Scope::Workspace => page.child(self.advanced(p, cx)),
+            Scope::Workspace => page,
             Scope::Space { .. } => page.child(self.additions_editor(
                 format!("{space} additions"),
                 format!("every role in {space}; was “Space instructions”"),
@@ -871,7 +867,8 @@ impl BehaviorsPage {
             .into_any_element()
     }
 
-    /// At the Workspace, a role's additions are its skill's own rules, edited on its page.
+    /// At the Workspace, a role's additions are its skill's own rules, edited on its page on the
+    /// Skills page.
     fn workspace_additions_line(
         &self,
         skill: Skill,
@@ -884,10 +881,6 @@ impl BehaviorsPage {
             role(skill).1,
             workspace_additions(state)
         );
-        let view = match state.rewrite {
-            Some(_) => SkillView::List,
-            None => SkillView::Skill(skill),
-        };
         Some(
             (div().py_2().flex().items_center().gap_3())
                 .child(hint(line, p).flex_1())
@@ -897,14 +890,8 @@ impl BehaviorsPage {
                         .text_size(px(font::SMALL))
                         .text_color(p.focus)
                         .cursor_pointer()
-                        .on_click(cx.listener(move |v, _, w, c| {
-                            v.behaviors.advanced |= view == SkillView::List;
-                            v.open_skill(view, w, c)
-                        }))
-                        .child(match view {
-                            SkillView::List => "Open Advanced",
-                            _ => "Edit",
-                        }),
+                        .on_click(cx.listener(move |_, _, _, c| c.emit(Intent::OpenSkill(skill))))
+                        .child("Edit"),
                 ),
         )
     }
@@ -975,43 +962,6 @@ impl BehaviorsPage {
                     ),
             )
     }
-
-    /// The disclosure over today's skills list, where rewrites, history and merges live.
-    fn advanced(&self, p: Palette, cx: &mut Context<Self>) -> Div {
-        let open = self.behaviors.advanced;
-        let waiting = a_rewrite_is_out_of_date(&self.shared);
-        let head = div()
-            .id("advanced")
-            .px_3()
-            .py_2()
-            .flex()
-            .items_center()
-            .gap_2()
-            .rounded_lg()
-            .border_1()
-            .border_color(p.edge)
-            .text_size(px(font::SMALL))
-            .text_color(p.subtle)
-            .cursor_pointer()
-            .on_click(cx.listener(|v, _, _, c| {
-                v.behaviors.advanced = !v.behaviors.advanced;
-                c.notify();
-            }))
-            .child(if open { "▾" } else { "▸" })
-            .child(
-                div()
-                    .text_color(p.text)
-                    .font_weight(FontWeight::SEMIBOLD)
-                    .child("Advanced"),
-            )
-            .child(div().flex_1().min_w_0().child(format!("· {ADVANCED}")))
-            .when(waiting, |d| {
-                d.child(pill("A rewrite is out of date", p.yellow))
-            });
-        (div().pt_3().flex().flex_col().gap_2())
-            .child(head)
-            .when(open, |d| d.child(self.skills_list(p, cx)))
-    }
 }
 
 #[cfg(test)]
@@ -1019,7 +969,7 @@ mod tests {
     // Not `super::*`: GPUI's own `test` attribute would shadow the standard one.
     use super::{
         Layers, Offer, Row, chain, chip, offers, read_only_note, reset_label, rows, scope_of,
-        shows_advanced, tightening_note, with_choice, without_line,
+        shows_skill_rules, tightening_note, with_choice, without_line, workspace_additions,
     };
     use crate::preferences::Preferences;
     use workspace_core::{
@@ -1390,10 +1340,21 @@ mod tests {
     }
 
     #[test]
-    fn advanced_holds_the_rewrites_at_the_workspace_only() {
+    fn the_workspace_shows_each_roles_skill_rules_and_sends_a_rewrite_to_the_skills_page() {
         let sage = SpaceId("sage".into());
-        assert!(shows_advanced(&Scope::Workspace));
-        assert!(!shows_advanced(&space(&sage)));
-        assert!(!shows_advanced(&sms(&sage)));
+        assert!(shows_skill_rules(&Scope::Workspace));
+        assert!(!shows_skill_rules(&space(&sage)));
+        assert!(!shows_skill_rules(&sms(&sage)));
+
+        let home = tempfile::tempdir().unwrap();
+        let mut state = Host::open(home.path()).unwrap().snapshot().unwrap().skills[0].clone();
+        assert_eq!(workspace_additions(&state), "Nothing added");
+        state.rewrite = Some(workspace_core::Rewrite {
+            text: "Mine".into(),
+            base: state.stock.clone(),
+            base_version: state.stock_version.clone(),
+            out_of_date: false,
+        });
+        assert_eq!(workspace_additions(&state), "Rewritten; see Skills");
     }
 }

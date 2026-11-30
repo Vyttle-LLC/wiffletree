@@ -1,10 +1,12 @@
-//! The Behaviors page, which was the Skills page: each role's Behaviors and additions at a
-//! scope (`behaviors`), and, behind Advanced, the skills and the fixed core, and each skill's
-//! page, where the human adds their own rules after the stock text or rewrites it, resets it to
-//! stock, restores an earlier version from its history, and reviews or undoes a merge of a new
-//! stock version. No agent tool reaches what this page changes.
+//! The Behaviors page, each role's Behaviors and additions at a scope (`behaviors`), and the
+//! Skills page: Wiffletree's skills, the fixed core, the brain procedures and the skills
+//! installed on this Mac (`installed`), and each skill's page, where the human adds their own
+//! rules after the stock text or rewrites it, resets it to stock, restores an earlier version
+//! from its history, and reviews or undoes a merge of a new stock version. No agent tool reaches
+//! what these pages change.
 use super::*;
 mod behaviors;
+mod installed;
 use chrono::{DateTime, Local, NaiveDateTime};
 use gpui_component::{Disableable, Selectable, button::ButtonVariants};
 use ui::{card, confirm_card, eyebrow, hint, icon, over_dimmed, pill, stacked_banner};
@@ -15,8 +17,8 @@ use workspace_core::skills::{
     Rewritten, merge::Source, merge_note, version,
 };
 
-/// What the Behaviors page shows: the Behaviors list, the fixed core at one of its parts, one
-/// skill, its history or a review of its merge.
+/// What the Skills page shows: its list, the fixed core at one of its parts, one skill, its
+/// history or a review of its merge.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(super) enum SkillView {
     List,
@@ -51,6 +53,7 @@ pub(super) enum Confirm {
 }
 
 const CORE_PURPOSE: &str = "How every agent talks to Wiffletree: its tools, its reports and findings, and the rules the app enforces whatever a skill says.";
+const BRAIN_PROCEDURE: &str = "What a brain's compile run does: folds pending log entries into the wiki and queues conflicts. Bundled with Wiffletree · changes only with a new release.";
 const NO_PR_SKILL: &str = "Opening a pull request isn't a skill. Agents write pull requests by your repository's rules and your own, so put yours in Implementing's rules.";
 const CORE_HINT: &str = "Wiffletree depends on these instructions: the names of its tools, how reports and findings are written, and how messages and pull requests work. They can't be edited, so no change to a skill can break them. Each agent gets the contract and its role's part, then its skill.";
 const PR_RULES_HINT: &str = "Agents write pull requests by your repository's rules and your own, so put your PR rules here.";
@@ -832,18 +835,21 @@ fn core_tab(part: &CoreInstructions) -> String {
     format!("{label} {}", part.version)
 }
 
-/// Any rewrite is out of date, which the sidebar's Behaviors row and Advanced mark.
+/// Any rewrite is out of date, which the sidebar's Skills row marks.
 pub(super) fn a_rewrite_is_out_of_date(shared: &Shared) -> bool {
     (shared.snapshot()).is_some_and(|snapshot| snapshot.skills.iter().any(out_of_date))
 }
 
-/// The Behaviors page: each role's Behaviors and additions at a scope, and each skill's rules
-/// or rewrite, its history, merges and stock changes.
+/// The Behaviors page, each role's Behaviors and additions at a scope, and the Skills page, with
+/// each skill's rules or rewrite, its history, merges and stock changes. Which one shows follows
+/// the open page.
 pub(super) struct BehaviorsPage {
     bridge: Bridge,
     shared: Shared,
     skill_view: SkillView,
     behaviors: behaviors::Behaviors,
+    /// Every installed skill is listed, not only the first few.
+    installed_unfolded: bool,
     /// The open skill's rules or rewrite as the human is editing them.
     skill_text: Entity<TextareaState>,
     stock_unfolded: bool,
@@ -890,6 +896,7 @@ impl BehaviorsPage {
             shared: Shared::default(),
             skill_view: SkillView::List,
             behaviors: behaviors::Behaviors::new(window, cx),
+            installed_unfolded: false,
             skill_text,
             stock_unfolded: false,
             confirming: None,
@@ -917,8 +924,7 @@ impl BehaviorsPage {
         }
         let spaces_changed = moved && spaces(&shared) != spaces(&self.shared);
         self.shared = shared;
-        let listed = self.shared.page == Page::Behaviors && self.skill_view == SkillView::List;
-        if spaces_changed && listed {
+        if spaces_changed && self.shared.page == Page::Behaviors {
             self.read_behaviors(window, cx);
         }
         if redraw {
@@ -964,10 +970,13 @@ impl BehaviorsPage {
         if matches!(view, SkillView::Core(_)) {
             self.read_core(window, cx);
         }
-        if view == SkillView::List {
-            self.read_behaviors(window, cx);
-        }
         self.skill_view = view;
+        cx.notify();
+    }
+
+    /// The Behaviors page reads its layers each time it opens.
+    pub(super) fn open_behaviors(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.read_behaviors(window, cx);
         cx.notify();
     }
 
@@ -1141,11 +1150,11 @@ impl BehaviorsPage {
             SkillView::Core(part) => self.core_page(part, p, cx),
             SkillView::Skill(skill) => match self.skill_state(skill) {
                 Some(state) => self.skill_page(state, p, cx),
-                None => self.behaviors_list(p, cx),
+                None => self.skills_list(p, cx),
             },
             SkillView::History(skill) => self.history_page(skill, p, cx),
             SkillView::Review(skill) => self.review_page(skill, p, cx),
-            SkillView::List => self.behaviors_list(p, cx),
+            SkillView::List => self.skills_list(p, cx),
         };
         let shown = match self.skill_view {
             SkillView::Skill(skill) | SkillView::History(skill) | SkillView::Review(skill) => {
@@ -1160,14 +1169,28 @@ impl BehaviorsPage {
         over_dimmed(page, Self::confirm_dialog(state, confirm, unsaved, p, cx))
     }
 
-    /// Advanced's list: each skill's state, opening its page, and the fixed core.
+    /// The Skills page's list: Wiffletree's skills, then the skills installed on this Mac.
     fn skills_list(&self, p: Palette, cx: &mut Context<Self>) -> Div {
+        let installed = self.shared.snapshot().map(|s| &s.installed_skills);
+        div()
+            .flex()
+            .flex_col()
+            .gap_2()
+            .child(eyebrow("WIFFLETREE", p))
+            .child(self.ways_of_working(p, cx))
+            .child(self.brain_procedures(p))
+            .child(eyebrow("THIS MAC", p).pt_4())
+            .children(installed.map(|installed| self.installed_list(installed, p, cx)))
+    }
+
+    /// Each role skill's state, opening its page, and the fixed core.
+    fn ways_of_working(&self, p: Palette, cx: &mut Context<Self>) -> Div {
         let skills = self.shared.snapshot().into_iter().flat_map(|s| &s.skills);
         div()
             .flex()
             .flex_col()
             .gap_2()
-            .child(eyebrow("SKILLS YOU CAN CHANGE", p).pt_2())
+            .child(ui::section("Ways of working · how each role works", p).pt_2())
             .children(skills.map(|state| {
                 let skill = state.skill;
                 let head = (skill.name(), "book", state_pill(state, p));
@@ -1190,6 +1213,34 @@ impl BehaviorsPage {
                 cx,
             ))
             .child(hint(NO_PR_SKILL, p).pt_2())
+    }
+
+    /// The procedures bundled for brain runs, which no one edits.
+    fn brain_procedures(&self, p: Palette) -> Div {
+        let procedures = self.shared.snapshot().into_iter();
+        let procedures = procedures.flat_map(|s| &s.brain_procedures);
+        let row = |procedure: &CoreInstructions| {
+            ui::card(p)
+                .child(
+                    div()
+                        .flex()
+                        .items_center()
+                        .gap_2()
+                        .child(icon("brain").size(px(14.)).text_color(p.subtle))
+                        .child(
+                            (div().flex_1().font_weight(FontWeight::SEMIBOLD))
+                                .child(format!("{} {}", procedure.name, procedure.version)),
+                        )
+                        .child(pill("Read only", p.subtle)),
+                )
+                .child(hint(BRAIN_PROCEDURE, p))
+        };
+        div()
+            .flex()
+            .flex_col()
+            .gap_2()
+            .child(ui::section("Brain procedures · read-only", p).pt_2())
+            .children(procedures.map(row))
     }
 
     fn skill_row(
@@ -1226,8 +1277,8 @@ impl BehaviorsPage {
             .child(hint(who, p).text_size(px(font::CAPTION)))
     }
 
-    /// "Behaviors · <name>", where Behaviors goes back to the list, or "Behaviors · <skill> ·
-    /// History", where the skill goes back to its page.
+    /// "Skills · <name>", where Skills goes back to the list, or "Skills · <skill> · History",
+    /// where the skill goes back to its page.
     fn skills_crumb(&self, name: &'static str, p: Palette, cx: &mut Context<Self>) -> Div {
         let link = |id: &'static str, view: SkillView, label: &'static str| {
             div()
@@ -1242,7 +1293,7 @@ impl BehaviorsPage {
             .gap_1()
             .text_size(px(font::CAPTION))
             .text_color(p.subtle)
-            .child(link("skills-crumb", SkillView::List, "Behaviors"));
+            .child(link("skills-crumb", SkillView::List, "Skills"));
         let (skill, below) = match self.skill_view {
             SkillView::History(skill) => (skill, "· History"),
             SkillView::Review(skill) => (skill, "· Review changes"),
@@ -2306,15 +2357,19 @@ impl Render for BehaviorsPage {
     fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         render_counts::count("Behaviors");
         let p = palette(is_dark(cx));
-        ui::page(
-            "Behaviors",
-            "How your agents work",
-            self.skills_page(p, cx),
-            None,
-            &self.shared.host,
-            p,
-            cx,
-        )
+        let (title, subtitle, body) = match self.shared.page {
+            Page::Skills => (
+                "Skills",
+                "How agents work, and the skills installed on this Mac",
+                self.skills_page(p, cx),
+            ),
+            _ => (
+                "Behaviors",
+                "How your agents work",
+                self.behaviors_list(p, cx),
+            ),
+        };
+        ui::page(title, subtitle, body, None, &self.shared.host, p, cx)
     }
 }
 

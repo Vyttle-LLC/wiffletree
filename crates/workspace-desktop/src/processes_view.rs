@@ -508,6 +508,7 @@ mod tests {
         for page in [
             Page::Models,
             Page::Behaviors,
+            Page::Skills,
             Page::Usage,
             Page::Repositories,
             Page::Spaces,

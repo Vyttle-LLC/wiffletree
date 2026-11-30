@@ -887,6 +887,7 @@ fn sidebar_groups(spaces: &[(SpaceId, String)]) -> Vec<(&'static str, Vec<(Strin
             "Shared with your Macs",
             vec![
                 entry("Behaviors", Go::Page(Page::Behaviors)),
+                entry("Skills", Go::Page(Page::Skills)),
                 entry("Reviews", Go::Models(ModelsCard::Reviews)),
                 entry(
                     "PR keeper",

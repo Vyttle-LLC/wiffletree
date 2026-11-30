@@ -1115,6 +1115,9 @@ pub struct Snapshot {
     /// The fixed core instructions of the running host, in the order it sends them.
     #[serde(default)]
     pub core_instructions: Vec<skills::CoreInstructions>,
+    /// The procedures the running host bundles for brain runs, such as the compile procedure.
+    #[serde(default)]
+    pub brain_procedures: Vec<skills::CoreInstructions>,
     /// The skills the Claude and Codex CLIs find on this Mac, each with the verifiers whose
     /// instruction names it.
     #[serde(default)]

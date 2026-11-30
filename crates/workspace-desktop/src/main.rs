@@ -248,9 +248,10 @@ enum Page {
     Conversation,
     Usage,
     Models,
-    /// Was Skills: each role's Behaviors and additions at a scope, and the skills behind
-    /// Advanced.
+    /// Each role's Behaviors and additions at a scope.
     Behaviors,
+    /// Wiffletree's skills, with each one's page, and the skills installed on this Mac.
+    Skills,
     Issues,
     Repositories,
     Spaces,
@@ -537,7 +538,7 @@ impl Workspace {
                 discarded,
             } => self.archived(*archived, affected, *discarded, window, cx),
             Intent::OpenSkill(skill) => {
-                self.open_page(Page::Behaviors, window, cx);
+                self.open_page(Page::Skills, window, cx);
                 self.behaviors.update(cx, |behaviors, cx| {
                     behaviors.open_skill(skills_view::SkillView::Skill(*skill), window, cx)
                 });
@@ -1139,6 +1140,9 @@ impl Workspace {
             Page::Usage => self.read_quotas(window, cx),
             Page::Repositories => self.refresh_repositories(true, window, cx),
             Page::Behaviors => self.behaviors.update(cx, |behaviors, cx| {
+                behaviors.open_behaviors(window, cx)
+            }),
+            Page::Skills => self.behaviors.update(cx, |behaviors, cx| {
                 behaviors.open_skill(skills_view::SkillView::List, window, cx)
             }),
             Page::Assistant => self

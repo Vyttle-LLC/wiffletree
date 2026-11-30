@@ -5,6 +5,7 @@
 use super::*;
 use gpui_component::{ActiveTheme, Sizable, button::ButtonVariants, input::Input};
 use ui::{eyebrow, hint, icon, segment, setting};
+use workspace_core::skills::installed::InstalledSkills;
 
 pub(super) struct VerifierEditor {
     bridge: Bridge,
@@ -21,6 +22,32 @@ pub(super) struct VerifierEditor {
     level_form: Option<LevelForm>,
     level_name: Entity<InputState>,
     level_use_when: Entity<InputState>,
+    /// The skills installed on this Mac, with the verifiers that name them, from the snapshot.
+    installed: InstalledSkills,
+}
+
+/// The warning under a verifier whose instruction names an installed skill the provider its row
+/// resolves to does not have, as saving it shows: the review it is in is refused until then.
+fn skill_warnings(installed: &InstalledSkills, focus: &str) -> Vec<String> {
+    let by = format!("{focus} verifier");
+    let named = installed.skills.iter().flat_map(|skill| {
+        let uses = skill.uses.iter().filter(|used| used.by == by);
+        uses.filter_map(|used| used.provider)
+            .filter(|provider| !skill.providers.contains(provider))
+            .map(move |provider| (skill, provider))
+    });
+    named
+        .map(|(skill, provider)| {
+            let others: Vec<&str> = skill.providers.iter().map(|p| p.label()).collect();
+            format!(
+                "{} doesn't have {} on this Mac, and {} does. A review with this verifier is refused until it's installed for {}, or its row moves.",
+                provider.label(),
+                skill.name,
+                others.join(" and "),
+                provider.label()
+            )
+        })
+        .collect()
 }
 
 enum LevelForm {
@@ -128,6 +155,15 @@ impl VerifierEditor {
                 InputState::new(window, cx)
                     .placeholder("When should the coordinator pick this level?")
             }),
+            installed: InstalledSkills::default(),
+        }
+    }
+
+    /// Takes the snapshot's installed skills, which a saved instruction's warning reads.
+    pub(super) fn follow_installed(&mut self, installed: InstalledSkills, cx: &mut Context<Self>) {
+        if self.installed != installed {
+            self.installed = installed;
+            cx.notify();
         }
     }
 
@@ -641,6 +677,12 @@ impl VerifierEditor {
                             })),
                     ),
             );
+            let warnings = skill_warnings(&self.installed, &verifier.focus);
+            list = list.children(warnings.into_iter().map(|warning| {
+                hint(warning, p)
+                    .pl(px(192.))
+                    .text_color(p.yellow)
+            }));
         }
         let draft = &self.draft;
         let mut roles = div().flex().gap_1();
@@ -725,9 +767,45 @@ impl VerifierEditor {
 
 #[cfg(test)]
 mod tests {
-    use super::{LevelForm, add_verifier, new_level, remove_verifier, toggle_verifier, with_level};
+    use super::{
+        LevelForm, add_verifier, new_level, remove_verifier, skill_warnings, toggle_verifier,
+        with_level,
+    };
+    use workspace_core::skills::installed::{InstalledSkill, InstalledSkills, SkillUse};
     use workspace_core::*;
     use workspace_host::Host;
+
+    #[test]
+    fn a_verifier_naming_a_skill_its_provider_lacks_is_warned_and_others_are_not() {
+        let used_by = |focus: &str| SkillUse {
+            by: format!("{focus} verifier"),
+            provider: Some(Provider::Codex),
+        };
+        let installed = InstalledSkills {
+            skills: vec![
+                InstalledSkill {
+                    name: "reviso:style".into(),
+                    description: String::new(),
+                    providers: vec![Provider::Claude],
+                    uses: vec![used_by("Style")],
+                },
+                InstalledSkill {
+                    name: "openspec-apply-change".into(),
+                    description: String::new(),
+                    providers: vec![Provider::Claude, Provider::Codex],
+                    uses: vec![used_by("Tests")],
+                },
+            ],
+            read_at: Some(1),
+            unreadable: vec![],
+        };
+
+        assert_eq!(
+            skill_warnings(&installed, "Style"),
+            ["Codex doesn't have reviso:style on this Mac, and Claude does. A review with this verifier is refused until it's installed for Codex, or its row moves."]
+        );
+        assert!(skill_warnings(&installed, "Tests").is_empty());
+    }
 
     fn verifier(role: Role, focus: &str) -> VerifierConfig {
         VerifierConfig {
