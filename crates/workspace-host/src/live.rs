@@ -818,7 +818,7 @@ impl Host {
                 a.session_id == session.id
                     && !a.is_permission()
                     && !a.is_hand_check()
-                    && !is_check_in(&a.operation_id)
+                    && !is_check_in(a)
             })
             .collect())
     }
@@ -1275,7 +1275,7 @@ impl Host {
                     "Only the human answers a hand check; withdraw the mark with mark_ticket"
                 );
                 ensure!(
-                    !is_check_in(&attention.operation_id),
+                    !is_check_in(&attention),
                     "Check-ins close when the human steps in"
                 );
                 if attention.answer.is_some() {

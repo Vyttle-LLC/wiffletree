@@ -242,6 +242,15 @@ impl Host {
             .flatten()
             .is_some_and(|answer| answer == APPROVED))
     }
+    fn is_taken_by_a_question(&self, session: &str, operation: &str) -> bool {
+        self.db
+            .query_row(
+                "SELECT data FROM attention WHERE session_id=?1 AND operation_id=?2",
+                [session, operation],
+                |r| decode::<Attention>(r, 0),
+            )
+            .is_ok_and(|item| item.card.is_none())
+    }
     /// Tells the human that what they approved did not happen. A note that cannot be raised
     /// stops nothing: the request still ends and its agent is still told.
     pub(crate) fn tell_human_it_ended(&mut self, ticket: &Ticket, ended: &Ended) {
@@ -250,7 +259,11 @@ impl Host {
             return;
         };
         let prompt = format!("{}\n{}", card.ask, card.why.clone().unwrap_or_default());
-        let operation = format!("{APPROVAL_ENDED}{}", ended.request);
+        let mut operation = format!("{APPROVAL_ENDED}{}", ended.request);
+        // An agent's question from v0.27.0 must not stand in the note's place.
+        if self.is_taken_by_a_question(&ticket.coordinator_id, &operation) {
+            operation = format!("{operation}:{}", new_id());
+        }
         let raised = self.raise_with_card(
             &ticket.coordinator_id,
             "local",

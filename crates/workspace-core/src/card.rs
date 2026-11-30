@@ -34,7 +34,7 @@ pub struct Card {
     pub ask: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub why: Option<String>,
-    #[serde(default)]
+    #[serde(default, deserialize_with = "known_entries")]
     pub body: Vec<CardEntry>,
     /// In the buttons' order.
     #[serde(default)]
@@ -189,6 +189,25 @@ mod unlisted {
     }
 }
 
+/// A stored reason, where one a newer release stored stays a reason: it is not the same as none.
+pub(crate) fn some_or_unknown<'de, D, T>(deserializer: D) -> Result<Option<T>, D::Error>
+where
+    D: serde::Deserializer<'de>,
+    T: DeserializeOwned + Default,
+{
+    let value = Option::<serde_json::Value>::deserialize(deserializer)?;
+    Ok(value.map(|value| serde_json::from_value(value).unwrap_or_default()))
+}
+/// A card's entries, without any whose shape only a newer release knows.
+fn known_entries<'de, D>(deserializer: D) -> Result<Vec<CardEntry>, D::Error>
+where
+    D: serde::Deserializer<'de>,
+{
+    let entries = Vec::<serde_json::Value>::deserialize(deserializer)?;
+    Ok((entries.into_iter())
+        .filter_map(|entry| serde_json::from_value(entry).ok())
+        .collect())
+}
 /// A value an unknown word of a newer host decodes as.
 fn or_unknown<'de, D, T>(deserializer: D) -> Result<T, D::Error>
 where
@@ -603,7 +622,7 @@ fn since(ask: PublishAsk, repository: &Repository, allowed: &[String]) -> Option
     match ask {
         PublishAsk::NotAllowed => not_allowed(repository, allowed),
         PublishAsk::AlwaysAsk => Some(ALWAYS_ASK_FIRST.into()),
-        PublishAsk::BlockedReview | PublishAsk::EndedPullRequest => None,
+        PublishAsk::BlockedReview | PublishAsk::EndedPullRequest | PublishAsk::Unknown => None,
     }
 }
 

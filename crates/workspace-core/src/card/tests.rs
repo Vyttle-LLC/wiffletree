@@ -1863,6 +1863,26 @@ fn another_versions_card_and_item_decode() {
         CardEntry::Words { by: By::Agent, .. }
     ));
     assert!(!card.can_approve());
+    // A reason of a newer release is a reason still, in a ticket and in a snapshot.
+    for reason in [json!("later"), json!({"later": 1}), json!(1)] {
+        let newer = patched(&[(ASK, reason.clone()), ("/ticket/retargeting/ask", reason)]);
+        let snapshot = json!({"projects": [], "repositories": [], "sessions": [],
+            "attention": [], "tickets": [newer["ticket"]]});
+        let snapshot: crate::Snapshot = serde_json::from_value(snapshot).unwrap();
+        let ticket = &snapshot.tickets[0];
+        let request = ticket.publishing.as_ref().unwrap();
+        assert_eq!(request.ask, Some(PublishAsk::Unknown));
+        assert_eq!(
+            ticket.retargeting.as_ref().unwrap().ask,
+            Some(crate::RetargetAsk::Unknown)
+        );
+        assert_eq!((self::card(P, &newer), self::card(R, &newer)), (None, None));
+        // The Mac's own card says that the next step asks again, as it does.
+        let repository: Repository = serde_json::from_value(facts()["repository"].clone()).unwrap();
+        let allowed = ["harbor-labs".to_owned()];
+        let note = crate::waiting_card(ticket, request, &repository, &allowed).note;
+        assert!(note.ends_with("is a separate approval."), "{note}");
+    }
     let made = self::card(P, &facts()).unwrap();
     assert_eq!(
         serde_json::from_value::<Card>(serde_json::to_value(&made).unwrap()).unwrap(),

@@ -329,24 +329,28 @@ pub(crate) const IS_TURN_RUN: &str =
     "CASE WHEN json_valid(detail) THEN json_extract(detail,'$.kind') END IS NULL";
 const DISMISSED: &str = "Dismissed by the human";
 /// Prefix of the note that something the human approved did not happen; the rest is the
-/// request's id. Reserved like `CHECK_IN`.
+/// request's id. Reserved like `CHECK_IN`. v0.27.0 did not reserve it, so an agent may have
+/// asked a question under it: only the host's own note has a card.
 pub(crate) const APPROVAL_ENDED: &str = "approval-ended:";
 /// Whether an inbox item is a host check-in, note or brain item rather than an agent's question.
-pub(crate) fn is_check_in(operation: &str) -> bool {
-    [
-        CHECK_IN,
-        TURN_COUNT,
-        LEFTOVER_PROCESS,
-        BRAIN_NOTICE_PREFIX,
-        APPROVAL_ENDED,
-    ]
-    .iter()
-    .any(|prefix| operation.starts_with(prefix))
+pub(crate) fn is_check_in(item: &Attention) -> bool {
+    [CHECK_IN, TURN_COUNT, LEFTOVER_PROCESS, BRAIN_NOTICE_PREFIX]
+        .iter()
+        .any(|prefix| item.operation_id.starts_with(prefix))
+        || (is_under_approval_ended(item) && item.card.is_some())
 }
 /// Whether an Inbox item is a coordinator's own question, raised with `ask_user`.
 pub(crate) fn is_question(item: &Attention) -> bool {
     let hand_checks = item.operation_id.starts_with(HAND_CHECK_PREFIX);
-    ensure_unreserved(&item.operation_id).is_ok() || (hand_checks && !item.is_hand_check())
+    match is_under_approval_ended(item) {
+        true => item.card.is_none(),
+        false => {
+            ensure_unreserved(&item.operation_id).is_ok() || (hand_checks && !item.is_hand_check())
+        }
+    }
+}
+fn is_under_approval_ended(item: &Attention) -> bool {
+    item.operation_id.starts_with(APPROVAL_ENDED)
 }
 /// Refuses an Inbox id only the host may use: its check-ins and notices, and the approvals it
 /// draws with Approve and Deny, which an agent could otherwise raise in its own words.

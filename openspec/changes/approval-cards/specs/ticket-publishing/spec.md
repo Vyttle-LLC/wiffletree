@@ -61,7 +61,7 @@ When the ticket's repository does not publish without asking, the host SHALL NOT
 - **THEN** the item is withdrawn, nothing is pushed, and the caller gets one message saying the request was withdrawn because the ticket was accepted or closed
 
 ### Requirement: Results arrive as messages from Wiffletree
-`publish_ticket` SHALL return at once with a refusal, the steps the host is running, or the step that waits for the human and why. Every accepted request SHALL end with exactly one message to its caller, labelled as coming from Wiffletree, that starts the caller's next turn: when its steps have finished or failed, or it was denied, withdrawn or interrupted. The human's answer to a publish approval SHALL NOT also be sent to the caller as an Inbox answer: the request's own message is the only one. A later request SHALL get its own message, also when it is for the same ticket and commit or comes from the ticket's other permitted caller. A success SHALL name the branch, the commit, the repository and the pull request's number and URL. It SHALL begin by saying the human approved both steps when the human approved the push and the pull request each on its own item, and SHALL NOT say so otherwise. A failure SHALL carry the reason and SHALL say what, if anything, was sent. A push that was stopped because it did not finish in time SHALL be reported as one that may or may not have reached GitHub, and a pull request step stopped the same way SHALL be reported as one that may or may not have opened the pull request, never as one that opened none. A step interrupted by a host restart SHALL be reported to the caller as interrupted, and calling `publish_ticket` again SHALL be safe.
+`publish_ticket` SHALL return at once with a refusal, the steps the host is running, or the step that waits for the human and why. Every accepted request SHALL end with exactly one message to its caller, labelled as coming from Wiffletree, that starts the caller's next turn: when its steps have finished or failed, or it was denied, withdrawn or interrupted. The human's answer to a publish approval SHALL NOT also be sent to the caller as an Inbox answer: the request's own message is the only one. A later request SHALL get its own message, also when it is for the same ticket and commit or comes from the ticket's other permitted caller. A success SHALL name the branch, the commit, the repository and the pull request's number and URL. It SHALL begin by saying the human approved both steps when the human approved the push and the pull request each on its own item, and SHALL NOT say so otherwise. A failure SHALL carry the reason and SHALL say what, if anything, was sent. A push that was stopped because it did not finish in time SHALL be reported as one that may or may not have reached GitHub, and a pull request step stopped the same way SHALL be reported as one that may or may not have opened the pull request, never as one that opened none. A push, or a pull request step, whose command could not be started SHALL be reported as one that sent nothing. A step interrupted by a host restart SHALL be reported to the caller as interrupted, and calling `publish_ticket` again SHALL be safe.
 
 #### Scenario: Success
 - **WHEN** the host has pushed a ticket's branch and opened PR #45
@@ -167,6 +167,17 @@ When a publish, merge or retarget the human approved ends without doing what was
 #### Scenario: An approved step stopped at its deadline
 - **WHEN** an approved `gh pr create` is stopped at its time limit
 - **THEN** the note says that it may or may not have happened
+
+### Requirement: A newer release's values leave a ticket and an item readable
+A stored reason, kind, tone or writer that only a newer release knows SHALL NOT make a ticket, an item or a snapshot unreadable, and saving it SHALL keep everything else. A request whose reason is unknown SHALL have no card, its answer SHALL cover its own step only, and its next step SHALL ask again. A card's unknown kind or tone SHALL be plain and its unknown writer an agent. An item under the note's prefix that stores no card SHALL be an agent's question.
+
+#### Scenario: An unknown reason
+- **WHEN** a push waits with a reason this release does not know, the rules would let one answer cover every step, and the human approves
+- **THEN** the push runs, and opening the pull request waits for its own approval
+
+#### Scenario: An agent's question under the note's prefix
+- **WHEN** an agent asked a question with the id `approval-ended:x` on v0.27.0
+- **THEN** it is listed, answered, dismissed and closed as that agent's question
 
 ### Requirement: A rebased child's size leaves its merged parent's change out
 After a stacked ticket's parent's pull request merged and the ticket was rebased onto where it landed, the ticket's publish size, its changed files and its log entries' commits SHALL be measured from where the rebased commit left that branch. A request SHALL store its size's numbers beside the text, and whether they are since the last push.

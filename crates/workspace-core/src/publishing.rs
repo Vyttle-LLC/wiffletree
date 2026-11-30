@@ -9,7 +9,7 @@ use crate::{
 use serde::Deserialize;
 
 /// Why a step of a publish request waits for the human.
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum PublishAsk {
     /// The repository does not publish without asking, so each step asks.
@@ -22,6 +22,10 @@ pub enum PublishAsk {
     /// The ticket's Publishing Behavior is "always ask first", so each step asks even in an
     /// allowed owner's repository.
     AlwaysAsk,
+    /// A reason a newer release stored. Read strictly: it has no card, its answer covers one
+    /// step, and the next step asks again.
+    #[default]
+    Unknown,
 }
 
 /// Whether the request's next step must wait for the human, and why. `None` runs it without
@@ -382,7 +386,7 @@ pub fn publish_card(
                     // A step that asked for either asks again, whatever the rules are by now.
                     matches!(
                         request.ask.unwrap_or(ask),
-                        PublishAsk::NotAllowed | PublishAsk::AlwaysAsk
+                        PublishAsk::NotAllowed | PublishAsk::AlwaysAsk | PublishAsk::Unknown
                     ) || ticket.ended_pull_request().is_some(),
                 ) {
                     (None, _) => "",

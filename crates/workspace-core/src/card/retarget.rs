@@ -31,6 +31,7 @@ pub fn retarget_approval(facts: &RetargetFacts) -> Option<Card> {
         RetargetAsk::Protected => request.asks.as_deref().map(|why| protected(why, request)),
         RetargetAsk::NotAllowed => not_allowed(repository, allowed),
         RetargetAsk::AlwaysAsk => Some(ALWAYS_ASK_FIRST.into()),
+        RetargetAsk::Unknown => return None,
     };
     ticket_title(&mut card, ticket);
     let afterwards = protects(repository, &request.base, number);
