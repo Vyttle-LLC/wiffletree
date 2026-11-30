@@ -90,8 +90,11 @@ pub(super) fn pr_label(ticket: &Ticket) -> String {
 
 /// The warning under a ticket whose latest cycle has a verifier that did not sign off: each such
 /// verifier's line, such as "Codex held back: wants the CI plan", and whether one didn't run.
+/// Only an open ticket whose cycle runs or ended blocked warns; a done one keeps its row plain.
 pub(super) fn verifier_alert(ticket: &Ticket, down: &DownCauses) -> Option<(String, bool)> {
-    let not_signed_off = ticket.verification.as_ref()?.not_signed_off(down);
+    let cycle = (ticket.verification.as_ref())
+        .filter(|cycle| ticket.is_open() && cycle.outcome != VerificationOutcome::Passed)?;
+    let not_signed_off = cycle.not_signed_off(down);
     if not_signed_off.is_empty() {
         return None;
     }
@@ -327,6 +330,27 @@ mod tests {
             .verifiers
             .remove(0);
         assert_eq!(verifier_alert(&ticket, &DownCauses::new()), None);
+    }
+
+    #[test]
+    fn an_accepted_or_closed_ticket_gets_no_verifier_alert() {
+        let cycle = r#"{"cycle":1,"max_rounds":2,"outcome":"blocked","rounds":[{"round":1,"commit":"a","verifiers":[
+            {"session_id":"codex","role":"reviewer","focus":"Codex","message_id":"m","result":"pending"}]}]}"#;
+        let mut blocked = ticket("t", TicketState::Blocked);
+        blocked.verification = Some(serde_json::from_str(cycle).unwrap());
+        assert_eq!(
+            verifier_alert(&blocked, &DownCauses::new()),
+            Some(("Codex didn't run: never reported".into(), true))
+        );
+        for done in [TicketState::Accepted, TicketState::Closed] {
+            let mut ticket = blocked.clone();
+            ticket.state = done;
+            assert_eq!(
+                verifier_alert(&ticket, &DownCauses::new()),
+                None,
+                "{done:?}"
+            );
+        }
     }
 
     fn ticket(id: &str, state: TicketState) -> Ticket {
