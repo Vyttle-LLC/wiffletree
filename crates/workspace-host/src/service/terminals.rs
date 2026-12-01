@@ -39,7 +39,7 @@ const LOGGED_TRIES: u32 = 3;
 /// Everything else the host does waits with it.
 const BRIEF_WAIT: Duration = Duration::from_millis(200);
 /// What the answer to a change that was not saved starts with.
-pub(super) const NOT_SAVED: &str = "The change could not be saved, so access is refused only until Wiffletree restarts. It keeps trying to save it";
+pub(super) const NOT_SAVED: &str = ACCESS_NOT_SAVED;
 
 /// How a device answers for opening or attaching.
 enum Given<'a> {
@@ -1231,7 +1231,7 @@ impl Actor {
                     "{} needs Control to use a terminal",
                     pairing::shown_name(&device.name)
                 );
-                ensure!(self.remote.port().is_some(), "Turn on remote access first");
+                ensure!(self.remote.port().is_some(), REMOTE_ACCESS_FIRST);
                 let host_id = self.remote.host_id();
                 self.withdraw_request(device_id);
                 let now = self.terminals.now();
@@ -1259,7 +1259,7 @@ impl Actor {
                     "{} needs Control to use a terminal",
                     pairing::shown_name(&device.name)
                 );
-                ensure!(self.remote.port().is_some(), "Turn on remote access first");
+                ensure!(self.remote.port().is_some(), REMOTE_ACCESS_FIRST);
                 ensure!(
                     !self.terminals.denies(device_id),
                     "Taking Terminal away from {} was not saved. Do that again first",

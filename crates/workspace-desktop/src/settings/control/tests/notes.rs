@@ -1,0 +1,175 @@
+//! The Inbox's notes about Face ID for Control: each is drawn with Dismiss, so that nothing is
+//! counted that has no card.
+use super::*;
+use crate::{HostWindow, Panel};
+
+/// The main window with its Inbox open, on a Mac with a project.
+fn inbox<'a>(
+    mac: &Mac,
+    home: &tempfile::TempDir,
+    cx: &'a mut TestAppContext,
+) -> (Entity<HostWindow>, &'a mut VisualTestContext) {
+    let (shell, cx) = crate::terminal_access::tests::main_window(mac, home.path(), cx);
+    cx.simulate_resize(gpui::size(gpui::px(1600.), gpui::px(4000.)));
+    until("the conversation", cx, |cx| {
+        cx.update(|_, cx| {
+            shell
+                .read(cx)
+                .workspace
+                .read(cx)
+                .shared
+                .selected_session()
+                .is_some()
+        })
+    });
+    let workspace = cx.update(|_, cx| shell.read(cx).workspace.clone());
+    cx.update(|window, cx| {
+        let show = crate::Intent::ShowPanel(Panel::Attention);
+        workspace.update(cx, |view, cx| view.handle(&show, window, cx))
+    });
+    draw(cx);
+    (shell, cx)
+}
+fn with_a_project() -> Mac {
+    Mac::start_with(|host| {
+        let project = host.create_project("Tide alerts").unwrap();
+        host.set_live(&project.id, false).unwrap();
+    })
+}
+/// Puts a note in the store, as the host does.
+fn put(mac: &Mac, kind: &str) {
+    mac.sql(&format!(
+        "INSERT INTO control_notes (id, at, kind, device_id, device_name, more)
+         VALUES ('{kind}:x', 1796000000000, '{kind}', '{}', 'iPhone', NULL)",
+        "6d23aaa2".repeat(8)
+    ));
+}
+fn note(start: &str, kind: &str) -> &'static str {
+    format!("{start}-{kind}:x").leak()
+}
+fn refresh(shell: &Entity<HostWindow>, cx: &mut VisualTestContext) {
+    let workspace = cx.update(|_, cx| shell.read(cx).workspace.clone());
+    cx.update(|window, cx| workspace.update(cx, |view, cx| view.refresh(window, cx)));
+    cx.run_until_parked();
+}
+const KINDS: [&str; 7] = [
+    "recovered",
+    "key_allowed",
+    "exempted",
+    "required_off",
+    "switch_lost",
+    "not_allowed",
+    "not_saved",
+];
+
+/// A host of a later version sends kinds this app does not know, and counts them.
+#[gpui::test]
+fn a_note_of_a_later_kind_is_drawn_as_a_line_with_dismiss_and_counted(cx: &mut TestAppContext) {
+    let (mac, home) = (with_a_project(), tempfile::tempdir().unwrap());
+    put(&mac, "key_allowed");
+    let (shell, cx) = inbox(&mac, &home, cx);
+    await_shown(note("note", "key_allowed"), cx);
+    let later: ControlNote = serde_json::from_value(serde_json::json!({
+        "note": "control", "id": "of_a_later_version:x", "kind": "of_a_later_version",
+        "device_name": "iPhone", "short_id": "6d23aaa2", "at": 1, "more": null,
+    }))
+    .unwrap();
+    assert_eq!(later.kind, ControlChangeKind::Unknown);
+    let later = WorkspaceNote::Control(later);
+    assert!(later.needs_you() && later.is_for("any project"));
+    let workspace = cx.update(|_, cx| shell.read(cx).workspace.clone());
+    cx.update(|window, cx| {
+        workspace.update(cx, |view, cx| {
+            view.amend_snapshot(|snapshot| snapshot.workspace_notes.push(later));
+            view.share(window, cx);
+        })
+    });
+    await_shown(note("note", "of_a_later_version"), cx);
+    assert!(shows(note("seen", "of_a_later_version"), cx));
+    let counted = cx.update(|_, cx| {
+        let shared = &workspace.read(cx).shared;
+        crate::hosts::counts(shared.snapshot().unwrap()).1
+    });
+    let without = crate::hosts::counts(&mac.ask(ask::snapshot())).1;
+    assert_eq!(counted, without + 1);
+}
+
+#[gpui::test]
+fn each_note_is_drawn_counted_and_dismissed(cx: &mut TestAppContext) {
+    let (mac, home) = (with_a_project(), tempfile::tempdir().unwrap());
+    let count = |mac: &Mac| crate::hosts::counts(&mac.ask(ask::snapshot())).1;
+    let before = count(&mac);
+    for kind in KINDS {
+        put(&mac, kind);
+    }
+    let (shell, cx) = inbox(&mac, &home, cx);
+    for kind in KINDS {
+        await_shown(note("note", kind), cx);
+        assert!(
+            shows(note("seen", kind), cx) && shows(note("remote", kind), cx),
+            "{kind}"
+        );
+    }
+    assert_eq!(count(&mac), before + KINDS.len());
+    for (at, kind) in KINDS.into_iter().enumerate() {
+        click(note("seen", kind), cx);
+        until("it to be dismissed", cx, |_| {
+            mac.count("SELECT count(*) FROM control_notes") == (KINDS.len() - at - 1) as i64
+        });
+        until("its card to go", cx, |cx| {
+            refresh(&shell, cx);
+            !shows(note("note", kind), cx)
+        });
+    }
+    assert_eq!(count(&mac), before);
+}
+
+#[gpui::test]
+fn remote_access_opens_that_section_and_a_lost_switch_opens_at_the_switch(cx: &mut TestAppContext) {
+    use gpui_component::WindowExt as _;
+    let (mac, home) = (with_a_project(), tempfile::tempdir().unwrap());
+    put(&mac, "key_allowed");
+    put(&mac, "switch_lost");
+    let (_, cx) = inbox(&mac, &home, cx);
+    for (kind, at) in [
+        ("key_allowed", super::super::Block::RemoteAccess),
+        ("switch_lost", super::super::Block::FaceId),
+    ] {
+        await_shown(note("remote", kind), cx);
+        click(note("remote", kind), cx);
+        cx.run_until_parked();
+        let held = cx.update(|_, cx| Settings::shown(cx).map(|view| view.read(cx).holding));
+        assert_eq!(held, Some(Some(at)), "{kind}");
+        cx.update(|window, cx| window.close_all_dialogs(cx));
+        for _ in 0..4 {
+            cx.executor().advance_clock(Duration::from_millis(250));
+            cx.run_until_parked();
+            draw(cx);
+        }
+    }
+}
+
+/// The switch as the Inbox leads to it: on, and drawn in the window.
+#[gpui::test]
+fn from_a_lost_switch_s_note_it_is_turned_off(cx: &mut TestAppContext) {
+    let (mut mac, home) = (with_a_project(), tempfile::tempdir().unwrap());
+    ready(&mac, "iPhone");
+    mac.restart(|mac| mac.sql("UPDATE control_switch SET tag = zeroblob(32)"));
+    until_noted(&mac);
+    let (_, cx) = inbox(&mac, &home, cx);
+    await_shown("note-switch_lost", cx);
+    click("remote-switch_lost", cx);
+    await_shown("control-switch-on", cx);
+    let view = cx.update(|_, cx| Settings::shown(cx)).unwrap();
+    do_click(&view, "control-switch-on", cx);
+    do_click(&view, "control-sheet-act", cx);
+    assert!(!required(&mac));
+}
+fn until_noted(mac: &Mac) {
+    let deadline = std::time::Instant::now() + Duration::from_secs(20);
+    while mac.count("SELECT count(*) FROM control_notes WHERE kind = 'switch_lost'") == 0 {
+        assert!(std::time::Instant::now() < deadline);
+        std::thread::sleep(Duration::from_millis(20));
+        mac.ask(ask::control_access());
+    }
+}

@@ -19,6 +19,7 @@ mod composer_focus;
 mod conflict_card;
 mod connect_sheet;
 mod context_view;
+mod control_words;
 mod conversation;
 mod conversation_header;
 mod creation;
@@ -440,7 +441,7 @@ impl Workspace {
         render_counts::watch_stalls(cx);
         view.count_notifies(cx);
         view.refresh(window, cx);
-        view.refresh_quota(window, cx);
+        view.refresh_quota(false, window, cx);
         view.refresh_repositories(false, window, cx);
         // A host that outlived the last app read the CLIs' skills when it started, not now.
         view.ask(
@@ -473,7 +474,7 @@ impl Workspace {
                     .update(|window, cx| {
                         this.update(cx, |view, cx| {
                             if minute == 0 {
-                                view.refresh_quota(window, cx);
+                                view.refresh_quota(false, window, cx);
                             } else {
                                 view.read_quotas(window, cx);
                             }
@@ -543,7 +544,7 @@ impl Workspace {
             Intent::MessagesShown | Intent::DoneTicketsShown => {
                 return self.sync_archive(window, cx);
             }
-            Intent::RefreshQuotas => self.refresh_quota(window, cx),
+            Intent::RefreshQuotas => self.refresh_quota(true, window, cx),
             Intent::Archived {
                 archived,
                 affected,
@@ -886,20 +887,28 @@ impl Workspace {
             });
         }
     }
-    /// Reads Codex's account limits again, one reading at a time.
-    fn refresh_quota(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+    /// Reads Codex's account limits again, one reading at a time. What the app asks another Mac by
+    /// itself may be refused there without a check, and only a click's refusal is shown.
+    fn refresh_quota(&mut self, clicked: bool, window: &mut Window, cx: &mut Context<Self>) {
         self.read_quotas(window, cx);
         if self.shared.quota_pending {
             return;
         }
         self.shared.quota_pending = true;
+        let quiet = !clicked && self.bridge.remote().is_some();
         self.ask(
             ask::refresh_codex_quota(),
             window,
             cx,
-            |view, quotas, window, cx| {
+            move |view, quotas, window, cx| {
                 view.shared.quota_pending = false;
-                view.quotas_read(Command::RefreshCodexQuota, quotas, window, cx);
+                match quotas {
+                    Err(error) if quiet => {
+                        eprintln!("Codex quota: {error}");
+                        view.share(window, cx);
+                    }
+                    quotas => view.quotas_read(Command::RefreshCodexQuota, quotas, window, cx),
+                }
             },
         );
     }

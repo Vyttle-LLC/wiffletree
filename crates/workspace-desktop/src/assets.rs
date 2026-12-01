@@ -245,6 +245,14 @@ const DRAWINGS: &[(&str, &str)] = &[
         r#"<path d="M12 3 2 20h20z"/><path d="M12 10v4M12 17h0"/>"#,
     ),
     (
+        "eye",
+        r#"<path d="M2 12s4-7 10-7 10 7 10 7-4 7-10 7S2 12 2 12Z"/><circle cx="12" cy="12" r="3"/>"#,
+    ),
+    (
+        "face-id",
+        r#"<path d="M4 8V6a2 2 0 0 1 2-2h2m8 0h2a2 2 0 0 1 2 2v2m0 8v2a2 2 0 0 1-2 2h-2m-8 0H6a2 2 0 0 1-2-2v-2"/><path d="M9 9v1m6-1v1m-3-1v4h-1m-2 2a4 4 0 0 0 6 0"/>"#,
+    ),
+    (
         "monitor",
         r#"<rect x="3" y="4" width="18" height="12" rx="2"/><path d="M8 20h8m-4-4v4"/>"#,
     ),

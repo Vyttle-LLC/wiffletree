@@ -2,7 +2,7 @@
 //! code and the request scanned from it, the networks terminals work from, and the history. What
 //! they show is `terminal_access`'s, which follows This Mac's host; the code is held here only,
 //! while it is shown.
-use super::remote_access::{PhoneQr, Run, qr_image, steps, time_left};
+use super::remote_access::{PhoneQr, Run, secret_qr, steps, time_left};
 use super::*;
 use crate::device_name::ShownName;
 use crate::terminal_words::{self, AllowFailed, Asks, Column, HistoryRow};
@@ -656,26 +656,7 @@ impl Settings {
     ) -> Div {
         let name = shown_name(device);
         let left = time_left(qr.expires_at, ui::now());
-        // What drives the window can capture it, and the code is a secret while it lasts.
-        let code = match automation::listening() {
-            true => div()
-                .size(px(180.))
-                .flex_none()
-                .flex()
-                .items_center()
-                .p_3()
-                .rounded_md()
-                .bg(p.surface)
-                .child(
-                    hint(
-                        "The code is hidden while this app is driven for testing.",
-                        p,
-                    )
-                    .flex_1()
-                    .min_w_0(),
-                ),
-            false => qr_image(qr),
-        };
+        let code = secret_qr(qr, p);
         card(p)
             .debug_selector(|| "terminal-code".into())
             .child(

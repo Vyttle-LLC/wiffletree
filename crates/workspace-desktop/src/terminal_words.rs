@@ -101,13 +101,14 @@ pub(crate) fn mark(open: &[Opened]) -> Option<Mark> {
 
 /// The start of a key's id, which names it on a screen. Nothing is decided by it.
 pub(crate) fn short_key(key_id: &str) -> String {
+    format!("key {}", start_of_key(key_id))
+}
+
+/// "3f2a·91c0".
+pub(crate) fn start_of_key(key_id: &str) -> String {
     let start: Vec<_> = key_id.chars().take(8).collect();
     let (first, second) = start.split_at(start.len().min(4));
-    format!(
-        "key {}·{}",
-        String::from_iter(first),
-        String::from_iter(second)
-    )
+    format!("{}·{}", String::from_iter(first), String::from_iter(second))
 }
 
 /// A device's Terminal column.

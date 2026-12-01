@@ -162,6 +162,41 @@ fn nothing_put_in_the_store_changes_the_switch_once_the_host_has_listened() {
     }
 }
 
+/// Who hears that something changed asks again, and each ask reads the key.
+#[test]
+fn a_read_of_the_key_is_announced_only_when_it_changes_what_is_told() {
+    for (state, off_first) in [
+        ("required", false),
+        ("required", true),
+        ("not_required", false),
+    ] {
+        let what = format!("{state}, off first: {off_first}");
+        let (rig, _) = stored(state);
+        const UNREADABLE: usize = 10;
+        let mut rig = rig.restart(UNREADABLE);
+        if off_first {
+            let off = json!({"type": "control_set_required", "required": false});
+            assert!(rig.host(off).is_err());
+        }
+        let announced = |rig: &mut Rig| std::mem::take(&mut rig.actor.changes.state);
+        let reads = |rig: &mut Rig, times| {
+            for _ in 0..times {
+                let _ = rig.actor.read_host_key();
+            }
+        };
+        reads(&mut rig, 1);
+        announced(&mut rig);
+        // The start read it once, and each of these once.
+        let asked = if off_first { 3 } else { 2 };
+        reads(&mut rig, UNREADABLE - asked);
+        assert!(!announced(&mut rig), "nothing changed: {what}");
+        assert!(rig.actor.read_host_key().is_ok(), "{what}");
+        assert!(announced(&mut rig), "who has what can be told: {what}");
+        reads(&mut rig, 3);
+        assert!(!announced(&mut rig), "{what}");
+    }
+}
+
 #[test]
 fn off_while_the_row_is_not_read_stays_off_and_not_saved_once_it_could_be() {
     let (rig, phone) = stored("required");

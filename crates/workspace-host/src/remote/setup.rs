@@ -174,7 +174,7 @@ impl Setups {
             .and_then(|setup| setup.request.as_ref());
         ensure!(
             asked.is_some_and(|asked| pairing::key_id(&asked.public_key) == key_id),
-            "That request is no longer waiting"
+            workspace_core::REQUEST_GONE
         );
         let setup = self.of.remove(device).and_then(|setup| setup.request);
         Ok(setup.map(|asked| asked.public_key).unwrap_or_default())
