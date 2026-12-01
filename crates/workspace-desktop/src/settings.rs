@@ -32,6 +32,9 @@ const MAX_WIDTH: Pixels = px(900.);
 
 pub(super) struct Settings {
     bridge: Bridge,
+    /// How many times Settings turned to another host. An answer to what was asked before it last
+    /// did is about that one.
+    turn: u64,
     /// The host the window drives, as the switcher selected it.
     driving: HostView,
     host: Option<HostSettings>,
@@ -127,6 +130,14 @@ impl Settings {
     fn shown(cx: &App) -> Option<Entity<Self>> {
         cx.try_global::<SettingsDialog>()?.0.upgrade()
     }
+    /// Closes the dialog an answer was waited for in. It may be closed already and Settings be the
+    /// topmost, which stays while it has a recovery code to show.
+    pub(super) fn close_answered_dialog(window: &mut Window, cx: &mut App) {
+        let held = Self::shown(cx).is_some_and(|view| view.read(cx).holds_recovery_code());
+        if !held {
+            window.close_dialog(cx);
+        }
+    }
     #[cfg(test)]
     pub(super) fn at_remote_access(cx: &App) -> bool {
         Self::shown(cx).is_some_and(|view| view.read(cx).holding == Some(Block::RemoteAccess))
@@ -139,8 +150,18 @@ impl Settings {
         let hosts = cx.global::<Hosts>();
         let (bridge, driving) = (hosts.bridge(), hosts.view());
         view.update(cx, |view, cx| {
+            // It turns once the code was seen.
+            if view.stays_for_code() {
+                return;
+            }
             view.close_unseen_code(cx);
             view.leave_control();
+            view.turn += 1;
+            view.remote = None;
+            view.remote_error = None;
+            view.phone_qr = None;
+            view.opening_pairing = false;
+            view.opening_qr = false;
             view.bridge = bridge;
             view.driving = driving;
             view.host = None;
@@ -200,6 +221,10 @@ impl Settings {
     /// Opens Settings as a dialog over `window`, sized from the window on every frame.
     fn open_in(at: Option<Block>, window: &mut Window, cx: &mut App) {
         window.activate_window();
+        // Closing what is under it would close it, and a recovery code with it.
+        if window.has_active_dialog(cx) {
+            return;
+        }
         let view = cx.new(|cx| Self::new(window, cx));
         if let Some(block) = at {
             view.update(cx, |view, cx| view.scroll_to(block, cx));
@@ -256,6 +281,7 @@ impl Settings {
         let mut view = Self {
             control: Default::default(),
             bridge,
+            turn: 0,
             driving,
             host: None,
             folder_error: None,
@@ -1066,7 +1092,7 @@ impl Render for Settings {
                             .small()
                             .icon(icon("close"))
                             .tooltip("Close")
-                            .tab_stop(!self.recovery_code_is_shown())
+                            .tab_stop(!self.holds_recovery_code())
                             .on_click(|_, window, cx| window.close_dialog(cx)),
                     ),
             )
@@ -1096,7 +1122,7 @@ impl Render for Settings {
                     .child(div().flex_1().min_w_0().h_full().child(body));
                 // Nothing under the recovery code is in the keyboard's reach, or it could take
                 // the code's place.
-                let body = match self.recovery_code_is_shown() {
+                let body = match self.holds_recovery_code() {
                     true => div().size_full(),
                     false => body,
                 };

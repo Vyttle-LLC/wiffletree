@@ -470,9 +470,23 @@ fn turns_off_with_devices_unreadable(damage: &str, why: Shown, cx: &mut TestAppC
         await_shown("control-switch-on", window);
         assert!(view.read_with(window, |view, _| view.remote.is_none()));
         assert_eq!(shown(&view, window), why, "gate {gate}");
+        // A paired device may well be refused by the switch alone.
+        let asks = view.read_with(window, |view, _| {
+            let access = view.control.access.as_ref().unwrap();
+            crate::control_words::turn_off(access, view.mac()).explains[0]
+                .0
+                .clone()
+        });
+        assert!(asks.starts_with("Every Control device"), "{asks}");
         turn_off_by_the_page(&view, window);
         assert!(!required(&mac), "gate {gate}");
         assert!(!shows("control-switch-on", window));
+        let off = match gate {
+            true => Shown::Off,
+            false => Shown::Unavailable,
+        };
+        assert_eq!(shown(&view, window), off);
+        assert!(shows("control-required-card", window));
         mac.stop();
         mac.serve();
         until_answered(&mac);

@@ -67,6 +67,7 @@ fn gated(access: ControlAccess) -> ControlAccess {
     }
 }
 const ON_MAC: Mac = Mac {
+    known: true,
     remote_on: true,
     key_unread: false,
     has_devices: true,
@@ -382,6 +383,7 @@ fn a_denied_device_is_offered_nothing_that_gives() {
             access: &on,
             mac: ON_MAC,
             exempt_unsaved: true,
+            code_unseen: true,
             left: None,
         };
         let cell = cell(on.devices.first(), &around);
@@ -524,6 +526,7 @@ fn the_row_says_what_a_device_has_and_offers_what_is_not_refused() {
             access: &row.access,
             mac: row.mac,
             exempt_unsaved: false,
+            code_unseen: false,
             left: None,
         };
         let cell = cell(row.access.devices.first(), &around);
@@ -544,6 +547,7 @@ fn the_row_says_what_is_left_of_a_check_and_what_was_not_saved() {
             access: &access,
             mac: ON_MAC,
             exempt_unsaved,
+            code_unseen: false,
             left,
         };
         cell(access.devices.get(device), &around)
@@ -901,6 +905,51 @@ fn what_was_not_saved_says_what_is_so_until_the_restart_and_after_it() {
     };
     for what in [Unsaved::Forget, key_kept] {
         assert!(!what.lines().join(" ").contains("access is refused"));
+    }
+}
+
+/// What could not be read is not told as off, or as nothing.
+#[test]
+fn unknown_is_not_drawn_as_off() {
+    let unknown = Mac {
+        known: false,
+        remote_on: false,
+        key_unread: false,
+        has_devices: false,
+    };
+    for on in [access(true, &[]), problem(true, Missing, &[])] {
+        for on in [on.clone(), gated(on)] {
+            assert_eq!(turn_off(&on, unknown), turn_off(&on, ON_MAC));
+        }
+    }
+    assert!(unknown.may_be_reached() && ON_MAC.may_be_reached());
+    assert!(!OFF_MAC.may_be_reached() && !UNREAD.may_be_reached());
+    let off = access(false, &[]);
+    assert_eq!(shown(&off, unknown), Shown::Off);
+    assert_eq!(shown(&gated(off), unknown), Shown::Unavailable);
+    let for_now = Shown::OffForNow {
+        switch: false,
+        retry: true,
+        next: None,
+    };
+    assert_eq!(shown(&problem(false, NotSaved, &[]), unknown), for_now);
+}
+
+#[test]
+fn a_code_that_was_not_seen_is_said_on_its_device_s_row_with_the_way_to_another() {
+    for device in [robin(true), robin(false), travel(true), travel(false)] {
+        let access = access(true, &[device]);
+        let around = Around {
+            access: &access,
+            mac: ON_MAC,
+            exempt_unsaved: false,
+            code_unseen: true,
+            left: None,
+        };
+        let lines = cell(access.devices.first(), &around).lines;
+        assert!(lines.contains(&Line::Text(CODE_LOST.into())), "{lines:?}");
+        assert!(lines.contains(&Line::Acts(vec![Act::MakeCode])));
+        assert!(!lines.contains(&Line::Text("Recovery code made".into())));
     }
 }
 
