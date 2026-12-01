@@ -38,8 +38,6 @@ const LOGGED_TRIES: u32 = 3;
 /// How long one write that gives or takes access waits for another connection to the store.
 /// Everything else the host does waits with it.
 const BRIEF_WAIT: Duration = Duration::from_millis(200);
-/// What the answer to a change that was not saved starts with.
-pub(super) const NOT_SAVED: &str = ACCESS_NOT_SAVED;
 
 /// How a device answers for opening or attaching.
 enum Given<'a> {
@@ -1076,7 +1074,7 @@ impl Actor {
             self.record_of_device(TerminalChangeKind::TurnedOff, device, by);
         }
         let forgotten = match unsaved {
-            true => forgotten.context(NOT_SAVED),
+            true => forgotten.context(ACCESS_NOT_SAVED),
             false => forgotten,
         };
         (changed, forgotten.map(drop))
@@ -1330,7 +1328,7 @@ impl Actor {
                     let kind = TerminalChangeKind::NetworkRemoved;
                     self.record(kind, about, None, Place::History);
                 }
-                removed.context(NOT_SAVED)?;
+                removed.context(ACCESS_NOT_SAVED)?;
             }
             Command::TerminalDismissNote { note_id } => {
                 self.host.dismiss_terminal_note(note_id)?;

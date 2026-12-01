@@ -140,10 +140,9 @@ impl Settings {
         let (bridge, driving) = (hosts.bridge(), hosts.view());
         view.update(cx, |view, cx| {
             view.close_unseen_code(cx);
-            view.leave_control(cx);
+            view.leave_control();
             view.bridge = bridge;
             view.driving = driving;
-            view.recall_control(cx);
             view.host = None;
             view.checked = None;
             view.joined = None;
@@ -247,7 +246,7 @@ impl Settings {
         // still opening is cancelled too: the host takes commands in the order they were sent.
         cx.on_release(|view, cx| {
             view.close_unseen_code(cx);
-            view.leave_control(cx);
+            view.leave_control();
             let showing = view.remote.as_ref().is_some_and(|r| r.pairing.is_some());
             if showing || view.opening_pairing || view.opening_qr {
                 let _ = view.bridge.ask(ask::cancel_pairing());
@@ -255,7 +254,7 @@ impl Settings {
         })
         .detach();
         let mut view = Self {
-            control: control::ControlForm::new(&bridge),
+            control: Default::default(),
             bridge,
             driving,
             host: None,
@@ -289,7 +288,8 @@ impl Settings {
         };
         view.ask_host(ask::settings(), cx);
         view.check_grants(cx);
-        view.recall_control(cx);
+        // What it heard before this page it is asked now.
+        view.bridge.take_reconnected();
         view.ask_remote_here(cx);
         view.refresh_sync(cx);
         cx.observe_global::<repository::SyncByHost>(|view, cx| view.sync_shown(cx))

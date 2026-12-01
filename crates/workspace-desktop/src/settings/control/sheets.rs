@@ -44,16 +44,16 @@ impl Settings {
             Sheet::TurnOn(chosen) => self.turn_on_sheet(access?, chosen, p, window, cx),
             Sheet::StillOff(chosen) => {
                 let chosen = chosen.clone();
-                self.question_sheet(&words::still_off(), "Close", p, cx, |act, cx| {
+                self.question_sheet(&words::still_off(), words::CLOSE, p, cx, |act, cx| {
                     act.primary().on_click(
                         cx.listener(move |view, _, _, cx| view.require_control(chosen.clone(), cx)),
                     )
                 })
             }
-            Sheet::Refused(why) => self.refused_sheet(access?, why, p, cx),
+            Sheet::Refused(first) => self.refused_sheet(access?, *first, p, cx),
             Sheet::TurnOff => {
                 let question = words::turn_off(access?, self.mac());
-                self.question_sheet(&question, "Cancel", p, cx, |act, cx| {
+                self.question_sheet(&question, words::CANCEL, p, cx, |act, cx| {
                     act.danger()
                         .on_click(cx.listener(|view, _, _, cx| view.no_longer_require_control(cx)))
                 })
@@ -61,7 +61,7 @@ impl Settings {
             Sheet::Take(take, device) => {
                 let (take, named) = (*take, device.clone());
                 let question = words::question(take, device);
-                self.question_sheet(&question, "Cancel", p, cx, |act, cx| {
+                self.question_sheet(&question, words::CANCEL, p, cx, |act, cx| {
                     act.danger().on_click(
                         cx.listener(move |view, _, _, cx| {
                             view.answer_take(take, named.clone(), cx)
@@ -70,10 +70,10 @@ impl Settings {
                 })
             }
             Sheet::NewCode(device) => {
-                self.code_sheet(&words::new_code(device), "Cancel", device, p, cx)
+                self.code_sheet(&words::new_code(device), words::CANCEL, device, p, cx)
             }
             Sheet::CodeNotMade(device) => {
-                self.code_sheet(&words::code_not_made(device), "Close", device, p, cx)
+                self.code_sheet(&words::code_not_made(device), words::CLOSE, device, p, cx)
             }
             Sheet::Code(device, code) => self.shown_code_sheet(device, code, p, cx),
         };
@@ -143,8 +143,8 @@ impl Settings {
                     .child(text)
             };
             let right = match choice.standing {
-                ControlStanding::FaceId => state("Face ID", "check", p.green),
-                ControlStanding::NotRequired => state("Not required", "alert", p.yellow),
+                ControlStanding::FaceId => state(words::FACE_ID, "check", p.green),
+                ControlStanding::NotRequired => state(words::NOT_REQUIRED, "alert", p.yellow),
                 ControlStanding::NoKey => {
                     let exempt = chosen.contains(&choice.device.id);
                     let option = |name: &str, label: &'static str, on: bool, exempts: bool| {
@@ -159,8 +159,8 @@ impl Settings {
                     div()
                         .flex()
                         .gap_1()
-                        .child(option("control-reads", "Read only", !exempt, false))
-                        .child(option("control-exempts", "Not required", exempt, true))
+                        .child(option("control-reads", words::READ_ONLY, !exempt, false))
+                        .child(option("control-exempts", words::NOT_REQUIRED, exempt, true))
                 }
             };
             row()
@@ -182,7 +182,7 @@ impl Settings {
         let chosen = chosen.clone();
         let require = named_button("control-sheet-act")
             .primary()
-            .label("Require Face ID")
+            .label(words::REQUIRE)
             .disabled(self.control.busy)
             .on_click(cx.listener(move |view, _, _, cx| view.require_control(chosen.clone(), cx)));
         // The whole of it is in reach in a low window too.
@@ -209,7 +209,11 @@ impl Settings {
         sheet(p)
             .child(sheet_title(&Heading::plain(words::TURN_ON), p))
             .child(body)
-            .child(acts().child(self.close_button("Cancel", cx)).child(require))
+            .child(
+                acts()
+                    .child(self.close_button(words::CANCEL, cx))
+                    .child(require),
+            )
     }
     fn choose(&mut self, device: &str, exempts: bool, cx: &mut Context<Self>) {
         if let Some(Sheet::TurnOn(chosen)) = &mut self.control.sheet {
@@ -225,40 +229,40 @@ impl Settings {
     fn refused_sheet(
         &self,
         access: &ControlAccess,
-        why: &'static str,
+        first: NeedsFirst,
         p: Palette,
         cx: &mut Context<Self>,
     ) -> Div {
-        let first = match why {
-            RECOVERY_CODE_FIRST => {
+        let device = match first {
+            NeedsFirst::RecoveryCode => {
                 let lacking = words::WithoutCode::of(access);
                 lacking.first().cloned()
             }
-            _ => match words::shown(access, self.mac(), &self.control.denied()) {
+            NeedsFirst::FaceId => match words::shown(access, self.mac()) {
                 words::Shown::Next(words::Next::SetUp(devices)) => devices.first().cloned(),
                 _ => None,
             },
         };
-        let next = first.map(|device| {
-            let label = match why {
-                RECOVERY_CODE_FIRST => format!("Make one for {}…", device.text()),
-                _ => format!("Set up {}…", device.text()),
-            };
+        let next = device.map(|device| {
             named_button("control-sheet-act")
                 .primary()
-                .label(label)
+                .label(first.label(&device))
                 .on_click(cx.listener(move |view, _, _, cx| {
                     view.control.sheet = None;
-                    match why {
-                        RECOVERY_CODE_FIRST => view.make_control_code(device.clone(), cx),
-                        _ => view.open_control_code(device.id.clone(), cx),
+                    match first {
+                        NeedsFirst::RecoveryCode => view.make_control_code(device.clone(), cx),
+                        NeedsFirst::FaceId => view.open_control_code(device.id.clone(), cx),
                     }
                 }))
         });
         sheet(p)
-            .child(sheet_title(&Heading::plain(why), p))
+            .child(sheet_title(&Heading::plain(first.title()), p))
             .child(hint(words::REFUSED_AT_THE_CLICK, p))
-            .child(acts().child(self.close_button("Cancel", cx)).children(next))
+            .child(
+                acts()
+                    .child(self.close_button(words::CANCEL, cx))
+                    .children(next),
+            )
     }
 
     /// The recovery code, shown this once. What drives the window can capture it, and then the
@@ -271,11 +275,9 @@ impl Settings {
         cx: &mut Context<Self>,
     ) -> Div {
         let code = match automation::listening() {
-            true => div().child(hint(
-                "The code is hidden while this app is driven for testing.",
-                p,
-            )),
+            true => div().child(hint(words::HIDDEN, p)),
             false => div()
+                .debug_selector(|| "control-code-drawn".into())
                 .font_family(mono_font())
                 .font_weight(FontWeight::SEMIBOLD)
                 .text_size(px(20.))
@@ -294,7 +296,7 @@ impl Settings {
                 acts().child(
                     device_button("control-saved-code", &device.id)
                         .primary()
-                        .label("I saved it")
+                        .label(words::SAVED_IT)
                         .on_click(cx.listener(|view, _, _, cx| {
                             view.control.sheet = None;
                             cx.notify();

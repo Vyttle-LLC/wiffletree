@@ -30,6 +30,129 @@ fn put_row_back(rig: &Rig) {
 }
 
 type Step = (&'static str, fn(&mut Rig, &Phone));
+
+/// What the host tells its human it denies the device, and whether it lists it at all.
+fn told(rig: &mut Rig, phone: &Phone) -> Option<Vec<ControlUnsaved>> {
+    let access = rig.host(json!({"type": "control_access"})).unwrap();
+    let access: ControlAccess = serde_json::from_value(access).unwrap();
+    let mut devices = access.devices.into_iter();
+    let listed = devices.find(|device| device.device_id == phone.id())?;
+    assert_eq!(listed.short_id, phone.id()[..8]);
+    if !listed.not_saved.is_empty() {
+        assert_eq!(
+            (listed.standing, listed.key_id),
+            (ControlStanding::NoKey, None)
+        );
+    }
+    Some(listed.not_saved)
+}
+
+/// Each thing that is taken and not saved is told, by itself and beside others, until the store
+/// has taken it or the host is another one.
+#[test]
+fn what_was_not_saved_is_told_until_it_is_or_the_host_restarts() {
+    use ControlUnsaved::{Exemption, Key, Level, Row};
+    let disable = |phone: &Phone| json!({"type": "control_disable", "device_id": phone.id()});
+    let require =
+        |phone: &Phone| json!({"type": "control_exempt", "device_id": phone.id(), "exempt": false});
+    let lower = |phone: &Phone| json!({"type": "set_device_level", "device_id": phone.id(), "level": "view_only"});
+    let remove = |phone: &Phone| json!({"type": "remove_device", "device_id": phone.id()});
+    let (keys, exempt, row) = (
+        "DELETE ON control_keys",
+        "DELETE ON control_exempt",
+        "DELETE ON devices",
+    );
+    let level = "UPDATE ON devices";
+    type Give<'a> = &'a dyn Fn(&Phone) -> Value;
+    let cases: [(&[&str], &[Give], &[ControlUnsaved]); 8] = [
+        (&[keys], &[&disable], &[Key]),
+        (&[exempt], &[&require], &[Exemption]),
+        (&[level], &[&lower], &[Level]),
+        (&[row], &[&remove], &[Row]),
+        (&[keys, exempt], &[&disable, &require], &[Key, Exemption]),
+        (&[exempt], &[&lower], &[Exemption]),
+        (&[exempt, level], &[&lower], &[Exemption, Level]),
+        (&[keys, exempt, row], &[&remove], &[Key, Exemption, Row]),
+    ];
+    for restarts in [false, true] {
+        for (fails, given, expected) in cases {
+            let what = format!("{expected:?}, restarts: {restarts}");
+            let mut rig = Rig::new();
+            let phone = Phone::enrolled(&mut rig, 1);
+            let other = Phone::enrolled(&mut rig, 2);
+            rig.exempt(&phone, true).unwrap();
+            assert_eq!(told(&mut rig, &phone), Some(vec![]), "{what}");
+            for (at, write) in fails.iter().enumerate() {
+                let sql = format!(
+                    "CREATE TRIGGER no_{at} BEFORE {write} BEGIN SELECT RAISE(ABORT, 'no'); END"
+                );
+                rig.store().execute_batch(&sql).unwrap();
+            }
+            for give in given {
+                rig.host(give(&phone)).unwrap_err();
+            }
+            assert_eq!(told(&mut rig, &phone).as_deref(), Some(expected), "{what}");
+            assert_eq!(told(&mut rig, &other), Some(vec![]), "{what}");
+            retry(&mut rig);
+            assert_eq!(told(&mut rig, &phone).as_deref(), Some(expected), "{what}");
+            if restarts {
+                rig = rig.restart(0);
+                assert_eq!(told(&mut rig, &phone), Some(vec![]), "{what}");
+                continue;
+            }
+            for at in 0..fails.len() {
+                let sql = format!("DROP TRIGGER no_{at}");
+                rig.store().execute_batch(&sql).unwrap();
+            }
+            // No record is taken, which would be announced too.
+            let spoil = "ALTER TABLE control_notes RENAME TO was_control_notes;
+                         ALTER TABLE terminal_notes RENAME TO was_terminal_notes;";
+            rig.store().execute_batch(spoil).unwrap();
+            rig.actor.terminals.records.clear();
+            std::mem::take(&mut rig.actor.changes.state);
+            retry(&mut rig);
+            assert!(rig.actor.changes.state, "it is announced: {what}");
+            let after = match expected.contains(&Row) {
+                true => None,
+                false => Some(vec![]),
+            };
+            assert_eq!(told(&mut rig, &phone), after, "{what}");
+        }
+    }
+}
+
+/// A key that is Terminal's is not Control's to tell.
+#[test]
+fn what_is_kept_from_terminal_alone_is_not_told() {
+    let mut rig = Rig::new();
+    let phone = Phone::enrolled(&mut rig, 1);
+    rig.actor.saved(Unsaved::Key(phone.id()), false);
+    assert_eq!(told(&mut rig, &phone), Some(vec![]));
+}
+
+/// The row can be put back, so what is denied is told without it.
+#[test]
+fn a_device_that_is_gone_is_told_of_while_something_of_it_is_denied() {
+    use ControlUnsaved::{Exemption, Key, Row};
+    let mut rig = Rig::new();
+    let phone = Phone::enrolled(&mut rig, 1);
+    rig.exempt(&phone, true).unwrap();
+    fail_deletes(&rig, &["control_keys", "control_exempt", "devices"]);
+    let remove = json!({"type": "remove_device", "device_id": phone.id()});
+    rig.host(remove).unwrap_err();
+    assert_eq!(told(&mut rig, &phone), Some(vec![Key, Exemption, Row]));
+    take_row(&rig);
+    assert_eq!(told(&mut rig, &phone), Some(vec![Key, Exemption, Row]));
+    let access = rig.host(json!({"type": "control_access"})).unwrap();
+    let devices = access["devices"].as_array().unwrap();
+    assert_eq!(devices.len(), 1);
+    assert_eq!(devices[0]["name"], "A device");
+    retry(&mut rig);
+    assert_eq!(told(&mut rig, &phone), Some(vec![Key, Exemption]));
+    put_row_back(&rig);
+    assert_eq!(told(&mut rig, &phone), Some(vec![Key, Exemption]));
+}
+
 #[test]
 fn a_row_that_is_gone_drops_no_denial_of_what_is_still_stored() {
     let remove: fn(&mut Rig, &Phone) = |rig, phone| {
@@ -162,13 +285,13 @@ fn what_could_not_be_taken_while_the_row_is_gone_is_denied_once_it_is_back() {
         ("Remove", |rig, phone| {
             let remove = json!({"type": "remove_device", "device_id": phone.id()});
             let refused = rig.host(remove).unwrap_err();
-            assert!(refused.contains(NOT_SAVED), "Remove: {refused}");
+            assert!(refused.contains(ACCESS_NOT_SAVED), "Remove: {refused}");
         }),
         ("View only", |rig, phone| {
             let set = json!({"type": "set_device_level", "device_id": phone.id(),
                              "level": "view_only"});
             let refused = rig.host(set).unwrap_err();
-            assert!(refused.contains(NOT_SAVED), "View only: {refused}");
+            assert!(refused.contains(ACCESS_NOT_SAVED), "View only: {refused}");
         }),
         ("paired again", |rig, phone| {
             let (reply, stored) = async_channel::bounded(1);

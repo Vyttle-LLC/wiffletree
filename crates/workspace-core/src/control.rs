@@ -201,6 +201,35 @@ pub struct ControlDevice {
     /// The milliseconds left of the device's checked connection.
     pub ends_in_ms: Option<u64>,
     pub setup: Option<TerminalSetup>,
+    /// What was taken from the device and not saved, which the host denies it only until it
+    /// restarts. A host from before this sends none.
+    #[serde(
+        default,
+        deserialize_with = "known_unsaved",
+        skip_serializing_if = "Vec::is_empty"
+    )]
+    pub not_saved: Vec<ControlUnsaved>,
+}
+/// One thing that was taken from a device and not saved.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ControlUnsaved {
+    /// Its Control key was to be forgotten.
+    Key,
+    /// Its exemption was to end.
+    Exemption,
+    /// Its level was to be View only.
+    Level,
+    /// It was to be removed.
+    Row,
+}
+/// Those this version knows.
+fn known_unsaved<'de, D: serde::Deserializer<'de>>(
+    list: D,
+) -> Result<Vec<ControlUnsaved>, D::Error> {
+    let list = Option::<Vec<serde_json::Value>>::deserialize(list)?.unwrap_or_default();
+    let known = list.into_iter();
+    Ok(known.flat_map(serde_json::from_value).collect())
 }
 /// A key or an exemption the store holds that this host did not put there.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -365,6 +394,38 @@ mod tests {
         let refused = r#"{"version":2,"id":"r","result":null,"error":"No"}"#;
         let refused: crate::Response = serde_json::from_str(refused).unwrap();
         assert_eq!(refused.code, None);
+    }
+
+    /// Absent, null and words of another version are nothing.
+    #[test]
+    fn what_was_not_saved_is_read_as_far_as_it_is_known() {
+        use ControlUnsaved::{Exemption, Key, Level, Row};
+        let read = |not_saved: Option<Value>| {
+            let mut device = json!({
+                "device_id": "d", "short_id": "d", "name": "iPhone", "level": "control",
+                "standing": "no_key", "key_id": null, "code_made": false, "ends_in_ms": null,
+                "setup": null,
+            });
+            let bare = device.clone();
+            if let Some(list) = not_saved {
+                device["not_saved"] = list;
+            }
+            let device: ControlDevice = serde_json::from_value(device).unwrap();
+            if device.not_saved.is_empty() {
+                assert_eq!(serde_json::to_value(&device).unwrap(), bare);
+            }
+            device.not_saved
+        };
+        let all = json!(["key", "exemption", "level", "row"]);
+        assert_eq!(read(Some(all.clone())), [Key, Exemption, Level, Row]);
+        assert_eq!(
+            serde_json::to_value([Key, Exemption, Level, Row]).unwrap(),
+            all
+        );
+        for nothing in [None, Some(json!(null)), Some(json!([]))] {
+            assert_eq!(read(nothing), []);
+        }
+        assert_eq!(read(Some(json!(["network", "row", 7, {}]))), [Row]);
     }
 
     #[test]

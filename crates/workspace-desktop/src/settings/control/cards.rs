@@ -95,7 +95,7 @@ impl Settings {
             .flex_col()
             .gap_2()
             .child(
-                hint("Scan this with that iPhone", p)
+                hint(words::SCAN, p)
                     .text_color(p.text)
                     .font_weight(FontWeight::SEMIBOLD),
             )
@@ -104,13 +104,8 @@ impl Settings {
         marked(p.accent, p)
             .debug_selector(|| "control-code".into())
             .child(
-                device_title(
-                    "face-id",
-                    p.accent,
-                    &Heading::of("Set up Face ID for ", &named, ""),
-                    p,
-                )
-                .child(hint(left, p)),
+                device_title("face-id", p.accent, &words::set_up_title(&named), p)
+                    .child(hint(left, p)),
             )
             .child(
                 div()
@@ -128,14 +123,14 @@ impl Settings {
                 acts()
                     .child(
                         device_button("control-new-code", &named.id)
-                            .label("New code")
+                            .label(words::NEW_CODE)
                             .on_click(cx.listener(move |view, _, _, cx| {
                                 view.open_control_code(again.clone(), cx)
                             })),
                     )
                     .child(
                         device_button("control-cancel", &named.id)
-                            .label("Cancel")
+                            .label(words::CANCEL)
                             .on_click(cx.listener(move |view, _, _, cx| {
                                 view.control.qr = None;
                                 let close = ask::control_enroll_close(cancel.clone());
@@ -156,7 +151,7 @@ impl Settings {
     ) -> Button {
         let (id, key) = (device.device_id.clone(), request.key_id.clone());
         device_button("control-decline", &device.device_id)
-            .label("Decline")
+            .label(words::DECLINE)
             .disabled(self.control.busy)
             .on_click(
                 cx.listener(move |view, _, _, cx| {
@@ -183,7 +178,7 @@ impl Settings {
         p: Palette,
         cx: &mut Context<Self>,
     ) -> Div {
-        let text = Heading::of("The code was used for ", &Named::of(device), "");
+        let text = words::code_used(&Named::of(device));
         marked(p.yellow, p)
             .debug_selector(|| "control-waiting".into())
             .child(device_title("face-id", p.accent, &text, p))
@@ -200,15 +195,11 @@ impl Settings {
     ) -> Div {
         let named = Named::of(device);
         let host = self.host_shown();
-        let asks = Heading::of(
-            "The code was used for ",
-            &named,
-            ". What does the iPhone in your hand say?",
-        );
+        let asks = words::what_does_it_say(&named);
         let (id, key) = (named.id.clone(), request.key_id.clone());
         // Only a click allows: no key reaches it, and it is not the default.
         let allow = device_button("control-allow", &named.id)
-            .label(format!("It says {host} has its key, Allow"))
+            .label(words::allow(&host))
             .tab_stop(false)
             .disabled(self.control.busy)
             .on_click(cx.listener(move |view, event, _, cx| {
@@ -224,7 +215,7 @@ impl Settings {
             .child(hint(words::used(request, ui::now()), p))
             .child(
                 row()
-                    .child(self.remove_button("Remove this iPhone…", &named, cx))
+                    .child(self.remove_button(words::REMOVE_IPHONE, &named, cx))
                     .child(div().flex_1())
                     .child(self.decline_button(device, request, cx))
                     .child(allow),
@@ -239,14 +230,14 @@ impl Settings {
         cx: &mut Context<Self>,
     ) -> Div {
         let named = Named::of(device);
-        let text = Heading::of("Another key was offered with the code for ", &named, "");
+        let text = words::another_key_title(&named);
         marked(p.yellow, p)
             .debug_selector(|| "control-another-key".into())
             .child(device_title("alert", p.yellow, &text, p))
             .child(hint(words::another_key(), p))
             .child(
                 acts()
-                    .child(self.remove_button("Remove this iPhone…", &named, cx))
+                    .child(self.remove_button(words::REMOVE_IPHONE, &named, cx))
                     .child(self.decline_button(device, request, cx).primary()),
             )
     }
@@ -255,13 +246,9 @@ impl Settings {
     fn allowed_card(&self, p: Palette, cx: &mut Context<Self>) -> Option<Div> {
         let device = self.control.device(self.control.allowed.as_ref()?)?;
         let named = Named::of(device);
-        let text = Heading::of("Face ID is set up for ", &named, "");
-        let make = self.code_button(
-            "control-next-code",
-            "Make a recovery code…".into(),
-            &named,
-            cx,
-        );
+        let text = words::is_set_up(&named);
+        let label = Act::MakeCode.label().into();
+        let make = self.code_button("control-next-code", label, &named, cx);
         Some(
             marked(p.accent, p)
                 .debug_selector(|| "control-allowed".into())
@@ -278,12 +265,12 @@ impl Settings {
         let refused = self.control.refused.as_ref()?;
         let answer = match refused.new_code.clone() {
             Some(device) => named_button("control-show-new-code")
-                .label("Show a new code")
+                .label(words::SHOW_NEW_CODE)
                 .on_click(
                     cx.listener(move |view, _, _, cx| view.open_control_code(device.clone(), cx)),
                 ),
             None => named_button("control-close")
-                .label("Close")
+                .label(words::CLOSE)
                 .on_click(cx.listener(|view, _, _, cx| {
                     view.control.refused = None;
                     cx.notify();
@@ -327,15 +314,11 @@ impl Settings {
 
     pub(super) fn shown_switch(&self) -> Shown {
         let access = self.control.access.as_ref();
-        access.map_or(Shown::Nothing, |access| {
-            words::shown(access, self.mac(), &self.control.denied())
-        })
+        access.map_or(Shown::Nothing, |access| words::shown(access, self.mac()))
     }
     pub(super) fn shown_codes(&self) -> Codes {
         let access = self.control.access.as_ref();
-        access.map_or(Codes::AllMade, |access| {
-            words::codes(access, self.mac(), &self.control.denied())
-        })
+        access.map_or(Codes::AllMade, |access| words::codes(access, self.mac()))
     }
     /// On, with nothing to say of any device's code or exemption: what it does not stop and who
     /// needs no face have the room.
@@ -357,7 +340,7 @@ impl Settings {
         row().child(title(words::TITLE)).child(switch)
     }
     /// The switch was clicked as it was drawn: `on` or off.
-    pub(super) fn switch_clicked(&mut self, on: bool, cx: &mut Context<Self>) {
+    fn switch_clicked(&mut self, on: bool, cx: &mut Context<Self>) {
         self.control.sheet = Some(match on {
             true => Sheet::TurnOff,
             false => Sheet::TurnOn(HashSet::new()),
@@ -368,7 +351,7 @@ impl Settings {
         row()
             .debug_selector(|| "control-switch-off-word".into())
             .child(title(words::TITLE))
-            .child(hint("Off", p))
+            .child(hint(words::OFF_WORD, p))
     }
 
     /// The switch, or what stands in its place.
@@ -419,7 +402,7 @@ impl Settings {
                 let again = retry.then(|| {
                     let save = named_button("control-save-off")
                         .primary()
-                        .label("Try to save it as off")
+                        .label(words::SAVE_AS_OFF)
                         .disabled(self.control.busy)
                         .on_click(cx.listener(|view, _, _, cx| view.no_longer_require_control(cx)));
                     row()
@@ -450,22 +433,17 @@ impl Settings {
                 hint(words::REMOTE_ACCESS_THEN, p).debug_selector(|| "control-remote-first".into()),
             ),
             Next::SetUp(devices) => {
-                let line = line(FACE_ID_FIRST);
+                let line = line(NeedsFirst::FaceId.title());
                 let line = match devices.as_slice() {
                     [] => line,
                     [one] => line.child(
-                        self.set_up_button(
-                            "control-first",
-                            format!("Set up {}…", one.text()),
-                            one,
-                            cx,
-                        )
-                        .primary(),
+                        self.set_up_button("control-first", NeedsFirst::FaceId.label(one), one, cx)
+                            .primary(),
                     ),
                     _ => line.child(
                         named_button("control-choose")
                             .primary()
-                            .label("Choose a device…")
+                            .label(words::CHOOSE_DEVICE)
                             .on_click(cx.listener(|view, _, _, cx| {
                                 view.control.choosing = !view.control.choosing;
                                 cx.notify();
@@ -490,7 +468,7 @@ impl Settings {
             Next::MakeCode(WithoutCode { by_face, exempt }) => {
                 let buttons: Vec<_> = (by_face.iter().enumerate())
                     .map(|(at, device)| {
-                        let label = format!("Make one for {}…", device.text());
+                        let label = NeedsFirst::RecoveryCode.label(device);
                         let make = self.code_button("control-first-code", label, device, cx);
                         if at == 0 { make.primary() } else { make }
                     })
@@ -501,7 +479,7 @@ impl Settings {
                     })
                     .collect();
                 card.child(
-                    line(RECOVERY_CODE_FIRST)
+                    line(NeedsFirst::RecoveryCode.title())
                         .child(div().flex().flex_col().gap_1().children(buttons)),
                 )
                 .children(exempt)
@@ -590,9 +568,8 @@ impl Settings {
         p: Palette,
         cx: &mut Context<Self>,
     ) -> Vec<Div> {
-        let cards = self.control.unsaved.iter().map(|unsaved| {
-            let (device, what) = (unsaved.device.clone(), unsaved.what);
-            let again = device_button("control-again", &device.id)
+        let cards = self.unsaved().into_iter().map(|(device, what)| {
+            let again = device_button(what.name(), &device.id)
                 .label(what.again())
                 .disabled(self.control.busy)
                 .on_click(cx.listener({
@@ -600,7 +577,7 @@ impl Settings {
                     move |view, _, _, cx| view.take_again(device.clone(), what, cx)
                 }));
             let again = match what {
-                Unsaved::Remove => again.danger(),
+                Unsaved::Remove { .. } => again.danger(),
                 _ => again.primary(),
             };
             let remove = (what.remove()).map(|label| self.remove_button(label, &device, cx));
@@ -608,46 +585,35 @@ impl Settings {
             marked(p.yellow, p)
                 .debug_selector(move || name)
                 .child(heading(&what.title(&device), p))
-                .children(what.lines().map(|line| hint(line, p)))
+                .children(what.lines().into_iter().map(|line| hint(line, p)))
                 .child(acts().children(remove).child(again))
         });
-        let cards: Vec<_> = cards.collect();
-        let noted = self.control.noted.iter().map(|device| {
-            let (require, forget) = (device.clone(), device.clone());
-            let name = format!("control-noted-{}", device.id);
-            marked(p.yellow, p)
-                .debug_selector(move || name)
-                .child(hint(words::noted_not_saved(device), p))
-                .child(
-                    acts()
-                        .child(self.remove_button("Remove this device…", device, cx))
-                        .child(
-                            device_button("control-require-noted", &device.id)
-                                .label("Require it again")
-                                .disabled(self.control.busy)
-                                .on_click(cx.listener(move |view, _, _, cx| {
-                                    view.require_again(require.clone(), cx)
-                                })),
-                        )
-                        // It may be an ended exemption's, whose key is still to be kept.
-                        .child(
-                            device_button("control-forget-noted", &device.id)
-                                .label(Act::Forget.label())
-                                .disabled(self.control.busy)
-                                .on_click(cx.listener(move |view, _, _, cx| {
-                                    view.ask_first(Take::Forget, forget.clone(), cx)
-                                })),
-                        ),
-                )
+        cards.collect()
+    }
+    /// What the host says it denies, one for each card.
+    pub(super) fn unsaved(&self) -> Vec<(Named, Unsaved)> {
+        let access = self.control.access.as_ref();
+        let devices = access.map_or(&[][..], |access| &access.devices);
+        let of_device = devices.iter().flat_map(|device| {
+            // One whose row is gone has no level.
+            let paired = self.is_paired(&device.device_id);
+            let view_only = paired && device.level == AccessLevel::ViewOnly;
+            let cards = Unsaved::of(&device.not_saved, view_only).into_iter();
+            cards.map(|what| (Named::of(device), what))
         });
-        cards.into_iter().chain(noted).collect()
+        of_device.collect()
+    }
+    fn is_paired(&self, id: &str) -> bool {
+        let remote = self.remote.as_ref();
+        let devices = remote.map_or(&[][..], |remote| &remote.devices);
+        devices.iter().any(|device| device.id == id)
     }
     fn take_again(&mut self, device: Named, what: Unsaved, cx: &mut Context<Self>) {
         match what {
             Unsaved::Forget => self.forget_control(device, cx),
-            Unsaved::ViewOnly | Unsaved::KeyKept => self.take_device(device, Unsaved::ViewOnly, cx),
-            Unsaved::Remove => self.take_device(device, Unsaved::Remove, cx),
-            Unsaved::Exemption { .. } => self.require_again(device, cx),
+            Unsaved::ViewOnly { .. } | Unsaved::Kept { .. } => self.lower_device(device, cx),
+            Unsaved::Remove { .. } => self.remove_device(device, cx),
+            Unsaved::Exemption => self.require_again(device, cx),
         }
     }
 
@@ -661,13 +627,6 @@ impl Settings {
         if access.not_allowed.is_empty() && access.not_allowed_more == 0 {
             return None;
         }
-        let paired = |id: &str| {
-            let devices = self
-                .remote
-                .as_ref()
-                .map_or(&[][..], |remote| &remote.devices);
-            devices.iter().any(|device| device.id == id)
-        };
         let rows = access.not_allowed.iter().map(|found| {
             let device = Named {
                 id: found.device_id.clone(),
@@ -676,17 +635,14 @@ impl Settings {
             let id = found.id.clone();
             let remove = device_button("control-remove-not-allowed", &found.id)
                 .danger()
-                .label("Remove")
+                .label(words::REMOVE)
                 .disabled(self.control.busy)
                 .on_click(cx.listener(move |view, _, _, cx| {
                     view.remove_control_not_allowed(id.clone(), cx)
                 }));
             row()
-                .child(
-                    heading(&Heading::of("Face ID for ", &device, ""), p)
-                        .font_weight(FontWeight::NORMAL),
-                )
-                .children((!paired(&found.device_id)).then(|| hint("Not paired", p)))
+                .child(heading(&words::face_id_for(&device), p).font_weight(FontWeight::NORMAL))
+                .children((!self.is_paired(&found.device_id)).then(|| hint(words::NOT_PAIRED, p)))
                 .child(remove)
         });
         let rows: Vec<_> = rows.collect();

@@ -60,12 +60,9 @@ fn qr_image(qr: &PhoneQr) -> Div {
 /// not drawn.
 pub(super) fn secret_qr(qr: &PhoneQr, p: Palette) -> Div {
     if !automation::listening() {
-        return qr_image(qr);
+        return qr_image(qr).debug_selector(|| "secret-qr".into());
     }
-    let hidden = hint(
-        "The code is hidden while this app is driven for testing.",
-        p,
-    );
+    let hidden = hint(crate::control_words::HIDDEN, p);
     div()
         .size(px(180.))
         .flex_none()

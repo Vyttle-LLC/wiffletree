@@ -1018,7 +1018,10 @@ impl Inbox {
             kind: "Face ID",
             dismiss,
             open: match note.kind {
-                ControlChangeKind::SwitchLost => settings::Settings::open_at_face_id,
+                // The device's card is there, if the host still denies it something.
+                ControlChangeKind::SwitchLost | ControlChangeKind::NotSaved => {
+                    settings::Settings::open_at_face_id
+                }
                 _ => settings::Settings::open_at_remote_access,
             },
         };

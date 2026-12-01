@@ -184,13 +184,23 @@ fn what_the_app_sends_by_itself_is_refused_quietly_and_not_tried_for_ever(cx: &m
 }
 
 /// The people an issue's page asks for, which only an issue with a tracker here has.
-#[test]
-fn an_issue_s_people_that_are_refused_leave_the_page_as_it_was() {
-    let source = include_str!("../../../issue_view.rs");
-    let asked = source.split("fn load_people").nth(1).unwrap();
-    let asked = asked.split("\n    }\n").next().unwrap();
-    assert!(asked.contains("if let Ok(people) = people.await"));
-    assert!(!asked.contains("toast") && !asked.contains("Err("));
+#[gpui::test]
+fn an_issue_s_people_are_refused_quietly(cx: &mut TestAppContext) {
+    let mut away = Away::new(cx);
+    away.settle();
+    let space = away.mac.ask(ask::snapshot()).spaces[0].id.clone();
+    let tracker: IssueTracker = serde_json::from_value(serde_json::json!({
+        "space_id": space, "tracker": "made-up", "prefix": "TIDE", "local": true, "login": null,
+        "issues": 1, "open": 1, "waiting": 0, "paused": 0, "synced_at": null, "error": null,
+    }))
+    .unwrap();
+    let id = IssueId::parse("TIDE-1").unwrap();
+    away.do_in(|view, window, cx| {
+        view.amend_snapshot(|snapshot| snapshot.issue_trackers.push(tracker));
+        view.share(window, cx);
+        view.handle(&Intent::OpenIssue(id), window, cx);
+    });
+    away.assert_quiet("people", |c| matches!(c, Command::IssuePeople { .. }));
 }
 
 #[gpui::test]

@@ -6,7 +6,7 @@ use crate::{
     terminal_words::{spelled, start_of_key},
     wording,
 };
-use std::{collections::HashSet, ops::Range};
+use std::ops::Range;
 use workspace_core::*;
 
 /// A sentence's parts, bold where `true`.
@@ -39,7 +39,7 @@ pub(crate) const CANNOT_TURN_ON: &str = "This version of Wiffletree can't turn i
 pub(crate) const REMOTE_ACCESS_THEN: &str =
     "Turn on remote access first. Then set up Face ID for a device.";
 pub(crate) const RETRY: &str = "Wiffletree doesn't try again by itself.";
-pub(crate) const NEEDS_NO_FACE: &str =
+const NEEDS_NO_FACE: &str =
     "It is set to Not required, so it needs no face. A recovery code is for its Face ID key.";
 /// What an Allow or an exemption that was not stored says.
 pub(crate) const NOTHING_CHANGED: &str = "Nothing was changed. It could not be saved.";
@@ -100,7 +100,7 @@ pub(crate) fn turn_it_off(problem: ControlSwitchProblem, available: bool) -> Str
 
 pub(crate) fn off_for_now() -> Runs {
     vec![
-        bold("Require Face ID could not be saved, so it is off only until Wiffletree restarts."),
+        bold(format!("{SWITCH_OFF_FOR_NOW}.")),
         plain(" Then what is stored counts again, and it may be on."),
     ]
 }
@@ -211,7 +211,7 @@ impl WithoutCode {
             exempt: lacking(ControlStanding::NotRequired),
         }
     }
-    pub(crate) fn is_empty(&self) -> bool {
+    fn is_empty(&self) -> bool {
         self.by_face.is_empty() && self.exempt.is_empty()
     }
     /// The one a single button is for.
@@ -250,22 +250,22 @@ pub(crate) enum Shown {
 }
 
 /// Whether this host has anything of Face ID for Control that a person may want to take away.
-pub(crate) fn something_stored(access: &ControlAccess) -> bool {
+fn something_stored(access: &ControlAccess) -> bool {
     (access.devices.iter())
         .any(|device| device.key_id.is_some() || device.standing != ControlStanding::NoKey)
 }
 
-/// What keeps the switch from going on, if anything does. `denied`: devices whose access was
-/// taken away and not saved, which are refused.
-fn next(access: &ControlAccess, mac: Mac, denied: &HashSet<String>) -> Option<Next> {
+/// Setting it up is not refused for what it is: it has Control and nothing in force, and nothing
+/// that was taken from it and not saved.
+fn can_be_set_up(device: &ControlDevice) -> bool {
+    controls(device) && device.standing == ControlStanding::NoKey && device.not_saved.is_empty()
+}
+
+/// What keeps the switch from going on, if anything does.
+fn next(access: &ControlAccess, mac: Mac) -> Option<Next> {
     if !access.devices.iter().any(has_key) {
-        let allowed = |device: &ControlDevice| {
-            controls(device)
-                && device.standing == ControlStanding::NoKey
-                && !denied.contains(&device.device_id)
-        };
         return Some(match mac.remote_on {
-            true => Next::SetUp(named(access, allowed)),
+            true => Next::SetUp(named(access, can_be_set_up)),
             false => Next::RemoteAccess,
         });
     }
@@ -276,7 +276,7 @@ fn next(access: &ControlAccess, mac: Mac, denied: &HashSet<String>) -> Option<Ne
     }
 }
 
-pub(crate) fn shown(access: &ControlAccess, mac: Mac, denied: &HashSet<String>) -> Shown {
+pub(crate) fn shown(access: &ControlAccess, mac: Mac) -> Shown {
     use ControlSwitchProblem::NotSaved;
     match (access.required, access.switch_problem) {
         (true, Some(problem)) => Shown::OnBecause(problem),
@@ -284,7 +284,7 @@ pub(crate) fn shown(access: &ControlAccess, mac: Mac, denied: &HashSet<String>) 
         (false, Some(NotSaved)) => {
             // Without remote access and a device nothing can be said of what comes next.
             let known = !mac.key_unread && (mac.remote_on || mac.has_devices);
-            let next = (access.available && known).then(|| next(access, mac, denied));
+            let next = (access.available && known).then(|| next(access, mac));
             Shown::OffForNow {
                 switch: next == Some(None),
                 retry: !mac.key_unread,
@@ -296,7 +296,7 @@ pub(crate) fn shown(access: &ControlAccess, mac: Mac, denied: &HashSet<String>) 
             true => Shown::Unavailable,
             false => Shown::Nothing,
         },
-        (false, _) => match next(access, mac, denied) {
+        (false, _) => match next(access, mac) {
             None => Shown::Off,
             Some(_) if !mac.remote_on && !mac.has_devices => Shown::Nothing,
             Some(next) => Shown::Next(next),
@@ -323,7 +323,7 @@ pub(crate) enum Codes {
         set_up: Vec<Named>,
     },
 }
-pub(crate) fn codes(access: &ControlAccess, mac: Mac, denied: &HashSet<String>) -> Codes {
+pub(crate) fn codes(access: &ControlAccess, mac: Mac) -> Codes {
     // Nothing is offered that this build refuses, and a problem is said before anything else.
     if !access.available || !access.required || access.switch_problem.is_some() {
         return Codes::AllMade;
@@ -340,10 +340,7 @@ pub(crate) fn codes(access: &ControlAccess, mac: Mac, denied: &HashSet<String>) 
         return Codes::AllMade;
     }
     let set_up = named(access, |device| {
-        mac.sets_up(access)
-            && controls(device)
-            && device.standing == ControlStanding::NoKey
-            && !denied.contains(&device.device_id)
+        mac.sets_up(access) && can_be_set_up(device)
     });
     Codes::None {
         set_up: if lacking.is_empty() { set_up } else { vec![] },
@@ -472,15 +469,13 @@ pub(crate) struct Cell {
 pub(crate) struct Around<'a> {
     pub(crate) access: &'a ControlAccess,
     pub(crate) mac: Mac,
-    /// Taking its access away was not saved, so all that gives is refused.
-    pub(crate) denied: bool,
     /// Not required was chosen for it and not saved.
     pub(crate) exempt_unsaved: bool,
     /// The milliseconds left of its check.
     pub(crate) left: Option<u64>,
 }
 
-pub(crate) fn key_name(key_id: &str) -> String {
+fn key_name(key_id: &str) -> String {
     format!("Key {}", start_of_key(key_id))
 }
 
@@ -546,7 +541,8 @@ pub(crate) fn cell(device: Option<&ControlDevice>, around: &Around) -> Cell {
             lines.push(acts(vec![Some(Act::Require), forget]));
             (Tone::Warning, "alert", "Not required".into(), lines)
         }
-        ControlStanding::NoKey if around.denied => {
+        // All that gives is refused.
+        ControlStanding::NoKey if !device.not_saved.is_empty() => {
             (Tone::Quiet, "eye", "No key".into(), vec![reads_only()])
         }
         ControlStanding::NoKey if around.exempt_unsaved => {
@@ -668,7 +664,7 @@ pub(crate) fn new_code(device: &Named) -> Question {
 }
 pub(crate) fn code_not_made(device: &Named) -> Question {
     Question {
-        asks: Heading::of("No recovery code was made for ", device, ""),
+        asks: no_code_made(device),
         explains: vec![plain(
             "It could not be saved. A code made before is as it was.",
         )],
@@ -693,8 +689,10 @@ pub(crate) struct Chosen {
     pub(crate) standing: ControlStanding,
 }
 pub(crate) fn choices(access: &ControlAccess) -> Vec<Chosen> {
-    let devices = access.devices.iter().filter(|device| controls(device));
+    // One that is refused what gives has no choice to make.
+    let devices = access.devices.iter();
     devices
+        .filter(|device| controls(device) && device.not_saved.is_empty())
         .map(|device| Chosen {
             device: Named::of(device),
             caption: match &device.key_id {
@@ -765,6 +763,80 @@ pub(crate) fn code_lines(code: &str) -> [String; 2] {
     let groups: Vec<_> = code.split('-').collect();
     let (first, rest) = groups.split_at(groups.len().min(4));
     [first.join("-"), rest.join("-")]
+}
+
+/// What keeps the switch from going on, as the host refuses it.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum NeedsFirst {
+    FaceId,
+    RecoveryCode,
+}
+impl NeedsFirst {
+    pub(crate) fn of(refusal: &str) -> Option<Self> {
+        let all = [Self::FaceId, Self::RecoveryCode];
+        all.into_iter().find(|first| first.title() == refusal)
+    }
+    pub(crate) fn title(self) -> &'static str {
+        match self {
+            Self::FaceId => FACE_ID_FIRST,
+            Self::RecoveryCode => RECOVERY_CODE_FIRST,
+        }
+    }
+    /// The button that does it, for one device.
+    pub(crate) fn label(self, device: &Named) -> String {
+        match self {
+            Self::FaceId => format!("Set up {}…", device.text()),
+            Self::RecoveryCode => format!("Make one for {}…", device.text()),
+        }
+    }
+}
+pub(crate) const CHOOSE_DEVICE: &str = "Choose a device…";
+pub(crate) const SAVE_AS_OFF: &str = "Try to save it as off";
+pub(crate) const OFF_WORD: &str = "Off";
+pub(crate) const REMOVE: &str = "Remove";
+pub(crate) const REMOVE_IPHONE: &str = "Remove this iPhone…";
+pub(crate) const DECLINE: &str = "Decline";
+pub(crate) const CANCEL: &str = "Cancel";
+pub(crate) const CLOSE: &str = "Close";
+pub(crate) const NEW_CODE: &str = "New code";
+pub(crate) const SHOW_NEW_CODE: &str = "Show a new code";
+pub(crate) const SCAN: &str = "Scan this with that iPhone";
+pub(crate) const REQUIRE: &str = "Require Face ID";
+pub(crate) const READ_ONLY: &str = "Read only";
+pub(crate) const NOT_REQUIRED: &str = "Not required";
+pub(crate) const FACE_ID: &str = "Face ID";
+pub(crate) const SAVED_IT: &str = "I saved it";
+pub(crate) const NOT_PAIRED: &str = "Not paired";
+pub(crate) const HIDDEN: &str = "The code is hidden while this app is driven for testing.";
+
+pub(crate) fn set_up_title(device: &Named) -> Heading {
+    Heading::of("Set up Face ID for ", device, "")
+}
+pub(crate) fn code_used(device: &Named) -> Heading {
+    Heading::of("The code was used for ", device, "")
+}
+pub(crate) fn what_does_it_say(device: &Named) -> Heading {
+    let asks = ". What does the iPhone in your hand say?";
+    Heading::of("The code was used for ", device, asks)
+}
+pub(crate) fn allow(host: &str) -> String {
+    format!("It says {host} has its key, Allow")
+}
+pub(crate) fn another_key_title(device: &Named) -> Heading {
+    Heading::of("Another key was offered with the code for ", device, "")
+}
+pub(crate) fn is_set_up(device: &Named) -> Heading {
+    Heading::of("Face ID is set up for ", device, "")
+}
+/// Over what is not known to be refused, and what is not allowed on this Mac.
+pub(crate) fn face_id_for(device: &Named) -> Heading {
+    Heading::of("Face ID for ", device, "")
+}
+pub(crate) fn nothing_allowed(device: &Named) -> Heading {
+    Heading::of("Nothing was allowed for ", device, "")
+}
+pub(crate) fn no_code_made(device: &Named) -> Heading {
+    Heading::of("No recovery code was made for ", device, "")
 }
 
 /// The setup card's lines.
@@ -840,87 +912,134 @@ pub(crate) fn a_new_code_helps(error: &str) -> bool {
     error == REQUEST_GONE
 }
 
-/// What was taken away and holds only until the host restarts.
+/// What was taken away and holds only until the host restarts, as one card says it. `key` and
+/// `exemption`: that one's deletion was not saved either.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum Unsaved {
     Forget,
+    Exemption,
     /// Its level.
-    ViewOnly,
-    /// Its level was stored, and its key's deletion was not.
-    KeyKept,
-    Remove,
-    Exemption {
-        had_key: bool,
+    ViewOnly {
+        key: bool,
+        exemption: bool,
+    },
+    /// Its level was stored.
+    Kept {
+        key: bool,
+        exemption: bool,
+    },
+    Remove {
+        exemption: bool,
     },
 }
-/// What is said of a device of which only the Inbox's note tells, not whether it was its key or
-/// its exemption.
-pub(crate) fn noted_not_saved(device: &Named) -> String {
-    let said = note(&ControlNote {
-        id: String::new(),
-        kind: ControlChangeKind::NotSaved,
-        device_name: device.name.name.clone(),
-        short_id: device.name.id.clone(),
-        at: 0,
-        more: None,
-    });
-    joined(&said).0
-}
 impl Unsaved {
+    /// The cards of what the host says it denies the device, whose row says View only if
+    /// `view_only`.
+    pub(crate) fn of(not_saved: &[ControlUnsaved], view_only: bool) -> Vec<Self> {
+        let has = |what| not_saved.contains(&what);
+        let key = has(ControlUnsaved::Key);
+        let exemption = has(ControlUnsaved::Exemption);
+        if has(ControlUnsaved::Row) {
+            return vec![Self::Remove { exemption }];
+        }
+        if has(ControlUnsaved::Level) {
+            return vec![Self::ViewOnly { key, exemption }];
+        }
+        if view_only && (key || exemption) {
+            return vec![Self::Kept { key, exemption }];
+        }
+        let each = [(key, Self::Forget), (exemption, Self::Exemption)];
+        let listed = each.into_iter().filter(|(listed, _)| *listed);
+        listed.map(|(_, what)| what).collect()
+    }
     pub(crate) fn title(self, device: &Named) -> Heading {
         let (before, after) = match self {
             Self::Forget => ("Forgetting the key of ", " was not saved"),
-            Self::ViewOnly => ("Changing ", " to View only was not saved"),
-            Self::KeyKept => ("", " is View only."),
-            Self::Remove => ("Removing ", " was not saved"),
-            Self::Exemption { .. } => ("Requiring Face ID again for ", " was not saved"),
+            Self::ViewOnly { .. } => ("Changing ", " to View only was not saved"),
+            Self::Kept { .. } => ("", " is View only."),
+            Self::Remove { .. } => ("Removing ", " was not saved"),
+            Self::Exemption => ("Requiring Face ID again for ", " was not saved"),
         };
         Heading::of(before, device, after)
     }
-    pub(crate) fn lines(self) -> [String; 2] {
-        let so = match self {
-            Self::Forget => "The key is refused only until Wiffletree restarts.",
-            Self::ViewOnly => "It counts as View only, but only until Wiffletree restarts.",
-            Self::KeyKept => {
-                "Its key could not be deleted: it is refused only until Wiffletree restarts."
-            }
-            Self::Remove => "It counts as unpaired, but only until Wiffletree restarts.",
-            Self::Exemption { had_key: true } => {
-                "Not required doesn't count for it, and its key doesn't either, but only until Wiffletree restarts."
-            }
-            Self::Exemption { had_key: false } => {
-                "Not required doesn't count for it, but only until Wiffletree restarts."
-            }
+    pub(crate) fn lines(self) -> Vec<&'static str> {
+        const KEY_KEPT: &str =
+            "Its key could not be deleted: it is refused only until Wiffletree restarts.";
+        const NO_FACE: &str = "After a restart Not required may count again, with no face.";
+        let (lines, then): (Vec<_>, _) = match self {
+            Self::Forget => (
+                vec!["The key is refused only until Wiffletree restarts. It keeps trying to save it."],
+                vec!["After a restart it may count again, with its face."],
+            ),
+            // Whether it has a key can't be told while this is denied.
+            Self::Exemption => (
+                vec![
+                    "Not required doesn't count for it, and a key it has doesn't either, but only until Wiffletree restarts. It keeps trying to save it.",
+                ],
+                vec![NO_FACE],
+            ),
+            Self::ViewOnly { key, exemption } => (
+                vec![
+                    "It counts as View only, but only until Wiffletree restarts. It keeps trying to save it.",
+                    "After a restart it may have Control again.",
+                ],
+                [(key, KEY_KEPT), (exemption, NO_FACE)]
+                    .into_iter()
+                    .filter_map(|(listed, line)| listed.then_some(line))
+                    .collect(),
+            ),
+            Self::Kept { key, exemption } => (
+                vec![],
+                [
+                    (key, KEY_KEPT),
+                    (
+                        key,
+                        "The key may still be stored. It counts again only if you set Control.",
+                    ),
+                    (
+                        exemption,
+                        "Not required could not be deleted: it counts for nothing, but only until Wiffletree restarts.",
+                    ),
+                    (
+                        exemption,
+                        "Not required may still be stored. If you set Control after a restart, it needs no face.",
+                    ),
+                ]
+                .into_iter()
+                .filter_map(|(listed, line)| listed.then_some(line))
+                .collect(),
+            ),
+            Self::Remove { exemption } => (
+                vec![
+                    "It counts as unpaired, but only until Wiffletree restarts. It keeps trying to save it.",
+                    "After a restart it may be paired again, with what it had.",
+                ],
+                if exemption { vec![NO_FACE] } else { vec![] },
+            ),
         };
-        let after = match self {
-            Self::Forget => "After a restart it may count again, with its face.",
-            Self::ViewOnly => "After a restart it may have Control again.",
-            Self::KeyKept => {
-                "The key may still be stored. It counts again only if you set Control."
-            }
-            Self::Remove => "After a restart it may be paired again, with what it had.",
-            Self::Exemption { .. } => "After a restart Not required may count again, with no face.",
-        };
-        let so = match self {
-            Self::KeyKept => so.into(),
-            _ => format!("{so} It keeps trying to save it."),
-        };
-        [so, after.into()]
+        lines.into_iter().chain(then).collect()
+    }
+    /// What Again is named by: a device can have two of these cards.
+    pub(crate) fn name(self) -> &'static str {
+        match self {
+            Self::Exemption => "control-again-require",
+            _ => "control-again",
+        }
     }
     pub(crate) fn again(self) -> &'static str {
         match self {
             Self::Forget => "Forget it again",
-            Self::ViewOnly | Self::KeyKept => "View only again",
-            Self::Remove => "Remove again",
-            Self::Exemption { .. } => "Require it again",
+            Self::ViewOnly { .. } | Self::Kept { .. } => "View only again",
+            Self::Remove { .. } => "Remove again",
+            Self::Exemption => Act::Require.label(),
         }
     }
     /// The other way out it offers.
     pub(crate) fn remove(self) -> Option<&'static str> {
         match self {
-            Self::Forget => Some("Remove this iPhone…"),
-            Self::Exemption { .. } => Some("Remove this device…"),
-            Self::ViewOnly | Self::KeyKept | Self::Remove => None,
+            Self::Forget => Some(REMOVE_IPHONE),
+            Self::Exemption => Some("Remove this device…"),
+            Self::ViewOnly { .. } | Self::Kept { .. } | Self::Remove { .. } => None,
         }
     }
 }
