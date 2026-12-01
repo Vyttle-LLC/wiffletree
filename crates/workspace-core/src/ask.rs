@@ -117,6 +117,9 @@ pub fn dismiss_model_notes() -> Ask<ModelSelection> {
 pub fn skill_history(skill: Skill) -> Ask<skills::History> {
     Ask::new(Command::SkillHistory { skill })
 }
+pub fn council_history(slug: String) -> Ask<skills::History> {
+    Ask::new(Command::CouncilHistory { slug })
+}
 pub fn skill_merge_review(skill: Skill, entry: String) -> Ask<skills::MergeReview> {
     Ask::new(Command::SkillMergeReview { skill, entry })
 }

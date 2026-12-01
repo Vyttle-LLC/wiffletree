@@ -268,6 +268,24 @@ impl Host {
                 });
             }
         }
+        // A member on `other` has no provider until its council is convened on a ticket.
+        for council in self.skills().councils() {
+            let Ok(text) = council.parsed() else {
+                continue;
+            };
+            for (at, member) in text.header.members.iter().enumerate() {
+                let checked = crate::councils::member_text(&council, &text, &member.duty);
+                let named: Vec<String> = (listing.named_in(&checked))
+                    .map(|skill| skill.name.clone())
+                    .collect();
+                for skill in (listing.skills.iter_mut()).filter(|s| named.contains(&s.name)) {
+                    skill.uses.push(SkillUse {
+                        by: format!("{}'s member {}", text.header.name, at + 1),
+                        provider: member.provider.provider(),
+                    });
+                }
+            }
+        }
         listing
     }
     /// Refuses to start an agent on `provider` whose `text` names an installed skill that

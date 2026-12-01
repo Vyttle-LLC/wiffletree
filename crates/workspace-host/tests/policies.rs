@@ -116,7 +116,8 @@ fn current(role: Role) -> Value {
         | Role::JobRun
         | Role::Compiler
         | Role::Evaluator
-        | Role::Conversation => codex_fixed(role),
+        | Role::Conversation
+        | Role::CouncilMember => codex_fixed(role),
     }
 }
 

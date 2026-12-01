@@ -6,6 +6,7 @@ use workspace_core::skills::installed::{InstalledSkill, InstalledSkills};
 /// How many skills show until the human asks for all.
 const FOLDED: usize = 8;
 const CHECK_COVERS: &str = "Before an agent starts, Wiffletree checks that its provider has each skill its instructions name, in backticks such as `nix` or as plugin:skill such as reviso:style. A plain word is never a skill's name, and a name no CLI has here isn't checked.";
+const WORKSPACE_ROWS: &str = "The marks show the providers the Workspace's rows in Who runs what use. A Space that overrides a verifier's row is checked against its own row when its review starts.";
 
 /// Skills named on a provider that lacks them first, then those in use, then the rest, each by
 /// name.
@@ -86,6 +87,7 @@ impl BehaviorsPage {
             .children(rows.map(|skill| Self::installed_row(skill, p)))
             .children(more)
             .child(hint(CHECK_COVERS, p).pt_1())
+            .child(hint(WORKSPACE_ROWS, p))
     }
 
     fn installed_row(skill: &InstalledSkill, p: Palette) -> Div {

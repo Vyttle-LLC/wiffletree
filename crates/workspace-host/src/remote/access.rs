@@ -49,6 +49,7 @@ pub(crate) fn row(command: &Command) -> Row {
         | Command::CheckStorageMove { .. }
         | Command::ComparePausedFile { .. }
         | Command::SkillHistory { .. }
+        | Command::CouncilHistory { .. }
         | Command::SkillMergeReview { .. }
         | Command::BehaviorCatalog
         | Command::LayerValues { .. }
@@ -207,6 +208,11 @@ pub(crate) fn row(command: &Command) -> Row {
         | Command::SaveSkillRules { .. }
         | Command::ResetSkill { .. }
         | Command::RestoreSkill { .. }
+        | Command::SaveCouncil { .. }
+        | Command::SaveCouncilRules { .. }
+        | Command::ResetCouncil { .. }
+        | Command::RestoreCouncil { .. }
+        | Command::DeleteCouncil { .. }
         | Command::SetUpSettingsRepository { .. }
         | Command::JoinSettingsRepository { .. }
         | Command::SyncNow

@@ -507,6 +507,171 @@ fn the_brain_compiler_row_is_optional_last_with_no_skip_and_no_small_work_line()
     );
 }
 
+fn council_line() -> Line {
+    Line {
+        first: profile(Provider::Claude, "opus", "high"),
+        then: Then::Model(sol()),
+    }
+}
+
+#[test]
+fn a_table_from_before_the_council_row_loads_unchanged_with_none() {
+    let saved = serde_json::to_string(&table()).unwrap();
+    let mut loaded: ModelSelection = serde_json::from_str(&saved).unwrap();
+    loaded.fit(&VerificationSettings::default());
+    assert!(loaded.row(&Job::Council).is_none());
+    assert!(!loaded.copied.contains(&"Council".to_owned()));
+    loaded.validate().unwrap();
+    let refused = (loaded.for_space(None, &[], &BTreeSet::new()))
+        .resolve_member(
+            "Code council",
+            Provider::Claude,
+            IfSpent::Wait,
+            &limits(&[], &BTreeSet::new()),
+            &when,
+        )
+        .unwrap_err();
+    assert_eq!(
+        refused.to_string(),
+        "There is no Council row in Who runs what, so Code council cannot be convened. Choose one on the Models page."
+    );
+}
+
+#[test]
+fn the_council_row_comes_after_the_pr_keeper_and_takes_no_skip_small_work_or_second_row() {
+    let mut table = table();
+    table.set_council_row(Some(council_line()));
+    table.set_keeper(Some(council_line()));
+    table.validate().unwrap();
+    table.fit(&VerificationSettings::default());
+    let names: Vec<String> = table.jobs.iter().map(|row| row.job.name()).collect();
+    let at = |name: &str| names.iter().position(|n| n == name).unwrap();
+    assert_eq!(at("Council"), at("PR keeper") + 1);
+    assert_eq!(at("Assistant"), at("Council") + 1);
+
+    let mut skipping = table.clone();
+    skipping.row_mut(&Job::Council).unwrap().main.then = Then::Skip;
+    assert_eq!(
+        skipping.validate().unwrap_err().to_string(),
+        "Council: only reviews can be skipped. Choose a Codex model or wait."
+    );
+    let mut small = table.clone();
+    small.row_mut(&Job::Council).unwrap().small = Some(council_line());
+    assert_eq!(
+        small.validate().unwrap_err().to_string(),
+        "The Council row has no small-work line"
+    );
+    let mut twice = table.clone();
+    twice.jobs.push(twice.row(&Job::Council).unwrap().clone());
+    assert_eq!(
+        twice.validate().unwrap_err().to_string(),
+        "The Council has two rows"
+    );
+    // A Space's row keeps the same rules.
+    let saved = table.jobs.clone();
+    let space_small = JobRow {
+        job: Job::Council,
+        main: council_line(),
+        small: Some(council_line()),
+    };
+    assert!(validate_space_rows(&[space_small], &saved).is_err());
+    assert_eq!(
+        Job::for_role(Role::CouncilMember, None, &VerificationSettings::default()),
+        Some(Job::Council)
+    );
+}
+
+#[test]
+fn a_member_takes_only_the_council_rows_choice_on_its_own_provider() {
+    let mut mac = table();
+    mac.set_council_row(Some(council_line()));
+    let signed_in = BTreeSet::new();
+    let resolved = |table: &SpaceTable, provider, if_spent, quotas: &[QuotaReading]| {
+        table.resolve_member(
+            "Code council",
+            provider,
+            if_spent,
+            &limits(quotas, &signed_in),
+            &when,
+        )
+    };
+    let here = mac.for_space(None, &[], &signed_in);
+    let MemberPick::Starts(pick) = resolved(&here, Provider::Codex, IfSpent::Wait, &[]).unwrap()
+    else {
+        panic!("starts");
+    };
+    assert_eq!((pick.profile, pick.waits), (sol(), false));
+    assert_eq!(
+        pick.reason,
+        "Code council's Codex member: the Council row's Codex choice, GPT 6.1 Sol · high."
+    );
+    // Claude spent: a waiting council pins the member to Claude; a skipping one leaves it out.
+    let spent = claude_weekly(96.);
+    let MemberPick::Starts(pick) =
+        resolved(&here, Provider::Claude, IfSpent::Wait, &spent).unwrap()
+    else {
+        panic!("waits");
+    };
+    assert_eq!(pick.profile.provider, Provider::Claude);
+    assert!(pick.waits);
+    assert_eq!(pick.until, Some(MONDAY));
+    let MemberPick::LeftOut(why) =
+        resolved(&here, Provider::Claude, IfSpent::Skip, &spent).unwrap()
+    else {
+        panic!("left out");
+    };
+    assert!(why.starts_with("Claude's weekly limit is at 96%"), "{why}");
+    // A row with no Codex choice refuses the Codex member.
+    let mut claude_only = mac.clone();
+    claude_only.row_mut(&Job::Council).unwrap().main.then = Then::Wait;
+    let refused = resolved(
+        &claude_only.for_space(None, &[], &signed_in),
+        Provider::Codex,
+        IfSpent::Wait,
+        &[],
+    )
+    .unwrap_err();
+    assert_eq!(
+        refused.to_string(),
+        "The Council row has no Codex choice for Code council's Codex member. Choose one on the Models page."
+    );
+    // A Space's Council row overrides this Mac's.
+    let space_row = JobRow {
+        job: Job::Council,
+        main: Line {
+            first: profile(Provider::Codex, "gpt-6.1-sol", "medium"),
+            then: Then::Wait,
+        },
+        small: None,
+    };
+    let sage = mac.for_space(Some("Sage"), &[space_row], &signed_in);
+    let MemberPick::Starts(pick) = resolved(&sage, Provider::Codex, IfSpent::Wait, &[]).unwrap()
+    else {
+        panic!("starts");
+    };
+    assert_eq!(pick.profile.effort, "medium");
+    assert!(
+        pick.reason.contains("Sage's Council row"),
+        "{}",
+        pick.reason
+    );
+    // Signed out: left out, never moved to the other provider.
+    let codex_out = BTreeSet::from([Provider::Codex]);
+    let left = here
+        .resolve_member(
+            "Code council",
+            Provider::Codex,
+            IfSpent::Wait,
+            &limits(&[], &codex_out),
+            &when,
+        )
+        .unwrap();
+    assert_eq!(
+        left,
+        MemberPick::LeftOut("Codex is not signed in on this Mac".into())
+    );
+}
+
 fn skipping_reviewer() -> JobRow {
     JobRow {
         job: Job::Verifier {

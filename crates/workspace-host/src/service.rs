@@ -148,7 +148,13 @@ fn recover_unfinished_turns(host: &mut Host) -> Result<()> {
                 let mut runtime = host.session_runtime(session)?;
                 runtime.last_error = Some(STOPPED_UNEXPECTEDLY.into());
                 host.save_runtime(&runtime)?;
-                host.set_status(session, Status::Disconnected)?;
+                // A council member is read-only, so `Host::recover` queued its input again and
+                // its turn simply runs again.
+                let status = match host.session(session)?.role {
+                    Role::CouncilMember => Status::Ready,
+                    _ => Status::Disconnected,
+                };
+                host.set_status(session, status)?;
             } else {
                 let session = host.session(session)?;
                 host.compaction_ended(&session, run, CompactionResult::Interrupted, None, None)?;
@@ -2097,6 +2103,7 @@ impl Actor {
                     name.as_str(),
                     "assign_ticket"
                         | "verify_ticket"
+                        | "convene_council"
                         | "accept_ticket"
                         | "close_ticket"
                         | "publish_ticket"
@@ -3403,6 +3410,13 @@ impl Actor {
                     if session.role == Role::Conversation {
                         return self.conversation_tool(&session, &name, &args, &reply);
                     }
+                    if session.role == Role::CouncilMember {
+                        ensure!(
+                            name == "reply_to_council",
+                            "A council member's only tool is reply_to_council"
+                        );
+                        return self.host.reply_to_council(&session, &args).map(Some);
+                    }
                     if session.role.is_thread() {
                         // Repository reads run git, so they answer from off the host thread.
                         if name == "search_repositories" || name == "read_repository_file" {
@@ -4152,6 +4166,15 @@ impl Actor {
                     let stopped = stop_reason.as_deref();
                     self.host
                         .evaluation_turn_ended(id, stopped, error.as_deref(), waits)?;
+                }
+                // A council member that finished a turn without its reply is told once, then
+                // left out; a failed or stopped turn is not counted.
+                if session.role == Role::CouncilMember
+                    && error.is_none()
+                    && stop_reason.is_none()
+                    && !start_again
+                {
+                    self.host.council_turn_ended(&session)?;
                 }
                 self.settle_check_ins(&session)?;
                 if start_again {
@@ -5779,6 +5802,9 @@ impl Actor {
         if evaluator.is_some() {
             self.host.evaluation_turn_started(&session.id)?;
         }
+        if session.role == Role::CouncilMember {
+            self.host.council_turn_started(&session.id)?;
+        }
         let push_branch = self
             .host
             .push_branch(&session, runtime.ticket_id.as_deref())?;
@@ -6484,6 +6510,42 @@ echo '{"type":"result","subtype":"success","is_error":false,"result":"SECRET REP
     }
 
     /// An actor with one active turn and no provider process behind it.
+    #[test]
+    fn a_council_member_a_restart_interrupted_runs_again_rather_than_waiting_for_reconciliation() {
+        let home = tempfile::tempdir().unwrap();
+        let mut host = Host::open_set_up(home.path()).unwrap();
+        host.create_project("Council").unwrap();
+        let coordinator = host.sessions().unwrap().remove(0);
+        let unfinished = |host: &mut Host, role| {
+            let session = host
+                .create_session(
+                    &coordinator.project_id,
+                    &coordinator.id,
+                    None,
+                    "Agent",
+                    role,
+                    Provider::Claude,
+                )
+                .unwrap();
+            host.db
+                .execute(
+                    "INSERT INTO provider_runs(id,session_id,messages,started_at,detail) VALUES (?1,?2,'[]',?3,'{}')",
+                    params![new_id(), session.id, now()],
+                )
+                .unwrap();
+            host.set_status(&session.id, Status::Working).unwrap();
+            session.id
+        };
+        let member = unfinished(&mut host, Role::CouncilMember);
+        let implementer = unfinished(&mut host, Role::Implementer);
+        recover_unfinished_turns(&mut host).unwrap();
+        assert_eq!(host.session(&member).unwrap().status, Status::Ready);
+        assert_eq!(
+            host.session(&implementer).unwrap().status,
+            Status::Disconnected
+        );
+    }
+
     fn actor_with_turn() -> (tempfile::TempDir, Actor, String, String) {
         let (home, actor, session, run, _, _) = actor_with_signals();
         (home, actor, session, run)

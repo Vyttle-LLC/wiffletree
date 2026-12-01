@@ -10,6 +10,7 @@ mod client;
 mod compile;
 mod context;
 mod control;
+pub mod council;
 pub mod data_dir;
 #[cfg(target_os = "macos")]
 pub mod device_key;
@@ -117,9 +118,13 @@ pub enum Role {
     /// Assistant's tools and none of the coordination tools. It parents the coordinators of the
     /// work it starts.
     Conversation,
+    /// One member of a council `convene_council` started on a ticket: read-only in the
+    /// council's own worktrees, with `reply_to_council` as its only tool. Only the host starts
+    /// one.
+    CouncilMember,
 }
 impl Role {
-    pub const ALL: [Self; 12] = [
+    pub const ALL: [Self; 13] = [
         Self::ProjectOrchestrator,
         Self::TaskOrchestrator,
         Self::Implementer,
@@ -132,6 +137,7 @@ impl Role {
         Self::Compiler,
         Self::Evaluator,
         Self::Conversation,
+        Self::CouncilMember,
     ];
     pub fn label(self) -> &'static str {
         match self {
@@ -147,6 +153,7 @@ impl Role {
             Self::Compiler => "Brain compiler",
             Self::Evaluator => "UI evaluator",
             Self::Conversation => "Assistant",
+            Self::CouncilMember => "Council member",
         }
     }
     pub fn is_worker(self) -> bool {
@@ -159,6 +166,7 @@ impl Role {
                 | Self::Compiler
                 | Self::Evaluator
                 | Self::Conversation
+                | Self::CouncilMember
         )
     }
     /// A thread of the assistant or a job's run: owned by a Space, read-only but for its
@@ -203,7 +211,8 @@ impl Skill {
             Role::Tester | Role::Reviewer => Self::Reviewing,
             Role::Keeper => Self::KeepingAPr,
             Role::Assistant | Role::JobRun | Role::Conversation => Self::Assisting,
-            Role::Compiler | Role::Evaluator => return None,
+            // A council member gets its council's skill instead of a role's.
+            Role::Compiler | Role::Evaluator | Role::CouncilMember => return None,
         })
     }
     pub fn name(self) -> &'static str {
@@ -1112,6 +1121,9 @@ pub struct Snapshot {
     pub keeper_parts: BTreeMap<String, KeeperPart>,
     #[serde(default)]
     pub skills: Vec<SkillState>,
+    /// The council skills, stock ones first, each with its warnings.
+    #[serde(default)]
+    pub councils: Vec<council::CouncilSkill>,
     /// The fixed core instructions of the running host, in the order it sends them.
     #[serde(default)]
     pub core_instructions: Vec<skills::CoreInstructions>,
@@ -2367,6 +2379,16 @@ pub struct Ticket {
     /// Where the coordinator last gave or took back its word, so it is not asked there.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub word_head: Option<WordHead>,
+    /// The councils convened on the ticket, oldest first. No council's result accepts,
+    /// verifies, publishes or merges a ticket.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub councils: Vec<council::CouncilResult>,
+}
+impl Ticket {
+    /// The council running on the ticket, if any; one runs at a time.
+    pub fn running_council(&self) -> Option<&council::CouncilResult> {
+        self.councils.iter().find(|c| c.is_running())
+    }
 }
 /// The PR keeper's record of a ticket.
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
@@ -4801,6 +4823,43 @@ pub enum Command {
     SkillHistory {
         skill: Skill,
     },
+    /// Saves a council's whole text, its header and its instructions: a new council of the
+    /// human's own without `slug`, else that council's text, a rewrite for a stock one, into
+    /// whose end its rules move. Refuses a header the rules refuse, more than `MAX_SKILL_TEXT`
+    /// characters, or a name another council has; answers with the `CouncilSkill`, with a
+    /// warning for each member whose text names an installed skill its provider lacks. Only the
+    /// human's client sends it.
+    SaveCouncil {
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        slug: Option<String>,
+        text: String,
+    },
+    /// Saves the human's rules for a stock council, an empty text removing them; answers with
+    /// the `CouncilSkill`. Only the human's client sends it.
+    SaveCouncilRules {
+        slug: String,
+        rules: String,
+    },
+    /// Returns a stock council to its stock text with no rules; answers with the
+    /// `CouncilSkill`. Only the human's client sends it.
+    ResetCouncil {
+        slug: String,
+    },
+    /// Makes the state a council's history entry holds current, as a new entry; answers with
+    /// the `CouncilSkill`. Only the human's client sends it.
+    RestoreCouncil {
+        slug: String,
+        entry: String,
+    },
+    /// Deletes a council of the human's own, keeping its history; answers with null. Only the
+    /// human's client sends it.
+    DeleteCouncil {
+        slug: String,
+    },
+    /// Read-only: a council's history, newest first, as `SkillHistory` answers it.
+    CouncilHistory {
+        slug: String,
+    },
     /// Replaces the human's rules with a rewrite of the stock text, starting as the stock text
     /// and the rules, based on the stock text; answers with the `SkillState`. Only the human's
     /// client sends it.
@@ -5192,6 +5251,7 @@ impl Command {
             | Self::CheckStorageMove { .. }
             | Self::ComparePausedFile { .. }
             | Self::SkillHistory { .. }
+            | Self::CouncilHistory { .. }
             | Self::BehaviorCatalog
             | Self::LayerValues { .. }
             | Self::SpaceModels { .. }
@@ -5352,6 +5412,11 @@ impl Command {
             | Self::SaveSkillRules { .. }
             | Self::ResetSkill { .. }
             | Self::RestoreSkill { .. }
+            | Self::SaveCouncil { .. }
+            | Self::SaveCouncilRules { .. }
+            | Self::ResetCouncil { .. }
+            | Self::RestoreCouncil { .. }
+            | Self::DeleteCouncil { .. }
             | Self::SetLayerValues { .. }
             | Self::SetSpaceModels { .. }
             | Self::SetUpSettingsRepository { .. }

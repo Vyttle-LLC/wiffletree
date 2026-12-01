@@ -715,8 +715,11 @@ impl ModelsPage {
     ) -> impl IntoElement {
         let catalog = self.catalog.clone();
         let may_skip = which.then && matches!(job, Job::Verifier { .. });
+        // The Council row is one choice on each provider, so its other choice is none, not wait.
+        let council = *job == Job::Council;
         let label = match (&current, which) {
             (Some(profile), _) => models::cell_label(&catalog, profile),
+            (None, Cell { then: true, .. }) if council => "No model".to_owned(),
             (None, Cell { then: true, .. }) if skips => "skip".to_owned(),
             (None, Cell { then: true, .. }) => "wait".to_owned(),
             (None, Cell { small: true, .. }) => "same".to_owned(),
@@ -734,9 +737,10 @@ impl ModelsPage {
             })
             .collect();
         let none = match which {
+            Cell { then: true, .. } if council => Some("No model on this provider"),
             Cell { then: true, .. } => Some("Wait for the reset"),
             Cell { small: true, .. } => Some("Same as the first line"),
-            _ if matches!(job, Job::Keeper | Job::Compiler) => Some("No model"),
+            _ if matches!(job, Job::Keeper | Job::Compiler | Job::Council) => Some("No model"),
             _ if *job == Job::Job => Some("Same as the Assistant row"),
             _ => None,
         };
@@ -997,8 +1001,9 @@ impl ModelsPage {
                             )
                             .child(line(main, cx)),
                     )
-                    // A compile is one run, so the Brain compiler has no small-work line.
-                    .when(row.job != Job::Compiler, |lines| {
+                    // A compile is one run, so the Brain compiler has no small-work line, and
+                    // neither has the Council: a council is not small work.
+                    .when(!matches!(row.job, Job::Compiler | Job::Council), |lines| {
                         lines.child(
                             div()
                                 .flex()
@@ -1072,6 +1077,14 @@ impl ModelsPage {
         let missing = |job: &Job| !rows.iter().any(|(row, _)| row.job.is(job));
         if missing(&Job::Keeper) {
             table = table.child(self.keeper_placeholder(p, cx));
+        }
+        if self.scope.is_none() && missing(&Job::Council) {
+            table = table.child(self.optional_placeholder(
+                &Job::Council,
+                "No Council row: no council can be convened.",
+                p,
+                cx,
+            ));
         }
         if missing(&Job::Job) {
             table = table.child(self.job_placeholder(p, cx));
@@ -1679,6 +1692,10 @@ fn job_label(job: &Job, verifiers: &[VerifierConfig]) -> (String, String) {
         Job::Implementer => ("Implementer".into(), "Writes the change".into()),
         Job::Tester => ("Tester".into(), "Runs build, lint, tests".into()),
         Job::Keeper => ("PR keeper".into(), "Fixes conflicts, sorts comments".into()),
+        Job::Council => (
+            "Council".into(),
+            "Council members, each on its own provider's choice".into(),
+        ),
         Job::Assistant => (
             "Assistant".into(),
             "Your conversation, issue threads and loops".into(),

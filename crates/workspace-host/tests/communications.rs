@@ -366,7 +366,7 @@ fn a_requested_provider_never_moves_to_the_other_and_is_refused_where_it_cannot_
     .unwrap_err();
     assert_eq!(
         format!("{error:#}"),
-        "That row has no Codex choice. Rows with one: Coordinator, Implementer, Tester, Tests, Regressions, Assistant."
+        "That row has no Codex choice. Rows with one: Coordinator, Implementer, Tester, Tests, Regressions, Council, Assistant."
     );
     // A provider not signed in on this Mac refuses, and nothing starts on Claude.
     let signed_out = ProviderStatus {
@@ -632,7 +632,8 @@ fn the_coordinator_receives_the_model_configuration_and_workers_do_not() {
             "Tester",
             "Tests",
             "Correctness",
-            "Regressions"
+            "Regressions",
+            "Council"
         ]
     );
     let correctness = &model["jobs"][4];

@@ -27,7 +27,8 @@ pub(super) struct VerifierEditor {
 }
 
 /// The warning under a verifier whose instruction names an installed skill the provider its row
-/// resolves to does not have, as saving it shows: the review it is in is refused until then.
+/// resolves to does not have, as saving it shows: the review it is in is refused until then. It
+/// reads the Workspace's row, and says so; a Space's own row is checked when its review starts.
 fn skill_warnings(installed: &InstalledSkills, focus: &str) -> Vec<String> {
     let by = format!("{focus} verifier");
     let named = installed.skills.iter().flat_map(|skill| {
@@ -40,7 +41,7 @@ fn skill_warnings(installed: &InstalledSkills, focus: &str) -> Vec<String> {
         .map(|(skill, provider)| {
             let others: Vec<&str> = skill.providers.iter().map(|p| p.label()).collect();
             format!(
-                "{} doesn't have {} on this Mac, and {} does. A review with this verifier is refused until it's installed for {}, or its row moves.",
+                "On the Workspace's row, {} doesn't have {} on this Mac, and {} does. A review with this verifier is refused until it's installed for {}, or its row moves.",
                 provider.label(),
                 skill.name,
                 others.join(" and "),
@@ -803,7 +804,7 @@ mod tests {
         assert_eq!(
             skill_warnings(&installed, "Style"),
             [
-                "Codex doesn't have reviso:style on this Mac, and Claude does. A review with this verifier is refused until it's installed for Codex, or its row moves."
+                "On the Workspace's row, Codex doesn't have reviso:style on this Mac, and Claude does. A review with this verifier is refused until it's installed for Codex, or its row moves."
             ]
         );
         assert!(skill_warnings(&installed, "Tests").is_empty());

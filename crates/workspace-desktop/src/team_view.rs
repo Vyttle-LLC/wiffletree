@@ -4,6 +4,9 @@ use gpui_component::button::ButtonVariants;
 use inspector::{copyable, parent_branch};
 use ui::{card, empty_state, hint, icon, mono, pill, section, session_icon, ticket_state_color};
 use wording::humanize;
+use workspace_core::council::{
+    CouncilResult, CouncilState, MemberState, Mode, Verdict, letter, member_names, short,
+};
 
 impl Inspector {
     pub(super) fn team_panel(&self, p: Palette, cx: &mut Context<Self>) -> Div {
@@ -203,6 +206,16 @@ impl Inspector {
                 }
                 entry = entry.child(list);
             }
+            if !ticket.councils.is_empty() {
+                entry = entry.child(
+                    section(format!("COUNCILS · {}", ticket.councils.len()), p).child(
+                        hint("never accept or block a ticket", p).text_size(px(font::CAPTION)),
+                    ),
+                );
+                for council in ticket.councils.iter().rev() {
+                    entry = entry.child(council_block(council, p));
+                }
+            }
             let ledger = wording::ledger_rows(ticket);
             if !ledger.is_empty() {
                 let untriaged = ledger
@@ -366,6 +379,197 @@ fn labelled_block(label: &'static str, (line, detail): (String, String), p: Pale
         .child(hint(detail, p).text_size(px(font::CAPTION)))
 }
 
+/// How a council stands, as its pill says it, and whether that is good news.
+#[derive(Debug, PartialEq, Eq)]
+enum Standing {
+    Judging,
+    Verdict(Verdict),
+    First(String),
+    NoResult,
+}
+fn standing(council: &CouncilResult) -> Standing {
+    match (&council.state, &council.combined) {
+        (CouncilState::Running, _) => Standing::Judging,
+        (_, Some(combined)) => match (combined.overall, combined.order.first()) {
+            (Some(verdict), _) => Standing::Verdict(verdict),
+            (None, Some(first)) => Standing::First(first.clone()),
+            (None, None) => Standing::NoResult,
+        },
+        _ => Standing::NoResult,
+    }
+}
+/// While a council runs, each member and how far it is: "Claude 1 done, Claude 2 working".
+fn members_progress(council: &CouncilResult) -> String {
+    let names = member_names(&council.members);
+    let said: Vec<String> = (council.members.iter().zip(names))
+        .map(|(member, name)| match member.state {
+            // In rounds a member's first reply counts as half its part.
+            MemberState::Working if !member.replies.is_empty() => format!("{name} replied once"),
+            state => format!("{name} {}", state.word()),
+        })
+        .collect();
+    said.join(", ")
+}
+/// The subject, as "A 3be17a0 best so far · B a41c9e2 candidate".
+fn subject_line(council: &CouncilResult) -> String {
+    let parts: Vec<String> = (council.subject.iter().enumerate())
+        .map(|(at, commit)| {
+            let role = match (council.mode, at) {
+                (Mode::Compare, 0) => " best so far",
+                (Mode::Compare, _) => " candidate",
+                (Mode::Rank, _) => "",
+            };
+            format!("{} {}{role}", letter(at), short(commit))
+        })
+        .collect();
+    parts.join(" · ")
+}
+/// Each criterion's combined result: ▲, ＝ or ▼ in compare, the order in rank.
+fn criterion_marks(council: &CouncilResult) -> Vec<(String, String, Option<Verdict>)> {
+    let Some(combined) = &council.combined else {
+        return vec![];
+    };
+    (council.rubric.iter().zip(&combined.criteria))
+        .map(|(criterion, result)| {
+            let mark = match result.verdict {
+                Some(verdict) => verdict.glyph().to_owned(),
+                None => result.order.join(" > "),
+            };
+            (criterion.id.clone(), mark, result.verdict)
+        })
+        .collect()
+}
+/// The result's one line: "2 of 3 better", or "A ranks first on 2 of 3 criteria".
+fn result_line(council: &CouncilResult) -> Option<String> {
+    let combined = council.combined.as_ref()?;
+    Some(match (combined.overall, combined.order.first()) {
+        (Some(verdict), _) => format!(
+            "{} of {} {}",
+            combined.agreeing.unwrap_or_default(),
+            combined.replies,
+            verdict.word()
+        ),
+        (None, Some(first)) => format!(
+            "{first} ranks first on {} of {} criteria",
+            combined.won(first),
+            combined.criteria.len()
+        ),
+        (None, None) => return None,
+    })
+}
+/// Each dissent, as "Codex: R2 worse, “chips now unreadable”".
+fn dissent_lines(council: &CouncilResult) -> Vec<String> {
+    let dissent = council.combined.iter().flat_map(|c| &c.dissent);
+    dissent
+        .map(|d| {
+            let on = d
+                .criterion
+                .as_deref()
+                .map_or(String::new(), |c| format!("{c} "));
+            let why = d
+                .why
+                .as_deref()
+                .map_or(String::new(), |w| format!(", “{w}”"));
+            format!("{}: {on}{}{why}", d.member, d.said)
+        })
+        .collect()
+}
+
+/// One council on a ticket: its subject and rubric, its members' progress while it runs, and
+/// once combined each criterion's verdict or order with the dissent under it and what to
+/// improve next.
+fn council_block(council: &CouncilResult, p: Palette) -> Div {
+    let (word, color) = match standing(council) {
+        Standing::Judging => ("judging".to_owned(), p.yellow),
+        Standing::Verdict(Verdict::Better) => ("better".to_owned(), p.green),
+        Standing::Verdict(Verdict::Same) => ("same".to_owned(), p.subtle),
+        Standing::Verdict(Verdict::Worse) => ("worse".to_owned(), p.red),
+        Standing::First(first) => (format!("{first} first"), p.green),
+        Standing::NoResult => ("no result".to_owned(), p.subtle),
+    };
+    let head = div()
+        .flex()
+        .items_center()
+        .gap_2()
+        .child(
+            div()
+                .flex_1()
+                .min_w_0()
+                .font_weight(FontWeight::MEDIUM)
+                .child(format!("{} · {}", council.council, council.mode.name())),
+        )
+        .child(pill(word, color));
+    let marks = criterion_marks(council);
+    let rubric = (council.rubric.iter()).map(|criterion| {
+        let mark = marks.iter().find(|(id, ..)| *id == criterion.id);
+        let mark_color = match mark.and_then(|(_, _, verdict)| *verdict) {
+            Some(Verdict::Better) => p.green,
+            Some(Verdict::Worse) => p.red,
+            _ => p.subtle,
+        };
+        div()
+            .flex()
+            .items_start()
+            .gap_2()
+            .child(mono(criterion.id.clone(), p).w(px(24.)).flex_none())
+            .child(hint(criterion.text.clone(), p).flex_1().min_w_0())
+            .children(mark.map(|(_, mark, _)| {
+                div()
+                    .flex_none()
+                    .font_weight(FontWeight::SEMIBOLD)
+                    .text_color(mark_color)
+                    .child(mark.clone())
+            }))
+    });
+    let next = (council.combined.iter().flat_map(|c| &c.next)).map(|next| {
+        hint(
+            format!(
+                "Next: “{}” · {} of {}",
+                next.text,
+                next.members,
+                council.combined.as_ref().map_or(0, |c| c.replies)
+            ),
+            p,
+        )
+    });
+    div()
+        .flex()
+        .flex_col()
+        .gap_1()
+        .p_2()
+        .rounded_md()
+        .border_1()
+        .border_color(p.edge.opacity(edge::CARD))
+        .bg(p.base)
+        .child(head)
+        .child(mono(subject_line(council), p))
+        .child(eyebrow_line("RUBRIC · written by the coordinator", p))
+        .children(rubric)
+        .when(council.is_running(), |d| {
+            d.child(hint(members_progress(council), p))
+        })
+        .children(result_line(council).map(|line| div().text_size(px(font::SMALL)).child(line)))
+        .children(dissent_lines(council).into_iter().map(|line| {
+            hint(line, p)
+                .text_color(p.yellow)
+                .text_size(px(font::CAPTION))
+        }))
+        .children(next)
+        .children(
+            council
+                .why
+                .as_ref()
+                .map(|why| hint(format!("No result: {why}"), p)),
+        )
+}
+fn eyebrow_line(text: &'static str, p: Palette) -> Div {
+    div()
+        .pt_1()
+        .text_size(px(font::META))
+        .text_color(p.subtle)
+        .child(text)
+}
+
 /// Each entry's id, summary, place and decision, with its status as a pill.
 fn ledger_list(rows: Vec<wording::LedgerRow>, p: Palette) -> Div {
     let line = p.edge.opacity(edge::HALF);
@@ -448,8 +652,139 @@ fn warning_label(warnings: &BranchWarnings) -> &'static str {
 
 #[cfg(test)]
 mod tests {
-    use super::warning_label;
-    use workspace_core::{BranchOverlap, BranchWarnings};
+    use super::{
+        Standing, criterion_marks, dissent_lines, members_progress, result_line, standing,
+        subject_line, warning_label,
+    };
+    use workspace_core::council::{
+        CouncilResult, CouncilState, CriterionReply, MemberRecord, MemberState, Mode, Reply, Seat,
+        Verdict, Working, combine, member_names, rubric,
+    };
+    use workspace_core::{BranchOverlap, BranchWarnings, Provider};
+
+    fn member(provider: Provider, state: MemberState, reply: Option<Reply>) -> MemberRecord {
+        MemberRecord {
+            seat: Seat::Claude,
+            provider: Some(provider),
+            duty: "d".into(),
+            profile: None,
+            session_id: None,
+            worktrees: vec![],
+            state,
+            reason: None,
+            replies: reply.into_iter().collect(),
+            turns_without_reply: 0,
+            replied_this_turn: false,
+        }
+    }
+    fn reply(verdicts: [Verdict; 2], overall: Verdict, why: &str) -> Reply {
+        Reply {
+            criteria: (verdicts.iter().enumerate())
+                .map(|(at, v)| CriterionReply {
+                    id: format!("R{}", at + 1),
+                    verdict: Some(*v),
+                    order: None,
+                    why: why.into(),
+                })
+                .collect(),
+            overall: Some(overall),
+            next: "Fix dark chips".into(),
+        }
+    }
+    fn council(members: Vec<MemberRecord>, state: CouncilState) -> CouncilResult {
+        let rubric = rubric(&["Finds a council".into(), "Providers obvious".into()]).unwrap();
+        let mut council = CouncilResult {
+            id: "t:1".into(),
+            number: 1,
+            run: None,
+            council: "UX council".into(),
+            council_version: "v1".into(),
+            mode: Mode::Compare,
+            working: Working::Independent,
+            rubric: rubric.clone(),
+            subject: vec!["3be17a0aaaa".into(), "a41c9e2bbbb".into()],
+            base: String::new(),
+            instructions: String::new(),
+            started_at: 0,
+            finished_at: None,
+            state,
+            why: None,
+            pass: 1,
+            members,
+            combined: None,
+        };
+        if state == CouncilState::Done {
+            let names = member_names(&council.members);
+            let replies: Vec<(String, &Reply)> = (council.members.iter().zip(names))
+                .filter_map(|(m, name)| Some((name, m.replies.last()?)))
+                .collect();
+            council.combined = combine(Mode::Compare, &rubric, 2, &replies);
+        }
+        council
+    }
+
+    #[test]
+    fn a_running_council_shows_each_members_progress() {
+        use MemberState::*;
+        let running = council(
+            vec![
+                member(Provider::Claude, Replied, None),
+                member(Provider::Claude, Working, None),
+                member(Provider::Codex, Waiting, None),
+            ],
+            CouncilState::Running,
+        );
+        assert_eq!(standing(&running), Standing::Judging);
+        assert_eq!(
+            members_progress(&running),
+            "Claude 1 done, Claude 2 working, Codex waiting"
+        );
+        assert_eq!(
+            subject_line(&running),
+            "A 3be17a0 best so far · B a41c9e2 candidate"
+        );
+        assert!(criterion_marks(&running).is_empty());
+    }
+
+    #[test]
+    fn a_done_council_marks_each_criterion_and_keeps_the_dissent_under_it() {
+        use Verdict::*;
+        let done = council(
+            vec![
+                member(
+                    Provider::Claude,
+                    MemberState::Replied,
+                    Some(reply([Better, Better], Better, "clear")),
+                ),
+                member(
+                    Provider::Claude,
+                    MemberState::Replied,
+                    Some(reply([Better, Same], Better, "fine")),
+                ),
+                member(
+                    Provider::Codex,
+                    MemberState::Replied,
+                    Some(reply([Better, Worse], Worse, "chips unreadable")),
+                ),
+            ],
+            CouncilState::Done,
+        );
+        assert_eq!(standing(&done), Standing::Verdict(Better));
+        let marks: Vec<String> = criterion_marks(&done)
+            .into_iter()
+            .map(|(_, m, _)| m)
+            .collect();
+        assert_eq!(marks, ["▲", "＝"]);
+        assert_eq!(result_line(&done).as_deref(), Some("2 of 3 better"));
+        assert!(dissent_lines(&done).contains(&"Codex: R2 worse, “chips unreadable”".to_owned()));
+    }
+
+    #[test]
+    fn a_council_with_no_reply_says_no_result() {
+        let ended = council(vec![], CouncilState::NoResult);
+        assert_eq!(standing(&ended), Standing::NoResult);
+        assert_eq!(result_line(&ended), None);
+    }
 
     #[test]
     fn a_failed_check_outranks_overlaps_and_drift_but_not_conflicts() {

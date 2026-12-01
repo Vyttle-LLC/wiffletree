@@ -222,12 +222,25 @@ impl Host {
             table.resolve_requested(job, small, request, limits, &reset_time)
         })
     }
+    /// What `council`'s member on `provider` starts on now in the Space `space`; see
+    /// [`SpaceTable::resolve_member`].
+    pub(crate) fn resolve_member(
+        &self,
+        space: &SpaceId,
+        council: &str,
+        provider: Provider,
+        if_spent: IfSpent,
+    ) -> Result<MemberPick> {
+        self.resolve_in(Some(space), |table, limits| {
+            table.resolve_member(council, provider, if_spent, limits, &reset_time)
+        })
+    }
     /// `resolve` run on the Space's table with what the latest readings say now.
-    fn resolve_in(
+    fn resolve_in<T>(
         &self,
         space: Option<&SpaceId>,
-        resolve: impl FnOnce(&SpaceTable, &Limits) -> Result<Pick>,
-    ) -> Result<Pick> {
+        resolve: impl FnOnce(&SpaceTable, &Limits) -> Result<T>,
+    ) -> Result<T> {
         let (quotas, unusable, switch_at) = self.limits()?;
         let limits = Limits {
             quotas: &quotas,
@@ -558,7 +571,7 @@ impl Host {
                     (verifier, lens)
                 })
                 .collect();
-            let mut jobs = seed_jobs(&verifiers, old.keeper.is_some(), &usable, &available);
+            let mut jobs = seed_jobs(&verifiers, old.keeper.is_some(), false, &usable, &available);
             let keeper = jobs.iter_mut().find(|row| row.job == Job::Keeper);
             if let (Some(model), Some(row)) = (&old.keeper, keeper) {
                 let then = (row.main.choices()).find(|p| p.provider != model.provider);

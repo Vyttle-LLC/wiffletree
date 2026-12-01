@@ -428,6 +428,10 @@ impl Host {
     /// ticket work, its repository, in that order. A thread's say which issue it was opened on
     /// before its Space's additions.
     pub fn session_instructions(&self, session: &Session) -> Result<String> {
+        // A council member gets its council's text, and no Behaviors or additions.
+        if session.role == Role::CouncilMember {
+            return self.member_instructions(session);
+        }
         let layers = self.session_layers(session)?;
         let mut text = self.composed(session.role, &layers);
         if session.role.is_thread() {
