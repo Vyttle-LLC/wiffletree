@@ -24,6 +24,7 @@ mod conversation;
 mod conversation_header;
 mod creation;
 mod device_name;
+mod dialogs;
 mod disk_use;
 mod draft_files;
 mod effective_view;
@@ -97,6 +98,7 @@ use bridge::{Bridge, ChangedSteps};
 use click_slop::ClickSlop;
 use creation::{Creation, CreationForm, FromIssue};
 use device_name::{ShownName, plain_name};
+use dialogs::Dialogs as _;
 use gpui::{prelude::*, *};
 use gpui_component::{
     Root, Sizable, Theme, ThemeMode, TitleBar, WindowExt,
@@ -1016,7 +1018,7 @@ impl Workspace {
         let kind = Creation::ProjectFromIssue;
         let weak = cx.weak_entity();
         let cancel = weak.clone();
-        window.open_alert_dialog(cx, move |dialog, window, _| {
+        window.show_alert_dialog(cx, move |dialog, window, _| {
             let weak = weak.clone();
             let cancel = cancel.clone();
             dialog
@@ -1295,7 +1297,7 @@ impl Workspace {
         let focused_form = form.clone();
         let weak = cx.weak_entity();
         let cancel = weak.clone();
-        window.open_alert_dialog(cx, move |dialog, window, _| {
+        window.show_alert_dialog(cx, move |dialog, window, _| {
             let weak = weak.clone();
             let cancel = cancel.clone();
             dialog

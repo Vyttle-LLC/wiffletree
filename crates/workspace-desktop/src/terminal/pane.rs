@@ -10,6 +10,7 @@ use super::{
     session::{HangUps, Refused, Session, Shell, Slots, process_name},
 };
 use crate::{
+    dialogs::Dialogs as _,
     palette::{palette, ui_font},
     shared::{Shared, toast_error},
     ui::{font, icon},
@@ -17,7 +18,7 @@ use crate::{
 use ghostty_vt::{Error, Size as Grid, Theme};
 use gpui::{prelude::*, *};
 use gpui_component::{
-    Disableable, Sizable, WindowExt as _,
+    Disableable, Sizable,
     button::{Button, ButtonVariants as _},
     input,
     menu::{DropdownMenu as _, PopupMenuItem},
@@ -869,7 +870,7 @@ impl Pane {
                 Some(program) => {
                     let weak = cx.weak_entity();
                     let question = format!("{program} is still running in {place}. Close it?");
-                    window.open_alert_dialog(cx, move |dialog, _, _| {
+                    window.show_alert_dialog(cx, move |dialog, _, _| {
                         let weak = weak.clone();
                         dialog
                             .title("Close this terminal?")
@@ -1013,7 +1014,7 @@ impl Pane {
         cx: &mut Context<Self>,
     ) {
         let weak = cx.weak_entity();
-        window.open_alert_dialog(cx, move |dialog, _, _| {
+        window.show_alert_dialog(cx, move |dialog, _, _| {
             let (weak, text) = (weak.clone(), text.clone());
             dialog
                 .title("Paste this?")

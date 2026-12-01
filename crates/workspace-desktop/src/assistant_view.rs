@@ -509,7 +509,7 @@ impl AssistantPage {
     fn confirm_delete(&mut self, thread: &Thread, window: &mut Window, cx: &mut Context<Self>) {
         let (id, title) = (thread.id.clone(), thread.title.clone());
         let weak = cx.weak_entity();
-        window.open_alert_dialog(cx, move |dialog, _, _| {
+        window.show_alert_dialog(cx, move |dialog, _, _| {
             let (weak, id) = (weak.clone(), id.clone());
             dialog
                 .title(format!("Delete “{title}”?"))

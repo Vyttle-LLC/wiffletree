@@ -493,7 +493,7 @@ impl Sidebar {
             return self.install_update(window, cx);
         }
         let weak = cx.weak_entity();
-        window.open_alert_dialog(cx, move |dialog, _, _| {
+        window.show_alert_dialog(cx, move |dialog, _, _| {
             let weak = weak.clone();
             dialog
                 .title("Restart to update?")
@@ -567,7 +567,7 @@ impl Sidebar {
     /// Restarts the host into this version now, which stops running turns as a quit does.
     fn restart_host_now(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         let bridge = self.bridge.clone();
-        window.open_alert_dialog(cx, move |dialog, _, _| {
+        window.show_alert_dialog(cx, move |dialog, _, _| {
             let bridge = bridge.clone();
             dialog
                 .title("Restart the host now?")
@@ -2382,7 +2382,7 @@ impl Sidebar {
         let (project_id, parent_id) = (project_id.clone(), parent.map(|p| p.0));
         let then = Rc::new(std::cell::Cell::new(then));
         let weak = cx.weak_entity();
-        window.open_alert_dialog(cx, move |dialog, _, _| {
+        window.show_alert_dialog(cx, move |dialog, _, _| {
             let (weak, then) = (weak.clone(), then.clone());
             let (project_id, parent_id) = (project_id.clone(), parent_id.clone());
             dialog

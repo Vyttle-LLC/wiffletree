@@ -1,6 +1,6 @@
 //! What Face ID for Control asks over the page, and the recovery code. Nothing here is answered by
 //! a key press, and no way out of the code's sheet turns the switch on.
-use super::rows::{acts, heading, named_button, row, runs};
+use super::rows::{acts, heading, named_button, row, runs, within_its_line};
 use super::*;
 use crate::control_words::{Heading, Question, Runs};
 use gpui_component::button::{Button, ButtonVariants};
@@ -279,7 +279,7 @@ impl Settings {
             },
         };
         let next = device.map(|device| {
-            self.sheet_button("control-sheet-act".into())
+            within_its_line(self.sheet_button("control-sheet-act".into()))
                 .primary()
                 .label(first.label(&device))
                 .on_click(self.pressed(cx, move |view, cx| {
@@ -295,6 +295,7 @@ impl Settings {
             .child(hint(words::REFUSED_AT_THE_CLICK, p))
             .child(
                 acts()
+                    .flex_wrap()
                     .child(self.close_button(words::CANCEL, cx))
                     .children(next),
             )

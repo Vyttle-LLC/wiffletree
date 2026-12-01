@@ -36,8 +36,8 @@ pub(super) struct Settings {
     /// may be to a host that restarted.
     remote_of: u64,
     remote_asked: u64,
-    /// The focus of the dialog it is in.
-    dialog: Option<FocusHandle>,
+    /// The dialog it is in, as `dialogs::topmost` knows it.
+    dialog: Option<std::rc::Weak<()>>,
     /// How many times Settings turned to another host. An answer to what was asked before it last
     /// did is about that one.
     turn: u64,
@@ -237,7 +237,7 @@ impl Settings {
         }
         cx.set_global(SettingsDialog(view.downgrade()));
         let (guarded, opened) = (view.downgrade(), view.downgrade());
-        window.open_dialog(cx, move |dialog, window, _| {
+        window.show_dialog(cx, move |dialog, window, _| {
             let viewport = window.viewport_size();
             let (content, guarded) = (view.clone(), guarded.clone());
             let asked = guarded.clone();
@@ -259,8 +259,7 @@ impl Settings {
                     !dismissed.unwrap_or(false)
                 })
         });
-        // A dialog that opens takes the focus.
-        let dialog = window.focused(cx);
+        let dialog = dialogs::topmost(window, cx);
         let _ = opened.update(cx, |view, _| view.dialog = dialog);
     }
     fn new(window: &mut Window, cx: &mut Context<Self>) -> Self {
@@ -335,6 +334,12 @@ impl Settings {
         cx.observe_global::<terminal_access::Terminals>(|view, cx| view.terminals_changed(cx))
             .detach();
         view.terminals_changed(cx);
+        // What brings the window to the front is meant for that.
+        cx.observe_window_activation(window, |view, _, cx| {
+            view.control.standing.begin_anew();
+            cx.notify();
+        })
+        .detach();
         cx.spawn(async move |this, cx| {
             loop {
                 cx.background_executor()
@@ -733,6 +738,7 @@ impl Settings {
                 )
                 .child(
                     button("save-assistant-name")
+                        .debug_selector(|| "save-assistant-name".into())
                         .primary()
                         .small()
                         .label("Save")
@@ -745,6 +751,7 @@ impl Settings {
                 .child(name.clone().unwrap_or_default())
                 .child(
                     button("rename-assistant")
+                        .debug_selector(|| "rename-assistant".into())
                         .small()
                         .label("Rename")
                         .disabled(name.is_none())

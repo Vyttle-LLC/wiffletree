@@ -64,6 +64,18 @@ pub(super) fn acts() -> Div {
     div().flex().justify_end().gap_2()
 }
 
+/// A line for a text and a button that holds a name, which comes below the text if need be.
+pub(super) fn text_over_button(text: impl IntoElement) -> Div {
+    let text = div()
+        .debug_selector(|| "control-first-text".into())
+        .child(text);
+    row().flex_wrap().child(text.flex_1().min_w(px(160.)))
+}
+/// No wider than the line it is in: the name that it holds ends in an ellipsis.
+pub(super) fn within_its_line<E: Styled>(holds_a_name: E) -> E {
+    holds_a_name.flex_shrink_1().min_w_0().max_w_full()
+}
+
 /// A button of one device's. Two buttons with one id take each other's clicks.
 pub(super) fn device_button(name: &str, device: &str) -> Button {
     let id = format!("{name}-{device}");

@@ -1,6 +1,9 @@
 //! The cards of Face ID for Control: setting a device up, the switch, recovery codes, what was not
 //! saved, and what this Mac did not allow.
-use super::rows::{acts, device_button, heading, marked, named_button, row, runs, warned};
+use super::rows::{
+    acts, device_button, heading, marked, named_button, row, runs, text_over_button, warned,
+    within_its_line,
+};
 use super::*;
 use crate::control_words::{Act, Codes, Heading, Next, Shown, WithoutCode};
 use gpui_component::{
@@ -219,7 +222,9 @@ impl Settings {
                 let key_of_stand = standing.clone();
                 allow.on_click(cx.listener(move |view, event, _, cx| {
                     let stands = view.allow_stood(&key_of_stand, cx) == stood;
-                    if matches!(event, ClickEvent::Mouse(_)) && Self::is_press(event) && stands {
+                    let clicked = matches!(event, ClickEvent::Mouse(_)) && Self::is_press(event);
+                    // One that brought the window to the front is meant for that.
+                    if clicked && stands && !event.first_focus() {
                         view.allow_control(id.clone(), key.clone(), cx);
                     }
                 }))
@@ -241,10 +246,12 @@ impl Settings {
             .child(hint(words::used(request, ui::now()), p))
             .child(
                 row()
+                    .flex_wrap()
+                    .justify_end()
                     .child(self.remove_button(words::REMOVE_IPHONE, &named, cx))
                     .child(div().flex_1())
                     .child(self.decline_button(device, request, cx))
-                    .child(allow),
+                    .child(within_its_line(allow)),
             )
     }
 
@@ -471,18 +478,18 @@ impl Settings {
             true => button.primary(),
             false => button,
         };
-        let line = |text: &'static str| row().child(div().flex_1().min_w_0().child(text));
         match next {
             Next::RemoteAccess => card.child(
                 hint(words::REMOTE_ACCESS_THEN, p).debug_selector(|| "control-remote-first".into()),
             ),
             Next::SetUp(devices) => {
-                let line = line(NeedsFirst::FaceId.title());
+                let line = text_over_button(NeedsFirst::FaceId.title());
                 let line = match devices.as_slice() {
                     [] => line,
                     [one] => {
                         let label = NeedsFirst::FaceId.label(one);
-                        line.child(first(self.set_up_button("control-first", label, one, cx)))
+                        let set_up = self.set_up_button("control-first", label, one, cx);
+                        line.child(first(within_its_line(set_up)))
                     }
                     _ => line.child(
                         first(named_button("control-choose"))
@@ -521,10 +528,9 @@ impl Settings {
                         self.code_line(&words::needs_no_face(device), device, false, p, cx)
                     })
                     .collect();
-                card.child(
-                    line(NeedsFirst::RecoveryCode.title())
-                        .child(div().flex().flex_col().gap_1().children(buttons)),
-                )
+                card.child(text_over_button(NeedsFirst::RecoveryCode.title()).child(
+                    within_its_line(div().flex().flex_col().gap_1().children(buttons)),
+                ))
                 .children(exempt)
             }
         }

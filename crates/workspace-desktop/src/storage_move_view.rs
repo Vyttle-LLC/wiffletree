@@ -40,7 +40,7 @@ pub(super) fn open(
 ) -> Entity<MoveStorageSheet> {
     let sheet = cx.new(|cx| MoveStorageSheet::new(bridge, shared, space, window, cx));
     let shown = sheet.clone();
-    window.open_dialog(cx, move |dialog, _, cx| {
+    window.show_dialog(cx, move |dialog, _, cx| {
         let (title, open) = (sheet.read(cx).title(), !sheet.read(cx).moving);
         dialog
             .title(title)

@@ -623,7 +623,7 @@ impl BoardsPage {
             .filter(|s| s.id != space.id)
             .cloned()
             .collect();
-        window.open_alert_dialog(cx, move |dialog, _, _| {
+        window.show_alert_dialog(cx, move |dialog, _, _| {
             let (weak, id, target) = (weak.clone(), output.id.clone(), space.id.clone());
             let mut body = div().flex().flex_col().gap_2().child(format!(
                 "“{}” is copied into {}’s storage. {who} can read it there.",
