@@ -227,6 +227,67 @@ fn an_exemption_that_was_not_saved_says_so_on_its_row_until_it_is(cx: &mut TestA
     assert_eq!(cell(&view, &laptop, cx).text, "Not required");
 }
 
+fn exempts(mac: &Mac) -> usize {
+    (mac.bridge).sent(|command| matches!(command, Command::ControlExempt { .. }))
+}
+
+/// The switch is stored, and its answer lost with the connection.
+#[gpui::test]
+fn no_not_required_is_sent_on_a_connection_that_came_back(cx: &mut TestAppContext) {
+    let (mac, home) = (Mac::start(), tempfile::tempdir().unwrap());
+    ready(&mac, "iPhone");
+    let (laptop, old) = (mac.paired("MacBook Air"), mac.paired("Old iPhone"));
+    let (view, cx) = page(&mac, &home, cx);
+    click_switch(false, &view, cx);
+    do_click(&view, named("control-exempts", &laptop), cx);
+    do_click(&view, named("control-exempts", &old), cx);
+    mac.lose(false, true);
+    click("control-sheet-act", cx);
+    until("the switch", cx, |_| {
+        mac.count("SELECT count(*) FROM control_changes WHERE kind = 'required_on'") == 1
+    });
+    mac.cut();
+    settled(&view, cx);
+    follow("the page", &view, cx, |cx| {
+        view.read_with(cx, |view, _| {
+            view.mac().current && view.control.access.is_some()
+        })
+    });
+    assert!(required(&mac));
+    assert_eq!(exempts(&mac), 0);
+    for device in [&laptop, &old] {
+        let row = cell(&view, device, cx);
+        assert_eq!(row.text, "Not required was not saved");
+        assert_eq!(acts(&row), [Act::ExemptAgain]);
+    }
+    // Given by a click of now.
+    do_click(&view, named("control-exempt", &laptop), cx);
+    assert_eq!(cell(&view, &laptop, cx).text, "Not required");
+    assert_eq!(exempts(&mac), 1);
+}
+
+/// Some were sent before the loss.
+#[gpui::test]
+fn no_further_not_required_is_sent_once_the_connection_is_lost(cx: &mut TestAppContext) {
+    let (mac, home) = (Mac::start(), tempfile::tempdir().unwrap());
+    ready(&mac, "iPhone");
+    let (view, cx) = page(&mac, &home, cx);
+    let chosen = (0..200).map(|number| format!("device {number}")).collect();
+    let before = mac.bridge.drops();
+    view.update(cx, |view, cx| view.require_control(chosen, cx));
+    while exempts(&mac) == 0 {
+        cx.run_until_parked();
+    }
+    mac.cut();
+    while mac.bridge.drops() == before {
+        std::thread::sleep(Duration::from_millis(1));
+    }
+    let sent = exempts(&mac);
+    assert!(sent < 200);
+    settled(&view, cx);
+    assert_eq!(exempts(&mac), sent);
+}
+
 #[gpui::test]
 fn a_code_gone_says_which_device_has_none_and_leaves_the_switch_on(cx: &mut TestAppContext) {
     let (mac, home) = (Mac::start(), tempfile::tempdir().unwrap());

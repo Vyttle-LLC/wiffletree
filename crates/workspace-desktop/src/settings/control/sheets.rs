@@ -105,7 +105,7 @@ impl Settings {
         button(SharedString::from(id)).debug_selector(move || name)
     }
     /// What the button does, for a press that is one.
-    fn pressed(
+    pub(super) fn pressed(
         &self,
         cx: &Context<Self>,
         act: impl Fn(&mut Self, &mut Context<Self>) + 'static,

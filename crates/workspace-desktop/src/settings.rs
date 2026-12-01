@@ -127,8 +127,7 @@ impl Settings {
     pub(super) fn open_at_remote_access(cx: &mut App) {
         Self::open_at(Some(Block::RemoteAccess), cx);
     }
-    /// Opens Settings scrolled to the switch of Face ID for Control, as the Inbox's notes about
-    /// it do.
+    /// Opens Settings scrolled to the switch of Face ID for Control.
     pub(super) fn open_at_face_id(cx: &mut App) {
         Self::open_at(Some(Block::FaceId), cx);
     }

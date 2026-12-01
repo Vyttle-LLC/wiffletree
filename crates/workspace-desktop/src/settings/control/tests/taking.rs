@@ -114,6 +114,106 @@ fn with_remote_access_off_and_nothing_kept_there_is_no_key_and_nothing_asks(
     });
 }
 
+/// Settings over a host that answers as one from before Face ID for Control.
+fn over_a_host_of_before<'a>(
+    mac: &Mac,
+    home: &tempfile::TempDir,
+    cx: &'a mut TestAppContext,
+) -> (Entity<Settings>, &'a mut VisualTestContext) {
+    let (view, cx) = page(mac, home, cx);
+    mac.be_before_face_id(true);
+    mac.cut();
+    until("the connection", cx, |_| {
+        mac.bridge.ask_now(ask::remote_access()).is_ok()
+    });
+    follow("that it knows none of it", &view, cx, |cx| {
+        view.read_with(cx, |view, _| {
+            view.control.without_face_id == Some(view.bridge.drops())
+        })
+    });
+    (view, cx)
+}
+
+/// It has no key to lose.
+#[gpui::test]
+fn view_only_and_remove_act_at_once_on_a_host_from_before_face_id(cx: &mut TestAppContext) {
+    let (mac, home) = (Mac::start(), tempfile::tempdir().unwrap());
+    let (phone, laptop) = (mac.paired("iPhone"), mac.paired("MacBook Air"));
+    let (view, cx) = over_a_host_of_before(&mac, &home, cx);
+    assert!(view.read_with(cx, |view, _| view.control.access.is_none()));
+    do_click(&view, view_only(&phone), cx);
+    assert_eq!(asks(&view, cx), None);
+    do_click(&view, named("remove", &laptop), cx);
+    assert_eq!(asks(&view, cx), None);
+    until("both", cx, |_| {
+        let devices = mac.ask(ask::remote_access()).devices;
+        devices.len() == 1 && devices[0].level == AccessLevel::ViewOnly
+    });
+}
+
+/// The host that starts after it may have keys, and has not answered yet.
+#[gpui::test]
+fn view_only_and_remove_ask_until_the_host_has_answered(cx: &mut TestAppContext) {
+    let (mac, home) = (Mac::start(), tempfile::tempdir().unwrap());
+    let phone = ready(&mac, "iPhone");
+    let (view, cx) = over_a_host_of_before(&mac, &home, cx);
+    mac.be_before_face_id(false);
+    let asks_first = |what: &str, view: &Entity<Settings>, cx: &mut VisualTestContext| {
+        for remove in [false, true] {
+            view.update(cx, |view, cx| match remove {
+                true => view.remove(&phone.device.id(), cx),
+                false => view.set_level(&phone.device.id(), AccessLevel::ViewOnly, cx),
+            });
+            assert!(asks(view, cx).is_some(), "{what}");
+            view.update(cx, |view, _| view.control.sheet = None);
+        }
+    };
+    mac.cut();
+    while mac.bridge.connected() {
+        std::thread::sleep(Duration::from_millis(1));
+    }
+    asks_first("not connected", &view, cx);
+    until("the connection", cx, |_| {
+        mac.bridge.ask_now(ask::remote_access()).is_ok()
+    });
+    assert!(view.read_with(cx, |view, _| view.control.access.is_none()));
+    asks_first("not answered yet", &view, cx);
+    follow("its answer", &view, cx, |cx| {
+        view.read_with(cx, |view, _| view.control.access.is_some())
+    });
+    asks_first("answered", &view, cx);
+}
+
+/// Any other failure tells nothing of the device's key.
+#[gpui::test]
+fn view_only_and_remove_ask_where_the_host_s_answer_is_another_error(cx: &mut TestAppContext) {
+    let (mac, home) = (Mac::start(), tempfile::tempdir().unwrap());
+    let phone = ready(&mac, "iPhone");
+    let (view, cx) = page(&mac, &home, cx);
+    for error in [
+        "Invalid Face ID command",
+        "Invalid command: unknown variant `control_disable`",
+        "It could not be read: Invalid command: unknown variant `control_access`",
+        "Not connected to the host",
+    ] {
+        assert!(!crate::control_words::is_before_face_id(error), "{error}");
+    }
+    view.update(cx, |view, cx| {
+        view.control.access = None;
+        view.ask_control(
+            ask::control_disable("none".into()),
+            cx,
+            |view, result, _| {
+                assert!(result.is_err());
+                view.control.error = Some("Answered".into());
+            },
+        );
+    });
+    until("the error", cx, |cx| error(&view, cx).is_some());
+    view.update(cx, |view, cx| view.remove(&phone.device.id(), cx));
+    assert!(asks(&view, cx).is_some());
+}
+
 /// What a host said is not told of the one that started after it, whatever the page still holds of
 /// it: that it has no key, that nothing was kept, or both.
 #[gpui::test]

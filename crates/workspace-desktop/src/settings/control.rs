@@ -46,6 +46,8 @@ pub(super) struct ControlForm {
     received: Option<(i64, Instant)>,
     /// On which connection `access` was asked for.
     access_of: u64,
+    /// On which connection the host answered that it is from before Face ID for Control.
+    without_face_id: Option<u64>,
     asks: Asks,
     /// The connection was seen to be lost, and the host not asked since.
     lost: bool,
@@ -235,6 +237,9 @@ impl Settings {
             let _ = this.update(cx, |view, cx| {
                 if view.turn != turn {
                     return;
+                }
+                if (answer.as_ref()).is_err_and(|error| words::is_before_face_id(error)) {
+                    view.control.without_face_id = Some(drops);
                 }
                 let result = view.take_control(number, drops, answer);
                 view.forget_unseen_codes(cx);
@@ -668,7 +673,8 @@ impl Settings {
             if on {
                 for device in &chosen {
                     let exempt = ask::control_exempt(device.clone(), true);
-                    if send(&bridge, exempt).await.is_err() {
+                    // Not on a connection that came back, when who chose it may be gone.
+                    if bridge.drops() != drops || send(&bridge, exempt).await.is_err() {
                         failed.insert(device.clone());
                     }
                 }
@@ -769,6 +775,9 @@ impl Settings {
     /// Whether the device has a Face ID key or may have one, so that View only and Remove ask
     /// first.
     fn may_have_control_key(&self, device: &str) -> bool {
+        if self.control.without_face_id == Some(self.bridge.drops()) {
+            return false;
+        }
         let access = self.control.access.as_ref();
         let readable = access.is_some_and(|access| {
             access.switch_problem != Some(ControlSwitchProblem::Unreadable)

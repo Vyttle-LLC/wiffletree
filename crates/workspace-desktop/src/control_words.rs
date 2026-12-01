@@ -930,6 +930,11 @@ pub(crate) fn sentence(error: &str) -> String {
         error => format!("{}.", error.trim_end_matches('.')),
     }
 }
+/// Whether the answer is of a host that does not know `ControlAccess`. The host's own socket lists
+/// no capability for it.
+pub(crate) fn is_before_face_id(error: &str) -> bool {
+    error.starts_with("Invalid command: unknown variant `control_access`")
+}
 /// Whether what gives could not be stored, rather than being refused.
 pub(crate) fn was_not_stored(error: &str) -> bool {
     error == CONTROL_NOT_STORED

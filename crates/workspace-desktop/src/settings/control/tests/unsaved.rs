@@ -151,6 +151,12 @@ fn until_again_or_a_restart(case: &Case, cx: &mut TestAppContext) {
         follow("the cards", &view, window, |cx| {
             unsaved(&view, cx) == case.cards
         });
+        settled(&view, window);
+        // Not with the host's words, which are not true of it, though the switch is off.
+        assert!(!required(&mac));
+        assert_eq!(error(&view, window), None);
+        let remote = view.read_with(window, |view, _| view.remote_error.clone());
+        assert_eq!(remote, None);
         if restarts {
             mac.restart(|_| {});
             follow("the host", &view, window, |cx| {

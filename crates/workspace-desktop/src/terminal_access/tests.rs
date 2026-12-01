@@ -64,6 +64,9 @@ pub(crate) struct Mac {
 struct Line {
     ends: Arc<Mutex<Vec<UnixStream>>>,
     loses: Arc<[AtomicBool; 2]>,
+    /// The host is one from before Face ID for Control: it knows no `control_access`, and says so
+    /// itself.
+    before_face_id: Arc<AtomicBool>,
 }
 impl Line {
     /// The app's end of a new connection to `host`.
@@ -76,7 +79,10 @@ impl Line {
         for (way, (from, to)) in ways.into_iter().enumerate() {
             self.ends.lock().unwrap().push(from.try_clone()?);
             let loses = self.loses.clone();
-            std::thread::spawn(move || pass(from, to, &loses[way]));
+            let before = self.before_face_id.clone();
+            let mut names = [*b"control_access", *b"unheard_access"];
+            names.rotate_left(way);
+            std::thread::spawn(move || pass(from, to, &loses[way], &before, names));
         }
         Ok(app)
     }
@@ -86,10 +92,22 @@ impl Line {
         }
     }
 }
-fn pass(mut from: UnixStream, mut to: UnixStream, loses: &AtomicBool) {
+fn pass(
+    mut from: UnixStream,
+    mut to: UnixStream,
+    loses: &AtomicBool,
+    before_face_id: &AtomicBool,
+    [name, other]: [[u8; 14]; 2],
+) {
     let mut bytes = [0; 16 * 1024];
     loop {
         let read = from.read(&mut bytes).unwrap_or(0);
+        if before_face_id.load(Ordering::SeqCst) {
+            let found = bytes[..read].windows(name.len()).position(|at| at == name);
+            if let Some(at) = found {
+                bytes[at..at + name.len()].copy_from_slice(&other);
+            }
+        }
         let lost = loses.load(Ordering::SeqCst);
         if read == 0 || (!lost && to.write_all(&bytes[..read]).is_err()) {
             break;
@@ -217,6 +235,10 @@ impl Mac {
     pub(crate) fn lose(&self, asked: bool, answered: bool) {
         self.line.loses[0].store(asked, Ordering::SeqCst);
         self.line.loses[1].store(answered, Ordering::SeqCst);
+    }
+    /// Has the host be one from before Face ID for Control, or of now.
+    pub(crate) fn be_before_face_id(&self, before: bool) {
+        self.line.before_face_id.store(before, Ordering::SeqCst);
     }
     /// How many keys the store holds, read without the app's connection.
     pub(crate) fn keys_stored(&self) -> i64 {

@@ -416,6 +416,25 @@ fn allow_stands_once_a_sheet_took_a_focused_input_away(cx: &mut TestAppContext) 
     assert_eq!(allows(&mac), 1);
 }
 
+/// Nor do the buttons beside it take a double click's second, meant for what was there.
+#[gpui::test]
+fn remove_and_decline_take_no_double_click_s_second(cx: &mut TestAppContext) {
+    let (mac, home) = (Mac::start(), tempfile::tempdir().unwrap());
+    let (view, phone, cx) = asked_by_one(&mac, &home, cx);
+    let remove = place(named("control-remove", &phone), cx);
+    press(remove, 2, cx);
+    settled(&view, cx);
+    assert!(view.read_with(cx, |view, _| view.control.sheet.is_none()));
+    let decline = place(named("control-decline", &phone), cx);
+    press(decline, 2, cx);
+    settled(&view, cx);
+    assert!(shows(allow(&phone), cx));
+    assert_eq!(access(&mac).devices.len(), 1);
+    press(decline, 1, cx);
+    until("the decline", cx, |cx| !shows(allow(&phone), cx));
+    assert_eq!(access(&mac).devices.len(), 1);
+}
+
 /// Wherever it has to be put, all of it is in view once it is scrolled to. The name is of the
 /// greatest length that is shown.
 fn can_be_pressed(letter: &str, width: f32, cx: &mut TestAppContext) {
