@@ -3,7 +3,8 @@
 //! write here; no agent tool reaches it. A missing file means none, so a fresh install or an
 //! update needs nothing.
 use crate::*;
-use std::io::{ErrorKind, Write as _};
+use std::io::{ErrorKind, Read as _, Write as _};
+use std::os::unix::fs::OpenOptionsExt as _;
 
 pub mod merge;
 pub(crate) mod model;
@@ -173,6 +174,18 @@ impl SkillStore<'_> {
             key: format!("skills/{}/", skill.folder()),
             stock_version: stock_version(skill).into(),
         }
+    }
+    /// Refuses a symbolic link on the way to a skill's or council's `folder` or its files: a
+    /// settings repository could hold one that leads elsewhere.
+    pub(crate) fn refuse_links(&self, folder: &str) -> Result<()> {
+        let shared = (self.root.parent()).context("The skills are in the shared folder")?;
+        let skills = (self.root.file_name()).context("The skills are in a folder")?;
+        for file in CURRENT.into_iter().chain([HISTORY]) {
+            let path = Path::new(skills).join(folder).join(file);
+            brain_sync::refuse_links(shared, &path.to_string_lossy())
+                .map_err(|_| anyhow::anyhow!("A link is in its folder, which is not followed"))?;
+        }
+        Ok(())
     }
     fn read(&self, skill: Skill) -> (Edits, Option<String>) {
         read_edits(&self.folder(skill))
@@ -706,7 +719,7 @@ pub(crate) fn history_entries(folder: &Path) -> Vec<Recorded> {
                 .to_str()?
                 .strip_suffix(".json")?
                 .to_owned();
-            let entry = fs::read(&path)
+            let entry = read_unlinked(&path)
                 .map_err(|error| error.to_string())
                 .and_then(|bytes| {
                     serde_json::from_slice(&bytes).map_err(|error| error.to_string())
@@ -716,6 +729,16 @@ pub(crate) fn history_entries(folder: &Path) -> Vec<Recorded> {
         .collect::<Vec<_>>();
     entries.sort_by(|a, b| a.name.cmp(&b.name));
     entries
+}
+/// A file's content, refusing to follow a link.
+fn read_unlinked(path: &Path) -> std::io::Result<Vec<u8>> {
+    let mut content = vec![];
+    fs::OpenOptions::new()
+        .read(true)
+        .custom_flags(libc::O_NOFOLLOW)
+        .open(path)?
+        .read_to_end(&mut content)?;
+    Ok(content)
 }
 /// A file's new text, written beside it to be renamed into place.
 fn stage(folder: &Path, text: &str) -> Result<tempfile::NamedTempFile> {
