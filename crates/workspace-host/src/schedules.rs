@@ -177,7 +177,7 @@ impl Host {
         ensure!(
             !session.archived,
             "{} is archived; restore it before scheduling",
-            session.name
+            on_one_line(&session.name)
         );
         let string = |key: &str| args[key].as_str().filter(|v| !v.trim().is_empty());
         let label = string("label").context("Missing label")?;
@@ -247,7 +247,12 @@ impl Host {
             &session.project_id,
             Some(&session.id),
             "schedule_created",
-            &format!("{} {}: {}", schedule.id, cadence(&schedule), schedule.label),
+            &format!(
+                "{} {}: {}",
+                schedule.id,
+                cadence(&schedule),
+                on_one_line(&schedule.label)
+            ),
         )?;
         Ok(schedule)
     }

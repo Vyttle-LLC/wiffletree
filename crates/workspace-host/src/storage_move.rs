@@ -322,7 +322,7 @@ impl Host {
                         .is_some_and(|r| r.outcome == RunOutcome::Running),
                     "{}’s job {} is running. Wait for it to finish or stop it, then move.",
                     space.name,
-                    recipe.name
+                    on_one_line(&recipe.name)
                 );
             }
         }

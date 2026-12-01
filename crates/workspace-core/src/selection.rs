@@ -1190,6 +1190,12 @@ pub fn breaks_or_hides(c: char) -> bool {
     listed && !EMOJI_AND_JOINERS.contains(&c)
 }
 
+/// A stored name, focus or label as a line the host builds draws it: a space for each character
+/// `breaks_or_hides` names, so one stored before an agent's was checked can't break the line.
+pub fn on_one_line(text: &str) -> String {
+    text.replace(breaks_or_hides, " ")
+}
+
 /// A coordinator's reason for a decision as it comes in: one non-empty line of at most 200
 /// characters. A stored reason is not checked again.
 pub fn one_line_reason(reason: &str) -> Result<&str> {

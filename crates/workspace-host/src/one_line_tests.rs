@@ -242,8 +242,8 @@ fn a_log_entrys_fields_replace_each_with_one_space() {
 
 #[test]
 fn an_older_reports_first_line_is_cut_the_same_way() {
-    const BREAKS: [char; 8] = [
-        '\n', '\r', '\u{b}', '\u{c}', '\u{1c}', '\u{85}', '\u{2028}', '\u{2029}',
+    const BREAKS: [char; 7] = [
+        '\n', '\r', '\u{b}', '\u{c}', '\u{85}', '\u{2028}', '\u{2029}',
     ];
     let mut f = fixture();
     f.review(VerificationOutcome::Blocked);
@@ -255,8 +255,13 @@ fn an_older_reports_first_line_is_cut_the_same_way() {
         };
         (format!("Wants{c}the plan."), kept.to_owned())
     });
-    let emoji = (WITH_EMOJI.to_owned(), WITH_EMOJI.to_owned());
-    for (n, (line, kept)) in cases.into_iter().chain([emoji]).enumerate() {
+    let others = [
+        (WITH_EMOJI, WITH_EMOJI),
+        // A tab breaks no line, so the words after it stay.
+        ("Needs:\tthe CI plan", "Needs: the CI plan"),
+    ]
+    .map(|(line, kept)| (line.to_owned(), kept.to_owned()));
+    for (n, (line, kept)) in cases.into_iter().chain(others).enumerate() {
         let body = format!("[blocked] Codex reviewer\n{line}\nDetails.");
         let report = (f.host)
             .send(&format!("report:old:{n}"), None, &coordinator, &body)
@@ -277,8 +282,97 @@ fn an_older_reports_first_line_is_cut_the_same_way() {
 #[test]
 fn the_humans_own_use_when_keeps_its_rule() {
     let mut settings = VerificationSettings::default();
-    settings.levels[0].use_when = "⚠️ Risky changes".into();
+    // An agent's line may hold neither: a zero-width space and a soft hyphen.
+    settings.levels[0].use_when = "Risky\u{200b} chan\u{ad}ges".into();
     settings.validate().unwrap();
     settings.levels[0].use_when = "Risky\nchanges".into();
     assert!(settings.validate().is_err());
+}
+
+/// An agent's `focus`, its names and its answers' labels, each as the agent gives it.
+#[test]
+fn the_focus_name_and_options_a_coordinator_gives() {
+    let mut f = fixture();
+    takes_only_clean("focus is one line", |focus| {
+        let args = json!({"ticket_id": f.ticket, "role": "tester", "focus": focus,
+            "instruction": "Test"});
+        coordinates(&mut f, "assign_ticket", args)
+    });
+    takes_only_clean("A project's name is one line", |name| {
+        let args = json!({"name": name, "brief": "Plan it"});
+        coordinates(&mut f, "create_project", args)
+    });
+    takes_only_clean("An option is one line", |option| {
+        let args = json!({"request_id": "which", "question": "Which?",
+            "options": ["Yes", option]});
+        coordinates(&mut f, "ask_user", args)
+    });
+}
+
+#[test]
+fn a_focus_saved_before_the_rule_still_finds_its_agent() {
+    let mut f = fixture();
+    let ticket = f.ticket.clone();
+    let focus = "UX\u{2028}review";
+    let saved = (f.host)
+        .assign_ticket(&ticket, Role::Tester, Provider::Claude, "Test", Some(focus))
+        .unwrap();
+    let args = json!({"ticket_id": ticket, "role": "tester", "focus": focus,
+        "instruction": "Test"});
+    let found = coordinates(&mut f, "assign_ticket", args).unwrap();
+    assert_eq!(found["id"], json!(saved.id));
+}
+
+/// Names saved before an agent's were checked are drawn with the characters replaced in what
+/// the host builds from them.
+#[test]
+fn a_name_saved_before_the_rule_breaks_no_line_the_host_builds() {
+    const SAVED: &str = "Saved\u{2028}name";
+    let mut f = fixture();
+    let (coordinator, implementer) = (f.coordinator.id.clone(), f.implementer.id.clone());
+    let timer = json!({"label": "later", "prompt": "Look", "every": "10m"});
+    coordinates(&mut f, "schedule", timer).unwrap();
+    for table in ["sessions", "projects"] {
+        let rename = format!("UPDATE {table} SET data=json_set(data,'$.name',?1)");
+        f.host.db.execute(&rename, [SAVED]).unwrap();
+    }
+    (f.host.db)
+        .execute("UPDATE schedules SET label=?1", [SAVED])
+        .unwrap();
+
+    ready(&mut f.host, &implementer, "progress");
+    let args = json!({"name": "Billing", "brief": "Plan it"});
+    coordinates(&mut f, "create_project", args).unwrap();
+    f.host.fire_due_schedules(i64::MAX / 2).unwrap();
+    let archive = json!({"session_id": implementer});
+    let refused = coordinates(&mut f, "archive_agent", archive).unwrap_err();
+    let tester = (f.host)
+        .assign_ticket(&f.ticket, Role::Tester, Provider::Claude, "Test", None)
+        .unwrap();
+    f.host.set_archived(&tester.id, true).unwrap();
+    let unsent = (f.host.send("late", None, &tester.id, "Hello")).unwrap_err();
+    f.host
+        .set_status(&coordinator, Status::Disconnected)
+        .unwrap();
+
+    let mut built = vec![format!("{refused:#}"), format!("{unsent:#}")];
+    for query in [
+        "SELECT body FROM messages",
+        "SELECT detail FROM activity WHERE detail IS NOT NULL",
+    ] {
+        let mut rows = f.host.db.prepare(query).unwrap();
+        let texts = rows.query_map([], |r| r.get::<_, String>(0)).unwrap();
+        built.extend(texts.map(|text| text.unwrap()));
+    }
+    for text in &built {
+        assert!(!text.contains('\u{2028}'), "{text:?}");
+    }
+    for drawn in [
+        "[progress] Saved name",
+        "[timer] Saved name",
+        "Brief from the coordinator of project \"Saved name\"",
+        "Saved name is the implementer",
+    ] {
+        assert!(built.iter().any(|text| text.contains(drawn)), "{drawn}");
+    }
 }

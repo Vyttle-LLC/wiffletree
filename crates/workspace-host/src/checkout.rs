@@ -263,7 +263,7 @@ impl Creation {
         ensure!(
             !coordinator.archived,
             "{} is archived; restore it before adding tickets",
-            coordinator.name
+            on_one_line(&coordinator.name)
         );
         let repo = host.repository(repository_id)?;
         let project = host.project(&coordinator.project_id)?;

@@ -627,7 +627,7 @@ impl Host {
         let mut open = vec![];
         for project in &projects {
             if !self.project_archived(&project.id)? {
-                open.push(project.name.as_str());
+                open.push(on_one_line(&project.name));
             }
         }
         ensure!(

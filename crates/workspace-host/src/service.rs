@@ -82,7 +82,7 @@ fn turn_prompt(
         .join("\n\n---\n\n");
     format!(
         "Managed session {} ({}){preamble}\n{messages}\n\nUse workspace_context to obtain current team IDs and tickets. If you have a parent, report through workspace tools before ending the turn. The coordinator responds to the human directly. Never wait or poll for a reply.{reminder}",
-        session.name,
+        on_one_line(&session.name),
         session.role.label(),
     )
 }
@@ -234,7 +234,7 @@ fn resume_note(
         lines.push(format!(
             "- Timer {} \"{}\", {}, next fire {}.",
             timer.id,
-            timer.label,
+            on_one_line(&timer.label),
             schedules::cadence(&timer),
             timer
                 .next_fire_at
@@ -248,6 +248,7 @@ fn resume_note(
         } else {
             String::new()
         };
+        let label = on_one_line(&label);
         lines.push(format!(
             "- Missed: timer {timer} \"{label}\" due {}{more}; it fires once, marked late.",
             schedules::rfc3339(due)
@@ -361,6 +362,10 @@ fn plan_items(args: &Value) -> Result<Vec<(bool, String)>> {
             let done = item["done"].as_bool();
             let done = done.with_context(|| format!("Item {number} needs done: true or false"))?;
             ensure!(!text.is_empty(), "Item {number} needs a text");
+            ensure!(
+                !text.chars().any(breaks_or_hides),
+                "Item {number} is one line, with no invisible or direction characters"
+            );
             ensure!(
                 text.chars().count() <= MAX_STEP_TITLE,
                 "Item {number} is longer than {MAX_STEP_TITLE} characters"
@@ -3578,7 +3583,7 @@ impl Actor {
                             &format!("{PERMISSION_PREFIX}{}", new_id()),
                             &format!(
                                 "{} requests {}\n{}",
-                                self.host.session(&id)?.name,
+                                on_one_line(&self.host.session(&id)?.name),
                                 escaped_line(tool),
                                 (escaped_line(&input.to_string()).chars())
                                     .take(3000)
@@ -5023,20 +5028,18 @@ impl Actor {
             args["session_id"].as_str().context("Missing session_id")?,
             "resume",
         )?;
+        let name = on_one_line(&target.name);
         ensure!(
             target.role != Role::Keeper,
-            "{} is a PR keeper agent; only Wiffletree starts its turns",
-            target.name
+            "{name} is a PR keeper agent; only Wiffletree starts its turns"
         );
         ensure!(
             !self.active.contains_key(&target.id),
-            "{} is still finishing its turn; resume it once it has stopped",
-            target.name
+            "{name} is still finishing its turn; resume it once it has stopped"
         );
         ensure!(
             matches!(target.status, Status::Paused | Status::Disconnected),
-            "{} is {}, not stopped; send_message reaches it without resuming",
-            target.name,
+            "{name} is {}, not stopped; send_message reaches it without resuming",
             target.status.label()
         );
         let held = self.host.held_input(&target.id)?;
@@ -5044,8 +5047,7 @@ impl Actor {
             None => {
                 ensure!(
                     held == 0,
-                    "{} has {held} held input message(s); inspect its worktree, then pass held: retry or skip",
-                    target.name
+                    "{name} has {held} held input message(s); inspect its worktree, then pass held: retry or skip"
                 );
                 true
             }
@@ -5092,22 +5094,21 @@ impl Actor {
         let mut result = json!({"session_id":target.id,"status":"ready","queued":queued,"turn_scheduled":queued > 0});
         if let Some(by) = stopped_by {
             result["stopped_by"] = json!(by);
-            result["note"] = json!(format!("{} was stopped by {}.", target.name, by.label()));
+            result["note"] = json!(format!("{name} was stopped by {}.", by.label()));
         }
         Ok(result)
     }
     /// The caller's direct child, if it is not archived.
     fn direct_child(&self, caller: &str, id: &str, action: &str) -> Result<Session> {
         let target = self.host.session(id)?;
+        let name = on_one_line(&target.name);
         ensure!(
             target.parent_id.as_deref() == Some(caller),
-            "Only {}'s direct parent can {action} it",
-            target.name
+            "Only {name}'s direct parent can {action} it"
         );
         ensure!(
             !target.archived,
-            "{} is archived; restore it before you {action} it",
-            target.name
+            "{name} is archived; restore it before you {action} it"
         );
         Ok(target)
     }
@@ -5154,7 +5155,7 @@ impl Actor {
             parent,
             &format!(
                 "{} was stopped by the human{held}. This is an emergency stop: resume it with resume_agent only when the human says so.",
-                session.name
+                on_one_line(&session.name)
             ),
         )?;
         Ok(())
@@ -5232,7 +5233,7 @@ impl Actor {
         );
         let status = format!(
             "{}{ticket} has been in one turn for {minutes} minutes, since {}. Last provider event {}; {latest}.",
-            session.name,
+            on_one_line(&session.name),
             schedules::rfc3339(active.started_at),
             schedules::rfc3339(active.last_event_at),
         );
@@ -5302,7 +5303,7 @@ impl Actor {
                 &format!("{TURN_COUNT}{run}"),
                 &format!(
                     "{} has run {turns} turns since you last stepped in. It keeps running; message it, or use Pause or Stop if it is stuck.",
-                    session.name
+                    on_one_line(&session.name)
                 ),
                 &[],
             )?;
@@ -5342,7 +5343,7 @@ impl Actor {
             parent,
             &check_in_body(&format!(
                 "{}{} has run {turns} turns {since}. {reply}\nTo let it continue, do nothing. {}",
-                session.name,
+                on_one_line(&session.name),
                 self.ticket_label(&session.id)?,
                 self.stop_hint(session)?
             )),
@@ -5534,7 +5535,7 @@ impl Actor {
             if self.host.message(&id).is_err() {
                 let body = format!(
                     "{} has not started: {reason} Its input is kept; nothing else waits for it.",
-                    session.name
+                    on_one_line(&session.name)
                 );
                 self.host.send(&id, None, parent, &body)?;
             }
@@ -5716,7 +5717,7 @@ impl Actor {
         ensure!(
             runtime.compaction.is_none(),
             "{} has a compaction waiting or running",
-            session.name
+            on_one_line(&session.name)
         );
         let profile = self.host.turn_profile(&session)?;
         if runtime.profile.is_none() {
@@ -14939,8 +14940,35 @@ echo '{"type":"result","subtype":"success","is_error":false,"result":"SECRET REP
     }
 
     #[test]
+    fn set_plan_refuses_an_item_that_would_draw_as_two_rows() {
+        let mut crew = Crew::new();
+        for c in crate::test_support::NOT_IN_ONE_LINE {
+            let items = json!([{"text": format!("one{c}two"), "done": false}]);
+            let error = crew.set_plan(items).unwrap_err();
+            assert!(error.contains("Item 1 is one line"), "{c:?}: {error}");
+        }
+        assert!(crew.plan_steps().is_empty());
+        let clean = json!([{"text": crate::test_support::WITH_EMOJI, "done": false}]);
+        crew.set_plan(clean).unwrap();
+    }
+
+    #[test]
     fn a_permission_prompt_keeps_the_tool_and_its_input_on_one_line_each() {
         let mut crew = Crew::new();
+        // A name saved before the rule heads the prompt and the agent's turns.
+        let implementer = crew.implementer.id.clone();
+        (crew.actor.host.db)
+            .execute(
+                "UPDATE sessions SET data=json_set(data,'$.name',?2) WHERE id=?1",
+                [implementer.as_str(), "Saved\u{2028}name\nhere"],
+            )
+            .unwrap();
+        let saved = crew.actor.host.session(&implementer).unwrap();
+        let turn = turn_prompt(&saved, "", &[], "");
+        assert!(
+            turn.starts_with("Managed session Saved name here ("),
+            "{turn}"
+        );
         for c in crate::test_support::NOT_IN_ONE_LINE {
             let text = format!("one{c}two {}", crate::test_support::WITH_EMOJI);
             let input = json!({ "command": text });
@@ -14959,6 +14987,7 @@ echo '{"type":"result","subtype":"success","is_error":false,"result":"SECRET REP
                 panic!("{c:?}: {:?}", item.prompt);
             };
             assert!(!asks.chars().chain(shown.chars()).any(breaks_or_hides));
+            assert!(asks.starts_with("Saved name here requests "), "{asks}");
             for line in [asks, shown] {
                 assert!(line.contains(crate::test_support::WITH_EMOJI), "{line}");
             }

@@ -193,11 +193,12 @@ pub(crate) fn one_line<'a>(text: &'a str, limit: usize, name: &str) -> Result<&'
     Ok(text)
 }
 
-/// A report's line as a `blocked_on`: it ends where a control or a line or paragraph separator
-/// breaks it, and leaves out what else a `blocked_on` may not hold.
+/// A report's line as a `blocked_on`: it ends at a line break, as Unicode's line breaking
+/// forces one, a tab is a space, and what else a `blocked_on` may not hold is left out.
 fn cut_to_one_line(line: &str) -> String {
     (line.trim().chars())
-        .take_while(|&c| !c.is_control() && !matches!(c, '\u{2028}' | '\u{2029}'))
+        .take_while(|c| !matches!(c, '\n'..='\r' | '\u{85}' | '\u{2028}' | '\u{2029}'))
+        .map(|c| if c == '\t' { ' ' } else { c })
         .filter(|&c| !breaks_or_hides(c))
         .collect()
 }

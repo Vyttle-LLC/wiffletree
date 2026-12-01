@@ -179,7 +179,7 @@ impl Role {
     /// A ticket agent's short name: its role, plus its focus when others share that role.
     pub fn agent_label(self, focus: Option<&str>) -> String {
         match focus {
-            Some(focus) => format!("{} · {focus}", self.label()),
+            Some(focus) => format!("{} · {}", self.label(), on_one_line(focus)),
             None => self.label().to_owned(),
         }
     }

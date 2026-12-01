@@ -400,16 +400,15 @@ impl Host {
             .ticket_id
             .map(|id| self.ticket(&id))
             .transpose()?
-            .with_context(|| format!("{} is not a ticket agent", agent.name))?;
+            .with_context(|| format!("{} is not a ticket agent", on_one_line(&agent.name)))?;
+        let name = on_one_line(&agent.name);
         ensure!(
             agent.status != Status::Working,
-            "{} is mid-turn; wait for its report or stop it with stop_agents, then archive it",
-            agent.name
+            "{name} is mid-turn; wait for its report or stop it with stop_agents, then archive it"
         );
         ensure!(
             agent.role != Role::Implementer || !ticket.is_open(),
-            "{} is the implementer of open ticket \"{}\"; it stays until the ticket is accepted or closed",
-            agent.name,
+            "{name} is the implementer of open ticket \"{}\"; it stays until the ticket is accepted or closed",
             ticket.title
         );
         if let Some(cycle) = ticket.running_cycle() {
@@ -418,8 +417,7 @@ impl Host {
                     .latest_results()
                     .iter()
                     .any(|run| run.session_id == agent.id && run.result != VerifierResult::Passed),
-                "{} still owes verification cycle {} a result; it is archived when the cycle ends",
-                agent.name,
+                "{name} still owes verification cycle {} a result; it is archived when the cycle ends",
                 cycle.cycle
             );
         }
@@ -428,8 +426,7 @@ impl Host {
                 !(council.members.iter()).any(|member| {
                     member.session_id.as_deref() == Some(&agent.id) && !member.state.is_settled()
                 }),
-                "{} still owes {} a reply; it is archived when the council ends",
-                agent.name,
+                "{name} still owes {} a reply; it is archived when the council ends",
                 council.council
             );
         }
@@ -450,7 +447,7 @@ impl Host {
         {
             bail!(
                 "{} is still working; close the ticket after it reports",
-                busy.name
+                on_one_line(&busy.name)
             );
         }
         let mut ticket = ticket;
@@ -976,7 +973,7 @@ impl Host {
                 ensure!(
                     recipient.role != Role::Keeper,
                     "{} is a PR keeper agent; only Wiffletree messages it",
-                    recipient.name
+                    on_one_line(&recipient.name)
                 );
                 let message = self.send(
                     &format!("agent:{id}:{}", string("message_id")?),
@@ -1001,18 +998,18 @@ impl Host {
                     let runtime = self.session_runtime(&recipient.id)?;
                     let waits_for_limit =
                         recipient.status == Status::Disconnected && runtime.limit_retry.is_some();
+                    let name = on_one_line(&recipient.name);
                     receipt["hint"] = json!(match runtime.stopped_by {
                         _ if waits_for_limit => format!(
-                            "{} hit its provider's usage limit and resumes by itself when it resets; this runs then. Nothing is needed; resume_agent with held: retry runs it sooner.",
-                            recipient.name
+                            "{name} hit its provider's usage limit and resumes by itself when it resets; this runs then. Nothing is needed; resume_agent with held: retry runs it sooner."
                         ),
                         Some(Stopper::Human) => format!(
-                            "{} was stopped by the human, so this waits until it is resumed. If it is your child, call resume_agent with session_id {} only when the human says so.",
-                            recipient.name, recipient.id
+                            "{name} was stopped by the human, so this waits until it is resumed. If it is your child, call resume_agent with session_id {} only when the human says so.",
+                            recipient.id
                         ),
                         _ => format!(
-                            "{} is stopped, so this waits until it is resumed. If it is your child, call resume_agent with session_id {}.",
-                            recipient.name, recipient.id
+                            "{name} is stopped, so this waits until it is resumed. If it is your child, call resume_agent with session_id {}.",
+                            recipient.id
                         ),
                     });
                 }
@@ -1070,6 +1067,11 @@ impl Host {
                 if let Some(existing) = self.existing_in_attempt(&ticket, &letter, role, focus)? {
                     return self.assignment_result(&existing);
                 }
+                // After the lookup, so a focus saved before this rule still finds its agent.
+                ensure!(
+                    !focus.is_some_and(|focus| focus.chars().any(breaks_or_hides)),
+                    "focus is one line, with no invisible or direction characters"
+                );
                 let job = self.assignment_job(role, focus, args["like"].as_str())?;
                 let space = self.project_space(&session.project_id)?;
                 let pick = match &request {
@@ -1205,7 +1207,11 @@ impl Host {
                     .session_runtime(&agent.id)?
                     .ticket_id
                     .is_some_and(|ticket| self.owned_ticket(id, &ticket).is_ok());
-                ensure!(owned, "{} is not an agent of a ticket you own", agent.name);
+                ensure!(
+                    owned,
+                    "{} is not an agent of a ticket you own",
+                    on_one_line(&agent.name)
+                );
                 Ok(serde_json::to_value(self.archive_agent(&agent.id)?)?)
             }
             "ask_user" => {
@@ -1219,6 +1225,7 @@ impl Host {
                         .context("options must be a list of strings")?,
                     None => vec![],
                 };
+                ensure_option_lines(&options)?;
                 // The coordinator of the Assistant's work asks the Assistant, never the Inbox.
                 if self.work_of(&session)?.is_some() {
                     return self.ask_assistant(
