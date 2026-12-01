@@ -48,7 +48,8 @@ fn slug_of(name: &str) -> String {
         false => words.join("-"),
     }
 }
-/// Whether `slug` is a folder name as `slug_of` makes them.
+/// Whether `slug` is a plain folder name: lowercase ASCII letters, digits and dashes, no longer
+/// than a Mac's disk takes.
 fn is_folder_name(slug: &str) -> bool {
     let allowed = |b: u8| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'-';
     (1..=MAX_FOLDER_NAME).contains(&slug.len()) && slug.bytes().all(allowed)
@@ -56,7 +57,7 @@ fn is_folder_name(slug: &str) -> bool {
 
 impl SkillStore<'_> {
     /// Where the council in folder `slug` is kept: the one check every caller goes through, as
-    /// a command names the slug. Refuses any other name than one `slug_of` makes, and a link
+    /// a command names the slug. Refuses a name that is no plain folder name, and a link
     /// on the way to the folder or its files.
     fn council_place(&self, slug: &str) -> Result<Place> {
         ensure!(is_folder_name(slug), "That is not a council's folder name");
@@ -161,7 +162,14 @@ impl SkillStore<'_> {
                 }
                 slug.to_owned()
             }
-            None => self.new_slug(&name),
+            None => {
+                let slug = self.new_slug(&name);
+                ensure!(
+                    slug.len() <= MAX_FOLDER_NAME,
+                    "The council's name is too long for a folder's name; use a shorter one"
+                );
+                slug
+            }
         };
         let place = self.council_place(&slug)?;
         let rewrite = Rewritten {

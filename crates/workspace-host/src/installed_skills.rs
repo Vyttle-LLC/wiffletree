@@ -67,8 +67,8 @@ pub fn read(folders: &Folders, now: i64) -> InstalledSkills {
     }
 }
 
-/// The skills found so far for `provider`'s folders and those before, by name, and the folders
-/// that could not be read.
+/// The skills found so far for `provider`'s folders and those before, by name, and which
+/// providers' skills could not all be read.
 struct Found {
     provider: Provider,
     skills: BTreeMap<String, InstalledSkill>,
@@ -89,8 +89,8 @@ impl Found {
     }
     /// Notes that some of the provider's skills could not be read. The cause can name this Mac's
     /// folders or quote a file, so it stays in the host's log.
-    fn note(&mut self, cause: String) {
-        eprintln!("Reading installed skills: {cause}");
+    fn note(&mut self, path: &Path, cause: &str) {
+        crate::skills::log_once(path, cause);
         let noted = format!("some of {}'s skills", self.provider.label());
         if !self.unreadable.contains(&noted) {
             self.unreadable.push(noted);
@@ -106,7 +106,7 @@ impl Found {
             }
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => vec![],
             Err(e) => {
-                self.note(format!("{}: {e}", folder.display()));
+                self.note(folder, &e.to_string());
                 vec![]
             }
         }
@@ -134,7 +134,7 @@ impl Found {
                     );
                 }
                 Err(e) if e.kind() != std::io::ErrorKind::NotFound => {
-                    self.note(format!("{}: {e}", path.display()));
+                    self.note(&path, &e.to_string());
                 }
                 _ if depth > 1 => self.skill_folders(&path, namespace, depth - 1),
                 _ => {}
@@ -170,7 +170,7 @@ impl Found {
                 .collect())
         };
         read().unwrap_or_else(|e| {
-            self.note(format!("{e:#}"));
+            self.note(claude, &format!("{e:#}"));
             vec![]
         })
     }
@@ -181,14 +181,14 @@ impl Found {
             Ok(text) => text,
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => return vec![],
             Err(e) => {
-                self.note(format!("{}: {e}", config.display()));
+                self.note(&config, &e.to_string());
                 return vec![];
             }
         };
         let table: toml::Table = match toml::from_str(&text) {
             Ok(table) => table,
             Err(e) => {
-                self.note(format!("{}: {}", config.display(), e.message()));
+                self.note(&config, e.message());
                 return vec![];
             }
         };
@@ -426,13 +426,19 @@ mod tests {
     fn a_settings_file_that_cannot_be_read_is_noted_without_its_text_or_path() {
         let home = tempfile::tempdir().unwrap();
         let home = home.path();
-        write(&home.join(".codex/config.toml"), "key = planted text\n");
+        let config = home.join(".codex/config.toml");
+        let text = "key = planted text\n";
+        write(&config, text);
         write(&home.join(".claude/settings.json"), "planted text");
         let installed = read(&folders(home), 1);
         assert_eq!(
             installed.unreadable,
             ["some of Claude's skills", "some of Codex's skills"]
         );
+        // The log has the cause, without the line of the file it is about.
+        let error = toml::from_str::<toml::Table>(text).unwrap_err();
+        assert!(!crate::skills::log_once(&config, error.message()));
+        assert!(!error.message().contains("planted"));
     }
 
     #[test]

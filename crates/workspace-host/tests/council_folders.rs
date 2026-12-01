@@ -1,4 +1,4 @@
-//! A council's commands reach only its own folder: what a device or the Mac's own client names
+//! A council's or method's commands reach only its own folder: what a device or the Mac's own client names
 //! is refused unless it is a council's folder name, and no link is followed.
 mod remote_support;
 
@@ -20,6 +20,10 @@ Judge only what the rubric asks.
 ";
 const NAME_REFUSED: &str = "That is not a council's folder name";
 const LINK_REFUSED: &str = "A link is in its folder, which is not followed";
+const STOCK_RULES: &str = "Only a stock council takes rules; edit your own council's text instead";
+const STOCK_RESET: &str = "Only a stock council can be reset; delete your own instead";
+const VIEW_ONLY: &str = "View only: Studio Mac refuses changes from this device";
+const TOO_LONG: &str = "The council's name is too long for a folder's name; use a shorter one";
 const ENTRY_UNREADABLE: &str = "This entry could not be read";
 /// What the planted files hold, which no answer may.
 const PLANTED: &str = "planted text";
@@ -80,7 +84,7 @@ impl Clients {
             let viewed = self.view_only.call(command.clone());
             match is_read {
                 true => answers.push(viewed),
-                false => assert!(viewed.unwrap_err().starts_with("View only: ")),
+                false => assert_eq!(viewed.unwrap_err(), VIEW_ONLY),
             }
             for answer in answers {
                 assert_eq!(answer.unwrap_err(), refusal, "{slug:?}: {command:?}");
@@ -88,7 +92,7 @@ impl Clients {
         }
         assert_eq!(files(self.studio.data.path()), before, "{slug:?}");
     }
-    /// Every client's whole snapshot, as text.
+    /// Every client's whole snapshot.
     fn snapshots(&mut self) -> Vec<Value> {
         vec![
             self.studio.host(Command::Snapshot).unwrap(),
@@ -104,7 +108,7 @@ fn save(slug: Option<&str>) -> Command {
     }
 }
 /// The history and every change a client may name a slug in. A council's rules and reset take a
-/// stock council only, so they are asked with their own sentences below.
+/// stock council only, so another test asks them.
 fn commands(slug: &str) -> Vec<Command> {
     vec![
         Command::CouncilHistory { slug: slug.into() },
@@ -202,10 +206,13 @@ fn a_stock_councils_rules_and_reset_take_no_other_name() {
             slug: slug.into(),
             rules: "Rules".into(),
         };
-        for command in [rules, Command::ResetCouncil { slug: slug.into() }] {
-            clients.studio.host(command.clone()).unwrap_err();
-            clients.control.call(command.clone()).unwrap_err();
-            clients.view_only.call(command).unwrap_err();
+        let reset = Command::ResetCouncil { slug: slug.into() };
+        for (command, refusal) in [(rules, STOCK_RULES), (reset, STOCK_RESET)] {
+            let own = clients.studio.host(command.clone()).unwrap_err();
+            let device = clients.control.call(command.clone()).unwrap_err();
+            assert_eq!([own.as_str(), device.as_str()], [refusal, refusal]);
+            let viewed = clients.view_only.call(command).unwrap_err();
+            assert_eq!(viewed, VIEW_ONLY);
         }
     }
     assert_eq!(files(clients.studio.data.path()), before);
@@ -267,8 +274,11 @@ fn a_linked_history_entry_is_not_followed() {
         let linked = entries.iter().find(|e| e["name"] == ENTRY).unwrap();
         assert_eq!(linked["entry"]["Err"], ENTRY_UNREADABLE);
     }
-    clients.studio.host(restore.clone()).unwrap_err();
-    clients.control.call(restore.clone()).unwrap_err();
+    let own = clients.studio.host(restore.clone()).unwrap_err();
+    let device = clients.control.call(restore.clone()).unwrap_err();
+    assert_eq!([own, device], [ENTRY_UNREADABLE, ENTRY_UNREADABLE]);
+    let viewed = clients.view_only.call(restore.clone()).unwrap_err();
+    assert_eq!(viewed, VIEW_ONLY);
     assert_eq!(files(clients.studio.data.path()), before);
 }
 
@@ -471,7 +481,9 @@ fn a_link_in_a_methods_folder_is_not_followed() {
                 _ => LINK_REFUSED,
             };
             let own = clients.studio.host(command.clone()).unwrap_err();
-            let device = clients.control.call(command).unwrap_err();
+            let device = clients.control.call(command.clone()).unwrap_err();
+            let viewed = clients.view_only.call(command).unwrap_err();
+            assert_eq!(viewed, VIEW_ONLY);
             assert_eq!(
                 (own.as_str(), device.as_str()),
                 (refused, refused),
@@ -491,4 +503,58 @@ fn a_link_in_a_methods_folder_is_not_followed() {
         }
         assert_eq!(files(clients.studio.data.path()), before, "{file}");
     }
+}
+
+#[test]
+fn a_restore_names_only_an_entry_of_the_councils_own_history() {
+    let mut clients = Clients::new();
+    plant(&clients.skills().join("councils/other"));
+    let absolute = clients.planted().join("history").join(ENTRY);
+    let before = files(clients.studio.data.path());
+    for entry in [
+        "",
+        "..",
+        ENTRY,
+        &format!("../../../planted/history/{ENTRY}"),
+        &format!("../../other/history/{ENTRY}"),
+        &absolute.display().to_string(),
+    ] {
+        let restore = Command::RestoreCouncil {
+            slug: "ux-council".into(),
+            entry: entry.into(),
+        };
+        let refusal = format!("The council has no history entry {entry}");
+        let own = clients.studio.host(restore.clone()).unwrap_err();
+        let device = clients.control.call(restore.clone()).unwrap_err();
+        assert_eq!([&own, &device], [&refusal, &refusal]);
+        let viewed = clients.view_only.call(restore).unwrap_err();
+        assert_eq!(viewed, VIEW_ONLY);
+    }
+    assert_eq!(files(clients.studio.data.path()), before);
+}
+
+#[test]
+fn a_councils_folder_name_is_at_most_255_letters() {
+    let mut clients = Clients::new();
+    let named = |length: usize| Command::SaveCouncil {
+        slug: None,
+        text: COUNCIL.replace("UX council", &"a".repeat(length)),
+    };
+    let saved = clients.control.call(named(255)).unwrap();
+    assert_eq!(saved["slug"], "a".repeat(255));
+    let history = Command::CouncilHistory {
+        slug: "a".repeat(255),
+    };
+    let listed = clients.view_only.call(history).unwrap();
+    assert_eq!(listed["entries"].as_array().unwrap().len(), 1);
+
+    let before = files(clients.studio.data.path());
+    for length in [256, 300] {
+        let own = clients.studio.host(named(length)).unwrap_err();
+        let device = clients.control.call(named(length)).unwrap_err();
+        assert_eq!([own, device], [TOO_LONG, TOO_LONG]);
+        let viewed = clients.view_only.call(named(length)).unwrap_err();
+        assert_eq!(viewed, VIEW_ONLY);
+    }
+    assert_eq!(files(clients.studio.data.path()), before);
 }
