@@ -271,7 +271,7 @@ The reason is the coordinator's own text. It is on the ticket and in this list, 
 
 **After a downgrade to v0.26.0 or earlier a hold is gone.** Such a host doesn't know `merge_word`, `word_head` and `pushed_cycle`, and drops them when it next saves the ticket: a held pull request then has no mark, `merge_ticket` no longer refuses it, and a later upgrade asks for a word again. Without `pushed_cycle`, `published_cycle` stands in.
 
-**v0.27.0 reads everything this stores and sends.** It is the first release with marks, and reads `Lift` and `Cause` strictly, so a hand check is in fields beside them that it ignores: `hand_check` and `hand_check_ended` (`answered`, `dismissed` or `withdrawn`) on the mark, `hand_check` on the row and on the Inbox item. The cause of its end is `{impossible: n}`, with n the number of `lifts`. A later version reads a lift or cause it doesn't know as it is, keeps it, and counts it as held or as look again, never as lifted; such a lift alone waits until the coordinator marks it again.
+**v0.27.0 reads everything about marks and hand checks.** A store or snapshot with rows that v0.27.0 doesn't know, such as a Council row, is outside this. v0.27.0 is the first release with marks, and reads `Lift` and `Cause` strictly, so a hand check is in fields beside them that it ignores: `hand_check` and `hand_check_ended` (`answered`, `dismissed` or `withdrawn`) on the mark, `hand_check` on the row and on the Inbox item. The cause of its end is `{impossible: n}`, with n the number of `lifts`. A later version reads a lift or cause it doesn't know as it is, keeps it, and counts it as held or as look again, never as lifted; such a lift alone waits until the coordinator marks it again.
 
 | Version | With a hand check |
 | --- | --- |

@@ -7573,34 +7573,21 @@ echo '{"type":"result","subtype":"success","is_error":false,"result":"SECRET REP
             assert_eq!(error, "Expired or invalid session credential");
             in_turn(&mut actor, &other, Role::ProjectOrchestrator);
             assert_eq!(refused(&mut actor, &other.id, word), not_its_own);
-            for role in [
+            let project_work = [
                 Role::TaskOrchestrator,
                 Role::Implementer,
                 Role::Tester,
                 Role::Reviewer,
+                Role::Maintenance,
                 Role::Keeper,
-            ] {
+            ];
+            let others = (Role::ALL.into_iter()).filter(|r| *r != Role::ProjectOrchestrator);
+            for role in others {
                 in_turn(&mut actor, &worker, role);
-                assert_eq!(
-                    refused(&mut actor, &worker.id, word),
-                    not_its_own,
-                    "{role:?}"
-                );
-            }
-            // Each is refused before the tool, which its kind of session has not.
-            for role in [
-                Role::Assistant,
-                Role::JobRun,
-                Role::Conversation,
-                Role::Compiler,
-                Role::Evaluator,
-            ] {
-                in_turn(&mut actor, &worker, role);
-                assert_ne!(
-                    refused(&mut actor, &worker.id, word),
-                    not_its_own,
-                    "{role:?}"
-                );
+                let error = refused(&mut actor, &worker.id, word);
+                // Any other kind of session is refused before the tool, which it has not.
+                let by_the_tool = project_work.contains(&role);
+                assert_eq!(error == not_its_own, by_the_tool, "{role:?}: {error}");
             }
         }
         assert!(actor.host.ticket(&ticket.id).unwrap().merge_word.is_none());
