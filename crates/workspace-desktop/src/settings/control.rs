@@ -38,6 +38,11 @@ pub(super) struct ControlForm {
     allowed: Option<String>,
     refused: Option<Refused>,
     unsaved: Vec<NotSaved>,
+    /// The devices that have nothing in force of which the Inbox says that something was not
+    /// saved, and this app does not know what.
+    noted: Vec<Named>,
+    /// When the change under way was sent.
+    sent_at: i64,
     /// The devices for which Not required was chosen and not saved.
     exempt_unsaved: HashSet<String>,
     /// "Choose a device…" was clicked.
@@ -76,29 +81,45 @@ struct NotSaved {
     what: Unsaved,
     /// The Inbox has said so, so that it is saved once the Inbox no longer does.
     noted: bool,
+    /// When it was asked for.
+    since: i64,
 }
 
+/// What was not saved, kept while Settings is closed, with how many connections to This Mac's
+/// host had dropped: another host knows nothing of it.
+#[derive(Default)]
+struct Kept {
+    unsaved: Vec<NotSaved>,
+    drops: u64,
+}
+impl Global for Kept {}
+
 /// The devices of which the main window's snapshot notes that something was not saved, by the
-/// start of their ids.
-fn noted(cx: &App) -> HashSet<String> {
+/// start of their ids: of Face ID for Control, and of it or Terminal. `None` while the snapshot
+/// is not there to say.
+fn noted(cx: &App) -> Option<[HashSet<String>; 2]> {
     let workspace = (cx.try_global::<MainWindow>())
         .and_then(|main| main.0.clone())
         .and_then(|(_, workspace)| workspace.upgrade());
-    let Some(workspace) = workspace else {
-        return HashSet::new();
-    };
-    let notes = workspace.read(cx).shared.workspace_notes().iter();
-    notes
-        .filter_map(|note| match note {
+    let shared = &workspace.as_ref()?.read(cx).shared;
+    shared.snapshot()?;
+    Some(noted_in(shared.workspace_notes()))
+}
+fn noted_in(notes: &[WorkspaceNote]) -> [HashSet<String>; 2] {
+    let (mut of_control, mut of_either) = (HashSet::new(), HashSet::new());
+    for note in notes {
+        match note {
             WorkspaceNote::Control(note) if note.kind == ControlChangeKind::NotSaved => {
-                Some(note.short_id.clone())
+                of_control.insert(note.short_id.clone());
+                of_either.insert(note.short_id.clone());
             }
             WorkspaceNote::Terminal(note) if note.kind == TerminalChangeKind::NotSaved => {
-                Some(note.short_id.clone())
+                of_either.insert(note.short_id.clone());
             }
-            _ => None,
-        })
-        .collect()
+            _ => {}
+        }
+    }
+    [of_control, of_either]
 }
 
 impl ControlForm {
@@ -123,8 +144,9 @@ impl ControlForm {
     }
     /// The devices whose access was taken away and not saved, which are refused what gives.
     fn denied(&self) -> HashSet<String> {
-        let unsaved = self.unsaved.iter();
-        unsaved.map(|unsaved| unsaved.device.id.clone()).collect()
+        let unsaved = self.unsaved.iter().map(|unsaved| &unsaved.device);
+        let denied = unsaved.chain(&self.noted);
+        denied.map(|device| device.id.clone()).collect()
     }
     /// What the card of `request`, which the last answer holds, asks of the human.
     fn asks(&self, request: &TerminalRequest) -> RequestAsks {
@@ -183,7 +205,28 @@ impl ControlForm {
             device,
             what,
             noted: false,
+            since: self.sent_at,
         });
+    }
+    /// What the Inbox notes, beside what this app knows of. A device with a key or an exemption
+    /// is denied nothing of it: its note is from before the host restarted.
+    fn follow_notes(&mut self, notes: Option<[HashSet<String>; 2]>) {
+        let Some([of_control, of_either]) = notes else {
+            return;
+        };
+        self.unsaved.retain_mut(|unsaved| {
+            let noted = of_either.contains(&unsaved.device.name.id);
+            let was_noted = std::mem::replace(&mut unsaved.noted, noted);
+            noted || !was_noted
+        });
+        let devices = self.access.as_ref().map_or(&[][..], |a| &a.devices);
+        let denied = devices.iter().filter(|device| {
+            device.key_id.is_none()
+                && device.standing == ControlStanding::NoKey
+                && of_control.contains(&device.short_id)
+                && !(self.unsaved.iter()).any(|unsaved| unsaved.device.id == device.device_id)
+        });
+        self.noted = denied.map(Named::of).collect();
     }
 }
 
@@ -239,6 +282,7 @@ impl Settings {
                 let result = view.take_control(number, answer);
                 view.look_again_at_remote(cx);
                 then(view, result, cx);
+                view.control.follow_notes(noted(cx));
             });
         })
         .detach();
@@ -287,6 +331,7 @@ impl Settings {
             return;
         }
         self.control.error = None;
+        self.control.sent_at = ui::now();
         cx.notify();
         self.ask_control(ask, cx, |view, result, cx| {
             let done = |view: &mut Self, result, cx: &mut Context<Self>| {
@@ -326,12 +371,8 @@ impl Settings {
             self.control.access = None;
             self.ask_remote(ask::remote_access(), cx);
         }
-        let notes = noted(cx);
-        self.control.unsaved.retain_mut(|unsaved| {
-            let noted = notes.contains(&unsaved.device.name.id);
-            let was_noted = std::mem::replace(&mut unsaved.noted, noted);
-            noted || !was_noted
-        });
+        self.control.follow_notes(noted(cx));
+        self.look_for_saved(changed, cx);
         let devices = (self.control.access.as_ref()).map_or(&[][..], |access| &access.devices);
         let counting =
             (devices.iter()).any(|device| device.setup.is_some() || device.ends_in_ms.is_some());
@@ -341,14 +382,79 @@ impl Settings {
         if (changed || waiting) && self.host_key_known() {
             self.refresh_control(cx);
         }
-        if counting || !self.control.unsaved.is_empty() {
+        if counting || !self.control.unsaved.is_empty() || !self.control.noted.is_empty() {
             cx.notify();
         }
     }
 
+    /// A store that takes nothing takes no note either, and once it takes both the note goes as
+    /// soon as it came. The history keeps that it was not saved: with it and no note, it is now.
+    fn look_for_saved(&mut self, changed: bool, cx: &mut Context<Self>) {
+        let unseen = self.control.unsaved.iter().any(|unsaved| !unsaved.noted);
+        if !changed || !unseen || !self.host_key_known() {
+            return;
+        }
+        let bridge = self.bridge.clone();
+        cx.spawn(async move |this, cx| {
+            // The notes after the history, and not the window's: one that was just written is
+            // there before the window has heard of it.
+            let Ok(history) = send(&bridge, ask::control_history()).await else {
+                return;
+            };
+            let Ok(snapshot) = send(&bridge, ask::snapshot()).await else {
+                return;
+            };
+            let [_, notes] = noted_in(&snapshot.workspace_notes);
+            let _ = this.update(cx, |view, cx| {
+                let of_terminal = terminal_access::history(cx).map_or(&[][..], |h| &h.changes);
+                let recorded = |unsaved: &NotSaved| {
+                    let device = Some(&unsaved.device.id);
+                    let in_control = history.changes.iter().any(|change| {
+                        change.kind == ControlChangeKind::NotSaved
+                            && change.device_id.as_ref() == device
+                            && change.at >= unsaved.since
+                    });
+                    let in_terminal = of_terminal.iter().any(|change| {
+                        change.kind == TerminalChangeKind::NotSaved
+                            && change.device_id.as_ref() == device
+                            && change.at >= unsaved.since
+                    });
+                    match unsaved.what {
+                        // The level and the row are Terminal's to record.
+                        Unsaved::ViewOnly | Unsaved::Remove => in_terminal,
+                        _ => in_control,
+                    }
+                };
+                view.control.unsaved.retain(|unsaved| {
+                    !recorded(unsaved) || notes.contains(&unsaved.device.name.id)
+                });
+                cx.notify();
+            });
+        })
+        .detach();
+    }
+
+    /// What this app knows was not saved, from when Settings was last open.
+    pub(super) fn recall_control(&mut self, cx: &mut Context<Self>) {
+        if self.driving.remote.is_some() {
+            return;
+        }
+        let drops = self.bridge.drops();
+        let kept = std::mem::take(cx.default_global::<Kept>());
+        if kept.drops == drops {
+            self.control.unsaved = kept.unsaved;
+        }
+    }
+
     /// Settings turns to another host, or closes: nothing of this one's is kept.
-    pub(super) fn leave_control(&mut self) {
+    /// But what was not saved, which is so whether or not the page shows it.
+    pub(super) fn leave_control(&mut self, cx: &mut App) {
         self.close_unseen_control_code();
+        if self.driving.remote.is_none() {
+            let unsaved = std::mem::take(&mut self.control.unsaved);
+            let drops = self.control.drops;
+            cx.set_global(Kept { unsaved, drops });
+        }
         let mut asks = std::mem::take(&mut self.control.asks);
         asks.void();
         self.control = ControlForm {
@@ -720,6 +826,7 @@ impl Settings {
             return;
         }
         self.control.error = None;
+        self.control.sent_at = ui::now();
         cx.notify();
         let ask = match what {
             Unsaved::Remove => ask::remove_device(device.id.clone()),
@@ -761,6 +868,13 @@ impl Settings {
             });
         })
         .detach();
+    }
+
+    pub(super) fn control_sheet_is_open(&self) -> bool {
+        self.control.sheet.is_some()
+    }
+    pub(super) fn recovery_code_is_shown(&self) -> bool {
+        matches!(self.control.sheet, Some(Sheet::Code(..)))
     }
 
     /// Closes an open question, and says whether one was open. The recovery code stays: it can't

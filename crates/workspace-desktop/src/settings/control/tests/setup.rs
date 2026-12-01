@@ -421,17 +421,77 @@ fn closing_the_page_and_turning_to_another_mac_void_the_code(cx: &mut TestAppCon
     let (view, cx) = page(&mac, &home, cx);
     do_click(&view, named("control-set-up", &phone), cx);
     assert!(listed(&mac, &phone).setup.is_some());
-    view.update(cx, |view, _| view.leave_control());
+    view.update(cx, |view, cx| view.leave_control(cx));
     until("the code to be closed", cx, |_| {
         listed(&mac, &phone).setup.is_none()
     });
     assert!(view.read_with(cx, |view, _| view.control.qr.is_none()));
     let settings = include_str!("../../../settings.rs");
     assert_eq!(
-        settings.matches("view.leave_control();").count(),
+        settings.matches("view.leave_control(cx);").count(),
         2,
         "both ways"
     );
+}
+
+/// In the dialog that Settings is, as the keyboard has it.
+#[gpui::test]
+fn no_key_takes_the_recovery_code_away_before_it_was_saved(cx: &mut TestAppContext) {
+    use gpui_component::WindowExt as _;
+    let (mac, home) = (Mac::start(), tempfile::tempdir().unwrap());
+    // Another device's code could be made below the sheet.
+    let phone = mac.control_phone("iPhone");
+    ready(&mac, "Work iPhone");
+    let (view, cx) = super::taking::over_the_window(&mac, &home, cx);
+    // A question is not answered by Enter, nor Settings closed with it.
+    view.update(cx, |view, cx| view.switch_clicked(false, cx));
+    draw(cx);
+    press("enter", cx);
+    assert!(view.read_with(cx, |view, _| view.control_sheet_is_open()));
+    view.update(cx, |view, _| view.control.sheet = None);
+    do_click(&view, named("control-code", &phone), cx);
+    let code = code_shown(&view, cx).expect("the code");
+    for key in ["enter", "escape", "space"] {
+        press(key, cx);
+        assert_eq!(code_shown(&view, cx), Some(code.clone()), "{key}");
+    }
+    // At each place Tab reaches, from the start: only its one button closes it.
+    let device = view.read_with(cx, |view, _| view.control.named(&phone.device.id()));
+    let mut closed = 0;
+    for tabs in 1..20 {
+        view.update(cx, |view, cx| {
+            let code = ControlCode { code: code.clone() };
+            view.control.sheet = Some(Sheet::Code(device.clone(), code));
+            cx.notify();
+        });
+        draw(cx);
+        cx.update(|window, cx| window.blur(cx));
+        for _ in 0..tabs {
+            cx.simulate_keystrokes("tab");
+        }
+        draw(cx);
+        press("space", cx);
+        match code_shown(&view, cx) {
+            Some(shown) => assert_eq!(shown, code, "{tabs}"),
+            None => {
+                assert!(!view.read_with(cx, |view, _| view.control_sheet_is_open()));
+                closed += 1;
+            }
+        }
+        assert!(view.read_with(cx, |view, _| !view.control.busy), "{tabs}");
+        let open = cx.update(|window, cx| window.has_active_dialog(cx));
+        assert!(open, "Settings closed after {tabs}");
+    }
+    assert!(closed > 0, "the keys do reach its button");
+    assert!(!required(&mac));
+    assert!(listed(&mac, &phone).code_made);
+}
+fn press(key: &str, cx: &mut VisualTestContext) {
+    cx.simulate_keystrokes(key);
+    let keystroke = gpui::Keystroke::parse(key).unwrap();
+    cx.simulate_event(gpui::KeyUpEvent { keystroke });
+    cx.run_until_parked();
+    draw(cx);
 }
 
 #[gpui::test]
