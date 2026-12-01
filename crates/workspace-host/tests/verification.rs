@@ -3408,3 +3408,108 @@ fn the_coordinator_reads_small_work_from_the_layer_it_resolves_to() {
     assert_eq!(implementer["small_from"], json!(name));
     assert_eq!(implementer["right_now_small"]["profile"], json!(haiku));
 }
+
+/// Installed skills on this Mac: `reviso:style` and `nix` for Claude only, and
+/// `openspec-apply-change` for both.
+fn installed() -> skills::installed::InstalledSkills {
+    let skill = |name: &str, providers: &[Provider]| skills::installed::InstalledSkill {
+        name: name.into(),
+        description: String::new(),
+        providers: providers.to_vec(),
+        uses: vec![],
+    };
+    skills::installed::InstalledSkills {
+        skills: vec![
+            skill("nix", &[Provider::Claude]),
+            skill(
+                "openspec-apply-change",
+                &[Provider::Claude, Provider::Codex],
+            ),
+            skill("reviso:style", &[Provider::Claude]),
+        ],
+        read_at: Some(1),
+        unreadable: vec![],
+    }
+}
+/// A ticket ready for review by one Style reviewer on Codex told `instruction`.
+fn style_on_codex(instruction: &str) -> Fixture {
+    let style = VerifierConfig {
+        role: Role::Reviewer,
+        focus: "Style".into(),
+        instruction: Some(instruction.into()),
+    };
+    let mut f = Fixture::ready(vec![(style, Some(Provider::Codex))], 2);
+    f.host.record_installed_skills(installed());
+    f
+}
+
+#[test]
+fn a_codex_verifier_naming_a_claude_only_skill_is_refused_and_marked_used_on_codex() {
+    let mut f = style_on_codex("Run reviso:style with Codex");
+    let agents = f.host.sessions().unwrap();
+
+    let refused = format!("{:#}", f.verify().unwrap_err());
+
+    assert!(
+        refused.contains(
+            "The Style verifier cannot start: Codex does not have `reviso:style` on this Mac, and Claude does"
+        ),
+        "{refused}"
+    );
+    assert_eq!(f.host.sessions().unwrap(), agents);
+    assert_eq!(f.current().state, TicketState::ReadyForTesting);
+    let listed = f.host.snapshot().unwrap().installed_skills;
+    let style = listed
+        .skills
+        .iter()
+        .find(|s| s.name == "reviso:style")
+        .unwrap();
+    assert_eq!(
+        style.uses,
+        [skills::installed::SkillUse {
+            by: "Style verifier".into(),
+            provider: Some(Provider::Codex),
+        }]
+    );
+    assert_eq!(style.missing_on().collect::<Vec<_>>(), [Provider::Codex]);
+}
+
+#[test]
+fn a_verifier_naming_a_skill_both_providers_have_starts() {
+    let mut f = style_on_codex("Follow `openspec-apply-change`");
+
+    assert_eq!(f.verify().unwrap().state, TicketState::Verifying);
+}
+
+#[test]
+fn a_skills_name_as_a_plain_word_does_not_refuse_an_agent_but_a_backticked_one_does() {
+    let mut f = style_on_codex("Check style");
+    let ticket = f.ticket.id.clone();
+    let tester = |focus: &str| Some(focus.to_owned());
+
+    let plain = "Run the checks in nix develop, as `nix develop --command cargo test`";
+    let started = f.host.assign_ticket(
+        &ticket,
+        Role::Tester,
+        Provider::Codex,
+        plain,
+        tester("Plain").as_deref(),
+    );
+    assert!(started.is_ok(), "{started:?}");
+
+    let refused = f
+        .host
+        .assign_ticket(
+            &ticket,
+            Role::Tester,
+            Provider::Codex,
+            "Use `nix` for the checks",
+            tester("Named").as_deref(),
+        )
+        .unwrap_err()
+        .to_string();
+    assert_eq!(
+        refused,
+        "Codex does not have `nix` on this Mac, and Claude does. Install it for Codex, or name a skill it has."
+    );
+}

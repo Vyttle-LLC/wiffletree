@@ -302,12 +302,15 @@ impl ModelsPage {
         self.shared = shared;
         if moved && let Some(snapshot) = self.shared.snapshot() {
             let saved = snapshot.model_selection.clone();
+            let installed = snapshot.installed_skills.clone();
             self.sync_model_selection(&saved, window, cx);
             self.sync_scope();
             if saved.is_saved() {
                 self.verifiers
                     .update(cx, |editor, cx| editor.setup_saved(cx));
             }
+            self.verifiers
+                .update(cx, |editor, cx| editor.follow_installed(installed, cx));
             if !self.catalog_loaded {
                 self.refresh_models(window, cx);
             }

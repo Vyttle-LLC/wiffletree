@@ -88,6 +88,7 @@ pub(crate) fn row(command: &Command) -> Row {
         Command::InspectAttachments { .. } => Row::HostAttachments,
         Command::ImportRepositories { .. }
         | Command::RefreshRepositories
+        | Command::RefreshInstalledSkills
         | Command::RemoveRepositoryRoot { .. }
         | Command::SetAddedRepositories { .. }
         | Command::RemoveRepository { .. }

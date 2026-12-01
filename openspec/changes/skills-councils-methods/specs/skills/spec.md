@@ -31,7 +31,7 @@ Wiffletree SHALL ship three method skills, each with a name, a "Use it" line and
 - **THEN** the coordinator starts a Hill climb run with the UX council on that ticket
 
 ### Requirement: Installed skills are listed and checked
-The host SHALL list the Claude and Codex skills found on this Mac, read from each CLI's own skill folders without inference when the app opens and on Refresh, each with its name, description, the providers that have it and where Wiffletree's texts name it. The list SHALL be read-only. A skill SHALL be named by a text only when its name appears in it in backticks, such as `` `nix` ``, or in its namespaced `plugin:skill` form, such as `reviso:style`; a skill's name used as an ordinary word SHALL NOT count. The texts checked SHALL be each configured verifier's instruction, an `assign_ticket` instruction, and each council's duties, body and the human's rules for it. Before starting an agent or a council member whose text names an installed skill its provider does not have, the host SHALL refuse the start, naming the skill and the providers that have it. Saving such a text SHALL warn and still save. A name no CLI has SHALL NOT be recognised, and the Skills page SHALL say that the check covers only installed names.
+The host SHALL list the Claude and Codex skills found on this Mac, read from each CLI's own skill folders without inference when the app opens and on Refresh, each with its name, description, the providers that have it and where Wiffletree's texts name it. The list SHALL be read-only. A skill SHALL be named by a text only when a backticked span in it is exactly its name, such as `` `nix` ``, or when its namespaced `plugin:skill` form appears in it, such as `reviso:style`; a skill's name used as an ordinary word, or as part of a longer backticked span, SHALL NOT count. The texts checked SHALL be each configured verifier's instruction, an `assign_ticket` instruction, and each council's duties, body and the human's rules for it. Before starting an agent or a council member whose text names an installed skill its provider does not have, the host SHALL refuse the start, naming the skill and the providers that have it. Saving such a text SHALL warn and still save. A name no CLI has SHALL NOT be recognised, and the Skills page SHALL say that the check covers only installed names.
 
 #### Scenario: A Codex verifier names a Claude-only skill
 - **WHEN** the Style verifier's instruction is "Run reviso:style with Codex", its row resolves to Codex, and only Claude has `reviso:style` on this Mac
@@ -43,8 +43,8 @@ The host SHALL list the Claude and Codex skills found on this Mac, read from eac
 - **THEN** saving the council shows that warning and saves, and convening it is refused until the skill is installed for Codex or the member moves to Claude
 
 #### Scenario: A skill's name as an ordinary word
-- **WHEN** an implementer resolves to Codex, its `assign_ticket` instruction says "run the checks in nix develop", and only Claude has the skill `nix`
-- **THEN** the implementer starts, since `nix` is not written in backticks or a namespaced form
+- **WHEN** an implementer resolves to Codex, its `assign_ticket` instruction says "run the checks in nix develop, as `nix develop --command cargo test`", and only Claude has the skill `nix`
+- **THEN** the implementer starts, since no backticked span is exactly `nix` and it has no namespaced form
 
 #### Scenario: A skill both providers have
 - **WHEN** a verifier's instruction names `openspec-apply-change` and both CLIs have it

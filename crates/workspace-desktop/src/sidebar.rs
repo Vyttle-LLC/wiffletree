@@ -129,6 +129,11 @@ struct SectionHead<'a> {
     first: bool,
 }
 
+/// The Skills row's dot: a rewrite out of date waits on the Skills page.
+fn skills_dot(page: Page, shared: &Shared) -> bool {
+    page == Page::Skills && skills_view::a_rewrite_is_out_of_date(shared)
+}
+
 /// Tells whatever a project is dragged over where the pointer is, as if it had moved.
 fn repeat_pointer(window: &mut Window, cx: &mut App) {
     if cx.has_active_drag() {
@@ -852,6 +857,7 @@ impl Sidebar {
             (Page::Usage, "Usage and limits", "activity"),
             (Page::Models, "Models", "settings"),
             (Page::Behaviors, "Behaviors", "book"),
+            (Page::Skills, "Skills", "wrench"),
         ] {
             // The brain browser is a page of Brains.
             let selected = self.shared.page == page
@@ -871,12 +877,9 @@ impl Sidebar {
                         page == Page::Models && !self.shared.offers_new_project(),
                         |d| d.child(div().size(px(6.)).rounded_full().bg(p.accent)),
                     )
-                    // A rewrite out of date waits under the Behaviors page's Advanced.
-                    .when(
-                        page == Page::Behaviors
-                            && skills_view::a_rewrite_is_out_of_date(&self.shared),
-                        |d| d.child(div().size(px(6.)).rounded_full().bg(p.accent)),
-                    )
+                    .when(skills_dot(page, &self.shared), |d| {
+                        d.child(div().size(px(6.)).rounded_full().bg(p.accent))
+                    })
                     // Log entries a scan held on this Mac, and alerts from pull scans.
                     .when(page == Page::Brains, |d| {
                         let held = (self.shared.workspace_notes().iter())
@@ -2730,8 +2733,38 @@ fn assistant_marks(snapshot: Option<&Snapshot>, now: i64) -> (usize, Option<Stri
 #[cfg(test)]
 mod tests {
     use super::{
-        Badge, assistant_marks, badge, family_needs_you, family_state, shown_status, with_parent,
+        Badge, assistant_marks, badge, family_needs_you, family_state, shown_status, skills_dot,
+        with_parent,
     };
+
+    #[test]
+    fn a_rewrite_out_of_date_dots_the_skills_row_and_not_behaviors() {
+        use crate::{Page, shared::Shared};
+        let home = tempfile::tempdir().unwrap();
+        let mut snapshot = workspace_host::Host::open(home.path())
+            .unwrap()
+            .snapshot()
+            .unwrap();
+        let shared = |snapshot: &Snapshot| Shared {
+            index: Some(std::rc::Rc::new(WorkspaceIndex::new(
+                snapshot.clone(),
+                Default::default(),
+            ))),
+            ..Shared::default()
+        };
+        assert!(!skills_dot(Page::Skills, &shared(&snapshot)));
+
+        let state = &mut snapshot.skills[2];
+        state.rewrite = Some(workspace_core::Rewrite {
+            text: "Mine".into(),
+            base: String::new(),
+            base_version: "v0".into(),
+            out_of_date: true,
+        });
+
+        assert!(skills_dot(Page::Skills, &shared(&snapshot)));
+        assert!(!skills_dot(Page::Behaviors, &shared(&snapshot)));
+    }
     use crate::{progress::ProgressBoard, tree};
     use workspace_core::{
         Attention, Paused, Provider, QuestionRoute, Role, Session, Snapshot, Status,

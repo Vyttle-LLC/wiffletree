@@ -1,4 +1,5 @@
 //! A skill's history and merges as the host records them and the Skills page shows them.
+pub mod installed;
 pub mod merge;
 use crate::{MergeModel, MergeNote};
 use serde::{Deserialize, Serialize};

@@ -32,6 +32,7 @@ mod folder;
 mod github_access;
 pub mod guard;
 pub mod host_files;
+mod installed_skills;
 mod issue_inbox;
 mod issue_work;
 mod issues_sync;
@@ -218,6 +219,8 @@ pub struct Host {
     pub(crate) scan_path: Option<std::ffi::OsString>,
     /// By skill, in `Skill::ALL`'s order, what its history says beyond its files.
     skill_histories: [skills::Recalled; Skill::ALL.len()],
+    /// What the CLIs' skill folders held when last read; see `installed_skills`.
+    pub(crate) installed_skills: workspace_core::skills::installed::InstalledSkills,
     /// With a settings repository, the merges due at start wait for this launch's first sync
     /// pass to end, since it may bring another Mac's.
     pub(crate) merges_wait_for_sync: bool,
@@ -480,6 +483,7 @@ impl Host {
             storage_synced: Default::default(),
             scan_path: None,
             skill_histories: Default::default(),
+            installed_skills: Default::default(),
             merges_wait_for_sync: false,
             merge_tries: Default::default(),
             merge_runs: vec![],
@@ -692,7 +696,7 @@ impl Host {
         let me_facts = self.me_facts(&projects)?;
         let reads = self.pull_request_reads()?;
         let answers = self.pull_request_answers(&reads)?;
-        Ok(Snapshot { project_tags, me_facts, projects, spaces, space_locals, issue_trackers: self.issue_trackers()?, last_filed_space: self.last_filed_space()?, linear_import: self.linear.status.clone(), repositories: self.repositories()?, open_ticket_repositories: repositories::open_ticket_repositories(&self.db)?, sessions: self.live_sessions()?, attention: self.list_data(&format!("SELECT data FROM attention WHERE {WITH_THE_HUMAN} ORDER BY rowid"), [])?, questions_with_parent: self.questions_with_parents()?, tickets: self.list_data::<Ticket, _>(&format!("SELECT data FROM tickets WHERE {} OR id IN (SELECT json_extract(data,'$.ticket_id') FROM runtimes WHERE session_id IN ({in_turn})) ORDER BY rowid", tickets_listed(true)), [&turning])?.into_iter().map(|t| self.shown_ticket(t)).collect(), runtimes: self.list_data(&format!("SELECT data FROM runtimes WHERE session_id IN (SELECT id FROM sessions WHERE {}) OR session_id IN ({in_turn}) ORDER BY rowid", sessions_where(true)), [&turning])?, archive_stamp: self.archive_stamp()?, message_revisions: self.message_revisions()?, archived_sessions: self.db.query_row(&format!("SELECT count(*) FROM sessions WHERE {ARCHIVED_FLAG}=1"), [], |r| r.get(0))?, tickets_owned: (self.db.prepare("SELECT coordinator_id,count(*) FROM tickets GROUP BY coordinator_id")?).query_map([], |r| Ok((r.get(0)?, r.get(1)?)))?.collect::<rusqlite::Result<_>>()?, live_projects: self.live_projects()?, repository_roots: self.repository_roots()?, missing_repositories: self.missing_repositories()?, schedules: self.active_schedules(None)?, model_selection: self.model_selection()?, guide_saved: self.shared().guide().is_some(), undelivered: self.undelivered()?, branch_warnings: self.open_branch_warnings()?, pull_request_checks: self.pull_request_checks.values().cloned().collect(), pull_requests_watched: Some(reads.watched), pull_request_reads: Some(reads.reads), pull_requests_another_open: Some(reads.another_open), pull_requests_unwatched: Some(reads.unwatched), pull_request_answers: Some(answers), questions_waiting: self.questions_waiting()?, allowed_owners: self.settings().allowed_owners, github_error: self.github_error.clone(), keeper_parts: self.keeper_parts(), keeper: self.settings().keeper, running_processes: self.running_process_counts()?, workspace_notes: self.workspace_notes(&skills)?, skills, core_instructions: provider::core_instructions(), still_needs: self.still_needs()?, settings_sync: self.sync_status()?, keeper_held: self.keeper_held(), assistant_name: self.assistant_name(), threads: self.thread_tabs(now())?, jobs: self.job_states()?, conversation: self.conversation_state()?, evaluations: self.listed_evaluations()?, evaluator_permissions: self.evaluator_permissions()? })
+        Ok(Snapshot { project_tags, me_facts, projects, spaces, space_locals, issue_trackers: self.issue_trackers()?, last_filed_space: self.last_filed_space()?, linear_import: self.linear.status.clone(), repositories: self.repositories()?, open_ticket_repositories: repositories::open_ticket_repositories(&self.db)?, sessions: self.live_sessions()?, attention: self.list_data(&format!("SELECT data FROM attention WHERE {WITH_THE_HUMAN} ORDER BY rowid"), [])?, questions_with_parent: self.questions_with_parents()?, tickets: self.list_data::<Ticket, _>(&format!("SELECT data FROM tickets WHERE {} OR id IN (SELECT json_extract(data,'$.ticket_id') FROM runtimes WHERE session_id IN ({in_turn})) ORDER BY rowid", tickets_listed(true)), [&turning])?.into_iter().map(|t| self.shown_ticket(t)).collect(), runtimes: self.list_data(&format!("SELECT data FROM runtimes WHERE session_id IN (SELECT id FROM sessions WHERE {}) OR session_id IN ({in_turn}) ORDER BY rowid", sessions_where(true)), [&turning])?, archive_stamp: self.archive_stamp()?, message_revisions: self.message_revisions()?, archived_sessions: self.db.query_row(&format!("SELECT count(*) FROM sessions WHERE {ARCHIVED_FLAG}=1"), [], |r| r.get(0))?, tickets_owned: (self.db.prepare("SELECT coordinator_id,count(*) FROM tickets GROUP BY coordinator_id")?).query_map([], |r| Ok((r.get(0)?, r.get(1)?)))?.collect::<rusqlite::Result<_>>()?, live_projects: self.live_projects()?, repository_roots: self.repository_roots()?, missing_repositories: self.missing_repositories()?, schedules: self.active_schedules(None)?, model_selection: self.model_selection()?, guide_saved: self.shared().guide().is_some(), undelivered: self.undelivered()?, branch_warnings: self.open_branch_warnings()?, pull_request_checks: self.pull_request_checks.values().cloned().collect(), pull_requests_watched: Some(reads.watched), pull_request_reads: Some(reads.reads), pull_requests_another_open: Some(reads.another_open), pull_requests_unwatched: Some(reads.unwatched), pull_request_answers: Some(answers), questions_waiting: self.questions_waiting()?, allowed_owners: self.settings().allowed_owners, github_error: self.github_error.clone(), keeper_parts: self.keeper_parts(), keeper: self.settings().keeper, running_processes: self.running_process_counts()?, workspace_notes: self.workspace_notes(&skills)?, skills, core_instructions: provider::core_instructions(), brain_procedures: vec![workspace_core::skills::CoreInstructions::new("brain compiles", compile::PROCEDURE)], installed_skills: self.installed_skills(), still_needs: self.still_needs()?, settings_sync: self.sync_status()?, keeper_held: self.keeper_held(), assistant_name: self.assistant_name(), threads: self.thread_tabs(now())?, jobs: self.job_states()?, conversation: self.conversation_state()?, evaluations: self.listed_evaluations()?, evaluator_permissions: self.evaluator_permissions()? })
     }
     /// The snapshot's sessions: the live ones, then archived ones still in a turn, which show as
     /// working until it ends.
@@ -2074,6 +2078,12 @@ impl Host {
                 &dismissed,
             )?)?,
             Command::RefreshRepositories => serde_json::to_value(self.refresh_repositories()?)?,
+            // The service reads the folders off its thread; a direct caller reads them here.
+            Command::RefreshInstalledSkills => {
+                let folders = installed_skills::Folders::from_env();
+                self.record_installed_skills(installed_skills::read(&folders, now()));
+                serde_json::to_value(self.installed_skills())?
+            }
             Command::RemoveRepositoryRoot { path } => {
                 self.remove_repository_root(&path)?;
                 Value::Null

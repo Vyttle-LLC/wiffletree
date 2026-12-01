@@ -248,9 +248,10 @@ enum Page {
     Conversation,
     Usage,
     Models,
-    /// Was Skills: each role's Behaviors and additions at a scope, and the skills behind
-    /// Advanced.
+    /// Each role's Behaviors and additions at a scope.
     Behaviors,
+    /// Wiffletree's skills, with each one's page, and the skills installed on this Mac.
+    Skills,
     Issues,
     Repositories,
     Spaces,
@@ -440,6 +441,17 @@ impl Workspace {
         view.refresh(window, cx);
         view.refresh_quota(window, cx);
         view.refresh_repositories(false, window, cx);
+        // A host that outlived the last app read the CLIs' skills when it started, not now.
+        view.ask(
+            ask::refresh_installed_skills(),
+            window,
+            cx,
+            |_, read, _, _| {
+                if let Err(error) = read {
+                    eprintln!("Installed skills: {error}");
+                }
+            },
+        );
         // New clones show up when you come back to the app; there is no file watcher.
         cx.observe_window_activation(window, |view, window, cx| {
             if window.is_window_active() {
@@ -537,7 +549,7 @@ impl Workspace {
                 discarded,
             } => self.archived(*archived, affected, *discarded, window, cx),
             Intent::OpenSkill(skill) => {
-                self.open_page(Page::Behaviors, window, cx);
+                self.open_page(Page::Skills, window, cx);
                 self.behaviors.update(cx, |behaviors, cx| {
                     behaviors.open_skill(skills_view::SkillView::Skill(*skill), window, cx)
                 });
@@ -1138,7 +1150,10 @@ impl Workspace {
         match page {
             Page::Usage => self.read_quotas(window, cx),
             Page::Repositories => self.refresh_repositories(true, window, cx),
-            Page::Behaviors => self.behaviors.update(cx, |behaviors, cx| {
+            Page::Behaviors => self
+                .behaviors
+                .update(cx, |behaviors, cx| behaviors.open_behaviors(window, cx)),
+            Page::Skills => self.behaviors.update(cx, |behaviors, cx| {
                 behaviors.open_skill(skills_view::SkillView::List, window, cx)
             }),
             Page::Assistant => self

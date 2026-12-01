@@ -570,6 +570,12 @@ impl Host {
                 reasons.join("; ")
             );
         }
+        for (verifier, pick) in verifiers.iter().zip(&picks) {
+            if let (None, Some(instruction)) = (&pick.skip, &verifier.instruction) {
+                (self.check_named_skills(instruction, pick.profile.provider))
+                    .with_context(|| format!("The {} verifier cannot start", verifier.focus))?;
+            }
+        }
         Ok(picks)
     }
     /// Starts a cycle at the level named `level` on a ticket with no running cycle; see

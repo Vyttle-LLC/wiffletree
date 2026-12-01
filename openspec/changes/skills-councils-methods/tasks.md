@@ -11,11 +11,11 @@ Each stage ships on its own, in this order.
 
 ## 2. Skills page and installed skills check
 
-- [ ] 2.1 Installed-skill discovery for Claude and Codex, without inference, at open and on Refresh; confirm the folders each CLI reads.
-- [ ] 2.2 The check of backticked and namespaced skill names before an agent starts, and the warning when a verifier instruction is saved.
-- [ ] 2.3 The Skills page: Ways of working moved from Behaviors' Advanced, Brain procedures read-only, Installed with its marks; Behaviors loses Advanced.
-- [ ] 2.4 Tests: discovery of each CLI's folders and an unreadable one; a Codex verifier naming a Claude-only skill refused; a skill both providers have; a skill's name used as a plain word, such as "nix develop", not refused; a name no CLI has not recognised; Behaviors without Advanced; the out-of-date mark on the Skills row.
-- [ ] 2.5 Docs: the PRD's Skills page and installed-skills passages, the README's skills section, `docs/FEATURES.md`.
+- [x] 2.1 Installed-skill discovery for Claude and Codex, without inference, at open and on Refresh; confirm the folders each CLI reads.
+- [x] 2.2 The check of backticked and namespaced skill names before an agent starts, and the warning when a verifier instruction is saved.
+- [x] 2.3 The Skills page: Ways of working moved from Behaviors' Advanced, Brain procedures read-only, Installed with its marks; Behaviors loses Advanced.
+- [x] 2.4 Tests: discovery of each CLI's folders and an unreadable one; a Codex verifier naming a Claude-only skill refused; a skill both providers have; a skill's name used as a plain word, such as "nix develop", or a backticked span such as `nix develop --command cargo test`, not refused; a name no CLI has not recognised; Behaviors without Advanced; the out-of-date mark on the Skills row.
+- [x] 2.5 Docs: the PRD's Skills page and installed-skills passages, the README's skills section, `docs/FEATURES.md`.
 
 ## 3. Councils
 

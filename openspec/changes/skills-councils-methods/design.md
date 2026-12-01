@@ -150,7 +150,20 @@ MethodRun { ticket_id, number, method, council, round_cap, rubric,
 
 ### Installed skills
 
-The host lists the skills each CLI finds on this Mac, from each CLI's user and plugin skill folders, read without inference when the app opens and on Refresh. A skill is named by an instruction only when its name is written in backticks or in its namespaced `plugin:skill` form, such as `reviso:style`. Plain words do not count, because many skill names are ordinary words: "run the checks in nix develop" must not refuse a Codex start because Claude has a `nix` skill. The texts checked are a verifier's configured instruction, an `assign_ticket` instruction and a council's duties and body. Before an agent or member starts, a named skill its provider does not have refuses the start, naming the skill and the providers that have it. Saving such a text warns and saves. A name neither CLI has is not recognised, which the Skills page says.
+The host lists the skills each CLI finds on this Mac, from each CLI's user and plugin skill folders, read without inference when the app opens and on Refresh. Stage 2 confirmed the folders on this Mac, with Claude Code's skill listing and with `codex debug prompt-input`, which prints the skill roots Codex 0.160 loads:
+
+| CLI | Folder | Name |
+|---|---|---|
+| Claude | `~/.claude/skills/<name>/SKILL.md`, entries often links | the front matter's `name`, else the folder's |
+| Claude | `~/.claude/commands/**/*.md` | the file's, a subfolder adding `folder:`, as `opsx:apply` |
+| Claude | each plugin `enabledPlugins` in `~/.claude/settings.json` turns on, at its `installPath` in `plugins/installed_plugins.json`: `skills/*/SKILL.md` and `commands/*.md` | `plugin:name`, as `reviso:style` |
+| Codex | `~/.agents/skills`, at any depth | the front matter's `name`, else the folder's |
+| Codex | `~/.codex/skills`, at any depth, with its bundled `.system` skills | likewise |
+| Codex | each plugin `[plugins."name@marketplace"] enabled = true` in `~/.codex/config.toml` turns on, at `~/.codex/plugins/cache/<marketplace>/<name>/<version>/skills/*/SKILL.md`, its newest version | `plugin:name` |
+
+`CLAUDE_CONFIG_DIR` and `CODEX_HOME` move `~/.claude` and `~/.codex` as they do for the CLIs. Codex reads no plugin commands, so the same Reviso plugin gives Claude `reviso:style` and Codex only `reviso:reviso`. Project folders, a repository's `.claude/skills` and `.agents/skills`, are not read: the list is this Mac's, and a ticket's repository is not known when the page is drawn. A folder that exists but cannot be read is named on the page, and the rest are still listed.
+
+A skill is named by an instruction only when a backticked span is exactly its name, or its namespaced `plugin:skill` form appears, such as `reviso:style`. Plain words do not count, because many skill names are ordinary words: "run the checks in nix develop" must not refuse a Codex start because Claude has a `nix` skill. The texts checked are a verifier's configured instruction, an `assign_ticket` instruction and a council's duties and body. Before an agent or member starts, a named skill its provider does not have refuses the start, naming the skill and the providers that have it. Saving such a text warns and saves. A name neither CLI has is not recognised, which the Skills page says.
 
 ### The Skills page
 
@@ -168,7 +181,7 @@ These are recorded rather than redesigned:
 - **Five skills** in skills. Council members get a council skill, and the coordinator also gets the method skills.
 - **The mockup's Skills page shows a Space selector**, while this change keeps councils and methods in the shared settings only. The page has no Space layer in this change.
 - **The mockup's hill-climb round 2** shows R2 as worse for the council while its dissent line says only the Codex member judged it worse. The combining rule above would show R2 as same or better. The mockup is copied unchanged.
-- **Codex has no installed skills on this Mac** in `~/.codex/skills`, while `~/.agents/skills` holds some. Stage 2 confirms which folders each CLI reads before the list is trusted.
+- **Codex has no installed skills on this Mac** in `~/.codex/skills`, while `~/.agents/skills` holds some. Stage 2 confirmed that Codex reads both, and its enabled plugins' skills; see "Installed skills".
 
 ## Risks / Trade-offs
 
