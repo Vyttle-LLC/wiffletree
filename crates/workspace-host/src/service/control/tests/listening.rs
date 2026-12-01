@@ -197,6 +197,38 @@ fn a_read_of_the_key_is_announced_only_when_it_changes_what_is_told() {
     }
 }
 
+/// A page that asks when something is announced would otherwise ask for ever.
+#[test]
+fn what_a_mac_s_read_is_answered_is_not_announced() {
+    for failing in [0, usize::MAX] {
+        let (rig, _) = stored("required");
+        let mut rig = rig.restart(failing);
+        let announced = |rig: &mut Rig, json: Value| {
+            let (reply, answer) = async_channel::bounded(1);
+            let dirty = rig.actor.handle(Event::Command(command(json), reply));
+            rig.actor.save_terminals();
+            answer.recv_blocking().unwrap().unwrap();
+            std::mem::take(&mut rig.actor.changes.state) | dirty
+        };
+        for read in [
+            "control_access",
+            "control_history",
+            "terminal_access",
+            "terminal_history",
+            "remote_access",
+        ] {
+            let read = json!({"type": read});
+            // The first may find the key, or write what waited.
+            announced(&mut rig, read.clone());
+            for _ in 0..3 {
+                assert!(!announced(&mut rig, read.clone()), "{read}, {failing}");
+            }
+        }
+        let change = json!({"type": "dismiss_paired_notice", "device_id": "none"});
+        assert!(announced(&mut rig, change), "a change is");
+    }
+}
+
 #[test]
 fn off_while_the_row_is_not_read_stays_off_and_not_saved_once_it_could_be() {
     let (rig, phone) = stored("required");
