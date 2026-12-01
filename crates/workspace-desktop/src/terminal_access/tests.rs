@@ -410,6 +410,14 @@ impl Phone {
         }))
         .unwrap()
     }
+    /// The same device, with a Face ID key for Control in force too.
+    pub(crate) fn with_control_key(mut self, mac: &Mac) -> Self {
+        self.face = KeyPair::generate().unwrap();
+        self.offer_control(mac);
+        mac.settle();
+        mac.ask(ask::control_allow(self.device.id(), self.face.id()));
+        self
+    }
     /// Recovers with a code the human wrote down, with a new key.
     pub(crate) fn recover(&mut self, shown: &str) {
         self.face = KeyPair::generate().unwrap();

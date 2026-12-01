@@ -26,7 +26,8 @@ pub const FACE_ID_NOT_SET_UP: &str = "face_id_not_set_up";
 pub const CONTROL_ONLY_FROM_A_DEVICE: &str =
     "Face ID can only be checked on a paired device's own connection";
 
-// What the app tells one answer of the host's from another by, and how those answers start.
+// Whole answers of the host's, which the app tells from its others. Both sides compare all of it:
+// an answer may hold a device's name, which is the device's to choose.
 /// What gives was not stored, and what there was is as it was.
 pub const CONTROL_NOT_STORED: &str = "It could not be saved";
 /// What was taken away was not stored, so it stays away only while the host runs.

@@ -976,15 +976,26 @@ fn the_host_s_words_are_told_apart_and_shown_as_sentences() {
         "Turn on remote access first."
     );
     assert_eq!(sentence("That is so."), "That is so.");
-    let unread = format!("{HOST_KEY_UNREAD}: The key cannot be read");
-    assert_eq!(sentence(&unread), "This Mac's key can't be read.");
-    assert!(was_not_stored(
-        "It could not be saved: database or disk is full"
-    ));
-    assert!(!was_not_stored("Turn on remote access first"));
-    assert!(is_not_saved(&format!("{ACCESS_NOT_SAVED}: full")));
-    assert!(!is_not_saved("No paired device has that id"));
-    assert!(a_new_code_helps("That request is no longer waiting"));
+    assert_eq!(sentence(HOST_KEY_UNREAD), "This Mac's key can't be read.");
+    assert!(was_not_stored(CONTROL_NOT_STORED) && is_not_saved(ACCESS_NOT_SAVED));
+    assert!(a_new_code_helps(REQUEST_GONE));
+    // An answer that holds one, as a device's name or another version of the host could have it.
+    for whole in [
+        CONTROL_NOT_STORED,
+        ACCESS_NOT_SAVED,
+        HOST_KEY_UNREAD,
+        REQUEST_GONE,
+    ] {
+        for other in [
+            format!("{whole}: full"),
+            format!("{whole} needs Control to use Face ID for Control"),
+            format!("No, {whole}"),
+        ] {
+            assert!(!was_not_stored(&other) && !is_not_saved(&other), "{other}");
+            assert!(!a_new_code_helps(&other), "{other}");
+            assert_eq!(sentence(&other), format!("{other}."));
+        }
+    }
     for refused in [
         "Turn on remote access first",
         "Taking access from this device was not saved. Do that again on Studio Mac first",

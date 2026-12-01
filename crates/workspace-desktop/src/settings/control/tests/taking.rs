@@ -188,6 +188,42 @@ fn view_only_that_was_not_saved_says_whether_the_level_or_the_key_was_kept(
     }
 }
 
+/// Both keys were kept: what is said is of the one for Control.
+#[gpui::test]
+fn view_only_that_kept_both_keys_is_said_in_the_page_s_words(cx: &mut TestAppContext) {
+    let (mac, home) = (Mac::start(), tempfile::tempdir().unwrap());
+    let phone = mac.phone("iPhone").with_control_key(&mac);
+    let (view, cx) = page(&mac, &home, cx);
+    fail(&mac, "DELETE", "terminal_keys");
+    fail(&mac, "DELETE", "control_keys");
+    let view_only: &'static str = format!("level-{}-ViewOnly", phone.device.id()).leak();
+    do_click(&view, view_only, cx);
+    do_click(&view, "control-sheet-act", cx);
+    assert_eq!(unsaved(&view, cx), [Unsaved::KeyKept]);
+}
+
+/// Only Terminal's key was kept, so the page says nothing of the Face ID key for Control.
+#[gpui::test]
+fn view_only_that_kept_only_terminal_s_key_is_said_in_the_host_s_words(cx: &mut TestAppContext) {
+    let (mac, home) = (Mac::start(), tempfile::tempdir().unwrap());
+    let phone = mac.phone("iPhone");
+    let mut second = Phone::with_control_key(phone, &mac);
+    second.drop_line(&mac);
+    let (view, cx) = page(&mac, &home, cx);
+    fail(&mac, "DELETE", "terminal_keys");
+    let view_only: &'static str = format!("level-{}-ViewOnly", second.device.id()).leak();
+    do_click(&view, view_only, cx);
+    do_click(&view, "control-sheet-act", cx);
+    assert!(unsaved(&view, cx).is_empty());
+    let said = view.read_with(cx, |view, _| view.remote_error.clone());
+    assert!(
+        said.as_ref()
+            .is_some_and(|said| said.starts_with(ACCESS_NOT_SAVED)),
+        "{said:?}"
+    );
+    assert_eq!(mac.count("SELECT count(*) FROM control_keys"), 0);
+}
+
 #[gpui::test]
 fn a_removal_that_was_not_saved_says_so_and_again_removes(cx: &mut TestAppContext) {
     let (mac, home) = (Mac::start(), tempfile::tempdir().unwrap());

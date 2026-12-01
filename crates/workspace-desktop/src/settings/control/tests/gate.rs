@@ -133,6 +133,26 @@ fn an_off_that_was_not_saved_offers_only_to_save_it(cx: &mut TestAppContext) {
     assert_eq!(shown(&view, cx), Shown::Unavailable);
 }
 
+/// The host's key fails: it says so, why the switch is on, and turns it off until the restart.
+#[gpui::test]
+fn with_the_key_unread_it_is_turned_off_too(cx: &mut TestAppContext) {
+    let mut mac = closed(|mac| {
+        ready(mac, "iPhone");
+        require(mac, true);
+    });
+    mac.key_fails.store(true, Ordering::SeqCst);
+    mac.restart(|_| {});
+    let home = tempfile::tempdir().unwrap();
+    let (view, cx) = page(&mac, &home, cx);
+    let unreadable = Shown::OnBecause(ControlSwitchProblem::Unreadable);
+    assert_eq!(shown(&view, cx), unreadable);
+    assert!(shows("control-key-unread", cx) && shows("control-problem", cx));
+    do_click(&view, "control-switch-on", cx);
+    do_click(&view, "control-sheet-act", cx);
+    assert!(shows("control-off-for-now", cx) && !shows("control-save-off", cx));
+    assert!(!required(&mac));
+}
+
 /// The host's refusal is the page's word if one comes all the same.
 #[gpui::test]
 fn what_is_refused_all_the_same_is_said_in_the_host_s_words(cx: &mut TestAppContext) {
