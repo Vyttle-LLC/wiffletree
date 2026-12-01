@@ -57,6 +57,186 @@ fn view_only_and_remove_act_at_once_for_a_device_without_a_key(cx: &mut TestAppC
     assert_eq!(asks(&view, cx), None);
 }
 
+/// Remote access is off and the host can't read its key. The off that was not saved hides that.
+#[gpui::test]
+fn view_only_and_remove_ask_where_the_key_can_t_be_read_and_remote_access_is_off(
+    cx: &mut TestAppContext,
+) {
+    let (mut mac, home) = (Mac::start(), tempfile::tempdir().unwrap());
+    let phone = ready(&mac, "iPhone");
+    require(&mac, true);
+    mac.ask(ask::set_remote_access(false));
+    mac.key_fails.store(true, Ordering::SeqCst);
+    mac.restart(|_| {});
+    let (view, cx) = page(&mac, &home, cx);
+    let name = format!("iPhone {}", short(&phone));
+    for off in [false, true] {
+        if off {
+            do_click(&view, "control-switch-on", cx);
+            do_click(&view, "control-sheet-act", cx);
+            assert!(shows("control-off-for-now", cx) && !shows("control-remote-first", cx));
+        }
+        assert_eq!(cell(&view, &phone, cx).text, "Can't be told now");
+        do_click(&view, view_only(&phone), cx);
+        assert_eq!(
+            asks(&view, cx),
+            Some(format!("Change {name} to View only?"))
+        );
+        do_click(&view, "control-sheet-close", cx);
+        do_click(&view, named("remove", &phone), cx);
+        assert_eq!(asks(&view, cx), Some(format!("Remove {name}?")));
+        do_click(&view, "control-sheet-close", cx);
+    }
+    assert_eq!(mac.count("SELECT count(*) FROM control_keys"), 1);
+}
+
+/// M7d: a host that keeps nothing of Face ID reads no key, and has none to tell.
+#[gpui::test]
+fn with_remote_access_off_and_nothing_kept_there_is_no_key_and_nothing_asks(
+    cx: &mut TestAppContext,
+) {
+    let (mut mac, home) = (Mac::start(), tempfile::tempdir().unwrap());
+    let (phone, second) = (mac.paired("iPhone"), mac.paired("iPad"));
+    mac.ask(ask::terminal_set_network("127.0.0.1/32".into(), false));
+    mac.ask(ask::set_remote_access(false));
+    mac.restart(|_| {});
+    let (view, cx) = page(&mac, &home, cx);
+    assert!(view.read_with(cx, |view, _| !view.host_key_known()));
+    assert!(shows("control-remote-first", cx));
+    assert_eq!(cell(&view, &phone, cx).text, "No key");
+    do_click(&view, view_only(&phone), cx);
+    assert_eq!(asks(&view, cx), None);
+    do_click(&view, named("remove", &second), cx);
+    assert_eq!(asks(&view, cx), None);
+    until("both", cx, |_| {
+        let devices = access(&mac).devices;
+        devices.len() == 1 && devices[0].level == AccessLevel::ViewOnly
+    });
+}
+
+/// What a host said is not told of the one that started after it, whatever the page still holds of
+/// it: that it has no key, that nothing was kept, or both.
+#[gpui::test]
+fn what_was_answered_before_a_restart_tells_no_key(cx: &mut TestAppContext) {
+    for remote_on in [true, false] {
+        let (mut mac, home) = (Mac::start(), tempfile::tempdir().unwrap());
+        let phone = mac.paired("iPhone");
+        mac.ask(ask::set_remote_access(remote_on));
+        mac.restart(|_| {});
+        let (view, window) = page(&mac, &home, cx);
+        assert_eq!(cell(&view, &phone, window).text, "No key");
+        // Between two of the page's ticks.
+        mac.restart(|mac| mac.key_fails.store(true, Ordering::SeqCst));
+        let held = view.read_with(window, |view, _| {
+            view.control.access.is_some() && view.remote.is_some()
+        });
+        assert!(held && mac.bridge.connected());
+        assert_eq!(cell(&view, &phone, window).text, "Can't be told now");
+        for remove in [false, true] {
+            view.update(window, |view, cx| match remove {
+                true => view.remove(&phone.device.id(), cx),
+                false => view.set_level(&phone.device.id(), AccessLevel::ViewOnly, cx),
+            });
+            assert!(
+                asks(&view, window).is_some(),
+                "remote access on: {remote_on}"
+            );
+            view.update(window, |view, _| view.control.sheet = None);
+        }
+        // One of the two answers alone does not tell it either.
+        let (access, remote) =
+            view.read_with(window, |view, _| (view.control.access_of, view.remote_of));
+        let now = mac.bridge.drops();
+        for (access_of, remote_of) in [(access, now), (now, remote)] {
+            view.update(window, |view, _| {
+                (view.control.access_of, view.remote_of) = (access_of, remote_of);
+                assert!(view.may_have_control_key(&phone.device.id()));
+            });
+        }
+        view.update(window, |view, _| {
+            (view.control.access_of, view.remote_of) = (access, remote);
+        });
+        // The page asks by itself.
+        let text = if remote_on {
+            "Can't be told now"
+        } else {
+            "No key"
+        };
+        follow("the new host's answers", &view, window, |cx| {
+            cell_if_any(&view, &phone, cx).as_deref() == Some(text)
+                && view.read_with(cx, |view, _| view.mac().current)
+        });
+    }
+}
+fn cell_if_any(
+    view: &Entity<Settings>,
+    phone: &Phone,
+    cx: &mut VisualTestContext,
+) -> Option<String> {
+    view.read_with(cx, |view, cx| {
+        Some(view.cell_of(&phone.device.id(), cx)?.text)
+    })
+}
+
+/// A connection lost and back between two ticks, to the same host, which sends no resync.
+#[gpui::test]
+fn the_page_asks_again_after_a_drop_it_did_not_see(cx: &mut TestAppContext) {
+    let (mac, home) = (Mac::start(), tempfile::tempdir().unwrap());
+    let phone = mac.paired("iPhone");
+    let (view, cx) = page(&mac, &home, cx);
+    mac.cut();
+    until("the connection", cx, |_| {
+        mac.bridge.ask_now(ask::control_access()).is_ok()
+    });
+    assert!(view.read_with(cx, |view, _| !view.control.lost && !view.mac().current));
+    follow("its answers", &view, cx, |cx| {
+        view.read_with(cx, |view, _| view.mac().current)
+    });
+    assert_eq!(cell(&view, &phone, cx).text, "No key");
+}
+
+/// The new host's remote access can't be read, so the old one's is let go.
+#[gpui::test]
+fn remote_access_of_before_a_restart_is_let_go_where_it_can_t_be_read(cx: &mut TestAppContext) {
+    let (mut mac, home) = (Mac::start(), tempfile::tempdir().unwrap());
+    mac.paired("iPhone");
+    let (view, cx) = page(&mac, &home, cx);
+    mac.stop();
+    mac.sql("UPDATE devices SET name = x'ff'");
+    mac.serve();
+    follow("the new host's error", &view, cx, |cx| {
+        view.read_with(cx, |view, _| {
+            view.remote.is_none() && view.control.access.is_some()
+        })
+    });
+}
+
+/// Where Terminal's keys and networks can be removed, what became of that is said.
+#[gpui::test]
+fn with_the_key_unread_what_terminal_s_remove_is_refused_is_said(cx: &mut TestAppContext) {
+    let (mut mac, home) = (Mac::start(), tempfile::tempdir().unwrap());
+    mac.phone("iPhone");
+    mac.key_fails.store(true, Ordering::SeqCst);
+    mac.restart(|_| {});
+    let (view, cx) = super::unsaved::over_the_window(&mac, &home, cx);
+    assert!(shows("control-key-unread", cx) && !shows("terminal-error", cx));
+    fail(&mac, "DELETE", "terminal_keys");
+    let found = mac.ask(ask::terminal_access()).not_allowed;
+    let key = found.iter().find(|found| found.network.is_none()).unwrap();
+    let remove: &'static str = format!("remove-not-allowed-{}", key.id).leak();
+    await_shown(remove, cx);
+    click(remove, cx);
+    await_shown("terminal-error", cx);
+    // What was taken away and may count again is said there too.
+    let refused = mac
+        .bridge
+        .ask_now(ask::terminal_disable(key.device_id.clone().unwrap()));
+    assert!(refused.is_err());
+    follow("the note", &view, cx, |cx| {
+        shows("terminal-not-saved-0", cx)
+    });
+}
+
 /// What can't be told now may be a key.
 #[gpui::test]
 fn view_only_and_remove_ask_where_it_is_not_known_whether_there_is_a_key(cx: &mut TestAppContext) {

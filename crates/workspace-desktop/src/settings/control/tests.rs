@@ -7,6 +7,7 @@ mod leaving;
 mod notes;
 mod pressing;
 mod setup;
+mod standing;
 mod switch;
 mod taking;
 mod unsaved;
@@ -106,7 +107,7 @@ fn place(selector: &'static str, cx: &mut VisualTestContext) -> gpui::Point<gpui
 }
 /// Clicks, and waits for what it sent to be answered.
 fn do_click(view: &Entity<Settings>, selector: &'static str, cx: &mut VisualTestContext) {
-    if selector.starts_with("control-saved-code") {
+    if selector.starts_with("control-saved-code") || selector.starts_with("control-allow-") {
         read_it(cx);
     }
     click(selector, cx);
@@ -119,7 +120,7 @@ fn do_click(view: &Entity<Settings>, selector: &'static str, cx: &mut VisualTest
     draw(cx);
 }
 
-/// Lets the code be drawn for as long as its button waits.
+/// Lets the code, or Allow, be drawn for as long as its button waits.
 fn read_it(cx: &mut VisualTestContext) {
     draw(cx);
     cx.executor().advance_clock(Duration::from_secs(2));

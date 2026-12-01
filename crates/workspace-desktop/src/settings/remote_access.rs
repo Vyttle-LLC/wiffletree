@@ -209,8 +209,16 @@ fn last_connected(device: &PairedDevice) -> String {
 }
 
 impl Settings {
+    /// Keeps the host's answer to what was asked when the connection had dropped `drops` times.
+    pub(super) fn keep_remote(&mut self, remote: RemoteAccess, drops: u64) {
+        self.remote = Some(remote);
+        self.remote_of = drops;
+    }
+
     /// Shows the host's answer, or its error, and keeps the page current while it matters.
     pub(super) fn ask_remote(&mut self, ask: Ask<RemoteAccess>, cx: &mut Context<Self>) {
+        let drops = self.bridge.drops();
+        self.remote_asked = drops;
         let answer = match self.bridge.ask(ask) {
             Ok(answer) => answer,
             Err(error) => {
@@ -230,13 +238,19 @@ impl Settings {
                 view.opening_pairing = false;
                 match answer {
                     Ok(remote) => {
-                        view.remote = Some(remote);
+                        view.keep_remote(remote, drops);
                         view.remote_error = None;
                         // A level, a removal or the switch itself changes who may use a terminal,
                         // and who has Face ID.
                         terminal_access::refresh(cx);
                     }
-                    Err(error) => view.remote_error = Some(error),
+                    Err(error) => {
+                        view.remote_error = Some(error);
+                        // What an earlier host said is not this one's.
+                        if view.remote_of != drops {
+                            view.remote = None;
+                        }
+                    }
                 }
                 // Asked by itself: what keeps the devices from being read may be why the switch
                 // of Face ID is on, which is turned off here.
@@ -250,6 +264,7 @@ impl Settings {
 
     /// Opens pairing mode, a new one when one is open, and shows its QR code.
     fn connect_phone(&mut self, cx: &mut Context<Self>) {
+        let drops = self.bridge.drops();
         let opened = match self.bridge.ask(ask::open_pairing()) {
             Ok(opened) => opened,
             Err(error) => {
@@ -280,7 +295,7 @@ impl Settings {
                 });
                 match shown {
                     Ok((remote, qr)) => {
-                        view.remote = Some(remote);
+                        view.keep_remote(remote, drops);
                         view.phone_qr = Some(qr);
                         view.remote_error = None;
                     }
@@ -315,16 +330,17 @@ impl Settings {
                 // Settings may have turned to another Mac, which has none of this.
                 let asked = this.update(cx, |view, _| {
                     view.remote.as_ref()?;
-                    Some((view.turn, view.bridge.ask(ask::remote_access()).ok()?))
+                    let of = (view.turn, view.bridge.drops());
+                    Some((of, view.bridge.ask(ask::remote_access()).ok()?))
                 });
-                let Ok(Some((turn, answer))) = asked else {
+                let Ok(Some(((turn, drops), answer))) = asked else {
                     break;
                 };
                 let answer = answer.await;
                 let updated = this.update(cx, |view, cx| {
                     if let (Ok(remote), true) = (answer, view.turn == turn) {
                         let key_known = !remote.host_id.is_empty();
-                        view.remote = Some(remote);
+                        view.keep_remote(remote, drops);
                         // Nothing is told of a device that just paired, or of what another
                         // program writes into the store. Without its key the host would try to
                         // read that each time, which is for a click.
@@ -366,7 +382,9 @@ impl Settings {
             return section_body
                 .child(self.key_unread_card(switch, p))
                 .children(error.map(|error| hint(error, p).text_color(p.red)))
-                .children(self.control_setup_cards(p, cx));
+                .children(self.control_setup_cards(p, cx))
+                .children(self.terminal_error(p))
+                .children(self.terminals_not_saved(p, cx));
         }
         let mut section_body = section_body.child(
             div()

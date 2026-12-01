@@ -152,7 +152,9 @@ fn is_refused_at_once_and_never_given_later(which: usize, cx: &mut TestAppContex
 /// The same once the page has the host's answer again.
 fn says_lost_now(view: &Entity<Settings>, phone: &Phone, cx: &mut VisualTestContext) -> bool {
     follow("the access", view, cx, |cx| {
-        view.read_with(cx, |view, _| view.control.access.is_some())
+        view.read_with(cx, |view, _| {
+            view.control.access.is_some() && view.mac().current
+        })
     });
     says_lost(view, phone, cx)
 }
@@ -184,7 +186,98 @@ fn a_code_asked_for_on_a_dead_connection_is_not_asked_for_again(cx: &mut TestApp
         mac.bridge.ask_now(ask::control_access()).is_ok()
     });
     assert_eq!(codes(&mac), 0);
-    assert!(says_lost_now(&view, &phone, cx), "it can't be known");
+    assert!(!says_lost_now(&view, &phone, cx), "the host says none was");
+    let row = cell(&view, &phone, cx);
+    assert!(row.lines.contains(&Line::Bold("No recovery code")));
+}
+
+/// A device whose key can't be told for a moment has it all the same, and one that is gone or has
+/// another has not.
+#[gpui::test]
+fn a_code_that_was_not_seen_is_said_until_its_key_or_its_device_is_another(
+    cx: &mut TestAppContext,
+) {
+    let (mac, home) = (Mac::start(), tempfile::tempdir().unwrap());
+    let phone = ready(&mac, "iPhone");
+    let (view, cx) = page(&mac, &home, cx);
+    let id = phone.device.id();
+    let unseen = |cx: &mut VisualTestContext| {
+        let key = Some(phone.face.id());
+        cx.update(|_, cx| {
+            let unseen = cx.default_global::<super::super::CodesUnseen>();
+            unseen.0.insert(phone.device.id(), key);
+        });
+    };
+    let told = |change: &dyn Fn(&mut Settings), cx: &mut VisualTestContext| {
+        unseen(cx);
+        view.update(cx, |view, cx| {
+            let (access, remote) = (view.control.access.clone(), view.remote.clone());
+            change(view);
+            view.forget_unseen_codes(cx);
+            (view.control.access, view.remote) = (access, remote);
+            super::super::CodesUnseen::of(&id, cx)
+        })
+    };
+    let devices = |view: &mut Settings| view.control.access.as_mut().unwrap().devices.clone();
+    assert!(told(&|_| {}, cx));
+    let set = |view: &mut Settings, key: Option<String>| {
+        let mut devices = devices(view);
+        devices[0].key_id = key;
+        view.control.access.as_mut().unwrap().devices = devices;
+    };
+    assert!(told(&|view| set(view, None), cx), "for a moment");
+    assert!(!told(&|view| set(view, Some("3f2a91c0".repeat(8))), cx));
+    let unlisted = |view: &mut Settings| view.control.access.as_mut().unwrap().devices.clear();
+    assert!(told(&unlisted, cx), "it is paired");
+    let gone = |view: &mut Settings| {
+        unlisted(view);
+        view.remote.as_mut().unwrap().devices.clear();
+    };
+    assert!(!told(&gone, cx));
+    let untold = |view: &mut Settings| {
+        unlisted(view);
+        view.remote = None;
+    };
+    assert!(told(&untold, cx));
+}
+
+/// What was written down is not voided unasked.
+#[gpui::test]
+fn a_new_code_in_place_of_one_that_was_not_seen_asks_first(cx: &mut TestAppContext) {
+    let (mac, home) = (Mac::start(), tempfile::tempdir().unwrap());
+    let phone = ready(&mac, "iPhone");
+    let (view, cx) = page(&mac, &home, cx);
+    cx.update(|_, cx| {
+        let unseen = cx.default_global::<super::super::CodesUnseen>();
+        unseen.0.insert(phone.device.id(), Some(phone.face.id()));
+    });
+    assert!(says_lost(&view, &phone, cx));
+    do_click(&view, named("control-code", &phone), cx);
+    assert!(view.read_with(cx, |view, _| matches!(
+        view.control.sheet,
+        Some(Sheet::NewCode(_))
+    )));
+}
+
+#[gpui::test]
+fn not_connected_is_said_until_the_connection_is_back(cx: &mut TestAppContext) {
+    let (mac, home) = (Mac::start(), tempfile::tempdir().unwrap());
+    let phone = mac.control_phone("iPhone");
+    let (view, cx) = page(&mac, &home, cx);
+    mac.cut();
+    while mac.bridge.connected() {
+        std::thread::sleep(Duration::from_millis(1));
+    }
+    make(&view, &phone, cx);
+    tick(&view, cx);
+    assert_eq!(error(&view, cx).as_deref(), Some(NOT_CONNECTED));
+    follow("the connection", &view, cx, |_| mac.bridge.connected());
+    tick(&view, cx);
+    assert_eq!(error(&view, cx), None);
+    // Another error is not its to take away.
+    view.update(cx, |view, _| view.control.error = Some("Other.".into()));
+    tick(&view, cx);
+    assert_eq!(error(&view, cx).as_deref(), Some("Other."));
 }
 
 #[gpui::test]
@@ -217,6 +310,7 @@ fn a_code_on_its_way_is_waited_for_by_esc_enter_and_another_mac(cx: &mut TestApp
     assert_eq!(codes(&mac), 1, "it was made");
     // A new one, seen, is the end of it.
     do_click(&view, named("control-code", &phone), cx);
+    do_click(&view, "control-sheet-act", cx);
     assert!(code_shown(&view, cx).is_some());
     do_click(&view, named("control-saved-code", &phone), cx);
     until("the row", cx, |cx| {
@@ -271,11 +365,14 @@ fn a_code_left_by_closing_settings_is_said_until_its_key_is_forgotten(cx: &mut T
         do_click(&view, "control-sheet-act", window);
         assert!(!says_lost(&view, &phone, window));
         let mut phone = phone;
+        phone.face = workspace_core::pairing::KeyPair::generate().unwrap();
         phone.offer_control(&mac);
         mac.settle();
         mac.ask(ask::control_allow(phone.device.id(), phone.face.id()));
         look(&mac, &view, window);
-        assert!(listed(&mac, &phone).key_id.is_some());
+        make_code(&mac, &phone);
+        look(&mac, &view, window);
+        assert!(listed(&mac, &phone).code_made);
         assert!(!says_lost(&view, &phone, window), "another key's");
         window.update(|window, cx| window.close_all_dialogs(cx));
     }

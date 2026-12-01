@@ -11,31 +11,41 @@ mod tests;
 use super::remote_access::PhoneQr;
 use super::*;
 use crate::control_words::{self as words, Mac, Named, NeedsFirst, Take, Unsaved};
+use crate::standing::{self, Standing};
 use crate::terminal_access::Asks;
 use crate::terminal_words::{AllowFailed, Asks as RequestAsks};
 use std::{
     cell::Cell,
-    collections::HashSet,
+    collections::{HashMap, HashSet},
     time::{Duration, Instant},
 };
 
 /// How far the host's two readings of one code's end may be apart, in milliseconds. Another code
 /// opened sooner than that would be taken for it.
 const SAME_CODE_MS: i64 = 50;
-/// How long a recovery code is drawn before its button takes a press.
+/// How long a recovery code is drawn before its button takes a press, and Allow stands at its
+/// place before it does.
 const READ_FIRST: Duration = Duration::from_secs(2);
 
 /// The devices of This Mac for which a recovery code was asked for and is not known to have been
-/// seen, whatever became of the page that asked. Nothing of a code is kept.
+/// seen, whatever became of the page that asked, each with the key the code is for. Nothing of a
+/// code is kept.
 #[derive(Default)]
-struct CodesUnseen(HashSet<String>);
+struct CodesUnseen(HashMap<String, Option<String>>);
 impl Global for CodesUnseen {}
+impl CodesUnseen {
+    fn of(device: &str, cx: &App) -> bool {
+        (cx.try_global::<Self>()).is_some_and(|unseen| unseen.0.contains_key(device))
+    }
+}
 
 #[derive(Default)]
 pub(super) struct ControlForm {
     access: Option<ControlAccess>,
     /// When `access` came, by this Mac's clock and by one that setting it does not move.
     received: Option<(i64, Instant)>,
+    /// On which connection `access` was asked for.
+    access_of: u64,
     asks: Asks,
     /// The connection was seen to be lost, and the host not asked since.
     lost: bool,
@@ -52,6 +62,8 @@ pub(super) struct ControlForm {
     sheets: u64,
     /// The recovery code's sheet, by its number, and when it was first drawn.
     code_drawn: Cell<Option<(u64, Instant)>>,
+    /// Each Allow's, by its device and the key it names.
+    standing: Standing,
     /// Another Mac was selected while a recovery code was not to be left.
     turning: bool,
     /// The device whose key was allowed here, until it has a recovery code.
@@ -173,10 +185,13 @@ impl Settings {
     }
     fn mac(&self) -> Mac {
         let remote_on = self.remote.as_ref().is_some_and(|remote| remote.enabled);
+        let drops = self.bridge.drops();
         Mac {
+            current: self.remote_of == drops && self.control.access_of == drops,
             known: self.remote.is_some(),
             remote_on,
             key_unread: remote_on && !self.host_key_known(),
+            key_known: self.host_key_known(),
             has_devices: (self.remote.as_ref()).is_some_and(|remote| !remote.devices.is_empty()),
         }
     }
@@ -207,6 +222,8 @@ impl Settings {
         if self.driving.remote.is_some() {
             return;
         }
+        // Before it is sent: one that is sent again on a later connection counts as of this one.
+        let drops = self.bridge.drops();
         let answer = self.bridge.ask(ask);
         let number = self.control.asks.next();
         let turn = self.turn;
@@ -219,7 +236,7 @@ impl Settings {
                 if view.turn != turn {
                     return;
                 }
-                let result = view.take_control(number, answer);
+                let result = view.take_control(number, drops, answer);
                 view.forget_unseen_codes(cx);
                 view.look_again_at_remote(cx);
                 then(view, result, cx);
@@ -231,10 +248,12 @@ impl Settings {
     fn take_control(
         &mut self,
         number: u64,
+        drops: u64,
         answer: Result<ControlAccess, String>,
     ) -> Result<(), String> {
         let access = answer?;
         if self.driving.remote.is_none() && self.control.asks.take(number) {
+            self.control.access_of = drops;
             self.control.take(access);
         }
         Ok(())
@@ -245,6 +264,7 @@ impl Settings {
         if self.remote.is_none() || self.host_key_known() {
             return;
         }
+        let drops = self.bridge.drops();
         let Ok(answer) = self.bridge.ask(ask::remote_access()) else {
             return;
         };
@@ -253,7 +273,7 @@ impl Settings {
             let answer = answer.await;
             let _ = this.update(cx, |view, cx| {
                 if let (Ok(remote), true) = (answer, view.turn == turn) {
-                    view.remote = Some(remote);
+                    view.keep_remote(remote, drops);
                     cx.notify();
                 }
             });
@@ -261,21 +281,19 @@ impl Settings {
         .detach();
     }
 
-    /// A code that went with its key is no longer one that may have been made.
+    /// A code that went with its key or its device is no longer one that may have been made. A
+    /// device that lists no key for a moment may have it all the same.
     fn forget_unseen_codes(&mut self, cx: &mut Context<Self>) {
-        let unreadable = Some(ControlSwitchProblem::Unreadable);
-        let told = (self.control.access.as_ref())
-            .is_some_and(|access| access.switch_problem != unreadable)
-            && self.host_key_known()
-            && !self.control.holds_code();
-        if !told {
+        let (form, Some(remote)) = (&self.control, &self.remote) else {
+            return;
+        };
+        if form.access.is_none() || form.holds_code() {
             return;
         }
-        let form = &self.control;
         let unseen = cx.default_global::<CodesUnseen>();
-        unseen.0.retain(|id| {
-            let device = form.device(id);
-            device.is_some_and(|device| device.key_id.is_some() || !device.not_saved.is_empty())
+        unseen.0.retain(|id, of| match form.device(id) {
+            Some(device) => device.key_id.is_none() || device.key_id == *of,
+            None => remote.devices.iter().any(|device| device.id == *id),
         });
     }
 
@@ -335,10 +353,17 @@ impl Settings {
             self.control.lost = true;
             return cx.notify();
         }
+        // Said of a click, which can be made again now.
+        let not_connected = words::sentence(DISCONNECTED);
+        if self.control.error.as_ref() == Some(&not_connected) {
+            self.control.error = None;
+            cx.notify();
+        }
         // It may be another host, which may not have its key: as when the page opens. The same
-        // one goes on with its events and sends no resync, and what it said was let go.
+        // one goes on with its events and sends no resync, and what it said was let go. A
+        // connection can be lost and back between two ticks.
         let lost = std::mem::take(&mut self.control.lost);
-        if reconnected || lost {
+        if reconnected || lost || self.remote_asked != self.bridge.drops() {
             return self.ask_remote(ask::remote_access(), cx);
         }
         let devices = (self.control.access.as_ref()).map_or(&[][..], |access| &access.devices);
@@ -526,8 +551,9 @@ impl Settings {
         let drops = self.bridge.drops();
         // Before it is sent, so that nothing that becomes of this page loses it. It goes once the
         // code was seen, or none was made.
+        let of = (self.control.device(&device.id)).and_then(|device| device.key_id.clone());
         let unseen = cx.default_global::<CodesUnseen>();
-        let before = !unseen.0.insert(device.id.clone());
+        let before = unseen.0.insert(device.id.clone(), of).is_some();
         let bridge = self.bridge.clone();
         let made = bridge.ask(ask::control_make_code(device.id.clone()));
         cx.spawn(async move |this, cx| {
@@ -630,7 +656,7 @@ impl Settings {
         cx.notify();
         let bridge = self.bridge.clone();
         let number = self.control.asks.next();
-        let turn = self.turn;
+        let (turn, drops) = (self.turn, bridge.drops());
         cx.spawn(async move |this, cx| {
             let (mut answer, refusal) = match send(&bridge, ask::control_set_required(true)).await {
                 Ok(access) => (Ok(access), String::new()),
@@ -656,7 +682,7 @@ impl Settings {
                 form.busy = false;
                 form.sheet = None;
                 form.exempt_unsaved.extend(failed);
-                let _ = view.take_control(number, answer);
+                let _ = view.take_control(number, drops, answer);
                 if !on {
                     view.still_off(refusal, chosen);
                 }
@@ -745,7 +771,8 @@ impl Settings {
     fn may_have_control_key(&self, device: &str) -> bool {
         let access = self.control.access.as_ref();
         let readable = access.is_some_and(|access| {
-            access.switch_problem != Some(ControlSwitchProblem::Unreadable) && !self.key_unread()
+            access.switch_problem != Some(ControlSwitchProblem::Unreadable)
+                && self.mac().tells_keys(access)
         });
         let device = self.control.device(device);
         !readable || device.is_none_or(|device| device.key_id.is_some())
@@ -827,7 +854,7 @@ impl Settings {
         cx.notify();
         let bridge = self.bridge.clone();
         let number = self.control.asks.next();
-        let turn = self.turn;
+        let (turn, drops) = (self.turn, bridge.drops());
         cx.spawn(async move |this, cx| {
             let taken = send(&bridge, ask).await;
             let remote = send(&bridge, ask::remote_access()).await;
@@ -838,9 +865,9 @@ impl Settings {
                 }
                 view.control.busy = false;
                 if let Ok(remote) = remote {
-                    view.remote = Some(remote);
+                    view.keep_remote(remote, drops);
                 }
-                let _ = view.take_control(number, access);
+                let _ = view.take_control(number, drops, access);
                 let denied = view.control.is_denied(&device.id);
                 view.remote_error =
                     (taken.err()).filter(|error| !(denied && words::is_not_saved(error)));
