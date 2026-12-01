@@ -7,6 +7,7 @@ mod notes;
 mod setup;
 mod switch;
 mod taking;
+mod unsaved;
 
 use super::{Settings, Sheet};
 use crate::control_words::{Act, Cell, Codes, Line, Shown, Unsaved};
@@ -186,33 +187,15 @@ fn code_shown(view: &Entity<Settings>, cx: &mut VisualTestContext) -> Option<Str
 }
 fn unsaved(view: &Entity<Settings>, cx: &mut VisualTestContext) -> Vec<Unsaved> {
     view.read_with(cx, |view, _| {
-        let unsaved = view.control.unsaved.iter();
-        unsaved.map(|unsaved| unsaved.what).collect()
+        let unsaved = view.unsaved().into_iter();
+        unsaved.map(|(_, what)| what).collect()
     })
+}
+fn view_only(phone: &Phone) -> &'static str {
+    format!("level-{}-ViewOnly", phone.device.id()).leak()
 }
 fn short(phone: &Phone) -> String {
     phone.device.id()[..8].into()
-}
-
-/// Presses every key that answers a question or a button, and everything Tab reaches.
-fn press_every_key(view: &Entity<Settings>, cx: &mut VisualTestContext) {
-    for _ in 0..120 {
-        for key in ["enter", "space"] {
-            cx.simulate_keystrokes(key);
-            let keystroke = gpui::Keystroke::parse(key).unwrap();
-            cx.simulate_event(gpui::KeyUpEvent { keystroke });
-        }
-        // A question one of them opened would keep Tab from what is below it.
-        view.update(cx, |view, _| {
-            if !matches!(view.control.sheet, Some(Sheet::Code(..))) {
-                view.control.sheet = None;
-            }
-        });
-        draw(cx);
-        cx.simulate_keystrokes("tab");
-        draw(cx);
-    }
-    cx.run_until_parked();
 }
 
 /// The names of what these modules must not call, of the sources that hold a code.
@@ -223,8 +206,11 @@ fn no_code_is_written_to_a_log_a_pasteboard_a_title_or_a_file() {
         include_str!("cards.rs"),
         include_str!("rows.rs"),
         include_str!("sheets.rs"),
+        include_str!("../../control_words.rs"),
+        include_str!("../remote_access.rs"),
     ];
     for source in sources {
+        let source = source.split("#[cfg(test)]\nmod tests {").next().unwrap();
         for word in [
             "println!",
             "eprint",

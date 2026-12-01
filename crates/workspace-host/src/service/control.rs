@@ -3,7 +3,6 @@
 #[cfg(test)]
 mod tests;
 
-use super::terminals::NOT_SAVED;
 use super::{Actor, GivenBy};
 use crate::control::store::{About, Record, Row, Table, USE_A_NEW_KEY, WRONG_RECOVERY_CODE};
 use crate::control::switch::{Held, Seal, Switch};
@@ -678,7 +677,7 @@ impl Actor {
         if matches!(taken, Ok(true)) || (taken.is_err() && had) {
             self.record_control(kind, device, Place::History);
         }
-        (changed, taken.context(NOT_SAVED).map(drop))
+        (changed, taken.context(ACCESS_NOT_SAVED).map(drop))
     }
 
     /// Ends every check and voids every setup code and request, as remote access turned off does.
@@ -786,7 +785,9 @@ impl Actor {
 
     /// Who has what. What cannot be read allows nothing.
     fn control_access(&self) -> ControlAccess {
-        let devices = or_default(self.host.devices()).into_iter().map(|device| {
+        let mut unsaved = self.terminals.unsaved_of_control();
+        let stored = or_default(self.host.devices());
+        let devices = stored.into_iter().map(|device| {
             let in_force = or_default(self.control_in_force(&device).map(Some));
             let setup = self.remote.control.setups.get(&device.id);
             let left = (self.remote.control.checks).left_of(&device.id, self.terminals.now());
@@ -799,9 +800,24 @@ impl Actor {
                 code_made: in_force.as_ref().is_some_and(InForce::code_made),
                 ends_in_ms: left.map(milliseconds),
                 setup: setup.map(|setup| self.setup_shown(setup)),
+                not_saved: unsaved.remove(&device.id).unwrap_or_default(),
                 device_id: device.id,
             }
         });
+        let mut devices: Vec<_> = devices.collect();
+        // One whose row is gone, or can't be read, is denied all the same.
+        devices.extend(unsaved.into_iter().map(|(id, not_saved)| ControlDevice {
+            short_id: pairing::name_id(&id),
+            name: "A device".into(),
+            level: AccessLevel::ViewOnly,
+            standing: ControlStanding::NoKey,
+            key_id: None,
+            code_made: false,
+            ends_in_ms: None,
+            setup: None,
+            not_saved,
+            device_id: id,
+        }));
         let NotAllowed { listed, more, .. } = or_default(self.control_rows_not_allowed());
         let not_allowed = listed.into_iter().map(|(row, device)| ControlNotAllowed {
             id: row.id(),
@@ -813,7 +829,7 @@ impl Actor {
             required: self.remote.control.switch.required,
             switch_problem: self.remote.control.switch.problem,
             available: self.remote.control.options.available,
-            devices: devices.collect(),
+            devices,
             not_allowed: not_allowed.collect(),
             not_allowed_more: more as u64,
         }

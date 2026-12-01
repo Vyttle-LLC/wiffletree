@@ -5,10 +5,10 @@ use crate::control;
 use crate::remote::devices::Device;
 use crate::terminal::{networks::Network, store};
 use std::{
-    collections::{HashSet, VecDeque},
+    collections::{BTreeMap, HashSet, VecDeque},
     time::{Duration, Instant},
 };
-use workspace_core::AccessLevel;
+use workspace_core::{AccessLevel, ControlUnsaved};
 
 /// How long until what the store did not take is tried again.
 pub(crate) const RETRY: Duration = Duration::from_secs(5);
@@ -144,6 +144,22 @@ impl Waiting {
         let room = self.waiting_of(whose) < MAX_RECORDS;
         let lost = &mut self.lost[whose as usize];
         (room && *lost > 0).then(|| std::mem::take(lost))
+    }
+    /// What keeps Control from each device because it was not saved, as its human is told.
+    pub(crate) fn unsaved_of_control(&self) -> BTreeMap<String, Vec<ControlUnsaved>> {
+        let mut of: BTreeMap<String, Vec<_>> = BTreeMap::new();
+        for unsaved in &self.unsaved {
+            let (device, what) = match unsaved {
+                Unsaved::ControlKey(device) => (device, ControlUnsaved::Key),
+                Unsaved::Exemption(device) => (device, ControlUnsaved::Exemption),
+                Unsaved::Level(device) => (device, ControlUnsaved::Level),
+                Unsaved::Row(device) => (device, ControlUnsaved::Row),
+                Unsaved::Key(_) | Unsaved::Network(_) => continue,
+            };
+            of.entry(device.clone()).or_default().push(what);
+        }
+        of.values_mut().for_each(|all| all.sort());
+        of
     }
     /// Whether its removal was not saved, so that it counts as unpaired.
     pub(crate) fn denies_row(&self, device: &str) -> bool {

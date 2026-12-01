@@ -134,7 +134,6 @@ impl Settings {
         let around = Around {
             access,
             mac: self.mac(),
-            denied: self.control.denied().contains(id),
             exempt_unsaved: self.control.exempt_unsaved.contains(id),
             left: device.and_then(|device| self.control.left(device)),
         };

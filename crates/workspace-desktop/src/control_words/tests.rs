@@ -16,6 +16,7 @@ fn device(id: &str, name: &str, standing: ControlStanding, key: bool, code: bool
         code_made: code,
         ends_in_ms: None,
         setup: None,
+        not_saved: vec![],
     }
 }
 fn robin(code: bool) -> ControlDevice {
@@ -78,9 +79,6 @@ const UNREAD: Mac = Mac {
     key_unread: true,
     ..ON_MAC
 };
-fn none() -> HashSet<String> {
-    HashSet::new()
-}
 fn said(runs: &Runs) -> String {
     joined(runs).0
 }
@@ -211,7 +209,6 @@ fn why_it_is_on_is_said_for_each_problem() {
 
 #[test]
 fn what_stands_where_the_switch_is_follows_from_what_the_host_says() {
-    let shown = |access: &ControlAccess, mac| shown(access, mac, &none());
     let cases: Vec<(&str, ControlAccess, Mac, Shown)> = vec![
         ("M2d", access(false, &[robin(true)]), ON_MAC, Shown::Off),
         (
@@ -360,13 +357,38 @@ fn what_stands_where_the_switch_is_follows_from_what_the_host_says() {
     assert_eq!(shown, Shown::Next(Next::SetUp(vec![])));
 }
 
-/// A device that is refused is not offered as the one to set up.
+fn denied(what: ControlUnsaved) -> ControlDevice {
+    ControlDevice {
+        not_saved: vec![what],
+        ..old()
+    }
+}
+
+/// Whatever of it was not saved, it is not offered as one to set up or to choose for.
 #[test]
-fn a_denied_device_is_not_the_next_step() {
-    let denied = HashSet::from([old().device_id]);
-    let access = access(false, &[old()]);
-    let next = shown(&access, ON_MAC, &denied);
-    assert_eq!(next, Shown::Next(Next::SetUp(vec![])));
+fn a_denied_device_is_offered_nothing_that_gives() {
+    use ControlUnsaved::{Exemption, Key, Level, Row};
+    for what in [Key, Exemption, Level, Row] {
+        let off = access(false, &[denied(what)]);
+        let next = shown(&off, ON_MAC);
+        assert_eq!(next, Shown::Next(Next::SetUp(vec![])), "{what:?}");
+        assert_eq!(choices(&off), [], "{what:?}");
+        let on = access(true, &[denied(what)]);
+        assert!(
+            matches!(codes(&on, ON_MAC), Codes::None { set_up, .. } if set_up.is_empty()),
+            "{what:?}"
+        );
+        let around = Around {
+            access: &on,
+            mac: ON_MAC,
+            exempt_unsaved: true,
+            left: None,
+        };
+        let cell = cell(on.devices.first(), &around);
+        let reads_only = [Line::Text("Reads only".into())];
+        assert_eq!(cell.text, "No key", "{what:?}");
+        assert_eq!(cell.lines, reads_only, "{what:?}");
+    }
 }
 
 #[test]
@@ -501,7 +523,6 @@ fn the_row_says_what_a_device_has_and_offers_what_is_not_refused() {
         let around = Around {
             access: &row.access,
             mac: row.mac,
-            denied: false,
             exempt_unsaved: false,
             left: None,
         };
@@ -518,11 +539,10 @@ fn the_row_says_what_a_device_has_and_offers_what_is_not_refused() {
 #[test]
 fn the_row_says_what_is_left_of_a_check_and_what_was_not_saved() {
     let access = access(true, &[robin(true), old()]);
-    let row = |device: usize, denied, exempt_unsaved, left| {
+    let row = |device: usize, exempt_unsaved, left| {
         let around = Around {
             access: &access,
             mac: ON_MAC,
-            denied,
             exempt_unsaved,
             left,
         };
@@ -534,13 +554,11 @@ fn the_row_says_what_is_left_of_a_check_and_what_was_not_saved() {
         (300_000, "Checked, 5 min left"),
     ] {
         let line = Line::Text(text.into());
-        assert_eq!(row(0, false, false, Some(left)).lines[0], line);
+        assert_eq!(row(0, false, Some(left)).lines[0], line);
     }
-    let over = row(0, false, false, Some(0));
+    let over = row(0, false, Some(0));
     assert_eq!(over.lines[0], Line::Text("Recovery code made".into()));
-    let denied = row(1, true, false, None);
-    assert_eq!(denied.lines, [Line::Text("Reads only".into())]);
-    let unsaved = row(1, false, true, None);
+    let unsaved = row(1, true, None);
     assert_eq!(unsaved.text, "Not required was not saved");
     assert_eq!(
         unsaved.lines,
@@ -567,7 +585,7 @@ fn the_row_says_what_is_left_of_a_check_and_what_was_not_saved() {
 
 #[test]
 fn what_is_said_of_recovery_codes_while_it_is_on() {
-    let codes = |access: &ControlAccess| codes(access, ON_MAC, &none());
+    let codes = |access: &ControlAccess| codes(access, ON_MAC);
     let lacking = |by_face: &[ControlDevice], exempt: &[ControlDevice]| WithoutCode {
         by_face: by_face.iter().map(of).collect(),
         exempt: exempt.iter().map(of).collect(),
@@ -790,11 +808,62 @@ fn what_takes_away_asks_in_its_own_words() {
 #[test]
 fn what_was_not_saved_says_what_is_so_until_the_restart_and_after_it() {
     let name = "Robin's iPhone 6d23aaa2";
+    let key_kept = "Its key could not be deleted: it is refused only until Wiffletree restarts.";
+    let no_face = "After a restart Not required may count again, with no face.";
+    let lowered = |key: bool, exemption: bool| {
+        let mut lines = vec![
+            "It counts as View only, but only until Wiffletree restarts. It keeps trying to save it.",
+            "After a restart it may have Control again.",
+        ];
+        lines.extend(key.then_some(key_kept));
+        lines.extend(exemption.then_some(no_face));
+        (
+            Unsaved::ViewOnly { key, exemption },
+            format!("Changing {name} to View only was not saved"),
+            lines,
+            "View only again",
+            None,
+        )
+    };
+    let kept = |key, exemption| {
+        let of_key = [
+            key_kept,
+            "The key may still be stored. It counts again only if you set Control.",
+        ];
+        let of_exemption = [
+            "Not required could not be deleted: it counts for nothing, but only until Wiffletree restarts.",
+            "Not required may still be stored. If you set Control after a restart, it needs no face.",
+        ];
+        let mut lines = vec![];
+        lines.extend(of_key.into_iter().filter(|_| key));
+        lines.extend(of_exemption.into_iter().filter(|_| exemption));
+        (
+            Unsaved::Kept { key, exemption },
+            format!("{name} is View only."),
+            lines,
+            "View only again",
+            None,
+        )
+    };
+    let removed = |exemption: bool| {
+        let mut lines = vec![
+            "It counts as unpaired, but only until Wiffletree restarts. It keeps trying to save it.",
+            "After a restart it may be paired again, with what it had.",
+        ];
+        lines.extend(exemption.then_some(no_face));
+        (
+            Unsaved::Remove { exemption },
+            format!("Removing {name} was not saved"),
+            lines,
+            "Remove again",
+            None,
+        )
+    };
     for (what, title, lines, again, remove) in [
         (
             Unsaved::Forget,
             format!("Forgetting the key of {name} was not saved"),
-            [
+            vec![
                 "The key is refused only until Wiffletree restarts. It keeps trying to save it.",
                 "After a restart it may count again, with its face.",
             ],
@@ -802,63 +871,172 @@ fn what_was_not_saved_says_what_is_so_until_the_restart_and_after_it() {
             Some("Remove this iPhone…"),
         ),
         (
-            Unsaved::ViewOnly,
-            format!("Changing {name} to View only was not saved"),
-            [
-                "It counts as View only, but only until Wiffletree restarts. It keeps trying to save it.",
-                "After a restart it may have Control again.",
-            ],
-            "View only again",
-            None,
-        ),
-        (
-            Unsaved::KeyKept,
-            format!("{name} is View only."),
-            [
-                "Its key could not be deleted: it is refused only until Wiffletree restarts.",
-                "The key may still be stored. It counts again only if you set Control.",
-            ],
-            "View only again",
-            None,
-        ),
-        (
-            Unsaved::Remove,
-            format!("Removing {name} was not saved"),
-            [
-                "It counts as unpaired, but only until Wiffletree restarts. It keeps trying to save it.",
-                "After a restart it may be paired again, with what it had.",
-            ],
-            "Remove again",
-            None,
-        ),
-        (
-            Unsaved::Exemption { had_key: true },
+            Unsaved::Exemption,
             format!("Requiring Face ID again for {name} was not saved"),
-            [
-                "Not required doesn't count for it, and its key doesn't either, but only until Wiffletree restarts. It keeps trying to save it.",
-                "After a restart Not required may count again, with no face.",
+            vec![
+                "Not required doesn't count for it, and a key it has doesn't either, but only until Wiffletree restarts. It keeps trying to save it.",
+                no_face,
             ],
             "Require it again",
             Some("Remove this device…"),
         ),
-        (
-            Unsaved::Exemption { had_key: false },
-            format!("Requiring Face ID again for {name} was not saved"),
-            [
-                "Not required doesn't count for it, but only until Wiffletree restarts. It keeps trying to save it.",
-                "After a restart Not required may count again, with no face.",
-            ],
-            "Require it again",
-            Some("Remove this device…"),
-        ),
+        lowered(false, false),
+        lowered(true, false),
+        lowered(false, true),
+        lowered(true, true),
+        kept(true, false),
+        kept(false, true),
+        kept(true, true),
+        removed(false),
+        removed(true),
     ] {
         assert_eq!(what.title(&of(&robin(true))).text().0, title);
         assert_eq!(what.lines(), lines);
         assert_eq!((what.again(), what.remove()), (again, remove));
     }
     // The host's own word is not true of a forgotten key while the switch is off.
-    for what in [Unsaved::Forget, Unsaved::KeyKept] {
+    let key_kept = Unsaved::Kept {
+        key: true,
+        exemption: true,
+    };
+    for what in [Unsaved::Forget, key_kept] {
         assert!(!what.lines().join(" ").contains("access is refused"));
+    }
+}
+
+/// Every combination of what the host can list, with and without the row saying View only.
+#[test]
+fn the_cards_follow_from_exactly_what_the_host_lists() {
+    use ControlUnsaved::{Exemption, Key, Level, Row};
+    let all = [Key, Exemption, Level, Row];
+    for picked in 0..16 {
+        let listed: Vec<_> = (0..4)
+            .filter(|at| picked >> at & 1 == 1)
+            .map(|at| all[at])
+            .collect();
+        let has = |what| listed.contains(&what);
+        let (key, exemption) = (has(Key), has(Exemption));
+        for view_only in [false, true] {
+            let expected = match (has(Row), has(Level), view_only, key, exemption) {
+                (true, ..) => vec![Unsaved::Remove { exemption }],
+                (_, true, ..) => vec![Unsaved::ViewOnly { key, exemption }],
+                (.., false, false) => vec![],
+                (_, _, true, ..) => vec![Unsaved::Kept { key, exemption }],
+                (.., true, false) => vec![Unsaved::Forget],
+                (.., false, true) => vec![Unsaved::Exemption],
+                (.., true, true) => vec![Unsaved::Forget, Unsaved::Exemption],
+            };
+            let cards = Unsaved::of(&listed, view_only);
+            assert_eq!(cards, expected, "{listed:?}, view only: {view_only}");
+        }
+    }
+}
+
+#[test]
+fn the_titles_and_buttons_of_the_page() {
+    let name = "Robin's iPhone 6d23aaa2";
+    let device = of(&robin(true));
+    for (title, words) in [
+        (set_up_title(&device), format!("Set up Face ID for {name}")),
+        (code_used(&device), format!("The code was used for {name}")),
+        (
+            what_does_it_say(&device),
+            format!("The code was used for {name}. What does the iPhone in your hand say?"),
+        ),
+        (
+            another_key_title(&device),
+            format!("Another key was offered with the code for {name}"),
+        ),
+        (is_set_up(&device), format!("Face ID is set up for {name}")),
+        (face_id_for(&device), format!("Face ID for {name}")),
+        (
+            nothing_allowed(&device),
+            format!("Nothing was allowed for {name}"),
+        ),
+        (
+            no_code_made(&device),
+            format!("No recovery code was made for {name}"),
+        ),
+    ] {
+        assert_eq!(title.text().0, words);
+    }
+    assert_eq!(allow("Studio Mac"), "It says Studio Mac has its key, Allow");
+    for (drawn, words) in [
+        (TITLE, "Require Face ID for Control"),
+        (REMOTE_TITLE, "Let other devices use this Mac's Wiffletree"),
+        (CHOOSE_DEVICE, "Choose a device…"),
+        (SAVE_AS_OFF, "Try to save it as off"),
+        (OFF_WORD, "Off"),
+        (REMOVE, "Remove"),
+        (REMOVE_IPHONE, "Remove this iPhone…"),
+        (DECLINE, "Decline"),
+        (CANCEL, "Cancel"),
+        (CLOSE, "Close"),
+        (NEW_CODE, "New code"),
+        (SHOW_NEW_CODE, "Show a new code"),
+        (SCAN, "Scan this with that iPhone"),
+        (REQUIRE, "Require Face ID"),
+        (READ_ONLY, "Read only"),
+        (NOT_REQUIRED, "Not required"),
+        (FACE_ID, "Face ID"),
+        (SAVED_IT, "I saved it"),
+        (NOT_PAIRED, "Not paired"),
+        (
+            HIDDEN,
+            "The code is hidden while this app is driven for testing.",
+        ),
+        (
+            CODE_LOST,
+            "A recovery code may have been made, and can't be shown. Make a new code.",
+        ),
+    ] {
+        assert_eq!(drawn, words);
+    }
+}
+
+#[test]
+fn what_keeps_the_switch_off_is_told_by_the_host_s_whole_sentence() {
+    let device = of(&robin(true));
+    for (first, title, label) in [
+        (
+            NeedsFirst::FaceId,
+            "Set up Face ID for a device first",
+            "Set up Robin's iPhone (6d23aaa2)…",
+        ),
+        (
+            NeedsFirst::RecoveryCode,
+            "Make a recovery code for a device first",
+            "Make one for Robin's iPhone (6d23aaa2)…",
+        ),
+    ] {
+        assert_eq!(
+            (first.title(), first.label(&device).as_str()),
+            (title, label)
+        );
+        assert_eq!(NeedsFirst::of(title), Some(first));
+        assert_eq!(NeedsFirst::of(&format!("{title}: full")), None);
+    }
+    assert_eq!(NeedsFirst::of(SWITCH_STILL_OFF), None);
+}
+
+/// A sentence, or a button's word, that a view has of its own is in no test here.
+#[test]
+fn the_views_have_no_words_of_their_own() {
+    let views = [
+        include_str!("../settings/control.rs"),
+        include_str!("../settings/control/cards.rs"),
+        include_str!("../settings/control/rows.rs"),
+        include_str!("../settings/control/sheets.rs"),
+    ];
+    for line in views.into_iter().flat_map(str::lines) {
+        let code = line.trim_start();
+        if code.starts_with("//") {
+            continue;
+        }
+        for text in code.split('"').skip(1).step_by(2) {
+            let word = text.trim_start_matches(['{', '}', ' ']);
+            assert!(!word.starts_with(char::is_uppercase), "{line}");
+        }
     }
 }
 

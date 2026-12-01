@@ -46,6 +46,8 @@ struct Wakes {
     progress_resynced: Arc<AtomicBool>,
     /// Set by `state` and `resync`, beside their wakes, for a page that looks at its own pace.
     state_announced: Arc<AtomicBool>,
+    /// Set by `resync` alone.
+    reconnected: Arc<AtomicBool>,
     /// Every command sent, for a test that counts them.
     #[cfg(test)]
     sent: Arc<Mutex<Vec<Command>>>,
@@ -66,6 +68,7 @@ impl Wakes {
             needs_you: Arc::default(),
             progress_resynced: Arc::default(),
             state_announced: Arc::default(),
+            reconnected: Arc::default(),
             #[cfg(test)]
             sent: Arc::default(),
             changed_steps: Arc::default(),
@@ -94,6 +97,7 @@ impl Wakes {
             EventKind::Resync => {
                 self.progress_resynced.store(true, Ordering::Relaxed);
                 self.state_announced.store(true, Ordering::Relaxed);
+                self.reconnected.store(true, Ordering::Relaxed);
                 self.changed_steps().all = true;
                 vec![
                     &self.state,
@@ -410,6 +414,11 @@ impl Bridge {
     /// Whether the host said that its state changed since this was last asked.
     pub(crate) fn take_state_changed(&self) -> bool {
         self.wakes.state_announced.swap(false, Ordering::Relaxed)
+    }
+    /// Whether events may have been lost since this was last asked, as when the app connected
+    /// again, perhaps to a host that restarted.
+    pub(crate) fn take_reconnected(&self) -> bool {
+        self.wakes.reconnected.swap(false, Ordering::Relaxed)
     }
     /// Wakes the menu bar icon when the snapshot, and so how many agents work, may have changed.
     pub(crate) fn menu_bar_changes(&self) -> Option<Receiver<()>> {

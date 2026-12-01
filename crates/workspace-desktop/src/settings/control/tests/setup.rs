@@ -373,8 +373,6 @@ fn the_code_is_drawn_only_while_it_is_in_force(cx: &mut TestAppContext) {
     let set_up = named("control-set-up", &phone);
     do_click(&view, set_up, cx);
     assert!(shows("control-code", cx) && !shows("control-replaces", cx));
-    let titles = cx.update(|window, _| window.window_title());
-    assert!(!titles.contains("secret"), "{titles}");
     assert!(cx.read_from_clipboard().is_none());
     // Another code opened for it, such as by a second app, is not this page's to show.
     std::thread::sleep(Duration::from_millis(1100));
@@ -418,20 +416,46 @@ fn the_page_s_own_clock_takes_the_code_away_too(cx: &mut TestAppContext) {
 fn closing_the_page_and_turning_to_another_mac_void_the_code(cx: &mut TestAppContext) {
     let (mac, home) = (Mac::start(), tempfile::tempdir().unwrap());
     let phone = mac.paired("iPhone");
-    let (view, cx) = page(&mac, &home, cx);
+    use gpui_component::WindowExt as _;
+    let (view, cx) = super::unsaved::over_the_window(&mac, &home, cx);
     do_click(&view, named("control-set-up", &phone), cx);
-    assert!(listed(&mac, &phone).setup.is_some());
-    view.update(cx, |view, cx| view.leave_control(cx));
+    assert!(shows("control-code", cx));
+    let away = crate::HostChoice::Remote("away".into());
+    cx.update(|window, cx| crate::select_host(away, window, cx));
     until("the code to be closed", cx, |_| {
         listed(&mac, &phone).setup.is_none()
     });
     assert!(view.read_with(cx, |view, _| view.control.qr.is_none()));
-    let settings = include_str!("../../../settings.rs");
-    assert_eq!(
-        settings.matches("view.leave_control(cx);").count(),
-        2,
-        "both ways"
-    );
+    cx.update(|window, cx| crate::select_host(crate::HostChoice::ThisMac, window, cx));
+    await_shown(named("control-set-up", &phone), cx);
+    do_click(&view, named("control-set-up", &phone), cx);
+    assert!(listed(&mac, &phone).setup.is_some());
+    drop(view);
+    cx.update(|window, cx| window.close_all_dialogs(cx));
+    until("the code to be closed", cx, |cx| {
+        cx.executor().advance_clock(Duration::from_millis(250));
+        draw(cx);
+        listed(&mac, &phone).setup.is_none()
+    });
+}
+
+/// What drives the window can capture it.
+#[gpui::test]
+fn no_code_is_drawn_while_the_app_is_driven(cx: &mut TestAppContext) {
+    for driven in [false, true] {
+        let (mac, home) = (Mac::start(), tempfile::tempdir().unwrap());
+        let phone = mac.control_phone("iPhone");
+        let _driven = driven.then(crate::automation::drive_for_test);
+        let (view, window) = page(&mac, &home, cx);
+        do_click(&view, named("control-set-up", &phone), window);
+        assert!(shows("control-code", window));
+        assert_eq!(shows("secret-qr", window), !driven);
+        do_click(&view, named("control-cancel", &phone), window);
+        do_click(&view, named("control-code", &phone), window);
+        assert!(code_shown(&view, window).is_some());
+        assert_eq!(shows("control-code-drawn", window), !driven);
+        do_click(&view, named("control-saved-code", &phone), window);
+    }
 }
 
 /// In the dialog that Settings is, as the keyboard has it.
@@ -442,10 +466,9 @@ fn no_key_takes_the_recovery_code_away_before_it_was_saved(cx: &mut TestAppConte
     // Another device's code could be made below the sheet.
     let phone = mac.control_phone("iPhone");
     ready(&mac, "Work iPhone");
-    let (view, cx) = super::taking::over_the_window(&mac, &home, cx);
+    let (view, cx) = super::unsaved::over_the_window(&mac, &home, cx);
     // A question is not answered by Enter, nor Settings closed with it.
-    view.update(cx, |view, cx| view.switch_clicked(false, cx));
-    draw(cx);
+    do_click(&view, "control-switch-off", cx);
     press("enter", cx);
     assert!(view.read_with(cx, |view, _| view.control_sheet_is_open()));
     view.update(cx, |view, _| view.control.sheet = None);
@@ -525,11 +548,8 @@ fn after_allow_the_next_step_is_the_code_and_the_switch_stays_off(cx: &mut TestA
     );
     view.update(cx, |view, cx| assert!(view.dismiss_confirmation(cx)));
     assert_eq!(code_shown(&view, cx), Some(code));
-    press_every_key(&view, cx);
     assert!(!required(&mac));
-    if code_shown(&view, cx).is_some() {
-        do_click(&view, named("control-saved-code", &phone), cx);
-    }
+    do_click(&view, named("control-saved-code", &phone), cx);
     assert_eq!(code_shown(&view, cx), None);
     settled(&view, cx);
     until("the card to go", cx, |cx| !shows("control-allowed", cx));

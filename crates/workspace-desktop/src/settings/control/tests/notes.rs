@@ -92,6 +92,14 @@ fn a_note_of_a_later_kind_is_drawn_as_a_line_with_dismiss_and_counted(cx: &mut T
     });
     let without = crate::hosts::counts(&mac.ask(ask::snapshot())).1;
     assert_eq!(counted, without + 1);
+    let dismissed = |command: &Command| {
+        matches!(command, Command::ControlDismissNote { note_id }
+            if note_id == "of_a_later_version:x")
+    };
+    assert_eq!(mac.bridge.sent(dismissed), 0);
+    click(note("seen", "of_a_later_version"), cx);
+    cx.run_until_parked();
+    assert_eq!(mac.bridge.sent(dismissed), 1);
 }
 
 #[gpui::test]
@@ -164,6 +172,28 @@ fn from_a_lost_switch_s_note_it_is_turned_off(cx: &mut TestAppContext) {
     do_click(&view, "control-switch-on", cx);
     do_click(&view, "control-sheet-act", cx);
     assert!(!required(&mac));
+}
+/// What was not saved as the Inbox leads to it.
+#[gpui::test]
+fn the_note_of_what_was_not_saved_leads_to_its_card(cx: &mut TestAppContext) {
+    let (mac, home) = (with_a_project(), tempfile::tempdir().unwrap());
+    let phone = ready(&mac, "iPhone");
+    fail(&mac, "DELETE", "control_keys");
+    let refused = mac.bridge.ask_now(ask::control_disable(phone.device.id()));
+    assert_eq!(refused, Err(ACCESS_NOT_SAVED.into()));
+    let (_, cx) = inbox(&mac, &home, cx);
+    let notes = mac.ask(ask::snapshot()).workspace_notes;
+    let id = notes.iter().find_map(|note| match note {
+        WorkspaceNote::Control(note) if note.kind == ControlChangeKind::NotSaved => Some(&note.id),
+        _ => None,
+    });
+    let remote: &'static str = format!("remote-{}", id.expect("its note")).leak();
+    await_shown(remote, cx);
+    click(remote, cx);
+    await_shown(named("control-unsaved", &phone), cx);
+    let view = cx.update(|_, cx| Settings::shown(cx)).unwrap();
+    let held = view.read_with(cx, |view, _| view.holding);
+    assert_eq!(held, Some(super::super::Block::FaceId));
 }
 fn until_noted(mac: &Mac) {
     let deadline = std::time::Instant::now() + Duration::from_secs(20);

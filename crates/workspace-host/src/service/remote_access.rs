@@ -1,7 +1,6 @@
 //! The actor's side of remote access: the host's own remote-access commands, and what paired
 //! devices' connections send, checked against each device's level in the store.
 use super::control::{Asked, CLOSED, Refused};
-use super::terminals::NOT_SAVED;
 use super::{Actor, Event, Reply};
 use crate::control::class::{Class, control_class};
 use crate::host_files::{self, Reader};
@@ -87,7 +86,7 @@ impl Actor {
                 // Naming what failed only where that leaves something refused in memory.
                 match set {
                     Err(error) if lowered && !saved => {
-                        return Err(answered_whole(error.context(NOT_SAVED)));
+                        return Err(answered_whole(error.context(ACCESS_NOT_SAVED)));
                     }
                     // The row is gone, but not what stood beside it.
                     Err(error) => return taken.and(Err(error)),
@@ -109,7 +108,7 @@ impl Actor {
                 self.saved(Unsaved::Row(device_id.clone()), saved);
                 match removed {
                     Err(error) if !saved => {
-                        return Err(answered_whole(error.context(NOT_SAVED)));
+                        return Err(answered_whole(error.context(ACCESS_NOT_SAVED)));
                     }
                     // The row is gone, but not what stood beside it.
                     Err(error) => return taken.and(Err(error)),

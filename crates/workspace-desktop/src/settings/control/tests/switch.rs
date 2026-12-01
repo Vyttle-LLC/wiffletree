@@ -1,6 +1,6 @@
 //! The switch: what stands where it is, turning it on and off, and why it is on.
 use super::*;
-use crate::control_words::{Next, WithoutCode};
+use crate::control_words::{NeedsFirst, Next, WithoutCode};
 use ControlSwitchProblem::{Missing, NotSaved, NotSealed, Unreadable};
 
 const PROBLEMS: [ControlSwitchProblem; 3] = [Missing, NotSealed, Unreadable];
@@ -169,8 +169,8 @@ fn a_switch_that_could_not_be_saved_is_still_off_and_nothing_else_is_stored(
 #[gpui::test]
 fn a_switch_refused_at_the_click_says_why_and_stores_no_not_required(cx: &mut TestAppContext) {
     for (gone, why) in [
-        ("code", "Make a recovery code for a device first"),
-        ("key", "Set up Face ID for a device first"),
+        ("code", NeedsFirst::RecoveryCode),
+        ("key", NeedsFirst::FaceId),
     ] {
         let (mac, home) = (Mac::start(), tempfile::tempdir().unwrap());
         let mut phone = mac.control_phone("iPhone");
@@ -427,46 +427,57 @@ fn turns_off_from_each_problem(gate: bool, device: bool, remote: bool, cx: &mut 
     }
 }
 
-/// Then remote access itself can't be told, and the switch is turned off all the same.
+const ROW: &str = "UPDATE devices SET name = x'ff' WHERE name = 'iPad'";
+const COLUMN: &str = "ALTER TABLE devices RENAME COLUMN name TO was_name";
+
+#[gpui::test]
+fn with_a_device_unreadable_it_is_drawn_and_turned_off(cx: &mut TestAppContext) {
+    turns_off_with_devices_unreadable(ROW, Shown::On, cx);
+}
+#[gpui::test]
+fn with_a_device_unreadable_and_no_setting_it_is_drawn_and_turned_off(cx: &mut TestAppContext) {
+    turns_off_with_devices_unreadable(ROW, Shown::OnBecause(Missing), cx);
+}
 #[gpui::test]
 fn with_the_devices_unreadable_it_is_drawn_and_turned_off(cx: &mut TestAppContext) {
-    const ROW: &str = "UPDATE devices SET name = x'ff' WHERE name = 'iPad'";
-    const COLUMN: &str = "ALTER TABLE devices RENAME COLUMN name TO was_name";
-    const MISSING: &str = "DELETE FROM control_switch";
+    turns_off_with_devices_unreadable(COLUMN, Shown::OnBecause(Missing), cx);
+}
+
+/// Then remote access itself can't be told, and the switch is turned off all the same, for good.
+fn turns_off_with_devices_unreadable(damage: &str, why: Shown, cx: &mut TestAppContext) {
     for gate in [true, false] {
-        for (damage, switch, why) in [
-            (ROW, MISSING, Shown::OnBecause(Missing)),
-            (ROW, "SELECT 1", Shown::On),
-            (COLUMN, MISSING, Shown::OnBecause(Missing)),
-        ] {
-            let (mut mac, home) = (Mac::start(), tempfile::tempdir().unwrap());
-            ready(&mac, "iPhone");
-            mac.paired("iPad");
-            require(&mac, true);
-            mac.gate = gate;
-            mac.stop();
-            mac.sql(damage);
-            if switch == MISSING {
-                mac.sql(MISSING);
-            }
-            mac.serve();
-            until_answered(&mac);
-            set_up(&mac, home.path(), cx);
-            let mut shown_page = None;
-            let (_, window) = cx.add_window_view(|window, cx| {
-                let view = cx.new(|cx| Settings::new(window, cx));
-                shown_page = Some(view.clone());
-                gpui_component::Root::new(view, window, cx)
-            });
-            window.simulate_resize(gpui::size(gpui::px(900.), gpui::px(6000.)));
-            let view = shown_page.unwrap();
-            await_shown("control-switch-on", window);
-            assert!(view.read_with(window, |view, _| view.remote.is_none()));
-            assert_eq!(shown(&view, window), why, "{damage}, gate {gate}");
-            turn_off_by_the_page(&view, window);
-            assert!(!required(&mac), "{damage}, gate {gate}");
-            assert!(!shows("control-switch-on", window));
+        let (mut mac, home) = (Mac::start(), tempfile::tempdir().unwrap());
+        ready(&mac, "iPhone");
+        mac.paired("iPad");
+        require(&mac, true);
+        mac.gate = gate;
+        mac.stop();
+        mac.sql(damage);
+        if why != Shown::On {
+            spoil(&mac, Missing);
         }
+        mac.serve();
+        until_answered(&mac);
+        set_up(&mac, home.path(), cx);
+        let mut shown_page = None;
+        let (_, window) = cx.add_window_view(|window, cx| {
+            let view = cx.new(|cx| Settings::new(window, cx));
+            shown_page = Some(view.clone());
+            gpui_component::Root::new(view, window, cx)
+        });
+        window.simulate_resize(gpui::size(gpui::px(900.), gpui::px(6000.)));
+        let view = shown_page.unwrap();
+        await_shown("control-switch-on", window);
+        assert!(view.read_with(window, |view, _| view.remote.is_none()));
+        assert_eq!(shown(&view, window), why, "gate {gate}");
+        turn_off_by_the_page(&view, window);
+        assert!(!required(&mac), "gate {gate}");
+        assert!(!shows("control-switch-on", window));
+        mac.stop();
+        mac.serve();
+        until_answered(&mac);
+        let now = access(&mac);
+        assert_eq!((now.required, now.switch_problem), (false, None));
     }
 }
 fn until_answered(mac: &Mac) {
