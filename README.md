@@ -94,7 +94,7 @@ The full explanation of everything below is in **[docs/FEATURES.md](docs/FEATURE
 
 ### Tickets
 
-- Each ticket has one repository, its own branch and its own worktree.
+- Each ticket has one repository, its own branch and its own worktree. For a bake-off, it can try the work up to three ways at once, each on its own branch and worktree, until the coordinator keeps one.
 - An implementer builds it and separate agents check it. "The turn ended" never counts as "it works."
 - Agents talk through a durable message queue, and each resumes its exact session after a restart.
 
@@ -158,7 +158,7 @@ The full explanation of everything below is in **[docs/FEATURES.md](docs/FEATURE
 ### Behaviors and skills
 
 - The Behaviors page changes how agents work at the Workspace, a Space or a repository.
-- The Skills page holds five skills, one per role's way of working. You can add rules or rewrite them and still get updates.
+- The Skills page holds five skills, one per role's way of working, and the coordinator's three methods: Standard, Bake-off and Hill climb. You can add rules or rewrite them and still get updates.
 - Every agent also has a fixed core you can read but not edit.
 - The Skills page also lists the Claude and Codex skills installed on this Mac. An agent whose instructions name one its provider lacks is not started.
 

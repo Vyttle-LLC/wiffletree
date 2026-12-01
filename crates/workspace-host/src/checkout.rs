@@ -411,6 +411,8 @@ impl Creation {
             merge_word: None,
             word_head: None,
             councils: vec![],
+            attempts: vec![],
+            method_runs: vec![],
         };
 
         let reserved = ReservedCreation {

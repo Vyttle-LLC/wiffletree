@@ -2104,6 +2104,9 @@ impl Actor {
                     "assign_ticket"
                         | "verify_ticket"
                         | "convene_council"
+                        | "start_method"
+                        | "create_attempt"
+                        | "keep_attempt"
                         | "accept_ticket"
                         | "close_ticket"
                         | "publish_ticket"
@@ -5818,6 +5821,7 @@ impl Actor {
         runtime.directory = Some(cwd.to_string_lossy().into_owned());
         self.record_turn_start(&run, &session, &input, &detail, &runtime)?;
         self.resumed.insert(session.id.clone());
+        let place = scheduling::place(&session, &runtime);
         // Nothing fallible may follow: the input is delivered and only Active can settle it.
         let turn = Turn {
             run_id: run.clone(),
@@ -5853,7 +5857,7 @@ impl Actor {
         active.sorted = sorted;
         active.guard = guard;
         self.wake(active.next_check_in);
-        self.scheduling.started(&session, runtime.ticket_id.clone());
+        self.scheduling.started(&session, place);
         self.active.insert(session.id.clone(), active);
         if let Err(e) = self.host.run_started(&session.id) {
             eprintln!("Workspace progress: {e:#}");
@@ -16212,6 +16216,71 @@ echo '{"type":"result","subtype":"success","is_error":false,"result":"SECRET REP
             .active
             .insert(implementer.id.clone(), active_turn("write", vec![]));
         assert!(!actor.worktree_busy(&ticket.id, &keeper).unwrap());
+    }
+
+    #[test]
+    fn council_members_run_together_beside_the_implementer_and_attempts_lock_only_their_own_worktree()
+     {
+        let (_home, mut host, ticket, coordinator) = ticket_fixture();
+        let implementer = host
+            .assign_ticket(&ticket.id, Role::Implementer, Provider::Claude, "Do", None)
+            .unwrap();
+        let worktree = Path::new(&ticket.worktree);
+        let mut commits = vec![];
+        for file in ["one.txt", "two.txt"] {
+            fs::write(worktree.join(file), file).unwrap();
+            crate::test_support::git(worktree, &["add", file]);
+            crate::test_support::git(worktree, &["commit", "-q", "-m", file]);
+            commits.push(crate::test_support::git(worktree, &["rev-parse", "HEAD"]));
+        }
+        let convene = json!({"ticket_id":ticket.id,"council":"Code council","mode":"compare",
+            "subject":{"commits":commits},"rubric":["Simpler"]});
+        host.agent_tool(&coordinator.id, "convene_council", convene)
+            .unwrap();
+        let members: Vec<Session> = (host.ticket(&ticket.id).unwrap().councils[0].members)
+            .iter()
+            .map(|m| host.session(m.session_id.as_ref().unwrap()).unwrap())
+            .collect();
+        host.create_attempt(&ticket.id).unwrap();
+        let attempt_b = host
+            .assign_attempt(
+                &ticket.id,
+                Some("B"),
+                Role::Implementer,
+                Provider::Codex,
+                "Do",
+                None,
+            )
+            .unwrap();
+        let (mut actor, _, _) = idle_actor(host);
+        // Members work in worktrees of their own: none waits behind the implementer.
+        actor
+            .active
+            .insert(implementer.id.clone(), active_turn("write", vec![]));
+        for member in &members {
+            assert!(!actor.worktree_busy(&ticket.id, member).unwrap());
+        }
+        // Nor behind each other, and the implementer does not wait behind them.
+        actor.active.clear();
+        actor
+            .active
+            .insert(members[0].id.clone(), active_turn("member", vec![]));
+        assert!(!actor.worktree_busy(&ticket.id, &members[1]).unwrap());
+        assert!(!actor.worktree_busy(&ticket.id, &implementer).unwrap());
+        // Attempt B's implementer writes in its own worktree, beside A's.
+        actor.active.clear();
+        actor
+            .active
+            .insert(implementer.id.clone(), active_turn("write", vec![]));
+        assert!(!actor.worktree_busy(&ticket.id, &attempt_b).unwrap());
+        let tester = actor
+            .host
+            .assign_ticket(&ticket.id, Role::Tester, Provider::Claude, "Test", None)
+            .unwrap();
+        assert!(
+            actor.worktree_busy(&ticket.id, &tester).unwrap(),
+            "A's tester still waits for A's implementer"
+        );
     }
 
     #[test]

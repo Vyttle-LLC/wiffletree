@@ -1,6 +1,7 @@
 //! Admission inputs and ticket occupancy, separate from provider execution.
 use super::*;
 
+/// Each session in its turn, with where it writes (see `place`).
 type Running = HashMap<String, (Session, Option<String>)>;
 #[derive(Default)]
 pub(super) struct Admission {
@@ -30,11 +31,25 @@ impl Admission {
     pub(super) fn take_due(&mut self) -> bool {
         std::mem::take(&mut self.dirty)
     }
-    pub(super) fn started(&mut self, session: &Session, ticket: Option<String>) {
+    pub(super) fn started(&mut self, session: &Session, place: Option<String>) {
         if let Some(running) = &mut self.running {
-            running.insert(session.id.clone(), (session.clone(), ticket));
+            running.insert(session.id.clone(), (session.clone(), place));
         }
     }
+}
+/// Where a session writes: its ticket's attempt, as "<ticket>/B", whose worktree has one writer
+/// at a time. A PR keeper agent and a council member write nowhere a ticket's agents do: they
+/// work in folders of their own.
+pub(super) fn place(session: &Session, runtime: &SessionRuntime) -> Option<String> {
+    if matches!(session.role, Role::Keeper | Role::CouncilMember) {
+        return None;
+    }
+    let ticket = runtime.ticket_id.as_deref()?;
+    Some(format!("{ticket}/{}", attempts::runtime_attempt(runtime)))
+}
+/// Where the ticket's own attempt's agents, such as its verifiers, write.
+fn own_place(ticket: &Ticket) -> String {
+    format!("{}/{}", ticket.id, ticket.own_attempt())
 }
 fn eligible(session: &Session, active: bool, held: bool) -> bool {
     !session.archived
@@ -45,17 +60,17 @@ fn eligible(session: &Session, active: bool, held: bool) -> bool {
 fn round_available(ticket: &Ticket, members: &[Session], running: &Running) -> bool {
     members.iter().all(|member| {
         eligible(member, running.contains_key(&member.id), false)
-            && !busy(ticket, member, running.values())
+            && !busy(ticket, member, &own_place(ticket), running.values())
     })
 }
+/// Whether a session in its turn writes at `place`, where `session` would work, unless both
+/// only read.
 fn busy<'a>(
     ticket: &Ticket,
     session: &Session,
+    place: &str,
     running: impl Iterator<Item = &'a (Session, Option<String>)>,
 ) -> bool {
-    if session.role == Role::Keeper {
-        return false;
-    }
     let reader = |session: &Session| {
         session.role == Role::Reviewer
             || ticket.running_cycle().is_some_and(|cycle| {
@@ -66,10 +81,8 @@ fn busy<'a>(
                     .any(|v| v.session_id == session.id)
             })
     };
-    running.into_iter().any(|(active, active_ticket)| {
-        active_ticket.as_deref() == Some(&ticket.id)
-            && active.role != Role::Keeper
-            && !(reader(session) && reader(active))
+    running.into_iter().any(|(active, active_place)| {
+        active_place.as_deref() == Some(place) && !(reader(session) && reader(active))
     })
 }
 impl Actor {
@@ -82,13 +95,9 @@ impl Actor {
             self.active
                 .keys()
                 .map(|id| {
-                    Ok((
-                        id.clone(),
-                        (
-                            self.host.session(id)?,
-                            self.host.session_runtime(id)?.ticket_id,
-                        ),
-                    ))
+                    let session = self.host.session(id)?;
+                    let place = place(&session, &self.host.session_runtime(id)?);
+                    Ok((id.clone(), (session, place)))
                 })
                 .collect::<Result<_>>()?,
         );
@@ -280,27 +289,26 @@ impl Actor {
     /// A ticket's worktree has one writer at a time. Readers run together: reviewers, and the
     /// testers verifying the ticket in its running cycle. PR keeper agents work elsewhere.
     pub(super) fn worktree_busy(&self, ticket_id: &str, session: &Session) -> Result<bool> {
-        if session.role == Role::Keeper {
+        let Some(at) = place(session, &self.host.session_runtime(&session.id)?) else {
             return Ok(false);
-        }
+        };
         if self.host.checkout_reservations.contains(ticket_id) {
             return Ok(true);
         }
         let ticket = self.host.ticket(ticket_id)?;
         if let Some(running) = &self.scheduling.running {
-            return Ok(busy(&ticket, session, running.values()));
+            return Ok(busy(&ticket, session, &at, running.values()));
         }
         let running = self
             .active
             .keys()
             .map(|id| {
-                Ok((
-                    self.host.session(id)?,
-                    self.host.session_runtime(id)?.ticket_id,
-                ))
+                let active = self.host.session(id)?;
+                let active_place = place(&active, &self.host.session_runtime(id)?);
+                Ok((active, active_place))
             })
             .collect::<Result<Vec<_>>>()?;
-        Ok(busy(&ticket, session, running.iter()))
+        Ok(busy(&ticket, session, &at, running.iter()))
     }
     /// Starts any cycle left queued by an earlier host, then each verification round that can
     /// start. A round's verifiers start together or not at all, so they are never scheduled one
@@ -495,14 +503,17 @@ mod tests {
         second.status = Status::Ready;
         let mut reader = first.clone();
         reader.id = "other".into();
-        running.insert(reader.id.clone(), (reader.clone(), Some(ticket.id.clone())));
+        running.insert(
+            reader.id.clone(),
+            (reader.clone(), Some(own_place(&ticket))),
+        );
         assert!(round_available(
             &ticket,
             &[first.clone(), second.clone()],
             &running
         ));
         reader.role = Role::Implementer;
-        running.insert(reader.id.clone(), (reader, Some(ticket.id.clone())));
+        running.insert(reader.id.clone(), (reader, Some(own_place(&ticket))));
         assert!(!round_available(&ticket, &[first, second], &running));
     }
 }

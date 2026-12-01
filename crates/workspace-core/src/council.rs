@@ -484,6 +484,10 @@ pub struct CouncilResult {
     /// Full commit ids, lettered A, B and C in order; in compare, the best so far then the
     /// candidate.
     pub subject: Vec<String>,
+    /// On a ticket with attempts, the attempt each subject commit is from, by letter, in the
+    /// subject's order; empty otherwise.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub attempts: Vec<String>,
     /// Where the ticket's branch left its base, as "<commit> (<base>)", which members measure
     /// the subject against.
     #[serde(default)]

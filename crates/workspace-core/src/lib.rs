@@ -1,6 +1,7 @@
 //! Provider-neutral contracts. No renderer, database or provider runtime dependencies.
 pub mod ask;
 pub mod assistant;
+pub mod attempt;
 pub mod backoff;
 pub mod board;
 mod brain;
@@ -27,6 +28,7 @@ pub mod login_shell;
 mod merge_word;
 mod merging;
 mod messages;
+pub mod method;
 mod models;
 mod owners;
 pub mod pairing;
@@ -192,15 +194,35 @@ pub enum Skill {
     Reviewing,
     KeepingAPr,
     Assisting,
+    /// The method skills, which the coordinator's instructions carry after its own skill.
+    Standard,
+    BakeOff,
+    HillClimb,
 }
 impl Skill {
-    pub const ALL: [Self; 5] = [
+    /// Every skill the skill store keeps: the role skills, then the methods.
+    pub const ALL: [Self; 8] = [
+        Self::Coordinating,
+        Self::Implementing,
+        Self::Reviewing,
+        Self::KeepingAPr,
+        Self::Assisting,
+        Self::Standard,
+        Self::BakeOff,
+        Self::HillClimb,
+    ];
+    /// The ways of working: one skill for each role's instructions.
+    pub const ROLES: [Self; 5] = [
         Self::Coordinating,
         Self::Implementing,
         Self::Reviewing,
         Self::KeepingAPr,
         Self::Assisting,
     ];
+    pub const METHODS: [Self; 3] = [Self::Standard, Self::BakeOff, Self::HillClimb];
+    pub fn is_method(self) -> bool {
+        Self::METHODS.contains(&self)
+    }
     /// The skill a role's instructions end with. The PR keeper's comment sorting is not a role's
     /// turn and gets none, and a brain compile runs under its bundled procedure alone.
     pub fn for_role(role: Role) -> Option<Self> {
@@ -222,6 +244,9 @@ impl Skill {
             Self::Reviewing => "Reviewing",
             Self::KeepingAPr => "Keeping a PR",
             Self::Assisting => "Assisting",
+            Self::Standard => "Standard",
+            Self::BakeOff => "Bake-off",
+            Self::HillClimb => "Hill climb",
         }
     }
     pub fn purpose(self) -> &'static str {
@@ -241,6 +266,15 @@ impl Skill {
             Self::Assisting => {
                 "How the assistant's threads answer, research, draft in their scratch folder and hand code work to a project."
             }
+            Self::Standard => {
+                "One implementer, then the review level the coordinator names. Today's flow."
+            }
+            Self::BakeOff => {
+                "Up to 3 attempts on different providers. A council ranks them; the winner goes on to the standard review."
+            }
+            Self::HillClimb => {
+                "One implementer iterates. After each round a council compares it with the best so far; keep it or go back. Then the standard review."
+            }
         }
     }
     /// The skill's folder in the skills folder.
@@ -251,6 +285,9 @@ impl Skill {
             Self::Reviewing => "reviewing",
             Self::KeepingAPr => "keeping-a-pr",
             Self::Assisting => "assisting",
+            Self::Standard => "standard",
+            Self::BakeOff => "bake-off",
+            Self::HillClimb => "hill-climb",
         }
     }
 }
@@ -2383,11 +2420,39 @@ pub struct Ticket {
     /// verifies, publishes or merges a ticket.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub councils: Vec<council::CouncilResult>,
+    /// Its attempts, A first, once `create_attempt` added one. None means one attempt, A: the
+    /// ticket's own branch and worktree.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub attempts: Vec<attempt::Attempt>,
+    /// Its method runs, oldest first; the last may be running.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub method_runs: Vec<method::MethodRun>,
 }
 impl Ticket {
     /// The council running on the ticket, if any; one runs at a time.
     pub fn running_council(&self) -> Option<&council::CouncilResult> {
         self.councils.iter().find(|c| c.is_running())
+    }
+    /// The ticket's own attempt: the kept one, else A.
+    pub fn own_attempt(&self) -> &str {
+        (self.attempts.iter())
+            .find(|a| a.state == attempt::AttemptState::Kept)
+            .map_or(attempt::FIRST, |a| a.letter.as_str())
+    }
+    pub fn attempt(&self, letter: &str) -> Option<&attempt::Attempt> {
+        self.attempts.iter().find(|a| a.letter == letter)
+    }
+    pub fn open_attempts(&self) -> impl Iterator<Item = &attempt::Attempt> {
+        (self.attempts.iter()).filter(|a| a.state == attempt::AttemptState::Open)
+    }
+    /// Whether attempts wait for `keep_attempt`, which review, acceptance, publishing and
+    /// merging need first.
+    pub fn several_open_attempts(&self) -> bool {
+        self.open_attempts().count() > 1
+    }
+    /// The method run going on the ticket, if any.
+    pub fn running_method(&self) -> Option<&method::MethodRun> {
+        self.method_runs.iter().find(|r| r.is_running())
     }
 }
 /// The PR keeper's record of a ticket.
@@ -3762,6 +3827,10 @@ pub struct SessionRuntime {
     /// What this agent covers when others share its role on the ticket, such as "Codex correctness".
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub focus: Option<String>,
+    /// The ticket attempt it works on, "A", "B" or "C"; `None` for one stored before attempts,
+    /// which works on A.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub attempt: Option<String>,
     pub workdir: Option<String>,
     /// Where the provider last ran this session; its conversation is resumable only from there.
     #[serde(default)]

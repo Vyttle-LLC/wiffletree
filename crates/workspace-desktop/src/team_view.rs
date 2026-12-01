@@ -7,6 +7,9 @@ use wording::humanize;
 use workspace_core::council::{
     CouncilResult, CouncilState, MemberState, Mode, Verdict, letter, member_names, short,
 };
+use workspace_core::method::Method;
+
+mod runs;
 
 impl Inspector {
     pub(super) fn team_panel(&self, p: Palette, cx: &mut Context<Self>) -> Div {
@@ -206,13 +209,24 @@ impl Inspector {
                 }
                 entry = entry.child(list);
             }
-            if !ticket.councils.is_empty() {
-                entry = entry.child(
-                    section(format!("COUNCILS · {}", ticket.councils.len()), p).child(
+            // The latest run shows its own councils; the rest are listed below it.
+            let run = ticket.method_runs.last();
+            if !ticket.attempts.is_empty() {
+                let bake_off = run.filter(|r| r.method == Method::BakeOff);
+                entry = entry.child(runs::attempts_block(ticket, bake_off, p));
+            }
+            if let Some(run) = run.filter(|r| r.method == Method::HillClimb) {
+                entry = entry.child(runs::hill_climb_block(ticket, run, p));
+            }
+            let others: Vec<&CouncilResult> = (ticket.councils.iter().rev())
+                .filter(|c| run.is_none_or(|run| !run.councils.contains(&c.number)))
+                .collect();
+            if !others.is_empty() {
+                entry =
+                    entry.child(section(format!("COUNCILS · {}", others.len()), p).child(
                         hint("never accept or block a ticket", p).text_size(px(font::CAPTION)),
-                    ),
-                );
-                for council in ticket.councils.iter().rev() {
+                    ));
+                for council in others {
                     entry = entry.child(council_block(council, p));
                 }
             }
@@ -652,15 +666,18 @@ fn warning_label(warnings: &BranchWarnings) -> &'static str {
 
 #[cfg(test)]
 mod tests {
+    use super::runs::{Outcome, attempt_rows, bake_stages, round_rows, run_status};
     use super::{
         Standing, criterion_marks, dissent_lines, members_progress, result_line, standing,
         subject_line, warning_label,
     };
+    use workspace_core::attempt::{Attempt, AttemptState};
     use workspace_core::council::{
         CouncilResult, CouncilState, CriterionReply, MemberRecord, MemberState, Mode, Reply, Seat,
         Verdict, Working, combine, member_names, rubric,
     };
-    use workspace_core::{BranchOverlap, BranchWarnings, Provider};
+    use workspace_core::method::{Method, MethodRun, RunState};
+    use workspace_core::{BranchOverlap, BranchWarnings, Provider, Ticket};
 
     fn member(provider: Provider, state: MemberState, reply: Option<Reply>) -> MemberRecord {
         MemberRecord {
@@ -703,6 +720,7 @@ mod tests {
             working: Working::Independent,
             rubric: rubric.clone(),
             subject: vec!["3be17a0aaaa".into(), "a41c9e2bbbb".into()],
+            attempts: vec![],
             base: String::new(),
             instructions: String::new(),
             started_at: 0,
@@ -784,6 +802,116 @@ mod tests {
         let ended = council(vec![], CouncilState::NoResult);
         assert_eq!(standing(&ended), Standing::NoResult);
         assert_eq!(result_line(&ended), None);
+    }
+
+    /// A hill climb whose round 1 was judged better and round 2 still judges.
+    fn hill_climb() -> (MethodRun, Vec<CouncilResult>) {
+        let better = |why| reply([Verdict::Better, Verdict::Same], Verdict::Better, why);
+        let mut first = council(
+            vec![
+                member(Provider::Claude, MemberState::Replied, Some(better("a"))),
+                member(Provider::Codex, MemberState::Replied, Some(better("b"))),
+            ],
+            CouncilState::Done,
+        );
+        first.run = Some(1);
+        let mut second = council(
+            vec![member(Provider::Codex, MemberState::Working, None)],
+            CouncilState::Running,
+        );
+        second.number = 2;
+        second.run = Some(1);
+        second.subject = vec!["a41c9e2bbbb".into(), "7d03b18cccc".into()];
+        let run = MethodRun {
+            number: 1,
+            method: Method::HillClimb,
+            council: "UX council".into(),
+            round_cap: 4,
+            rubric: first.rubric.clone(),
+            start_commit: "3be17a0aaaa".into(),
+            best_commit: "a41c9e2bbbb".into(),
+            councils: vec![1, 2],
+            state: RunState::Running,
+            ended: None,
+            started_at: 0,
+        };
+        (run, vec![first, second])
+    }
+
+    #[test]
+    fn a_hill_climb_shows_its_first_version_then_each_round_kept_or_judging() {
+        let (run, councils) = hill_climb();
+        let rows = round_rows(&run, &councils);
+        let summary: Vec<(&str, &str, &Outcome)> = (rows.iter())
+            .map(|r| (r.label.as_str(), r.commit.as_str(), &r.outcome))
+            .collect();
+        assert_eq!(
+            summary,
+            [
+                ("Build", "3be17a0", &Outcome::Baseline),
+                ("1", "a41c9e2", &Outcome::Kept),
+                ("2", "7d03b18", &Outcome::Judging),
+            ]
+        );
+        assert_eq!(rows[1].marks, [Some(Verdict::Better), Some(Verdict::Same)]);
+        assert_eq!(rows[1].council, "2 of 2 better");
+        assert_eq!(rows[2].council, "Council convened · Codex working");
+        assert_eq!(run_status(&run, &councils), "Round 2 of 4");
+    }
+
+    #[test]
+    fn a_bake_off_places_each_attempt_by_the_council_that_ranked_it() {
+        let rank = |order: [&str; 2]| Reply {
+            criteria: vec![CriterionReply {
+                id: "R1".into(),
+                verdict: None,
+                order: Some(order.map(String::from).to_vec()),
+                why: "fewer tables".into(),
+            }],
+            overall: None,
+            next: "Fold the results table".into(),
+        };
+        let mut ranked = council(vec![], CouncilState::Done);
+        ranked.mode = Mode::Rank;
+        ranked.rubric.truncate(1);
+        // The coordinator named B's head first: A is the council's B.
+        ranked.subject = vec!["91cc0b7bbbb".into(), "5e2a1f0aaaa".into()];
+        ranked.attempts = vec!["B".into(), "A".into()];
+        let replies = [rank(["B", "A"]), rank(["B", "A"])];
+        let named = [
+            ("Claude".to_owned(), &replies[0]),
+            ("Codex".to_owned(), &replies[1]),
+        ];
+        ranked.combined = combine(Mode::Rank, &ranked.rubric, 2, &named);
+        let attempt = |letter: &str, state| Attempt {
+            letter: letter.into(),
+            branch: format!("wiffletree/store-{}", letter.to_lowercase()),
+            worktree: String::new(),
+            start_commit: String::new(),
+            implementer: None,
+            provider: Some(Provider::Claude),
+            last_report: None,
+            state,
+            closed_at: None,
+        };
+        let ticket: Ticket = serde_json::from_value(serde_json::json!({
+            "id": "t", "coordinator_id": "c", "title": "Store", "brief": "", "worktree": "",
+            "branch": "wiffletree/store-a", "state": "ready_for_testing",
+        }))
+        .unwrap();
+        let ticket = Ticket {
+            councils: vec![ranked],
+            attempts: vec![
+                attempt("A", AttemptState::Kept),
+                attempt("B", AttemptState::Closed),
+            ],
+            ..ticket
+        };
+        let rows = attempt_rows(&ticket);
+        assert_eq!(rows[0].branch, "wiffletree/store-a @ 5e2a1f0");
+        assert_eq!(rows[0].rank.as_deref(), Some("Rank 1 · R1 1st"));
+        assert_eq!(rows[1].rank.as_deref(), Some("Rank 2 · R1 2nd"));
+        assert_eq!(bake_stages(&ticket).1, 1);
     }
 
     #[test]

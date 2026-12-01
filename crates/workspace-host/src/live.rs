@@ -214,41 +214,82 @@ impl Host {
         instruction: &str,
         focus: Option<&str>,
     ) -> Result<Session> {
+        self.assign_attempt(ticket_id, None, role, provider, instruction, focus)
+    }
+    /// `assign_ticket` on attempt `attempt`, or the ticket's own without one: the agent works
+    /// in that attempt's worktree, and an implementer becomes the attempt's.
+    pub fn assign_attempt(
+        &mut self,
+        ticket_id: &str,
+        attempt: Option<&str>,
+        role: Role,
+        provider: Provider,
+        instruction: &str,
+        focus: Option<&str>,
+    ) -> Result<Session> {
         text(instruction, MAX_TEXT_BYTES)?;
         ensure!(
             role != Role::Keeper,
             "Only Wiffletree starts PR keeper agents"
         );
         let mut ticket = self.ticket(ticket_id)?;
-        if self.existing_assignment(&ticket.id, role, focus)?.is_none() {
+        let (letter, worktree, branch) = self.assigned_attempt(&ticket, attempt)?;
+        if self
+            .existing_in_attempt(&ticket, &letter, role, focus)?
+            .is_none()
+        {
             self.check_named_skills(instruction, provider)?;
         }
-        let (session, created) = self.ticket_agent(&ticket, role, provider, focus)?;
+        let (session, created) = self.ticket_agent_in(&ticket, &letter, role, provider, focus)?;
         if !created {
             return Ok(session);
         }
+        let attempt_line = match ticket.attempts.is_empty() {
+            true => String::new(),
+            false => format!("\nAttempt: {letter}"),
+        };
         self.send(
             &format!("assignment:{}", session.id),
             Some(&ticket.coordinator_id),
             &session.id,
             &format!(
-                "Ticket: {}\n{}\n\nAssignment: {}\n\nWorktree: {}\nBranch: {}",
-                ticket.title, ticket.brief, instruction, ticket.worktree, ticket.branch
+                "Ticket: {}\n{}\n\nAssignment: {}\n\nWorktree: {worktree}\nBranch: {branch}{attempt_line}",
+                ticket.title, ticket.brief, instruction
             ),
         )?;
+        if role == Role::Implementer
+            && let Some(record) = ticket.attempts.iter_mut().find(|a| a.letter == letter)
+        {
+            record.implementer = Some(session.id.clone());
+            record.provider = Some(session.provider);
+        }
         // A verification cycle alone moves the ticket while it runs.
         if ticket.running_cycle().is_none() {
             ticket.state = TicketState::Assigned;
-            self.save_ticket(&ticket)?;
         }
+        self.save_ticket(&ticket)?;
         Ok(session)
     }
-    /// The ticket's agent with this role and focus, created as the coordinator's child working
-    /// in the ticket's worktree when there is none yet. A role session is never recycled across
-    /// tickets; a different focus adds another agent in that role, such as a second reviewer.
+    /// The ticket's agent with this role and focus on its own attempt, created as the
+    /// coordinator's child working in the ticket's worktree when there is none yet. A role
+    /// session is never recycled across tickets; a different focus adds another agent in that
+    /// role, such as a second reviewer.
     pub(crate) fn ticket_agent(
         &mut self,
         ticket: &Ticket,
+        role: Role,
+        provider: Provider,
+        focus: Option<&str>,
+    ) -> Result<(Session, bool)> {
+        let own = ticket.own_attempt().to_owned();
+        self.ticket_agent_in(ticket, &own, role, provider, focus)
+    }
+    /// `ticket_agent` on attempt `letter`, working in that attempt's worktree. An attempt has
+    /// at most one implementer.
+    fn ticket_agent_in(
+        &mut self,
+        ticket: &Ticket,
+        letter: &str,
         role: Role,
         provider: Provider,
         focus: Option<&str>,
@@ -262,19 +303,32 @@ impl Host {
         );
         ensure!(ticket.is_open(), "Ticket is already {}", ticket.state);
         let owner = self.session(&ticket.coordinator_id)?;
-        if let Some(session) = self.existing_assignment(&ticket.id, role, focus)? {
+        if let Some(session) = self.existing_in_attempt(ticket, letter, role, focus)? {
             ensure!(
                 session.provider == provider,
                 "Existing ticket agent uses another provider"
             );
             return Ok((session, false));
         }
+        let record = ticket.attempt(letter);
+        if role == Role::Implementer
+            && let Some(implementer) = record.and_then(|a| a.implementer.as_deref())
+        {
+            ensure!(
+                self.session(implementer)?.archived,
+                "Attempt {letter} already has its implementer; an attempt has one"
+            );
+        }
+        let (letter_name, workdir) = match record {
+            Some(record) => (format!(" {letter}"), record.worktree.clone()),
+            None => (String::new(), ticket.worktree.clone()),
+        };
         let session = self.create_session(
             &owner.project_id,
             &owner.id,
             Some(&ticket.repository_id),
             &format!(
-                "{} · {}",
+                "{}{letter_name} · {}",
                 role.agent_label(focus),
                 ticket.title.chars().take(80).collect::<String>()
             ),
@@ -285,7 +339,8 @@ impl Host {
             session_id: session.id.clone(),
             ticket_id: Some(ticket.id.clone()),
             focus: focus.map(Into::into),
-            workdir: Some(ticket.worktree.clone()),
+            attempt: record.map(|_| letter.to_owned()),
+            workdir: Some(workdir),
             ..Default::default()
         })?;
         Ok((session, true))
@@ -307,11 +362,24 @@ impl Host {
         role: Role,
         focus: Option<&str>,
     ) -> Result<Option<Session>> {
+        let ticket = self.ticket(ticket_id)?;
+        self.existing_in_attempt(&ticket, ticket.own_attempt(), role, focus)
+    }
+    /// The unarchived agent with this role and focus on attempt `letter`; an agent of another
+    /// attempt does not count.
+    pub(crate) fn existing_in_attempt(
+        &self,
+        ticket: &Ticket,
+        letter: &str,
+        role: Role,
+        focus: Option<&str>,
+    ) -> Result<Option<Session>> {
         self.runtimes()?
             .into_iter()
             .find(|r| {
-                r.ticket_id.as_deref() == Some(ticket_id)
+                r.ticket_id.as_deref() == Some(&ticket.id)
                     && r.focus.as_deref() == focus
+                    && attempts::runtime_attempt(r) == letter
                     && self
                         .session(&r.session_id)
                         .is_ok_and(|s| s.role == role && !s.archived)
@@ -385,7 +453,11 @@ impl Host {
                 busy.name
             );
         }
-        self.finish_ticket(ticket, TicketState::Closed, "ticket_closed")
+        let mut ticket = ticket;
+        let closed = self.close_attempts(&mut ticket)?;
+        let ticket = self.finish_ticket(ticket, TicketState::Closed, "ticket_closed")?;
+        self.remove_attempt_worktrees(&ticket, &closed);
+        Ok(ticket)
     }
     /// Accepts a ticket on its latest verification cycle: one that passed, or, with a waiver
     /// reason, one blocked only by findings it checked. No cycle may be running or finding
@@ -407,6 +479,7 @@ impl Host {
     /// record.
     pub(crate) fn acceptance(&self, ticket: &Ticket, waived: Option<&str>) -> Result<Accepted> {
         ensure!(ticket.is_open(), "Ticket is already {}", ticket.state);
+        attempts::ensure_one_attempt(ticket, "accepting it")?;
         if let Some(cycle) = ticket.running_cycle() {
             bail!(
                 "Verification cycle {} is still running; accept the ticket once it ends",
@@ -488,6 +561,9 @@ impl Host {
             host.withdraw_request(&mut ticket, &format!("the ticket was {state}"))?;
             host.withdraw_merge(&mut ticket, &format!("the ticket was {state}"))?;
             host.abandon_councils(&mut ticket, &format!("the ticket was {state}"))?;
+            if let Some(run) = ticket.method_runs.iter_mut().find(|r| r.is_running()) {
+                run.end(&format!("the ticket was {state}"));
+            }
             for agent in host.ticket_agents(&ticket.id)? {
                 host.set_archived(&agent.id, true)?;
             }
@@ -688,7 +764,7 @@ impl Host {
             .filter(|r| r.ticket_id.as_ref() == Some(&ticket.id))
         {
             let s = self.shown(self.session(&runtime.session_id)?);
-            agents.push(json!({"id":s.id,"name":s.name,"role":s.role,"focus":runtime.focus,"status":s.status,"archived":s.archived}));
+            agents.push(json!({"id":s.id,"name":s.name,"role":s.role,"focus":runtime.focus,"attempt":runtime.attempt,"status":s.status,"archived":s.archived}));
         }
         let mut entry = serde_json::to_value(ticket)?;
         // A council's instructions are its members'; the coordinator reads the result.
@@ -988,7 +1064,9 @@ impl Host {
                 let request = requested_provider(&args)?;
                 let small = small_work(&args)?;
                 let focus = args["focus"].as_str();
-                if let Some(existing) = self.existing_assignment(&ticket.id, role, focus)? {
+                let attempt = args["attempt"].as_str();
+                let (letter, _, _) = self.assigned_attempt(&ticket, attempt)?;
+                if let Some(existing) = self.existing_in_attempt(&ticket, &letter, role, focus)? {
                     return self.assignment_result(&existing);
                 }
                 let job = self.assignment_job(role, focus, args["like"].as_str())?;
@@ -1001,8 +1079,9 @@ impl Host {
                 // The agent, its instruction and the ticket update exist only with the agent's
                 // model and reason, or not at all.
                 let worker = self.atomically(|host| {
-                    let worker = host.assign_ticket(
+                    let worker = host.assign_attempt(
                         &ticket.id,
+                        attempt,
                         role,
                         pick.profile.provider,
                         instruction,
@@ -1071,6 +1150,31 @@ impl Host {
                 )?)
             }
             "convene_council" => self.convene_council(&session, &args),
+            "start_method" => self.start_method(&session, &args),
+            "create_attempt" => {
+                service::only_arguments("create_attempt", &args, &["ticket_id"])?;
+                let ticket = self.owned_ticket(id, string("ticket_id")?)?;
+                let attempt = self.create_attempt(&ticket.id)?;
+                Ok(json!({
+                    "attempt": attempt.letter,
+                    "branch": attempt.branch,
+                    "worktree": attempt.worktree,
+                    "start_commit": attempt.start_commit,
+                    "next": "Assign its implementer with assign_ticket, naming this attempt.",
+                }))
+            }
+            "keep_attempt" => {
+                service::only_arguments("keep_attempt", &args, &["ticket_id", "attempt"])?;
+                let ticket = self.owned_ticket(id, string("ticket_id")?)?;
+                let kept = self.keep_attempt(&ticket.id, string("attempt")?)?;
+                Ok(json!({
+                    "kept": kept.own_attempt(),
+                    "branch": kept.branch,
+                    "worktree": kept.worktree,
+                    "state": kept.state,
+                    "attempts": kept.attempts,
+                }))
+            }
             "reply_to_council" => self.reply_to_council(&session, &args),
             "triage_findings" => {
                 let ticket = self.owned_ticket(id, string("ticket_id")?)?;

@@ -161,8 +161,26 @@ fn about(skill: Skill) -> About {
                 "When to draft a file and save it as an output",
             ],
         },
+        Skill::Standard | Skill::BakeOff | Skill::HillClimb => About {
+            roles: "Project coordinator · a method",
+            gets: "Coordinators get",
+            enforced: METHOD_ENFORCED,
+            decides: &[
+                "When to use this method",
+                "Which council to convene, and when",
+                "What to do with a council's result",
+            ],
+        },
     }
 }
+/// What Wiffletree holds for every method, whatever its text says.
+const METHOD_ENFORCED: &[&str] = &[
+    "At most 3 attempts a ticket, only before its first review or pull request",
+    "A run's rubric is frozen, and its rounds are capped at 5",
+    "Council members are read-only, and one council runs on a ticket at a time",
+    "A council's result never accepts or gates a ticket: the review does",
+    "Review, acceptance, publishing and merging wait until one attempt is kept",
+];
 
 /// Each line with text is a rule, so rules of blank lines alone are none.
 fn rule_count(rules: &str) -> usize {
@@ -1190,6 +1208,7 @@ impl BehaviorsPage {
             .flex_col()
             .gap_2()
             .child(eyebrow("WIFFLETREE", p))
+            .child(self.methods_list(p, cx))
             .child(self.councils_list(p, cx))
             .child(self.ways_of_working(p, cx))
             .child(self.brain_procedures(p))
@@ -1197,9 +1216,33 @@ impl BehaviorsPage {
             .children(installed.map(|installed| self.installed_list(installed, p, cx)))
     }
 
+    /// Each method's "Use it" line and state, opening its page.
+    fn methods_list(&self, p: Palette, cx: &mut Context<Self>) -> Div {
+        let skills = self.shared.snapshot().into_iter().flat_map(|s| &s.skills);
+        let methods = skills.filter(|state| state.skill.is_method());
+        div()
+            .flex()
+            .flex_col()
+            .gap_2()
+            .child(ui::section(
+                "Methods · the coordinator picks one per ticket",
+                p,
+            ))
+            .children(methods.map(|state| {
+                let skill = state.skill;
+                let head = (skill.name(), "list-checks", state_pill(state, p));
+                let who = match skill {
+                    Skill::Standard => "The default".into(),
+                    _ => list_who(state),
+                };
+                self.skill_row(SkillView::Skill(skill), head, skill.purpose(), who, p, cx)
+            }))
+    }
+
     /// Each role skill's state, opening its page, and the fixed core.
     fn ways_of_working(&self, p: Palette, cx: &mut Context<Self>) -> Div {
         let skills = self.shared.snapshot().into_iter().flat_map(|s| &s.skills);
+        let skills = skills.filter(|state| !state.skill.is_method());
         div()
             .flex()
             .flex_col()
@@ -2537,11 +2580,14 @@ mod tests {
     }
 
     #[test]
-    fn opening_the_page_lists_the_five_skills_with_their_states() {
+    fn opening_the_page_lists_the_five_skills_and_the_three_methods_with_their_states() {
         let home = tempfile::tempdir().unwrap();
         let host = Host::open(home.path()).unwrap();
         host.skills()
             .save_rules(Skill::Implementing, "One\n\nTwo\nThree\n")
+            .unwrap();
+        host.skills()
+            .save_rules(Skill::BakeOff, "Use at most two attempts")
             .unwrap();
         let listed: Vec<_> = (host.snapshot().unwrap().skills.iter())
             .map(|state| (state.skill.name(), state_label(state)))
@@ -2554,6 +2600,9 @@ mod tests {
                 ("Reviewing", "Stock".into()),
                 ("Keeping a PR", "Stock".into()),
                 ("Assisting", "Stock".into()),
+                ("Standard", "Stock".into()),
+                ("Bake-off", "Stock and 1 of your rules".into()),
+                ("Hill climb", "Stock".into()),
             ]
         );
     }
@@ -2640,7 +2689,9 @@ mod tests {
         );
         let instructions = host.instructions(Role::ProjectOrchestrator);
         let behaviors = workspace_host::behaviors::stock_sentences(skill);
-        assert!(instructions.ends_with(&format!("{}\n{behaviors}", saved_text(&saved))));
+        // The methods follow the coordinator's own skill.
+        let (own, _) = instructions.split_once("\n## Methods\n").unwrap();
+        assert!(own.ends_with(&format!("{}\n{behaviors}", saved_text(&saved))));
         assert!(!instructions.contains("## Your own rules"));
     }
 
@@ -2975,13 +3026,19 @@ mod tests {
                 "Stock",
                 "Rewritten · needs you",
                 "Stock",
+                "Stock",
+                "Stock",
+                "Stock",
                 "Stock"
             ]
         );
         // The sidebar's Skills row shows its dot for any rewrite out of date, as one with a
         // question is, and for no merge note.
         let dotted: Vec<_> = skills.iter().map(out_of_date).collect();
-        assert_eq!(dotted, [false, false, true, false, false]);
+        assert_eq!(
+            dotted,
+            [false, false, true, false, false, false, false, false]
+        );
         assert_eq!(
             list_who(&skills[2]),
             "Testers and reviewers · v1 and your rewrite disagree about one passage"

@@ -317,8 +317,11 @@ impl Host {
         let mut leftovers = vec![];
         let mut recorded = std::collections::HashSet::new();
         for ticket in self.tickets()? {
-            if let Ok(path) = fs::canonicalize(&ticket.worktree) {
-                recorded.insert(path);
+            let attempts = ticket.open_attempts().map(|a| a.worktree.as_str());
+            for worktree in std::iter::once(ticket.worktree.as_str()).chain(attempts) {
+                if let Ok(path) = fs::canonicalize(worktree) {
+                    recorded.insert(path);
+                }
             }
             if self.is_leftover(&ticket, &pending)? {
                 leftovers.push(self.leftover(&ticket)?);

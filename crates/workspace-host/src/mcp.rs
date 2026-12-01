@@ -53,8 +53,8 @@ pub fn tools() -> Value {
         ),
         tool(
             "assign_ticket",
-            "Coordinator: assign a dedicated agent. You never choose its model: Wiffletree starts it on its job's row in Who runs what, moving to the next choice when a subscription is past the switch threshold, or pinning the earliest reset and holding it when every choice is. A focus that names a configured verifier uses that verifier's row; for any other reviewer, give like: a configured verifier's focus to use its row, or leave it out for the first reviewer's. Pass small: true for small, contained work. A row whose then is skip skips only in verify_ticket reviews; an agent assigned here on such a row waits for the reset. You may name a provider, claude or codex, never a model, with a one-line reason, such as a second opinion: the agent then starts only on the row's choice on that provider, for small work on its small-work line when it has one. It never moves to the other provider: when that provider is spent the agent waits for its reset and you are told once. A row with no choice on that provider, or a provider not signed in on this Mac, is refused, naming the rows that have one; a reason without a provider is refused. The result names the model and the reason. Existing assignments with the same role and focus are returned unchanged, whatever provider you name; use send_message for follow-up fixes. To add another agent in a role, such as a second reviewer, give each a distinct short focus.",
-            json!({"ticket_id":string,"focus":string,"role":{"type":"string","enum":["implementer","tester","reviewer"]},"instruction":string,"small":small,"like":string,"provider":{"type":"string","enum":["claude","codex"]},"reason":string}),
+            "Coordinator: assign a dedicated agent. You never choose its model: Wiffletree starts it on its job's row in Who runs what, moving to the next choice when a subscription is past the switch threshold, or pinning the earliest reset and holding it when every choice is. A focus that names a configured verifier uses that verifier's row; for any other reviewer, give like: a configured verifier's focus to use its row, or leave it out for the first reviewer's. Pass small: true for small, contained work. A row whose then is skip skips only in verify_ticket reviews; an agent assigned here on such a row waits for the reset. You may name a provider, claude or codex, never a model, with a one-line reason, such as a second opinion: the agent then starts only on the row's choice on that provider, for small work on its small-work line when it has one. It never moves to the other provider: when that provider is spent the agent waits for its reset and you are told once. A row with no choice on that provider, or a provider not signed in on this Mac, is refused, naming the rows that have one; a reason without a provider is refused. The result names the model and the reason. An agent is found by its ticket, attempt, role and focus: existing assignments with the same ones are returned unchanged, whatever provider you name; use send_message for follow-up fixes. attempt names one of the ticket's open attempts, A, B or C, and the agent works in its worktree; without it, the ticket's own attempt: A until another is kept, then the kept one. An agent of another attempt does not count, and an attempt has one implementer. To add another agent in a role, such as a second reviewer, give each a distinct short focus.",
+            json!({"ticket_id":string,"focus":string,"role":{"type":"string","enum":["implementer","tester","reviewer"]},"instruction":string,"small":small,"like":string,"provider":{"type":"string","enum":["claude","codex"]},"reason":string,"attempt":{"type":"string","enum":["A","B","C"]}}),
             vec!["ticket_id", "role", "instruction"]
         ),
         tool(
@@ -65,9 +65,27 @@ pub fn tools() -> Value {
         ),
         tool(
             "convene_council",
-            "Project coordinator only: ask one of the human's councils which version of a ticket's work is better and what to improve, by its name, as workspace_context's councils lists them with each one's use_it line. mode compare takes subject.commits as two commits of the ticket, the best so far then the candidate; mode rank takes two or three, lettered A, B and C in the order given. rubric is one to eight criteria of one line each, written from the brief, the acceptance criteria and any approved mockup: what better means this time. Each member starts at once, read-only, in worktrees Wiffletree makes at the subject commits, on the Council row of Who runs what on its own provider, never the other; other is the provider the ticket's implementer did not use. A member whose provider is spent waits for the reset or is left out, as the council says; one not signed in is left out. It refuses, starting nothing, a council or commit it does not know, commits that do not fit the mode, a rubric it cannot take, a ticket that is accepted or closed or already has a council running, no Council row or no choice on a member's provider, a member whose text names what its provider's CLI does not have installed on this Mac, and no member left to start. Returns each member's provider and model, or why it was left out. Finish your turn: when every member has replied, Wiffletree messages you once with the result per criterion, the dissent and what to improve next. A council's result never accepts, verifies or publishes a ticket; review does.",
+            "Project coordinator only: ask one of the human's councils which version of a ticket's work is better and what to improve, by its name, as workspace_context's councils lists them with each one's use_it line. mode compare takes subject.commits as two commits of the ticket, the best so far then the candidate; mode rank takes two or three, lettered A, B and C in the order given, such as the heads of the ticket's open attempts. rubric is one to eight criteria of one line each, written from the brief, the acceptance criteria and any approved mockup: what better means this time. While a method run goes on the ticket, the run's council and rubric are used and may be left out, and another is refused (see start_method). Each member starts at once, read-only, in worktrees Wiffletree makes at the subject commits, on the Council row of Who runs what on its own provider, never the other; other is the provider the ticket's implementer did not use. A member whose provider is spent waits for the reset or is left out, as the council says; one not signed in is left out. It refuses, starting nothing, a council or commit it does not know, commits that do not fit the mode, a rubric it cannot take, a ticket that is accepted or closed or already has a council running, no Council row or no choice on a member's provider, a member whose text names what its provider's CLI does not have installed on this Mac, and no member left to start. Returns each member's provider and model, or why it was left out. Finish your turn: when every member has replied, Wiffletree messages you once with the result per criterion, the dissent and what to improve next. A council's result never accepts, verifies or publishes a ticket; review does.",
             json!({"ticket_id":string,"council":string,"mode":{"type":"string","enum":["compare","rank"]},"subject":{"type":"object","properties":{"commits":{"type":"array","items":string,"minItems":2,"maxItems":3}},"required":["commits"],"additionalProperties":false},"rubric":{"type":"array","items":string,"minItems":1,"maxItems":8}}),
-            vec!["ticket_id", "council", "mode", "subject", "rubric"]
+            vec!["ticket_id", "mode", "subject"]
+        ),
+        tool(
+            "start_method",
+            "Project coordinator only: start a Bake-off or Hill climb run on a ticket, as your methods say. council names the council that judges it, as workspace_context's councils lists them; rounds, 1 to 5, caps its compare councils; rubric is one to eight criteria of one line each, written from the brief, the acceptance criteria and any approved mockup, and is frozen for the run. The run's best commit starts as the ticket's head, and becomes the candidate of each compare council judged better overall. While the run goes, convene_council on the ticket uses its council and rubric, which you may leave out, and refuses another, a compare council past the round cap, or one whose first commit is not the best commit. The run ends at its round cap, when an attempt is kept, when verify_ticket starts, when a new run starts or the ticket is accepted or closed; after it ends, councils on the ticket are free, except another round of a run that used its rounds. A new start_method ends the run before it, which is how a rubric changes. Standard needs no run and is refused. The run never accepts or gates the ticket; review does.",
+            json!({"ticket_id":string,"method":{"type":"string","enum":["Bake-off","Hill climb"]},"council":string,"rounds":{"type":"integer","minimum":1,"maximum":5},"rubric":{"type":"array","items":string,"minItems":1,"maxItems":8}}),
+            vec!["ticket_id", "method", "council", "rounds", "rubric"]
+        ),
+        tool(
+            "create_attempt",
+            "Project coordinator only: add the ticket's next attempt at the same work, B then C, for a Bake-off. Each is a new branch, named after the ticket's with -b or -c, and its own worktree, both from the commit the ticket started from. A, the ticket's own branch and worktree, is the first. Then assign its implementer with assign_ticket and attempt, usually on the other provider. Refused at three attempts, once the ticket has a verification cycle or a pull request, and on an accepted or closed ticket. While a ticket has more than one open attempt, verify_ticket, accept_ticket, publish_ticket and merge_ticket refuse: keep one with keep_attempt.",
+            json!({"ticket_id":string}),
+            vec!["ticket_id"]
+        ),
+        tool(
+            "keep_attempt",
+            "Project coordinator only: keep one of the ticket's open attempts, A, B or C, usually the one its council ranked first. Its branch and worktree become the ticket's, and the ticket takes the state its implementer last reported. Every other open attempt closes as close_ticket closes a ticket: its agents are archived with their conversations kept, its worktree is removed and its branch kept. A method run ends. Refused, changing nothing, while another attempt's agent is working or its worktree holds uncommitted or untracked files. After it the ticket is ordinary: verify, accept and publish it as any other.",
+            json!({"ticket_id":string,"attempt":{"type":"string","enum":["A","B","C"]}}),
+            vec!["ticket_id", "attempt"]
         ),
         tool(
             "reply_to_council",
@@ -254,7 +272,7 @@ pub fn tools() -> Value {
 }
 /// The tools listed for a session in `role`: for a council member only `reply_to_council`;
 /// otherwise every tool but that one, except `log_work` for the roles that do not log,
-/// `query_brain` for those that do not read the brain, and `mark_ticket` and `convene_council`
+/// `query_brain` for those that do not read the brain, and the project coordinator's own tools
 /// for all but the project's coordinator. The host still refuses a call its caller may not make.
 pub fn tools_for(role: Option<Role>) -> Value {
     let mut tools = tools();
@@ -274,7 +292,13 @@ pub fn tools_for(role: Option<Role>) -> Value {
         listed.retain(|tool| {
             !matches!(
                 tool["name"].as_str(),
-                Some("mark_ticket" | "convene_council")
+                Some(
+                    "mark_ticket"
+                        | "convene_council"
+                        | "start_method"
+                        | "create_attempt"
+                        | "keep_attempt"
+                )
             )
         });
     }

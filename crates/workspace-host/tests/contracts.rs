@@ -90,6 +90,9 @@ fn the_tool_list_offers_ticket_tools_and_no_repository_coordinator_tools() {
             "assign_ticket",
             "verify_ticket",
             "convene_council",
+            "start_method",
+            "create_attempt",
+            "keep_attempt",
             "reply_to_council",
             "send_message",
             "report",
@@ -948,7 +951,8 @@ fn no_bundled_text_names_a_retired_brain_skill_or_sends_entries_by_pull_request(
 
 #[test]
 fn there_are_five_versioned_stock_skills_and_none_opens_a_pull_request() {
-    assert_eq!(Skill::ALL.len(), 5);
+    assert_eq!(Skill::ROLES.len(), 5);
+    assert_eq!(Skill::ALL.len(), Skill::ROLES.len() + Skill::METHODS.len());
     assert_eq!(Skill::for_role(Role::Assistant), Some(Skill::Assisting));
     for skill in Skill::ALL {
         assert!(
