@@ -1647,7 +1647,6 @@ impl WorkspaceNote {
             Self::HeldEntry(entry) => entry.project_id.as_deref() == Some(project),
             Self::Alert(alert) => alert.projects.iter().any(|p| p == project),
             Self::Terminal(note) => note.kind != TerminalChangeKind::Unknown,
-            Self::Control(note) => note.kind != ControlChangeKind::Unknown,
             _ => true,
         }
     }
@@ -1659,7 +1658,6 @@ impl WorkspaceNote {
             Self::HeldEntry(entry) => entry.project_id.is_some(),
             Self::Alert(alert) => !alert.projects.is_empty(),
             Self::Terminal(note) => note.kind != TerminalChangeKind::Unknown,
-            Self::Control(note) => note.kind != ControlChangeKind::Unknown,
             _ => true,
         }
     }

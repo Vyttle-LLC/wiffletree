@@ -43,17 +43,17 @@ impl Global for Terminals {}
 
 /// Which of a request's answers is the newest.
 #[derive(Default)]
-struct Asks {
+pub(crate) struct Asks {
     asked: u64,
     taken: u64,
 }
 impl Asks {
-    fn next(&mut self) -> u64 {
+    pub(crate) fn next(&mut self) -> u64 {
         self.asked += 1;
         self.asked
     }
     /// Whether the answer to ask `number` is newer than what is held.
-    fn take(&mut self, number: u64) -> bool {
+    pub(crate) fn take(&mut self, number: u64) -> bool {
         let newer = number > self.taken;
         if newer {
             self.taken = number;
@@ -61,7 +61,7 @@ impl Asks {
         newer
     }
     /// Refuses the answers on their way.
-    fn void(&mut self) {
+    pub(crate) fn void(&mut self) {
         self.taken = self.asked;
     }
 }

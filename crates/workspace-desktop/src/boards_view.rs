@@ -280,7 +280,12 @@ impl BoardsPage {
         });
     }
 
-    fn open_output(&mut self, output: BoardOutput, window: &mut Window, cx: &mut Context<Self>) {
+    pub(super) fn open_output(
+        &mut self,
+        output: BoardOutput,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
         self.close_web_view(window, cx);
         window.focus(&self.focus, cx);
         let folder = PathBuf::from(&output.folder);
@@ -292,6 +297,7 @@ impl BoardsPage {
             body: Body::Loading,
         });
         let id = output.id.clone();
+        let elsewhere = self.bridge.remote().is_some();
         self.ask(
             ask::board_versions(id.clone()),
             window,
@@ -303,6 +309,8 @@ impl BoardsPage {
                 };
                 match versions {
                     Ok(versions) => viewer.take_versions(versions),
+                    // Asked for by the app itself, which another Mac may refuse without a check.
+                    Err(error) if elsewhere => eprintln!("Board versions: {error}"),
                     Err(error) => toast_error(error, window, cx),
                 }
                 cx.notify();

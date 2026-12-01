@@ -6,6 +6,7 @@
 //! computers it is paired with, and the host the window drives, with its workspace folder, builds
 //! at once and, on This Mac, its remote access. A setting belongs to the Mac whose agents it runs.
 mod appearance;
+mod control;
 mod disk;
 mod remote_access;
 mod repository;
@@ -62,6 +63,7 @@ pub(super) struct Settings {
     /// The QR code last read, shown while its pairing mode is open.
     phone_qr: Option<remote_access::PhoneQr>,
     terminal: terminal::TerminalForm,
+    control: control::ControlForm,
     /// The assistant's name while the user renames it.
     assistant_input: Entity<InputState>,
     renaming_assistant: bool,
@@ -116,6 +118,11 @@ impl Settings {
     pub(super) fn open_at_remote_access(cx: &mut App) {
         Self::open_at(Some(Block::RemoteAccess), cx);
     }
+    /// Opens Settings scrolled to the switch of Face ID for Control, as the Inbox's notes about
+    /// it do.
+    pub(super) fn open_at_face_id(cx: &mut App) {
+        Self::open_at(Some(Block::FaceId), cx);
+    }
     /// The open Settings, if any.
     fn shown(cx: &App) -> Option<Entity<Self>> {
         cx.try_global::<SettingsDialog>()?.0.upgrade()
@@ -133,6 +140,7 @@ impl Settings {
         let (bridge, driving) = (hosts.bridge(), hosts.view());
         view.update(cx, |view, cx| {
             view.close_unseen_code(cx);
+            view.leave_control();
             view.bridge = bridge;
             view.driving = driving;
             view.host = None;
@@ -232,6 +240,7 @@ impl Settings {
         // still opening is cancelled too: the host takes commands in the order they were sent.
         cx.on_release(|view, cx| {
             view.close_unseen_code(cx);
+            view.leave_control();
             let showing = view.remote.as_ref().is_some_and(|r| r.pairing.is_some());
             if showing || view.opening_pairing || view.opening_qr {
                 let _ = view.bridge.ask(ask::cancel_pairing());
@@ -239,6 +248,7 @@ impl Settings {
         })
         .detach();
         let mut view = Self {
+            control: control::ControlForm::new(&bridge),
             bridge,
             driving,
             host: None,
@@ -287,6 +297,7 @@ impl Settings {
                 let ticked = this.update(cx, |view, cx| {
                     view.follow_link(cx);
                     view.tick_terminal(cx);
+                    view.tick_control(cx);
                 });
                 if ticked.is_err() {
                     break;
@@ -298,13 +309,16 @@ impl Settings {
     }
     /// Closes an open confirmation, and says whether one was open.
     fn dismiss_confirmation(&mut self, cx: &mut Context<Self>) -> bool {
-        let open = self.confirming.take().is_some();
+        let open = self.dismiss_control_sheet() || self.confirming.take().is_some();
         cx.notify();
         open
     }
 
     fn scroll_to(&mut self, block: Block, cx: &mut Context<Self>) {
-        self.highlighted = Some(block);
+        self.highlighted = Some(match block {
+            Block::FaceId => Block::RemoteAccess,
+            block => block,
+        });
         self.holding = Some(block);
         cx.notify();
     }
@@ -423,6 +437,13 @@ impl Settings {
                     p,
                 ),
             },
+            // The rest of that section, so that it can be scrolled to by itself.
+            Block::FaceId => {
+                return match self.driving.name() {
+                    None => self.devices_section(p, cx),
+                    Some(_) => div(),
+                };
+            }
         };
         let follows_a_part = BLOCKS
             .get(block.index().wrapping_sub(1))
@@ -824,8 +845,9 @@ enum Block {
     ScreenControl,
     Disk,
     RemoteAccess,
+    FaceId,
 }
-const BLOCKS: [Block; 15] = [
+const BLOCKS: [Block; 16] = [
     Block::Shared,
     Block::Assistant,
     Block::CheckIns,
@@ -841,6 +863,7 @@ const BLOCKS: [Block; 15] = [
     Block::ScreenControl,
     Block::Disk,
     Block::RemoteAccess,
+    Block::FaceId,
 ];
 impl Block {
     /// Its place among the body's children, which scrolling to it names.
@@ -1064,6 +1087,7 @@ impl Render for Settings {
                     .child(div().flex_1().min_w_0().h_full().child(body));
                 let dialog =
                     (self.confirming).and_then(|confirm| self.confirm_dialog(confirm, p, cx));
+                let dialog = self.control_sheet(p, window, cx).or(dialog);
                 match dialog {
                     // A click on the dimmed page, outside the card, closes the confirmation. The
                     // dimming occludes what is under it, so the click is taken by a layer over

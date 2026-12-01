@@ -1,0 +1,1097 @@
+//! Each sentence as the screens that were approved on 30 November 2026 have it, written out here
+//! again from them, and which of the states each stands for.
+use super::*;
+use AccessLevel::{Control, ViewOnly};
+use ControlStanding::{FaceId, NoKey, NotRequired};
+use ControlSwitchProblem::{Missing, NotSaved, NotSealed, Unreadable};
+
+fn device(id: &str, name: &str, standing: ControlStanding, key: bool, code: bool) -> ControlDevice {
+    ControlDevice {
+        device_id: id.repeat(8),
+        short_id: id.into(),
+        name: name.into(),
+        level: Control,
+        standing,
+        key_id: key.then(|| "3f2a91c0".repeat(8)),
+        code_made: code,
+        ends_in_ms: None,
+        setup: None,
+    }
+}
+fn robin(code: bool) -> ControlDevice {
+    device("6d23aaa2", "Robin's iPhone", FaceId, true, code)
+}
+fn work(code: bool) -> ControlDevice {
+    device("b81f04c9", "Work iPhone", FaceId, true, code)
+}
+fn travel(code: bool) -> ControlDevice {
+    device("e07b52c4", "Travel iPhone", NotRequired, true, code)
+}
+fn laptop() -> ControlDevice {
+    device("a7c35d18", "MacBook Air", NotRequired, false, false)
+}
+fn old() -> ControlDevice {
+    device("2e90d7a5", "Old iPhone", NoKey, false, false)
+}
+fn spare() -> ControlDevice {
+    ControlDevice {
+        level: ViewOnly,
+        ..device("94c6e1f8", "Spare iPhone", NoKey, false, false)
+    }
+}
+fn access(required: bool, devices: &[ControlDevice]) -> ControlAccess {
+    ControlAccess {
+        required,
+        switch_problem: None,
+        available: true,
+        devices: devices.into(),
+        not_allowed: vec![],
+        not_allowed_more: 0,
+    }
+}
+fn problem(
+    required: bool,
+    problem: ControlSwitchProblem,
+    devices: &[ControlDevice],
+) -> ControlAccess {
+    ControlAccess {
+        switch_problem: Some(problem),
+        ..access(required, devices)
+    }
+}
+fn gated(access: ControlAccess) -> ControlAccess {
+    ControlAccess {
+        available: false,
+        ..access
+    }
+}
+const ON_MAC: Mac = Mac {
+    remote_on: true,
+    key_unread: false,
+    has_devices: true,
+};
+const OFF_MAC: Mac = Mac {
+    remote_on: false,
+    ..ON_MAC
+};
+const UNREAD: Mac = Mac {
+    key_unread: true,
+    ..ON_MAC
+};
+fn none() -> HashSet<String> {
+    HashSet::new()
+}
+fn said(runs: &Runs) -> String {
+    joined(runs).0
+}
+fn bold_of(runs: &Runs) -> Vec<String> {
+    let (text, bold) = joined(runs);
+    bold.into_iter()
+        .map(|range| text[range].to_owned())
+        .collect()
+}
+fn of(device: &ControlDevice) -> Named {
+    Named::of(device)
+}
+
+#[test]
+fn the_switch_says_what_it_does_and_what_it_does_not_stop() {
+    assert_eq!(
+        ON,
+        "On. Messages, answers, approvals and changes need a Face ID check, which covers 5 minutes, or a device set to Not required. Reading doesn't."
+    );
+    assert_eq!(
+        OFF,
+        "Off. Every Control device, and anyone with a copy of its pairing key, can message agents, which is the same as running commands on this Mac."
+    );
+    assert_eq!(
+        said(&what_it_stops()),
+        "It is for someone with your unlocked iPhone, or a copy of its pairing key. It doesn't stop a program on this Mac. A program running as you, an agent included, can act without it and can turn it off, and nothing here may show that it did."
+    );
+    assert_eq!(
+        bold_of(&what_it_stops()),
+        ["It doesn't stop a program on this Mac."]
+    );
+    assert_eq!(
+        said(&off_for_now()),
+        "Require Face ID could not be saved, so it is off only until Wiffletree restarts. Then what is stored counts again, and it may be on."
+    );
+    assert_eq!(RETRY, "Wiffletree doesn't try again by itself.");
+    assert_eq!(
+        said(&key_unread()),
+        "Remote access isn't working: this Mac's key can't be read. Turn it off and on to try again, or restart Wiffletree. If macOS asks whether Wiffletree may use its key, answer it on this screen."
+    );
+    assert_eq!(
+        REMOTE_ACCESS_THEN,
+        "Turn on remote access first. Then set up Face ID for a device."
+    );
+    assert_eq!(
+        CANNOT_TURN_ON,
+        "This version of Wiffletree can't turn it on."
+    );
+}
+
+/// Nothing the page or the Inbox says has it protect from a program on the Mac, or be safe.
+#[test]
+fn no_words_say_that_the_switch_protects_from_a_program_on_this_mac() {
+    let sources = [
+        include_str!("../control_words.rs"),
+        include_str!("../settings/control.rs"),
+        include_str!("../settings/control/cards.rs"),
+        include_str!("../settings/control/rows.rs"),
+        include_str!("../settings/control/sheets.rs"),
+    ];
+    for source in sources {
+        let drawn = source
+            .lines()
+            .filter(|line| !line.trim_start().starts_with("//"));
+        for line in drawn {
+            let low = line.to_lowercase();
+            for word in [
+                "secure",
+                "safe ",
+                "safely",
+                "guarantee",
+                "malware",
+                "attacker",
+                "hacker",
+            ] {
+                assert!(!low.contains(word), "{word}: {line}");
+            }
+            // The one use of it says how little it does.
+            let protects = low.replace("the iphone's check protects little", "");
+            assert!(!protects.contains("protect"), "{line}");
+            if low.contains("program on this mac") || low.contains("program running") {
+                let known = [
+                    "doesn't stop a program on this mac",
+                    "and so can a program on this mac",
+                    "can act without it and can turn it off",
+                ];
+                assert!(known.iter().any(|known| low.contains(known)), "{line}");
+            }
+        }
+    }
+}
+
+#[test]
+fn why_it_is_on_is_said_for_each_problem() {
+    for (problem, why) in [
+        (Missing, "its saved setting is missing"),
+        (
+            NotSealed,
+            "its saved setting is damaged, or doesn't fit this Mac",
+        ),
+        (Unreadable, "its saved setting can't be read"),
+    ] {
+        assert_eq!(
+            said(&on_because(problem)),
+            format!(
+                "On because {why}. You may not have turned it on. Damage can do this, and so can a program on this Mac."
+            )
+        );
+    }
+    assert_eq!(
+        what_works(true),
+        "Paired devices can read. Changes need Face ID, or a device set to Not required. This Mac's own app works as always."
+    );
+    assert_eq!(what_works(false), "This Mac's own app works as always.");
+    let anew = "Didn't want it? Turn it off here. That writes the setting anew.";
+    let again = " To have it on with the setting written anew, turn it off and then on again, which needs a recovery code.";
+    for problem in [Missing, NotSealed] {
+        assert_eq!(turn_it_off(problem, true), format!("{anew}{again}"));
+        assert_eq!(turn_it_off(problem, false), anew);
+    }
+    for available in [true, false] {
+        assert_eq!(
+            turn_it_off(Unreadable, available),
+            "Didn't want it? Turn it off here. If that can't be saved, it is off only until Wiffletree restarts."
+        );
+    }
+}
+
+#[test]
+fn what_stands_where_the_switch_is_follows_from_what_the_host_says() {
+    let shown = |access: &ControlAccess, mac| shown(access, mac, &none());
+    let cases: Vec<(&str, ControlAccess, Mac, Shown)> = vec![
+        ("M2d", access(false, &[robin(true)]), ON_MAC, Shown::Off),
+        (
+            "M2d, remote access off",
+            access(false, &[robin(true)]),
+            OFF_MAC,
+            Shown::Off,
+        ),
+        ("M3", access(true, &[robin(true)]), ON_MAC, Shown::On),
+        (
+            "M7",
+            access(false, &[old(), spare()]),
+            ON_MAC,
+            Shown::Next(Next::SetUp(vec![of(&old())])),
+        ),
+        (
+            "M7d",
+            access(false, &[old()]),
+            OFF_MAC,
+            Shown::Next(Next::RemoteAccess),
+        ),
+        (
+            "M7b",
+            access(false, &[robin(false), travel(false)]),
+            ON_MAC,
+            Shown::Next(Next::MakeCode(WithoutCode {
+                by_face: vec![of(&robin(false))],
+                exempt: vec![of(&travel(false))],
+            })),
+        ),
+        (
+            "M11",
+            problem(true, Missing, &[]),
+            ON_MAC,
+            Shown::OnBecause(Missing),
+        ),
+        (
+            "M11b",
+            problem(true, NotSealed, &[]),
+            ON_MAC,
+            Shown::OnBecause(NotSealed),
+        ),
+        (
+            "M11d",
+            problem(true, NotSealed, &[]),
+            OFF_MAC,
+            Shown::OnBecause(NotSealed),
+        ),
+        (
+            "M12",
+            problem(true, Unreadable, &[old()]),
+            UNREAD,
+            Shown::OnBecause(Unreadable),
+        ),
+        (
+            "M12, with nothing",
+            access(false, &[old()]),
+            UNREAD,
+            Shown::Nothing,
+        ),
+        (
+            "M10",
+            problem(false, NotSaved, &[robin(true)]),
+            ON_MAC,
+            Shown::OffForNow {
+                switch: true,
+                retry: true,
+                next: None,
+            },
+        ),
+        (
+            "M10c",
+            problem(false, NotSaved, &[old()]),
+            UNREAD,
+            Shown::OffForNow {
+                switch: false,
+                retry: false,
+                next: None,
+            },
+        ),
+        (
+            "M10b, remote access off",
+            problem(false, NotSaved, &[old()]),
+            OFF_MAC,
+            Shown::OffForNow {
+                switch: false,
+                retry: true,
+                next: Some(Next::RemoteAccess),
+            },
+        ),
+        (
+            "M10 in a release",
+            gated(problem(false, NotSaved, &[robin(true)])),
+            ON_MAC,
+            Shown::OffForNow {
+                switch: false,
+                retry: true,
+                next: None,
+            },
+        ),
+        (
+            "M18",
+            gated(access(true, &[robin(true)])),
+            ON_MAC,
+            Shown::On,
+        ),
+        (
+            "M18b",
+            gated(access(false, &[robin(true)])),
+            ON_MAC,
+            Shown::Unavailable,
+        ),
+        (
+            "M18b, exempt",
+            gated(access(false, &[laptop()])),
+            ON_MAC,
+            Shown::Unavailable,
+        ),
+        (
+            "a release with nothing",
+            gated(access(false, &[old()])),
+            ON_MAC,
+            Shown::Nothing,
+        ),
+        (
+            "a release on because",
+            gated(problem(true, Missing, &[])),
+            OFF_MAC,
+            Shown::OnBecause(Missing),
+        ),
+    ];
+    for (name, access, mac, expected) in cases {
+        assert_eq!(shown(&access, mac), expected, "{name}");
+    }
+    let bare = Mac {
+        has_devices: false,
+        ..OFF_MAC
+    };
+    assert_eq!(shown(&access(false, &[]), bare), Shown::Nothing);
+    // A View only device's key and code are no key and code.
+    let lowered = ControlDevice {
+        level: ViewOnly,
+        ..robin(true)
+    };
+    let shown = shown(&access(false, &[lowered]), ON_MAC);
+    assert_eq!(shown, Shown::Next(Next::SetUp(vec![])));
+}
+
+/// A device that is refused is not offered as the one to set up.
+#[test]
+fn a_denied_device_is_not_the_next_step() {
+    let denied = HashSet::from([old().device_id]);
+    let access = access(false, &[old()]);
+    let next = shown(&access, ON_MAC, &denied);
+    assert_eq!(next, Shown::Next(Next::SetUp(vec![])));
+}
+
+#[test]
+fn the_row_says_what_a_device_has_and_offers_what_is_not_refused() {
+    struct Row {
+        name: &'static str,
+        access: ControlAccess,
+        mac: Mac,
+        text: &'static str,
+        lines: Vec<Line>,
+    }
+    let text = |text: &str| Line::Text(text.into());
+    let made = || text("Recovery code made");
+    let key = "Key 3f2a·91c0";
+    let no_code = || Line::Bold("No recovery code");
+    let rows = vec![
+        Row {
+            name: "robinReady",
+            access: access(false, &[robin(true)]),
+            mac: ON_MAC,
+            text: key,
+            lines: vec![
+                made(),
+                Line::Acts(vec![Act::MakeNewCode]),
+                Line::Acts(vec![Act::SetUpAgain]),
+                Line::Acts(vec![Act::Exempt, Act::Forget]),
+            ],
+        },
+        Row {
+            name: "robinNoCode",
+            access: access(true, &[robin(false)]),
+            mac: ON_MAC,
+            text: key,
+            lines: vec![
+                no_code(),
+                Line::Acts(vec![Act::MakeCode]),
+                Line::Acts(vec![Act::SetUpAgain]),
+                Line::Acts(vec![Act::Exempt, Act::Forget]),
+            ],
+        },
+        Row {
+            name: "robinNone",
+            access: access(false, &[old()]),
+            mac: ON_MAC,
+            text: "No key",
+            lines: vec![Line::Acts(vec![Act::SetUp])],
+        },
+        Row {
+            name: "robinUnreachable",
+            access: access(false, &[old()]),
+            mac: OFF_MAC,
+            text: "No key",
+            lines: vec![],
+        },
+        Row {
+            name: "old",
+            access: access(true, &[old()]),
+            mac: ON_MAC,
+            text: "No key",
+            lines: vec![
+                text("Reads only"),
+                Line::Acts(vec![Act::SetUp, Act::Exempt]),
+            ],
+        },
+        Row {
+            name: "laptop",
+            access: access(true, &[laptop()]),
+            mac: ON_MAC,
+            text: "Not required",
+            lines: vec![
+                text("Full Control with no face"),
+                Line::Acts(vec![Act::Require]),
+            ],
+        },
+        Row {
+            name: "exemptCode",
+            access: access(true, &[travel(true)]),
+            mac: ON_MAC,
+            text: "Not required",
+            lines: vec![
+                text(key),
+                text("Full Control with no face"),
+                made(),
+                Line::Acts(vec![Act::MakeNewCode]),
+                Line::Acts(vec![Act::SetUpAgain]),
+                Line::Acts(vec![Act::Require, Act::Forget]),
+            ],
+        },
+        Row {
+            name: "exemptOffNoCode",
+            access: access(false, &[travel(false)]),
+            mac: ON_MAC,
+            text: "Not required",
+            lines: vec![
+                text(key),
+                no_code(),
+                Line::Acts(vec![Act::MakeCode]),
+                Line::Acts(vec![Act::SetUpAgain]),
+                Line::Acts(vec![Act::Require, Act::Forget]),
+            ],
+        },
+        Row {
+            name: "tablet",
+            access: access(true, &[spare()]),
+            mac: ON_MAC,
+            text: "View only",
+            lines: vec![],
+        },
+        Row {
+            name: "M11c",
+            access: problem(true, Unreadable, &[old()]),
+            mac: ON_MAC,
+            text: "No key found",
+            lines: vec![],
+        },
+        Row {
+            name: "M12",
+            access: problem(true, Unreadable, &[robin(true)]),
+            mac: UNREAD,
+            text: "Can't be told now",
+            lines: vec![],
+        },
+        Row {
+            name: "M18",
+            access: gated(access(true, &[robin(true)])),
+            mac: ON_MAC,
+            text: key,
+            lines: vec![made(), Line::Acts(vec![Act::Forget])],
+        },
+    ];
+    for row in rows {
+        let around = Around {
+            access: &row.access,
+            mac: row.mac,
+            denied: false,
+            exempt_unsaved: false,
+            left: None,
+        };
+        let cell = cell(row.access.devices.first(), &around);
+        assert_eq!(
+            (cell.text.as_str(), cell.lines),
+            (row.text, row.lines),
+            "{}",
+            row.name
+        );
+    }
+}
+
+#[test]
+fn the_row_says_what_is_left_of_a_check_and_what_was_not_saved() {
+    let access = access(true, &[robin(true), old()]);
+    let row = |device: usize, denied, exempt_unsaved, left| {
+        let around = Around {
+            access: &access,
+            mac: ON_MAC,
+            denied,
+            exempt_unsaved,
+            left,
+        };
+        cell(access.devices.get(device), &around)
+    };
+    for (left, text) in [
+        (150_000, "Checked, 3 min left"),
+        (1, "Checked, 1 min left"),
+        (300_000, "Checked, 5 min left"),
+    ] {
+        let line = Line::Text(text.into());
+        assert_eq!(row(0, false, false, Some(left)).lines[0], line);
+    }
+    let over = row(0, false, false, Some(0));
+    assert_eq!(over.lines[0], Line::Text("Recovery code made".into()));
+    let denied = row(1, true, false, None);
+    assert_eq!(denied.lines, [Line::Text("Reads only".into())]);
+    let unsaved = row(1, false, true, None);
+    assert_eq!(unsaved.text, "Not required was not saved");
+    assert_eq!(
+        unsaved.lines,
+        [
+            Line::Text("No key".into()),
+            Line::Text("Reads only".into()),
+            Line::Acts(vec![Act::ExemptAgain]),
+        ]
+    );
+    let labels = [
+        (Act::SetUp, "Set up Face ID…"),
+        (Act::SetUpAgain, "Set up again…"),
+        (Act::MakeCode, "Make a recovery code…"),
+        (Act::MakeNewCode, "Make a new code…"),
+        (Act::Exempt, "Not required…"),
+        (Act::ExemptAgain, "Try again"),
+        (Act::Require, "Require it again"),
+        (Act::Forget, "Forget key…"),
+    ];
+    for (act, label) in labels {
+        assert_eq!(act.label(), label);
+    }
+}
+
+#[test]
+fn what_is_said_of_recovery_codes_while_it_is_on() {
+    let codes = |access: &ControlAccess| codes(access, ON_MAC, &none());
+    let lacking = |by_face: &[ControlDevice], exempt: &[ControlDevice]| WithoutCode {
+        by_face: by_face.iter().map(of).collect(),
+        exempt: exempt.iter().map(of).collect(),
+    };
+    assert_eq!(codes(&access(true, &[robin(true), old()])), Codes::AllMade);
+    assert_eq!(
+        codes(&access(true, &[robin(false), travel(false), work(true)])),
+        Codes::Lacking(lacking(&[robin(false)], &[travel(false)]))
+    );
+    assert_eq!(
+        codes(&access(true, &[robin(false), travel(false)])),
+        Codes::None {
+            lacking: lacking(&[robin(false)], &[travel(false)]),
+            set_up: vec![],
+        }
+    );
+    assert_eq!(
+        codes(&access(true, &[old()])),
+        Codes::None {
+            lacking: WithoutCode::default(),
+            set_up: vec![of(&old())],
+        }
+    );
+    let quiet = [
+        access(true, &[spare()]),
+        access(false, &[robin(false)]),
+        gated(access(true, &[robin(false)])),
+        problem(true, Missing, &[robin(false)]),
+    ];
+    for access in quiet {
+        assert_eq!(codes(&access), Codes::AllMade, "{access:?}");
+    }
+    assert_eq!(
+        said(&no_code(&of(&robin(false)), false)),
+        "Robin's iPhone (6d23aaa2) has no recovery code. Face ID works as before. If its faces change, only Screen Sharing brings its Control back."
+    );
+    assert_eq!(
+        said(&no_code(&of(&travel(false)), true)),
+        "Travel iPhone (e07b52c4) has no recovery code. It is set to Not required, so it needs no face. A recovery code is for its Face ID key."
+    );
+    assert_eq!(NO_CODE_TITLE, "No device has a recovery code");
+    assert_eq!(
+        NO_CODE,
+        "Face ID works as before. If you turn Require Face ID off, it needs a code to go on again."
+    );
+    assert_eq!(
+        said(&none_has_code(&of(&robin(false)), false)),
+        "Robin's iPhone (6d23aaa2). If its faces change, only Screen Sharing brings its Control back."
+    );
+    assert_eq!(
+        said(&needs_no_face(&of(&travel(false)))),
+        "Travel iPhone (e07b52c4). It is set to Not required, so it needs no face. A recovery code is for its Face ID key."
+    );
+}
+
+#[test]
+fn who_has_control_with_no_face_is_named() {
+    let said_of =
+        |devices: &[ControlDevice]| exempt_devices(&access(true, devices)).map(|r| said(&r));
+    assert_eq!(said_of(&[robin(true), old()]), None);
+    assert_eq!(
+        said_of(&[travel(true), laptop()]).unwrap(),
+        "Travel iPhone (e07b52c4) and MacBook Air (a7c35d18) have Control with no face. Anyone using one of them, or with a copy of its pairing key, has it too."
+    );
+    assert_eq!(
+        said_of(&[laptop()]).unwrap(),
+        "MacBook Air (a7c35d18) has Control with no face. Anyone using it, or with a copy of its pairing key, has it too."
+    );
+}
+
+#[test]
+fn turning_it_off_asks_by_what_is_so() {
+    let asks = |access: &ControlAccess, mac| {
+        let question = turn_off(access, mac);
+        assert_eq!(
+            question.asks.text().0,
+            "Turn off Require Face ID for Control?"
+        );
+        assert_eq!(question.act, "Turn off");
+        said(&question.explains)
+    };
+    let on = access(true, &[robin(true)]);
+    assert_eq!(
+        asks(&on, ON_MAC),
+        "Every Control device, and anyone with a copy of its pairing key, can then change things here with no face. Keys and recovery codes stay. To turn it on again needs at least one device with a key and a recovery code."
+    );
+    assert_eq!(
+        asks(&on, OFF_MAC),
+        "Once remote access works, every Control device, and anyone with a copy of its pairing key, can then change things here with no face. Keys and recovery codes stay. To turn it on again needs at least one device with a key and a recovery code."
+    );
+    assert_eq!(
+        asks(&on, UNREAD),
+        "If this Mac's key still can't be read, it is off only until Wiffletree restarts. Once remote access works, every Control device, and anyone with a copy of its pairing key, can then change things here with no face."
+    );
+    assert_eq!(
+        asks(&gated(on), ON_MAC),
+        "Every Control device, and anyone with a copy of its pairing key, can then change things here with no face. Keys and recovery codes stay. This version of Wiffletree can't turn it on again."
+    );
+}
+
+#[test]
+fn turning_it_on_lists_each_device_and_says_what_it_does_not_stop() {
+    let devices = [
+        robin(true),
+        work(false),
+        travel(false),
+        laptop(),
+        old(),
+        spare(),
+    ];
+    let listed: Vec<_> = choices(&access(false, &devices))
+        .into_iter()
+        .map(|choice| {
+            (
+                choice.device.name.name.clone(),
+                choice.caption,
+                choice.standing,
+            )
+        })
+        .collect();
+    let row = |name: &str, caption: &str, standing| (name.into(), caption.into(), standing);
+    assert_eq!(
+        listed,
+        [
+            row(
+                "Robin's iPhone",
+                "Key 3f2a·91c0 · recovery code made",
+                FaceId
+            ),
+            row("Work iPhone", "Key 3f2a·91c0 · no recovery code", FaceId),
+            row(
+                "Travel iPhone",
+                "Key 3f2a·91c0 · no recovery code",
+                NotRequired
+            ),
+            row("MacBook Air", "Control · no key", NotRequired),
+            row("Old iPhone", "Control · no key", NoKey),
+        ]
+    );
+    assert_eq!(TURN_ON, "Require Face ID for Control?");
+    assert_eq!(
+        TURN_ON_CHOOSE,
+        "Devices without an allowed key can only read until you allow one here. Choose any that shouldn't need it."
+    );
+    let warned: Vec<_> = turn_on_warnings(&access(false, &devices))
+        .iter()
+        .map(said)
+        .collect();
+    assert_eq!(
+        warned,
+        [
+            "What it doesn't stop. It is for someone with your unlocked iPhone, or a copy of its pairing key. It doesn't stop a program on this Mac. A program running as you, an agent included, can act without it and can turn it off, and nothing here may show that it did.",
+            "Not required leaves the door open. Anyone using that device, or with a copy of its pairing key, can run agents here with no face.",
+            "Work iPhone (b81f04c9) has no recovery code. If its faces change while this is on, only Screen Sharing brings its Control back.",
+            "Travel iPhone (e07b52c4) has no recovery code. It is set to Not required, so it needs no face. A recovery code is for its Face ID key.",
+            "Keep this session open until the iPhone has sent one message.",
+        ]
+    );
+    let off = still_off();
+    assert_eq!(
+        (
+            off.asks.text().0.as_str(),
+            said(&off.explains).as_str(),
+            off.act
+        ),
+        (
+            "Require Face ID could not be saved, so it is still off",
+            "Nothing changed for any device.",
+            "Try again"
+        )
+    );
+    assert_eq!(
+        REFUSED_AT_THE_CLICK,
+        "The code was used, or went with its key, while this page was open. Require Face ID is still off. Nothing else changed for any device."
+    );
+}
+
+#[test]
+fn what_takes_away_asks_in_its_own_words() {
+    let name = "Robin's iPhone 6d23aaa2";
+    for (take, asks, explains, act) in [
+        (
+            Take::Forget,
+            format!("Forget the Face ID key of {name}?"),
+            "Its recovery code goes with it, and Screen Sharing is then the only way back: set up Face ID again here. While Require Face ID is on, the iPhone can then only read, unless it is set to Not required. It stays paired, and Terminal isn't changed.",
+            "Forget key",
+        ),
+        (
+            Take::ViewOnly,
+            format!("Change {name} to View only?"),
+            "Its key goes, and its recovery code if it has one. Not required goes too, if it was set. It can then only read. To undo it, set Control and set up Face ID again.",
+            "View only",
+        ),
+        (
+            Take::Remove,
+            format!("Remove {name}?"),
+            "Its pairing and key go, and its recovery code if it has one. To undo it, pair again and set up Face ID again.",
+            "Remove",
+        ),
+        (
+            Take::Exempt,
+            format!("Set {name} to Not required?"),
+            "Anyone using it, or with a copy of its pairing key, can run agents here with no face, so the iPhone's check protects little. The Inbox then says that this was done.",
+            "Not required",
+        ),
+    ] {
+        let question = question(take, &of(&robin(true)));
+        assert_eq!(question.asks.text().0, asks);
+        assert_eq!(
+            (said(&question.explains).as_str(), question.act),
+            (explains, act)
+        );
+    }
+    assert_eq!(
+        NOTHING_CHANGED,
+        "Nothing was changed. It could not be saved."
+    );
+}
+
+#[test]
+fn what_was_not_saved_says_what_is_so_until_the_restart_and_after_it() {
+    let name = "Robin's iPhone 6d23aaa2";
+    for (what, title, lines, again, remove) in [
+        (
+            Unsaved::Forget,
+            format!("Forgetting the key of {name} was not saved"),
+            [
+                "The key is refused only until Wiffletree restarts. It keeps trying to save it.",
+                "After a restart it may count again, with its face.",
+            ],
+            "Forget it again",
+            Some("Remove this iPhone…"),
+        ),
+        (
+            Unsaved::ViewOnly,
+            format!("Changing {name} to View only was not saved"),
+            [
+                "It counts as View only, but only until Wiffletree restarts. It keeps trying to save it.",
+                "After a restart it may have Control again.",
+            ],
+            "View only again",
+            None,
+        ),
+        (
+            Unsaved::KeyKept,
+            format!("{name} is View only."),
+            [
+                "Its key could not be deleted: it is refused only until Wiffletree restarts.",
+                "The key may still be stored. It counts again only if you set Control.",
+            ],
+            "View only again",
+            None,
+        ),
+        (
+            Unsaved::Remove,
+            format!("Removing {name} was not saved"),
+            [
+                "It counts as unpaired, but only until Wiffletree restarts. It keeps trying to save it.",
+                "After a restart it may be paired again, with what it had.",
+            ],
+            "Remove again",
+            None,
+        ),
+        (
+            Unsaved::Exemption { had_key: true },
+            format!("Requiring Face ID again for {name} was not saved"),
+            [
+                "Not required doesn't count for it, and its key doesn't either, but only until Wiffletree restarts. It keeps trying to save it.",
+                "After a restart Not required may count again, with no face.",
+            ],
+            "Require it again",
+            Some("Remove this device…"),
+        ),
+        (
+            Unsaved::Exemption { had_key: false },
+            format!("Requiring Face ID again for {name} was not saved"),
+            [
+                "Not required doesn't count for it, but only until Wiffletree restarts. It keeps trying to save it.",
+                "After a restart Not required may count again, with no face.",
+            ],
+            "Require it again",
+            Some("Remove this device…"),
+        ),
+    ] {
+        assert_eq!(what.title(&of(&robin(true))).text().0, title);
+        assert_eq!(what.lines(), lines);
+        assert_eq!((what.again(), what.remove()), (again, remove));
+    }
+    // The host's own word is not true of a forgotten key while the switch is off.
+    for what in [Unsaved::Forget, Unsaved::KeyKept] {
+        assert!(!what.lines().join(" ").contains("access is refused"));
+    }
+}
+
+#[test]
+fn the_setup_card_s_words() {
+    assert_eq!(
+        scan_where("Studio Mac"),
+        "In Wiffletree on the iPhone: Settings › Studio Mac › Set up Face ID. The code works once, only for that iPhone, and only while this shows. Anyone who sees this screen can scan it."
+    );
+    assert_eq!(
+        OWN_SCREEN,
+        "A phone can't scan its own screen. If that iPhone shows this Mac, show it on another screen too."
+    );
+    assert_eq!(
+        CANNOT_TELL,
+        "This Mac can't tell whether the key needs a face. It trusts the app you set up."
+    );
+    assert_eq!(
+        said(&replaces()),
+        "Allowing a new key replaces this iPhone's key and ends its recovery code. Until you allow it, the key and the code stay as they are."
+    );
+    assert_eq!(
+        wait(4),
+        "Read what the iPhone in your hand says. In 4 seconds you're asked about it here."
+    );
+    assert_eq!(
+        wait(1),
+        "Read what the iPhone in your hand says. In 1 second you're asked about it here."
+    );
+    let used_up = "something else may have this iPhone's pairing key: remove the iPhone, pair it again, and treat this Mac as possibly compromised.";
+    let [yes, no] = phone_says("Studio Mac");
+    assert_eq!(said(&yes), "\"Studio Mac has this iPhone's key\"\nAllow.");
+    assert_eq!(
+        said(&no),
+        format!(
+            "\"This code was already used\", or anything else\nDecline. If it says already used, {used_up}"
+        )
+    );
+    assert_eq!(
+        another_key(),
+        format!(
+            "Nothing can be allowed with this code. Decline. If the iPhone says already used, {used_up}"
+        )
+    );
+    let request = TerminalRequest {
+        key_id: "3f2a91c0".repeat(8),
+        address: "192.0.2.14".into(),
+        asked_at: 10_000,
+        allow_at: 16_000,
+        another_key: false,
+    };
+    assert_eq!(
+        used(&request, 20_000),
+        "Used 10 seconds ago from 192.0.2.14. Its key is 3f2a·91c0…"
+    );
+    assert_eq!(
+        NOT_ALLOWED_UNSAVED,
+        "It could not be saved. A key and a recovery code this iPhone already had are as they were. The request is gone."
+    );
+    assert_eq!(
+        NEXT_CODE,
+        "Next, make its recovery code. Without one, after a change of faces it is set up again here."
+    );
+}
+
+#[test]
+fn the_recovery_code_s_words() {
+    let device = of(&robin(false));
+    assert_eq!(
+        save_code(&device).text().0,
+        "Save the recovery code for Robin's iPhone 6d23aaa2"
+    );
+    assert_eq!(
+        CODE_IS_FOR,
+        "If this iPhone's faces change, this gives it a new Face ID key here, from anywhere, once. It's shown only now."
+    );
+    assert_eq!(
+        keep_code().each_ref().map(said),
+        [
+            "Keep it where your iPhone's passcode alone doesn't open it, such as on paper. Someone with this code and your iPhone, or a copy of its pairing key, can control your agents.",
+            "Anyone who sees this screen can read it. It is for this iPhone on this Mac, and stops working if you forget its key, set it up again, change it to View only or remove it. It doesn't help with a replaced iPhone, and it doesn't restore Terminal.",
+            "Once used, destroy it.",
+        ]
+    );
+    assert_eq!(
+        code_lines("7QK4-M2XD-9TVB-R0HC-W3NE-6YPA-ZG"),
+        ["7QK4-M2XD-9TVB-R0HC", "W3NE-6YPA-ZG"]
+    );
+    let again = new_code(&device);
+    assert_eq!(
+        again.asks.text().0,
+        "Make a new recovery code for Robin's iPhone 6d23aaa2?"
+    );
+    assert_eq!(
+        said(&again.explains),
+        "The code it has now stops working. Destroy it."
+    );
+    assert_eq!(again.act, "Make a new code");
+    let failed = code_not_made(&device);
+    assert_eq!(
+        failed.asks.text().0,
+        "No recovery code was made for Robin's iPhone 6d23aaa2"
+    );
+    assert_eq!(
+        said(&failed.explains),
+        "It could not be saved. A code made before is as it was."
+    );
+    assert_eq!(failed.act, "Try again");
+}
+
+#[test]
+fn the_host_s_words_are_told_apart_and_shown_as_sentences() {
+    assert_eq!(
+        sentence("Turn on remote access first"),
+        "Turn on remote access first."
+    );
+    assert_eq!(sentence("That is so."), "That is so.");
+    let unread = format!("{HOST_KEY_UNREAD}: The key cannot be read");
+    assert_eq!(sentence(&unread), "This Mac's key can't be read.");
+    assert!(was_not_stored(
+        "It could not be saved: database or disk is full"
+    ));
+    assert!(!was_not_stored("Turn on remote access first"));
+    assert!(is_not_saved(&format!("{ACCESS_NOT_SAVED}: full")));
+    assert!(!is_not_saved("No paired device has that id"));
+    assert!(a_new_code_helps("That request is no longer waiting"));
+    for refused in [
+        "Turn on remote access first",
+        "Taking access from this device was not saved. Do that again on Studio Mac first",
+        "Face ID for Control is not available in this version of Wiffletree",
+        "Robin's iPhone needs Control to use Face ID for Control",
+    ] {
+        assert!(!a_new_code_helps(refused), "{refused}");
+    }
+}
+
+#[test]
+fn what_is_not_allowed_is_said_and_counted() {
+    assert_eq!(NOT_ALLOWED_TITLE, "Not allowed on this Mac");
+    assert_eq!(
+        NOT_ALLOWED,
+        "They don't fit this Mac: it didn't allow them, they were damaged, or its key was made anew. They give nothing."
+    );
+    assert_eq!(more_not_allowed(0), None);
+    assert_eq!(
+        more_not_allowed(1).unwrap(),
+        "1 more isn't listed. Remove these to see them."
+    );
+    assert_eq!(
+        more_not_allowed(3).unwrap(),
+        "3 more aren't listed. Remove these to see them."
+    );
+}
+
+#[test]
+fn each_of_the_seven_notes_has_its_own_words() {
+    use chrono::TimeZone as _;
+    let at = |d, h, m| {
+        let local = chrono::Local
+            .with_ymd_and_hms(2026, 11, d, h, m, 0)
+            .unwrap();
+        local.timestamp_millis()
+    };
+    let noted = |kind, name: &str, id: &str, at, more| {
+        note(&ControlNote {
+            id: "n".into(),
+            kind,
+            device_name: name.into(),
+            short_id: id.into(),
+            at,
+            more,
+        })
+    };
+    let robin = |kind| noted(kind, "Robin's\n iPhone\u{202e}", "6d23aaa2", 0, None);
+    let recovered = robin(ControlChangeKind::Recovered);
+    assert_eq!(
+        said(&recovered),
+        "A recovery code was used for Robin's iPhone (6d23aaa2), and gave it a new Face ID key. Destroy this code: if an older copy of Wiffletree's store came back, it would work again. Not you? Remove the device in Remote access."
+    );
+    assert_eq!(bold_of(&recovered), ["Destroy this code:"]);
+    assert_eq!(
+        said(&robin(ControlChangeKind::KeyAllowed)),
+        "Face ID for Control was allowed on Robin's iPhone (6d23aaa2). Not you? Forget its key in Remote access."
+    );
+    assert_eq!(
+        said(&noted(
+            ControlChangeKind::Exempted,
+            "MacBook Air",
+            "a7c35d18",
+            0,
+            None
+        )),
+        "MacBook Air (a7c35d18) was set to Not required. While that is so, it needs no Face ID for Control. Not you? Look in Remote access."
+    );
+    assert_eq!(
+        said(&noted(
+            ControlChangeKind::RequiredOff,
+            "",
+            "",
+            at(29, 14, 20),
+            None
+        )),
+        "Require Face ID for Control was turned off at 14:20 on 29 Nov. If you didn't expect this, look in Remote access."
+    );
+    assert_eq!(
+        said(&noted(
+            ControlChangeKind::SwitchLost,
+            "",
+            "",
+            at(30, 9, 38),
+            None
+        )),
+        "Face ID was needed for Control from 09:38 on 30 Nov, because its setting was missing, damaged, didn't fit this Mac, or couldn't be read. You may not have turned it on. Remote access says what is so now, and turns it off."
+    );
+    let not_allowed = ControlChangeKind::NotAllowed;
+    assert_eq!(
+        said(&noted(not_allowed, "Old iPhone", "2e90d7a5", 0, None)),
+        "Something in Wiffletree's store about Face ID for Old iPhone (2e90d7a5) is not allowed on this Mac, and gives it nothing. Damage, or this Mac's key made anew, can do this too."
+    );
+    assert_eq!(
+        said(&noted(not_allowed, "", "", 0, Some(3))),
+        "3 more entries in Wiffletree's store about Face ID are not allowed on this Mac, and give nothing."
+    );
+    assert_eq!(
+        said(&noted(not_allowed, "", "", 0, Some(1))),
+        "1 more entry in Wiffletree's store about Face ID is not allowed on this Mac, and gives nothing."
+    );
+    assert_eq!(
+        said(&robin(ControlChangeKind::NotSaved)),
+        "Taking Face ID for Control away from Robin's iPhone (6d23aaa2) was not saved. After Wiffletree restarts it may count again, and an exemption needs no face. Do it again in Remote access, or remove the device."
+    );
+    assert_eq!(
+        said(&robin(ControlChangeKind::Unknown)),
+        "Something about Face ID for Control changed. Look in Remote access."
+    );
+}

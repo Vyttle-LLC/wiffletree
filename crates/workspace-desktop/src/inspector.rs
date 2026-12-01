@@ -1116,6 +1116,7 @@ impl Inspector {
                     WorkspaceNote::Alert(_)
                         | WorkspaceNote::DevicePaired(_)
                         | WorkspaceNote::Terminal(_)
+                        | WorkspaceNote::Control(_)
                 )
             });
         let (issues, others): (Vec<&WorkspaceNote>, Vec<&WorkspaceNote>) =
@@ -1179,8 +1180,9 @@ impl Inspector {
             WorkspaceNote::Terminal(note) => self
                 .inbox
                 .update(cx, |inbox, cx| inbox.terminal_card(note, p, cx)),
-            // Its card comes with the screens of Face ID for Control.
-            WorkspaceNote::Control(_) => div(),
+            WorkspaceNote::Control(note) => self
+                .inbox
+                .update(cx, |inbox, cx| inbox.control_card(note, p, cx)),
             WorkspaceNote::Issue(note) => {
                 let (inspector, id) = (cx.entity().downgrade(), note.id.clone());
                 let open: inbox::OpenIssue = Rc::new(move |_, cx| {
