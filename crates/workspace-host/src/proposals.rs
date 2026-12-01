@@ -532,7 +532,8 @@ mod tests {
         let edit = json!({"id": saved.id.to_string(), "priority": "high"});
         host.write_for_assistant(&sage, "edit_issue", &edit)
             .unwrap();
-        host.write_for_assistant(&sage, "file_issue", &json!({"title": "one two"}))
+        let clean = json!({"title": crate::test_support::WITH_EMOJI});
+        host.write_for_assistant(&sage, "file_issue", &clean)
             .unwrap();
     }
 

@@ -14942,7 +14942,7 @@ echo '{"type":"result","subtype":"success","is_error":false,"result":"SECRET REP
     fn a_permission_prompt_keeps_the_tool_and_its_input_on_one_line_each() {
         let mut crew = Crew::new();
         for c in crate::test_support::NOT_IN_ONE_LINE {
-            let text = format!("one{c}two");
+            let text = format!("one{c}two {}", crate::test_support::WITH_EMOJI);
             let input = json!({ "command": text });
             let (reply, _result) = async_channel::bounded(1);
             crew.handle(Event::Tool {
@@ -14959,6 +14959,9 @@ echo '{"type":"result","subtype":"success","is_error":false,"result":"SECRET REP
                 panic!("{c:?}: {:?}", item.prompt);
             };
             assert!(!asks.chars().chain(shown.chars()).any(breaks_or_hides));
+            for line in [asks, shown] {
+                assert!(line.contains(crate::test_support::WITH_EMOJI), "{line}");
+            }
             let shown: Value = serde_json::from_str(shown).unwrap();
             assert_eq!(shown, input, "{c:?}: the input reads as it was");
             assert_eq!(crew.actor.permissions[&item.id].input, input);

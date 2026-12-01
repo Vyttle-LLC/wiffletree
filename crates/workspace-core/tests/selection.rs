@@ -15,7 +15,8 @@ fn a_one_line_text_refuses_all_that_a_shown_device_name_leaves_out() {
     for c in ['\u{85}', '\u{2028}', '\u{2029}'] {
         assert!(breaks_or_hides(c), "U+{:04X}", c as u32);
     }
-    let ordinary = "Zoë’s “fix” — 中文, עברית, 📱 ✅\u{a0}done";
+    let ordinary =
+        "Zoë’s “fix” — 中文, עברית, 📱 ✅\u{a0}done ⚠\u{fe0f} 👩\u{200d}💻 می\u{200c}شود";
     assert_eq!(one_line_reason(ordinary).unwrap(), ordinary);
 }
 

@@ -1,6 +1,6 @@
 //! Each one-line text an agent gives, with each character it may not hold.
 use crate::publish::tests::{Fixture, fixture, report as ready, start_review, watch_open_pr};
-use crate::test_support::NOT_IN_ONE_LINE;
+use crate::test_support::{NOT_IN_ONE_LINE, WITH_EMOJI};
 use crate::*;
 use std::fmt::Debug;
 
@@ -16,7 +16,7 @@ fn refuses_each<T: Debug>(why: &str, mut give: impl FnMut(&str) -> Result<T>) {
 /// `refuses_each`, and a clean text is then taken, so each refusal was the character's.
 fn takes_only_clean<T: Debug>(why: &str, mut give: impl FnMut(&str) -> Result<T>) {
     refuses_each(why, &mut give);
-    give("one two").unwrap_or_else(|error| panic!("{why}: a clean text was refused: {error:#}"));
+    give(WITH_EMOJI).unwrap_or_else(|error| panic!("{why}: a clean text was refused: {error:#}"));
 }
 
 /// `agent_tool` as the ticket's coordinator.
@@ -178,12 +178,19 @@ fn a_holds_reason() {
     let mut f = fixture();
     let pr = watch_open_pr(&mut f, 45);
     let (caller, ticket) = (f.coordinator.id.clone(), f.ticket.clone());
-    takes_only_clean("invisible or direction characters", |reason| {
+    let mut hold = |reason: &str| {
         let args = json!({"ticket_id": ticket, "word": "held", "number": pr.number,
             "head": pr.head, "base": pr.base, "reason": reason,
             "lifts": [{"recheck": ticket}]});
         merge_word::tests::mark(&mut f.host, &caller, args)
-    });
+    };
+    let why = "invisible or direction characters";
+    refuses_each(why, &mut hold);
+    for c in ['\u{200c}', '\u{200d}', '\u{fe0f}'] {
+        let error = format!("{:#}", hold(&format!("one{c}two")).unwrap_err());
+        assert!(error.contains(why), "{c:?}: {error}");
+    }
+    hold("one two").unwrap();
 }
 
 #[test]
@@ -230,6 +237,7 @@ fn a_log_entrys_fields_replace_each_with_one_space() {
         let field = memory::one_line(&format!("{c}one{c}two {c} three{c}"));
         assert_eq!(field, "one two three", "{c:?}");
     }
+    assert_eq!(memory::one_line(WITH_EMOJI), WITH_EMOJI);
 }
 
 #[test]
@@ -240,8 +248,16 @@ fn an_older_reports_first_line_is_cut_the_same_way() {
     let mut f = fixture();
     f.review(VerificationOutcome::Blocked);
     let coordinator = f.coordinator.id.clone();
-    for (n, c) in NOT_IN_ONE_LINE.into_iter().enumerate() {
-        let body = format!("[blocked] Codex reviewer\nWants{c}the plan.\nDetails.");
+    let cases = NOT_IN_ONE_LINE.map(|c| {
+        let kept = match BREAKS.contains(&c) {
+            true => "Wants",
+            false => "Wantsthe plan.",
+        };
+        (format!("Wants{c}the plan."), kept.to_owned())
+    });
+    let emoji = (WITH_EMOJI.to_owned(), WITH_EMOJI.to_owned());
+    for (n, (line, kept)) in cases.into_iter().chain([emoji]).enumerate() {
+        let body = format!("[blocked] Codex reviewer\n{line}\nDetails.");
         let report = (f.host)
             .send(&format!("report:old:{n}"), None, &coordinator, &body)
             .unwrap();
@@ -254,11 +270,7 @@ fn an_older_reports_first_line_is_cut_the_same_way() {
         f.host.backfill_blocked_on().unwrap();
 
         let run = &f.ticket().verification.unwrap().rounds[0].verifiers[0];
-        let kept = match BREAKS.contains(&c) {
-            true => "Wants",
-            false => "Wantsthe plan.",
-        };
-        assert_eq!(run.blocked_on.as_deref(), Some(kept), "{c:?}");
+        assert_eq!(run.blocked_on, Some(kept), "{line:?}");
     }
 }
 

@@ -216,6 +216,17 @@ fn pull_request_name(text: &str) -> Option<(String, u64)> {
     Some((repos::key(repository), number))
 }
 
+/// A hold's reason, which is shown to people: one line, which may not hold `EMOJI_AND_JOINERS`
+/// either.
+fn shown_reason(reason: &str) -> Result<&str> {
+    let reason = one_line_reason(reason)?;
+    ensure!(
+        !reason.chars().any(|c| EMOJI_AND_JOINERS.contains(&c)),
+        "The reason must not hold invisible or direction characters"
+    );
+    Ok(reason)
+}
+
 /// A lift's fields as the tool was given them, or nothing unless each is a string and they name
 /// one kind of lift.
 enum GivenLift<'a> {
@@ -521,7 +532,7 @@ impl Host {
                 let reason = args["reason"]
                     .as_str()
                     .context("Give reason: why it is held, in one line. Nothing was marked")?;
-                let reason = one_line_reason(reason)?.to_owned();
+                let reason = shown_reason(reason)?.to_owned();
                 (
                     WordKind::Held,
                     Some(reason),

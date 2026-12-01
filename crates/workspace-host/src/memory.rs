@@ -91,8 +91,12 @@ pub(crate) fn local_date(at: i64) -> String {
 /// become one space, and HTML comments are escaped so that no entry carries the gate's
 /// `gate:allow` suppression marker.
 pub(crate) fn one_line(value: &str) -> String {
+    joined_words(value, |c| c.is_whitespace() || breaks_or_hides(c))
+}
+
+fn joined_words(value: &str, parts_words: impl Fn(char) -> bool) -> String {
     value
-        .split(|c: char| c.is_whitespace() || breaks_or_hides(c))
+        .split(parts_words)
         .filter(|word| !word.is_empty())
         .collect::<Vec<_>>()
         .join(" ")
@@ -102,7 +106,12 @@ pub(crate) fn one_line(value: &str) -> String {
 
 /// The input as stored: each field on one line and not empty, and the title at most 80
 /// characters.
-fn folded(mut input: LogInput) -> Result<LogInput> {
+fn folded(input: LogInput) -> Result<LogInput> {
+    folded_by(input, one_line)
+}
+
+/// `folded`, with `one_line` making each field's line.
+fn folded_by(mut input: LogInput, one_line: fn(&str) -> String) -> Result<LogInput> {
     for (name, value) in [
         ("title", &mut input.title),
         ("changed", &mut input.changed),
@@ -458,8 +467,9 @@ impl Host {
                 )
                 .optional()?
         {
+            // Folded again: a row stored by an earlier release may hold what is now replaced.
             ensure!(
-                existing.input == input,
+                folded(existing.input.clone()).ok().as_ref() == Some(&input),
                 "Milestone identity reused with different content"
             );
             return Ok(existing);
@@ -854,6 +864,10 @@ impl Host {
         entry.brain = Some(space.storage.repository.key());
         entry.held = unfit(entry).map(str::to_owned);
         entry.written = entry.held.is_none();
+        // A held row keeps its text; one that is sent has replaced what a log field now would.
+        if entry.written {
+            entry.input = folded(entry.input.clone())?;
+        }
         self.atomically(|host| {
             host.db.execute(
                 "UPDATE work_logs SET id=?2,data=?3,repository=?4,space_id=?5 WHERE id=?1",
@@ -1057,7 +1071,12 @@ fn unfit(entry: &WorkLog) -> Option<&'static str> {
     if !valid_ref(&entry.reference) {
         return Some("its ref is not one the entry contract allows");
     }
-    if folded(entry.input.clone()).ok().as_ref() != Some(&entry.input) {
+    // One line as earlier releases stored it, so no row is held for what is only replaced since;
+    // sent, it must still pass as it is folded now.
+    let as_stored = folded_by(entry.input.clone(), |value| {
+        joined_words(value, char::is_whitespace)
+    });
+    if as_stored.ok().as_ref() != Some(&entry.input) || folded(entry.input.clone()).is_err() {
         return Some("a field is empty or not on one line, or the title is over 80 characters");
     }
     entry_file(entry, "author")
@@ -1819,6 +1838,67 @@ mod tests {
         host.record_gh_login(Some("mhohlios".into()));
         host.land_what_waits().unwrap();
         assert_eq!(git(&clone, &["rev-list", "--count", "HEAD"]), commits);
+    }
+
+    #[test]
+    fn the_upgrade_replaces_in_a_row_what_it_would_now_and_holds_none_for_it() {
+        let home = tempfile::tempdir().unwrap();
+        let mut host = Host::open_set_up(home.path()).unwrap();
+        let sage = host.create_space("Sage", "", "", None).unwrap().space;
+        let project = host.create_project("With rows").unwrap();
+        host.move_project_to_space(&project.id, &sage.id).unwrap();
+        let one = host.coordinator_of(&project.id).unwrap().unwrap();
+        drop(host);
+        before_entries(
+            home.path(),
+            &[("marked", &one, "—", false), ("ruling", &one, "—", false)],
+        );
+        // A row may not claim to be a ruling once what hid the claim is replaced.
+        let ruling = format!("\u{202e}{}x: Keep new.", brain_index::RULING_PREFIX);
+        let db = Connection::open(home.path().join(STORE_FILE)).unwrap();
+        for (id, field, value) in [
+            ("marked", "$.input.changed", "one\u{202e}two\u{200b} three"),
+            ("ruling", "$.input.state", ruling.as_str()),
+        ] {
+            db.execute(
+                "UPDATE work_logs SET data=json_set(data,?2,?3) WHERE id=?1",
+                params![id, field, value],
+            )
+            .unwrap();
+        }
+        drop(db);
+        let mut host = Host::open_set_up(home.path()).unwrap();
+        host.record_gh_login(Some("mhohlios".into()));
+        host.land_what_waits().unwrap();
+        let logs = host.logs(&project.id, None, 100).unwrap();
+        let (held, sent): (Vec<&WorkLog>, Vec<&WorkLog>) =
+            logs.iter().partition(|l| l.held.is_some());
+        assert_eq!((held.len(), sent.len()), (1, 1));
+        assert_eq!(held[0].input.state, ruling);
+        assert_eq!(sent[0].input.changed, "one two three");
+        let clone = host.storage_folder(&sage.storage.repository);
+        let file = fs::read_to_string(clone.join(sent[0].path.as_ref().unwrap())).unwrap();
+        assert!(file.contains("one two three"), "{file}");
+    }
+
+    #[test]
+    fn a_milestone_stored_before_its_characters_were_replaced_still_returns_its_entry() {
+        let mut f = fixture();
+        let coordinator = f.coordinator.id.clone();
+        let mut entry = args("Plan");
+        entry["milestone"] = json!("plan");
+        entry["changed"] = json!("Retry\u{202e}once.");
+        let one = log_work(&mut f, &coordinator, entry.clone()).unwrap();
+        // As an earlier release stored it.
+        (f.host.db)
+            .execute(
+                "UPDATE work_logs SET data=json_set(data,'$.input.changed',?1)",
+                ["Retry\u{202e}once."],
+            )
+            .unwrap();
+        let again = log_work(&mut f, &coordinator, entry).unwrap();
+        assert_eq!(again["id"], one["id"]);
+        assert_eq!(stored(&f).len(), 1);
     }
 
     #[test]
