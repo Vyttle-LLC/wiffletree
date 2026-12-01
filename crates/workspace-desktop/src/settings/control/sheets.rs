@@ -170,51 +170,53 @@ impl Settings {
         window: &Window,
         cx: &mut Context<Self>,
     ) -> Div {
-        let devices = words::choices(access).into_iter().map(|choice| {
-            let state = |text: &'static str, name, color| {
-                div()
-                    .flex()
-                    .items_center()
-                    .gap_1()
-                    .text_color(color)
-                    .text_size(px(font::SMALL))
-                    .child(icon(name).size(px(14.)))
-                    .child(text)
-            };
-            let right = match choice.standing {
-                ControlStanding::FaceId => state(words::FACE_ID, "check", p.green),
-                ControlStanding::NotRequired => state(words::NOT_REQUIRED, "alert", p.yellow),
-                ControlStanding::NoKey => {
-                    let exempt = chosen.contains(&choice.device.id);
-                    let option = |name: &str, label: &'static str, on: bool, exempts: bool| {
-                        let id = choice.device.id.clone();
-                        let name = format!("{name}-{id}");
-                        let own = format!("{name}-{}", self.control.sheets);
-                        segment(SharedString::from(own), label, on)
-                            .debug_selector(move || name)
-                            .on_click(
-                                self.pressed(cx, move |view, cx| view.choose(&id, exempts, cx)),
-                            )
-                    };
+        let devices = words::choices(access, |id| CodesUnseen::of(id, cx))
+            .into_iter()
+            .map(|choice| {
+                let state = |text: &'static str, name, color| {
                     div()
                         .flex()
+                        .items_center()
                         .gap_1()
-                        .child(option("control-reads", words::READ_ONLY, !exempt, false))
-                        .child(option("control-exempts", words::NOT_REQUIRED, exempt, true))
-                }
-            };
-            row()
-                .child(
-                    div()
-                        .flex_1()
-                        .min_w_0()
-                        .flex()
-                        .flex_col()
-                        .child(choice.device.name.label(p))
-                        .child(hint(choice.caption, p)),
-                )
-                .child(right)
-        });
+                        .text_color(color)
+                        .text_size(px(font::SMALL))
+                        .child(icon(name).size(px(14.)))
+                        .child(text)
+                };
+                let right = match choice.standing {
+                    ControlStanding::FaceId => state(words::FACE_ID, "check", p.green),
+                    ControlStanding::NotRequired => state(words::NOT_REQUIRED, "alert", p.yellow),
+                    ControlStanding::NoKey => {
+                        let exempt = chosen.contains(&choice.device.id);
+                        let option = |name: &str, label: &'static str, on: bool, exempts: bool| {
+                            let id = choice.device.id.clone();
+                            let name = format!("{name}-{id}");
+                            let own = format!("{name}-{}", self.control.sheets);
+                            segment(SharedString::from(own), label, on)
+                                .debug_selector(move || name)
+                                .on_click(
+                                    self.pressed(cx, move |view, cx| view.choose(&id, exempts, cx)),
+                                )
+                        };
+                        div()
+                            .flex()
+                            .gap_1()
+                            .child(option("control-reads", words::READ_ONLY, !exempt, false))
+                            .child(option("control-exempts", words::NOT_REQUIRED, exempt, true))
+                    }
+                };
+                row()
+                    .child(
+                        div()
+                            .flex_1()
+                            .min_w_0()
+                            .flex()
+                            .flex_col()
+                            .child(choice.device.name.label(p))
+                            .child(hint(choice.caption, p)),
+                    )
+                    .child(right)
+            });
         let devices: Vec<_> = devices.collect();
         let warnings: Vec<_> = (words::turn_on_warnings(access).iter())
             .map(|said| runs(said, p))

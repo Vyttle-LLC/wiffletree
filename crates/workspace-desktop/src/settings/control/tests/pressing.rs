@@ -4,7 +4,7 @@ use super::*;
 use crate::control_words::{Named, Take};
 use gpui::{MouseButton, MouseDownEvent, MouseUpEvent, Pixels, Point, px, size};
 
-fn down(at: Point<Pixels>, click_count: usize, cx: &mut VisualTestContext) {
+pub(super) fn down(at: Point<Pixels>, click_count: usize, cx: &mut VisualTestContext) {
     cx.simulate_event(MouseDownEvent {
         button: MouseButton::Left,
         position: at,
@@ -13,7 +13,7 @@ fn down(at: Point<Pixels>, click_count: usize, cx: &mut VisualTestContext) {
         first_mouse: false,
     });
 }
-fn up(at: Point<Pixels>, click_count: usize, cx: &mut VisualTestContext) {
+pub(super) fn up(at: Point<Pixels>, click_count: usize, cx: &mut VisualTestContext) {
     cx.simulate_event(MouseUpEvent {
         button: MouseButton::Left,
         position: at,
@@ -21,7 +21,7 @@ fn up(at: Point<Pixels>, click_count: usize, cx: &mut VisualTestContext) {
         click_count,
     });
 }
-fn press(at: Point<Pixels>, click_count: usize, cx: &mut VisualTestContext) {
+pub(super) fn press(at: Point<Pixels>, click_count: usize, cx: &mut VisualTestContext) {
     down(at, click_count, cx);
     up(at, click_count, cx);
     cx.run_until_parked();

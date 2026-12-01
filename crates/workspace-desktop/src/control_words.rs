@@ -119,12 +119,24 @@ pub(crate) fn key_unread() -> Runs {
 pub(crate) struct Mac {
     /// The host told of remote access. Otherwise what follows is not so, but not known.
     pub(crate) known: bool,
+    /// What it and the access say was asked for on this connection, and so of this host.
+    pub(crate) current: bool,
     pub(crate) remote_on: bool,
     /// Remote access is on, and the host has not read its own key.
     pub(crate) key_unread: bool,
+    /// The host has read its own key, whether remote access is on or not.
+    pub(crate) key_known: bool,
     pub(crate) has_devices: bool,
 }
 impl Mac {
+    /// Whether it can be told of a device whether it has a key, which the host's own key tells. A
+    /// host that answers without its key and with neither problem keeps nothing of Face ID, and so
+    /// has no key of a device's to tell.
+    pub(crate) fn tells_keys(self, access: &ControlAccess) -> bool {
+        use ControlSwitchProblem::{NotSaved, Unreadable};
+        let could_not = matches!(access.switch_problem, Some(NotSaved | Unreadable));
+        self.current && (self.key_known || !(self.remote_on || could_not))
+    }
     /// A paired device could connect, or it is not known that none could.
     pub(crate) fn may_be_reached(self) -> bool {
         !self.known || (self.remote_on && !self.key_unread)
@@ -289,7 +301,7 @@ pub(crate) fn shown(access: &ControlAccess, mac: Mac) -> Shown {
         (true, None) => Shown::On,
         (false, Some(NotSaved)) => {
             // Without remote access and a device nothing can be said of what comes next.
-            let known = !mac.key_unread && (mac.remote_on || mac.has_devices);
+            let known = mac.tells_keys(access) && (mac.remote_on || mac.has_devices);
             let next = (access.available && known).then(|| next(access, mac));
             Shown::OffForNow {
                 switch: next == Some(None),
@@ -500,7 +512,7 @@ pub(crate) fn cell(device: Option<&ControlDevice>, around: &Around) -> Cell {
         text: text.into(),
         lines: vec![],
     };
-    if around.mac.key_unread {
+    if !around.mac.tells_keys(around.access) {
         return quiet(None, "Can't be told now");
     }
     let Some(device) = device else {
@@ -519,12 +531,11 @@ pub(crate) fn cell(device: Option<&ControlDevice>, around: &Around) -> Cell {
     let reads_only = || access.required.then(|| Line::Text("Reads only".into()));
     let key = device.key_id.as_deref().map(key_name);
     let code = match device.code_made {
-        _ if around.code_unseen => [
-            Some(Line::Text(CODE_LOST.into())),
-            acts(vec![offers(Act::MakeCode, access.available)]),
-        ],
         true => [
-            Some(Line::Text("Recovery code made".into())),
+            Some(Line::Text(match around.code_unseen {
+                true => CODE_LOST.into(),
+                false => "Recovery code made".into(),
+            })),
             acts(vec![offers(Act::MakeNewCode, access.available)]),
         ],
         false => [
@@ -611,7 +622,7 @@ pub(crate) fn turn_off(access: &ControlAccess, mac: Mac) -> Question {
         true => "To turn it on again needs at least one device with a key and a recovery code.",
         false => "This version of Wiffletree can't turn it on again.",
     };
-    let explains = match mac.key_unread {
+    let explains = match mac.known && mac.current && !mac.tells_keys(access) {
         true => format!(
             "If this Mac's key still can't be read, it is off only until Wiffletree restarts. {opens}"
         ),
@@ -705,7 +716,8 @@ pub(crate) struct Chosen {
     /// `NoKey` is to be chosen for.
     pub(crate) standing: ControlStanding,
 }
-pub(crate) fn choices(access: &ControlAccess) -> Vec<Chosen> {
+/// `unseen`: a code of the device's may have been made, and was not seen.
+pub(crate) fn choices(access: &ControlAccess, unseen: impl Fn(&str) -> bool) -> Vec<Chosen> {
     // One that is refused what gives has no choice to make.
     let devices = access.devices.iter();
     devices
@@ -713,12 +725,14 @@ pub(crate) fn choices(access: &ControlAccess) -> Vec<Chosen> {
         .map(|device| Chosen {
             device: Named::of(device),
             caption: match &device.key_id {
-                Some(key) => format!(
-                    "{} · {}recovery code{}",
-                    key_name(key),
-                    if device.code_made { "" } else { "no " },
-                    if device.code_made { " made" } else { "" },
-                ),
+                Some(key) => {
+                    let code = match device.code_made {
+                        true if unseen(&device.device_id) => CODE_LOST,
+                        true => "recovery code made",
+                        false => "no recovery code",
+                    };
+                    format!("{} · {code}", key_name(key))
+                }
                 None => "Control · no key".into(),
             },
             standing: device.standing,

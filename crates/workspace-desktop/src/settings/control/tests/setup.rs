@@ -6,6 +6,7 @@ use workspace_core::pairing::KeyPair;
 fn let_it_settle(mac: &Mac, view: &Entity<Settings>, cx: &mut VisualTestContext) {
     mac.settle();
     follow("the question", view, cx, |cx| shows("control-request", cx));
+    read_it(cx);
 }
 /// A page that draws the question about a phone's request.
 fn asked<'a>(
@@ -114,6 +115,7 @@ fn no_key_reaches_allow_whatever_tab_reaches(cx: &mut TestAppContext) {
             follow("the card", &view, cx, |cx| {
                 shows(named("control-allow", &phone), cx)
             });
+            read_it(cx);
             cx.update(|window, cx| window.blur(cx));
             for _ in 0..tabs {
                 draw(cx);

@@ -129,15 +129,13 @@ impl Settings {
     }
 
     pub(super) fn cell_of(&self, id: &str, cx: &App) -> Option<Cell> {
-        let unseen = cx.try_global::<CodesUnseen>();
         let access = self.control.access.as_ref()?;
         let device = self.control.device(id);
         let around = Around {
             access,
             mac: self.mac(),
             exempt_unsaved: self.control.exempt_unsaved.contains(id),
-            code_unseen: unseen.is_some_and(|unseen| unseen.0.contains(id))
-                && !self.control.holds_code(),
+            code_unseen: CodesUnseen::of(id, cx) && !self.control.holds_code(),
             left: device.and_then(|device| self.control.left(device)),
         };
         Some(words::cell(device, &around))

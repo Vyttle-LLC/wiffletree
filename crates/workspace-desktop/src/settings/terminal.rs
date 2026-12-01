@@ -847,7 +847,8 @@ impl Settings {
     /// Why the last change to a device's Terminal was refused.
     pub(super) fn terminal_error(&self, p: Palette) -> Option<Div> {
         let error = self.terminal.error.clone()?;
-        Some(hint(error, p).text_color(p.red))
+        let error = hint(error, p).text_color(p.red);
+        Some(error.debug_selector(|| "terminal-error".into()))
     }
 
     /// What was taken away and is not in the store yet, while the host notes it.

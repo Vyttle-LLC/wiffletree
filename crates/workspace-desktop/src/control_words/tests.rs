@@ -68,8 +68,10 @@ fn gated(access: ControlAccess) -> ControlAccess {
 }
 const ON_MAC: Mac = Mac {
     known: true,
+    current: true,
     remote_on: true,
     key_unread: false,
+    key_known: true,
     has_devices: true,
 };
 const OFF_MAC: Mac = Mac {
@@ -78,6 +80,7 @@ const OFF_MAC: Mac = Mac {
 };
 const UNREAD: Mac = Mac {
     key_unread: true,
+    key_known: false,
     ..ON_MAC
 };
 fn said(runs: &Runs) -> String {
@@ -373,7 +376,7 @@ fn a_denied_device_is_offered_nothing_that_gives() {
         let off = access(false, &[denied(what)]);
         let next = shown(&off, ON_MAC);
         assert_eq!(next, Shown::Next(Next::SetUp(vec![])), "{what:?}");
-        assert_eq!(choices(&off), [], "{what:?}");
+        assert_eq!(choices(&off, |_| false), [], "{what:?}");
         let on = access(true, &[denied(what)]);
         assert!(
             matches!(codes(&on, ON_MAC), Codes::None { set_up, .. } if set_up.is_empty()),
@@ -700,7 +703,7 @@ fn turning_it_on_lists_each_device_and_says_what_it_does_not_stop() {
         old(),
         spare(),
     ];
-    let listed: Vec<_> = choices(&access(false, &devices))
+    let listed: Vec<_> = choices(&access(false, &devices), |_| false)
         .into_iter()
         .map(|choice| {
             (
@@ -913,8 +916,10 @@ fn what_was_not_saved_says_what_is_so_until_the_restart_and_after_it() {
 fn unknown_is_not_drawn_as_off() {
     let unknown = Mac {
         known: false,
+        current: true,
         remote_on: false,
         key_unread: false,
+        key_known: false,
         has_devices: false,
     };
     for on in [access(true, &[]), problem(true, Missing, &[])] {
@@ -947,10 +952,77 @@ fn a_code_that_was_not_seen_is_said_on_its_device_s_row_with_the_way_to_another(
             left: None,
         };
         let lines = cell(access.devices.first(), &around).lines;
-        assert!(lines.contains(&Line::Text(CODE_LOST.into())), "{lines:?}");
-        assert!(lines.contains(&Line::Acts(vec![Act::MakeCode])));
+        // Where the host says that none was made, none was.
+        let made = access.devices[0].code_made;
+        let lost = lines.contains(&Line::Text(CODE_LOST.into()));
+        assert_eq!(lost, made, "{lines:?}");
+        assert_eq!(lines.contains(&Line::Bold("No recovery code")), !made);
+        assert_eq!(lines.contains(&Line::Acts(vec![Act::MakeNewCode])), made);
+        assert_eq!(lines.contains(&Line::Acts(vec![Act::MakeCode])), !made);
         assert!(!lines.contains(&Line::Text("Recovery code made".into())));
+        let chosen = choices(&access, |id| id == access.devices[0].device_id);
+        let code = if made { CODE_LOST } else { "no recovery code" };
+        let name = key_name(access.devices[0].key_id.as_deref().unwrap());
+        assert_eq!(chosen[0].caption, format!("{name} · {code}"));
     }
+}
+
+/// The host's key tells a device's, whatever remote access and the switch are. A host that has
+/// read none because it keeps nothing has none to tell.
+#[test]
+fn a_key_that_can_t_be_told_is_not_told_as_none() {
+    let cell = |access: &ControlAccess, mac| {
+        let around = Around {
+            access,
+            mac,
+            exempt_unsaved: false,
+            code_unseen: false,
+            left: None,
+        };
+        cell(access.devices.first(), &around).text
+    };
+    for remote_on in [false, true] {
+        let read = Mac {
+            remote_on,
+            ..ON_MAC
+        };
+        let unread = Mac {
+            key_unread: remote_on,
+            key_known: false,
+            ..read
+        };
+        for (what, required, text) in [
+            (NotSaved, false, "No key"),
+            (Unreadable, true, "No key found"),
+        ] {
+            let access = problem(required, what, &[old()]);
+            assert_eq!(cell(&access, unread), "Can't be told now", "{what:?}");
+            assert_eq!(cell(&access, read), text, "{what:?}");
+            assert!(read.tells_keys(&access) && !unread.tells_keys(&access));
+        }
+        let not_saved = problem(false, NotSaved, &[old()]);
+        let shown = shown(&not_saved, unread);
+        assert!(matches!(
+            shown,
+            Shown::OffForNow {
+                switch: false,
+                next: None,
+                ..
+            }
+        ));
+        let asks = said(&turn_off(&problem(true, Unreadable, &[old()]), unread).explains);
+        assert!(
+            asks.starts_with("If this Mac's key still can't be read"),
+            "{asks}"
+        );
+    }
+    let nothing = Mac {
+        key_known: false,
+        ..OFF_MAC
+    };
+    let off = access(false, &[old()]);
+    assert_eq!(cell(&off, nothing), "No key");
+    assert_eq!(shown(&off, nothing), Shown::Next(Next::RemoteAccess));
 }
 
 /// Every combination of what the host can list, with and without the row saying View only.

@@ -32,6 +32,12 @@ const MAX_WIDTH: Pixels = px(900.);
 
 pub(super) struct Settings {
     bridge: Bridge,
+    /// On which connection `remote` was asked for, and the last ask for it was made. A later one
+    /// may be to a host that restarted.
+    remote_of: u64,
+    remote_asked: u64,
+    /// The focus of the dialog it is in.
+    dialog: Option<FocusHandle>,
     /// How many times Settings turned to another host. An answer to what was asked before it last
     /// did is about that one.
     turn: u64,
@@ -230,7 +236,7 @@ impl Settings {
             view.update(cx, |view, cx| view.scroll_to(block, cx));
         }
         cx.set_global(SettingsDialog(view.downgrade()));
-        let guarded = view.downgrade();
+        let (guarded, opened) = (view.downgrade(), view.downgrade());
         window.open_dialog(cx, move |dialog, window, _| {
             let viewport = window.viewport_size();
             let (content, guarded) = (view.clone(), guarded.clone());
@@ -253,6 +259,9 @@ impl Settings {
                     !dismissed.unwrap_or(false)
                 })
         });
+        // A dialog that opens takes the focus.
+        let dialog = window.focused(cx);
+        let _ = opened.update(cx, |view, _| view.dialog = dialog);
     }
     fn new(window: &mut Window, cx: &mut Context<Self>) -> Self {
         let hosts = cx.global::<Hosts>();
@@ -281,6 +290,9 @@ impl Settings {
         let mut view = Self {
             control: Default::default(),
             bridge,
+            remote_of: 0,
+            remote_asked: 0,
+            dialog: None,
             turn: 0,
             driving,
             host: None,

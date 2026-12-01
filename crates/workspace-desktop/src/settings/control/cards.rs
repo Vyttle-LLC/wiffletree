@@ -44,6 +44,7 @@ impl Settings {
         cx: &mut Context<Self>,
     ) -> Vec<Div> {
         let mut cards = vec![];
+        self.control.standing.next_frame();
         if let Some(access) = self.control.access.clone() {
             let drawn = access.available && self.mac().sets_up(&access);
             for device in access.devices.iter().filter(|_| drawn) {
@@ -199,16 +200,39 @@ impl Settings {
         let host = self.host_shown();
         let asks = words::what_does_it_say(&named);
         let (id, key) = (named.id.clone(), request.key_id.clone());
+        let standing = format!("{id} {key}");
+        let name = format!("control-allow-{id}");
+        let stood = self.allow_stood(&standing, cx);
+        // Each stand has a button of its own, so that a press belongs to the one it began in.
+        let allow = button(SharedString::from(match stood {
+            Some(stand) => format!("{name}-{stand}"),
+            None => format!("{name}-waits"),
+        }))
+        .debug_selector(move || name)
+        .label(words::allow(&host))
+        .tab_stop(false)
+        .disabled(self.control.busy || stood.is_none());
         // Only a click allows: no key reaches it, and it is not the default.
-        let allow = device_button("control-allow", &named.id)
-            .label(words::allow(&host))
-            .tab_stop(false)
-            .disabled(self.control.busy)
-            .on_click(cx.listener(move |view, event, _, cx| {
-                if matches!(event, ClickEvent::Mouse(_)) {
-                    view.allow_control(id.clone(), key.clone(), cx);
-                }
-            }));
+        let allow = match stood {
+            None => allow,
+            Some(_) => {
+                let key_of_stand = standing.clone();
+                allow.on_click(cx.listener(move |view, event, _, cx| {
+                    let stands = view.allow_stood(&key_of_stand, cx) == stood;
+                    if matches!(event, ClickEvent::Mouse(_)) && Self::is_press(event) && stands {
+                        view.allow_control(id.clone(), key.clone(), cx);
+                    }
+                }))
+            }
+        };
+        let allow = standing::measured(
+            standing,
+            READ_FIRST,
+            self.dialog.clone(),
+            allow,
+            |view: &Self| &view.control.standing,
+            cx,
+        );
         let says = words::phone_says(&host);
         marked(p.yellow, p)
             .debug_selector(|| "control-request".into())
@@ -242,6 +266,12 @@ impl Settings {
                     .child(self.remove_button(words::REMOVE_IPHONE, &named, cx))
                     .child(self.decline_button(device, request, cx).primary()),
             )
+    }
+
+    /// Which stand of Allow's it is, once it has stood long enough to take a press.
+    fn allow_stood(&self, key: &str, cx: &App) -> Option<u64> {
+        let now = cx.background_executor().now();
+        self.control.standing.stood(key, READ_FIRST, now)
     }
 
     /// A key was allowed here and has no recovery code yet.
@@ -387,7 +417,7 @@ impl Settings {
                 .child(runs(&words::what_it_stops(), p)),
             Shown::Next(next) => {
                 let card = card(p).child(self.off_row(p));
-                self.next_step(card, &next, p, cx)
+                self.next_step(card, &next, true, p, cx)
             }
             Shown::Unavailable => card(p)
                 .child(self.off_row(p))
@@ -419,7 +449,8 @@ impl Settings {
                     )
                     .children(again);
                 match next {
-                    Some(next) => self.next_step(card, &next, p, cx),
+                    // Saving the off comes first.
+                    Some(next) => self.next_step(card, &next, false, p, cx),
                     None => card,
                 }
             }
@@ -428,7 +459,18 @@ impl Settings {
     }
 
     /// What has to be done before the switch can go on.
-    fn next_step(&self, card: Div, next: &Next, p: Palette, cx: &mut Context<Self>) -> Div {
+    fn next_step(
+        &self,
+        card: Div,
+        next: &Next,
+        primary: bool,
+        p: Palette,
+        cx: &mut Context<Self>,
+    ) -> Div {
+        let first = |button: Button| match primary {
+            true => button.primary(),
+            false => button,
+        };
         let line = |text: &'static str| row().child(div().flex_1().min_w_0().child(text));
         match next {
             Next::RemoteAccess => card.child(
@@ -438,13 +480,12 @@ impl Settings {
                 let line = line(NeedsFirst::FaceId.title());
                 let line = match devices.as_slice() {
                     [] => line,
-                    [one] => line.child(
-                        self.set_up_button("control-first", NeedsFirst::FaceId.label(one), one, cx)
-                            .primary(),
-                    ),
+                    [one] => {
+                        let label = NeedsFirst::FaceId.label(one);
+                        line.child(first(self.set_up_button("control-first", label, one, cx)))
+                    }
                     _ => line.child(
-                        named_button("control-choose")
-                            .primary()
+                        first(named_button("control-choose"))
                             .label(words::CHOOSE_DEVICE)
                             .on_click(cx.listener(|view, _, _, cx| {
                                 view.control.choosing = !view.control.choosing;
@@ -472,7 +513,7 @@ impl Settings {
                     .map(|(at, device)| {
                         let label = NeedsFirst::RecoveryCode.label(device);
                         let make = self.code_button("control-first-code", label, device, cx);
-                        if at == 0 { make.primary() } else { make }
+                        if at == 0 { first(make) } else { make }
                     })
                     .collect();
                 let exempt: Vec<_> = (exempt.iter())
