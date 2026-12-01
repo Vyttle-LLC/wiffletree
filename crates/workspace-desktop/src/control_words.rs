@@ -821,21 +821,21 @@ pub(crate) const NEXT_CODE: &str =
 /// The host's words as a sentence of a card.
 pub(crate) fn sentence(error: &str) -> String {
     match error {
-        error if error.starts_with(HOST_KEY_UNREAD) => "This Mac's key can't be read.".into(),
+        HOST_KEY_UNREAD => "This Mac's key can't be read.".into(),
         error => format!("{}.", error.trim_end_matches('.')),
     }
 }
 /// Whether what gives could not be stored, rather than being refused.
 pub(crate) fn was_not_stored(error: &str) -> bool {
-    error.starts_with(CONTROL_NOT_STORED)
+    error == CONTROL_NOT_STORED
 }
 /// Whether what takes away could not be stored, so that it holds only while the host runs.
 pub(crate) fn is_not_saved(error: &str) -> bool {
-    error.starts_with(ACCESS_NOT_SAVED)
+    error == ACCESS_NOT_SAVED
 }
 /// Whether a new code would not be refused for the reason Allow was.
 pub(crate) fn a_new_code_helps(error: &str) -> bool {
-    error.starts_with(REQUEST_GONE)
+    error == REQUEST_GONE
 }
 
 /// What was taken away and holds only until the host restarts.

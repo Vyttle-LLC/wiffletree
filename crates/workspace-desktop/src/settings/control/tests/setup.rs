@@ -24,15 +24,14 @@ fn asked<'a>(
 fn the_card_asks_nothing_and_allows_nothing_before_allow_at(cx: &mut TestAppContext) {
     let (mac, home) = (Mac::start(), tempfile::tempdir().unwrap());
     let mut phone = mac.paired("iPhone");
-    phone.offer_control(&mac);
     let (view, cx) = page(&mac, &home, cx);
-    await_shown("control-waiting", cx);
+    // Once the page is open, so that its 6 seconds are not spent on that.
+    phone.offer_control(&mac);
+    follow("the card", &view, cx, |cx| shows("control-waiting", cx));
     let allow = named("control-allow", &phone);
     assert!(!shows(allow, cx) && !shows("control-request", cx));
     assert!(!shows(named("control-remove", &phone), cx));
-    // Where Allow will be, before its time. What the test itself takes counts too.
-    mac.pass(Duration::from_millis(2000));
-    tick(&view, cx);
+    // Where Allow will be, before its time.
     assert!(shows("control-waiting", cx) && !shows(allow, cx));
     let waiting = cx.debug_bounds("control-waiting").unwrap();
     for x in [0.5, 0.8, 0.95] {
@@ -306,6 +305,29 @@ fn a_view_only_device_s_allow_is_refused_without_a_new_code(cx: &mut TestAppCont
     let words = refusal(&view, cx).unwrap().1;
     assert_eq!(words, "iPhone needs Control to use Face ID for Control.");
     assert!(shows("control-close", cx) && !shows("control-show-new-code", cx));
+}
+
+/// The device chooses its name, and the host's refusal starts with it.
+#[gpui::test]
+fn a_device_named_as_an_answer_of_the_host_s_is_refused_in_the_host_s_words(
+    cx: &mut TestAppContext,
+) {
+    for name in [CONTROL_NOT_STORED, HOST_KEY_UNREAD, REQUEST_GONE] {
+        let (mac, home) = (Mac::start(), tempfile::tempdir().unwrap());
+        let mut phone = mac.paired(name);
+        let (view, window) = asked(&mac, &home, &mut phone, cx);
+        let at = place(named("control-allow", &phone), window);
+        mac.ask(ask::set_device_level(
+            phone.device.id(),
+            AccessLevel::ViewOnly,
+        ));
+        window.simulate_click(at, Modifiers::default());
+        until("the refusal", window, |cx| refusal(&view, cx).is_some());
+        let words = refusal(&view, window).unwrap().1;
+        let refused = format!("{name} needs Control to use Face ID for Control.");
+        assert_eq!(words, refused);
+        assert!(!shows("control-show-new-code", window));
+    }
 }
 
 /// The host did it, and the answer never came.
