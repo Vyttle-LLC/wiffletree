@@ -38,6 +38,7 @@ pub(crate) fn control_class(command: &Command) -> Class {
         | Command::DiskUse
         | Command::ComparePausedFile { .. }
         | Command::SkillHistory { .. }
+        | Command::CouncilHistory { .. }
         | Command::SkillMergeReview { .. }
         | Command::BehaviorCatalog
         | Command::LayerValues { .. }
@@ -179,6 +180,12 @@ pub(crate) fn control_class(command: &Command) -> Class {
         | Command::UndoSkillMerge { .. }
         | Command::MergeSkillUpdate { .. }
         | Command::DismissSkillMerge { .. }
+        | Command::SaveCouncil { .. }
+        | Command::SaveCouncilRules { .. }
+        | Command::ResetCouncil { .. }
+        | Command::RestoreCouncil { .. }
+        | Command::DeleteCouncil { .. }
+        | Command::RefreshInstalledSkills
         // Spaces, storage, sync, the brain and issues.
         | Command::SetUpSettingsRepository { .. }
         | Command::JoinSettingsRepository { .. }
@@ -293,7 +300,7 @@ mod tests {
             .filter(|line| line.starts_with(|c: char| c.is_ascii_uppercase()))
             .map(|line| line.trim_end_matches([',', '{', ' ']))
             .collect();
-        assert_eq!(commands.len(), 228 + 19);
+        assert_eq!(commands.len(), 235 + 19);
         let source = include_str!("class.rs");
         let table = &source[source.find("pub(crate) fn control_class(").unwrap()
             ..source.find("#[cfg(test)]").unwrap()];

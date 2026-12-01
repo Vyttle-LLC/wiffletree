@@ -148,7 +148,7 @@ All need Control, from any network. None needs a check unless it says so. While 
 
 The frame's `id` only matches a reply to its request. The host keeps nothing by it.
 
-**What has already started** stays started: a message stored, an agent woken, a publish begun. A revocation stops the next command, never the last. **So does what a command has begun and the host finishes by itself:** the second part of creating a ticket, of a publish the human approved, of adopting a settings repository and of moved storage (`StorageStaged`) is done, though the device was removed or set to View only meanwhile, or the switch went on. One that was held back for a checkout is the same once it has run.
+**What has already started** stays started: a message stored, an agent woken, a publish begun. A revocation stops the next command, never the last. **So does what a command has begun and the host finishes by itself:** the second part of creating a ticket, of a publish the human approved, of adopting a settings repository, of moved storage (`StorageStaged`) and of reading the installed skills again is done, though the device was removed or set to View only meanwhile, or the switch went on. One that was held back for a checkout is the same once it has run.
 
 ## 6. Setting up
 
@@ -394,23 +394,23 @@ Each is one commit that changes that line, the test that pins it, and nothing el
 
 ## 12. Every command
 
-Counted by script at `d08ac1e8`, whose `lib.rs` and `access.rs` `6dc0f91c` has unchanged: 228 commands, 205 before #320 and 23 of Terminal's. By the table in `access.rs`: 137 `Change`, 53 `Read`, 3 `HostPath`, 1 `Scan`, 19 `RemoteAccess`, 12 `Terminal`, 2 `HostProcess`, 1 `HostAttachments` [E16].
+Counted by script at `d08ac1e8`, whose `lib.rs` and `access.rs` `6dc0f91c` has unchanged: 228 commands, 205 before #320 and 23 of Terminal's. By the table in `access.rs`: 137 `Change`, 53 `Read`, 3 `HostPath`, 1 `Scan`, 19 `RemoteAccess`, 12 `Terminal`, 2 `HostProcess`, 1 `HostAttachments` [E16]. The skills page and the councils (#334 and #337) added 7, 6 `Change` and 1 `Read`, which makes 235; they are in the lists below.
 
 | Class | Count | An unchecked Control device |
 | --- | --- | --- |
-| Read | 49 | answered; `list_folder` as View only |
-| Check | 145 | refused (section 9) |
+| Read | 50 | answered; `list_folder` as View only |
+| Check | 151 | refused (section 9) |
 | Own rules: Terminal's | 12 | Terminal's rules, no Control check |
 | Refused to every device | 22 | refused, as today, with existing words and no code |
-| | **228** | |
+| | **235** | |
 
-Control's own 19 (7 of section 4, with their own rules; 12 of section 10, refused to every device) make 247.
+Control's own 19 (7 of section 4, with their own rules; 12 of section 10, refused to every device) make 254.
 
 **Reads are an allow-list and the match has no wildcard.** `control_class(command)` names every command, as `row` does [E16], so a new command does not compile until someone chooses. A test reads the enum's source and requires each name exactly once, as today's does. An unknown command is refused before any of this [E9]. `subscribe` and `ping` are answered by the connection and never reach the actor [E17]; they are listed, and nothing checks them.
 
 **What each device gets, with the switch on:**
 
-| | Read (48) | `list_folder` | Check (145) | Terminal's | Refused (22) |
+| | Read (49) | `list_folder` | Check (151) | Terminal's | Refused (22) |
 | --- | --- | --- | --- | --- | --- |
 | Checked | yes | roots and home | yes | own rules | no |
 | `face_id`, not checked | yes | roots only, as View only | `face_id_needed` | own rules | no |
@@ -437,8 +437,8 @@ View only keeps exactly what it has today, which includes 7 of the 8 reads under
 
 **What the desktop app sends by itself** to a host that is another Mac, seen from here as a device with no key. Each must fail quietly there: `mark_issue_read`, `see_job_runs` on opening a job, `refresh_codex_quota`, `refresh_repositories` [E19], and the reads `issue_people`, `inspect_provider`, `measure_context`, `space_storage`, with `boards` and `board_versions` on their pages. H3 makes these quiet: no toast, no prompt, no endless retry. Everything else it sends is a click, and shows the refusal.
 
-**Read (49).** Reads of what the Mac holds. Some start `git` (`files`, `git_history`, `origin_branches`) or bring the host's own index up to date (`issues`), as View only may today. None starts a provider or asks GitHub:
-`snapshot` `archive` `quotas` `usage` `messages` `steps` `files` `progress` `run_summaries` `logs` `activity` `git_history` `settings` `disk_use` `compare_paused_file` `skill_history` `skill_merge_review` `behavior_catalog` `layer_values` `space_models` `effective_settings` `skill_stock_changes` `leftover_worktrees` `processes` `subscribe` `ping` `core_instructions` `new_project_defaults` `suggest_repository_space` `repository_suggestions` `brains` `brain_logs` `brain_notes` `brain_note` `brain_conflicts` `brain_status` `brain_compile_runs` `search_brain` `origin_branches` `issues` `issue` `issue_project_defaults` `search_threads` `conversation_cards` `proposals` `evaluations` `resolve_paths` `read_file` `list_folder`
+**Read (50).** Reads of what the Mac holds. Some start `git` (`files`, `git_history`, `origin_branches`) or bring the host's own index up to date (`issues`), as View only may today. None starts a provider or asks GitHub:
+`snapshot` `archive` `quotas` `usage` `messages` `steps` `files` `progress` `run_summaries` `logs` `activity` `git_history` `settings` `disk_use` `compare_paused_file` `skill_history` `council_history` `skill_merge_review` `behavior_catalog` `layer_values` `space_models` `effective_settings` `skill_stock_changes` `leftover_worktrees` `processes` `subscribe` `ping` `core_instructions` `new_project_defaults` `suggest_repository_space` `repository_suggestions` `brains` `brain_logs` `brain_notes` `brain_note` `brain_conflicts` `brain_status` `brain_compile_runs` `search_brain` `origin_branches` `issues` `issue` `issue_project_defaults` `search_threads` `conversation_cards` `proposals` `evaluations` `resolve_paths` `read_file` `list_folder`
 
 **Check: reads that reach further (8):**
 `inspect_provider` `measure_context` `check_settings_repository` `check_storage_repository` `check_storage_move` `space_storage` `issue_people` `discover_repositories`
@@ -452,8 +452,8 @@ View only keeps exactly what it has today, which includes 7 of the 8 reads under
 **Check: projects, tickets, agents and threads (25):**
 `create_project` `rename_project` `move_projects` `set_project_parent` `set_project_standing` `move_project_to_space` `create_ticket` `assign_ticket` `create_session` `configure_session` `set_archived` `rename_thread` `set_thread_open` `order_threads` `delete_thread` `open_issue_thread` `append_log` `set_assistant_name` `boards` `board_versions` `board_version_folder` `source_candidates` `probe_source` `remove_leftover_worktrees` `start_project_from_issue`
 
-**Check: repositories, merge and publish authority, and settings (32):**
-`import_repositories` `refresh_repositories` `remove_repository_root` `set_added_repositories` `remove_repository` `attach_repository` `set_repository_checks` `set_repository_base` `set_protected_branches` `set_owner_allowed` `set_keeper` `set_verification` `set_model_selection` `dismiss_model_notes` `refresh_codex_quota` `set_workspaces_dir` `set_builds_at_once` `set_disk_settings` `reclaim_build_output` `retry_delete` `set_check_ins` `set_layer_values` `set_space_models` `save_skill_rules` `reset_skill` `restore_skill` `start_skill_rewrite` `save_skill_rewrite` `mark_skill_up_to_date` `undo_skill_merge` `merge_skill_update` `dismiss_skill_merge`
+**Check: repositories, merge and publish authority, and settings (38):**
+`import_repositories` `refresh_repositories` `remove_repository_root` `set_added_repositories` `remove_repository` `attach_repository` `set_repository_checks` `set_repository_base` `set_protected_branches` `set_owner_allowed` `set_keeper` `set_verification` `set_model_selection` `dismiss_model_notes` `refresh_codex_quota` `set_workspaces_dir` `set_builds_at_once` `set_disk_settings` `reclaim_build_output` `retry_delete` `set_check_ins` `set_layer_values` `set_space_models` `save_skill_rules` `reset_skill` `restore_skill` `start_skill_rewrite` `save_skill_rewrite` `mark_skill_up_to_date` `undo_skill_merge` `merge_skill_update` `dismiss_skill_merge` `save_council` `save_council_rules` `reset_council` `restore_council` `delete_council` `refresh_installed_skills`
 
 **Check: Spaces, storage, sync, the brain and issues (42):**
 `set_up_settings_repository` `join_settings_repository` `sync_now` `stop_settings_sync` `settle_paused_file` `create_space` `update_space` `remove_space` `set_repository_spaces` `set_followed_roots` `confirm_repository_suggestions` `join_spaces` `move_storage` `set_tracker_prefix` `set_up_issues` `move_into_folder` `space_form_defaults` `protect_history` `preview_bring_in` `bring_in` `set_compile_here` `set_compile_time` `fix_held_log` `release_held_log` `held_entry_text` `edit_held_entry` `mark_entry_not_sensitive` `mark_alert_not_sensitive` `discard_held_entry` `sync_issues` `create_issue` `edit_issue` `comment` `move_issue` `mark_issue_read` `link_issue` `unlink_issue` `follow_issue` `linear_teams` `preview_linear_import` `import_from_linear` `cancel_linear_import`

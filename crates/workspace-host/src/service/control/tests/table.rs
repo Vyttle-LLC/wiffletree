@@ -24,6 +24,7 @@ settings
 disk_use
 compare_paused_file path
 skill_history skill:"implementing"
+council_history slug
 skill_merge_review skill:"implementing" entry
 behavior_catalog
 layer_values scope:{"layer":"workspace"}
@@ -169,6 +170,12 @@ mark_skill_up_to_date skill:"implementing"
 undo_skill_merge skill:"implementing" entry
 merge_skill_update skill:"implementing"
 dismiss_skill_merge skill:"implementing" entry
+save_council text
+save_council_rules slug rules
+reset_council slug
+restore_council slug entry
+delete_council slug
+refresh_installed_skills
 
 set_up_settings_repository repository
 join_settings_repository repository with:"repository"
@@ -329,11 +336,11 @@ fn the_lists_name_every_command_once() {
         CONTROL_ACCESS,
     ]
     .map(|list| listed(list).len());
-    // 48 reads beside `list_folder`, 145 to check, 12 of Terminal's, 22 refused, and 19.
-    assert_eq!(counts, [48, 8, 137, 12, 19, 7, 12]);
+    // 49 reads beside `list_folder`, 151 to check, 12 of Terminal's, 22 refused, and 19.
+    assert_eq!(counts, [49, 8, 143, 12, 19, 7, 12]);
     let all = [others(), listed(CONTROL)].concat();
     let names: BTreeSet<_> = all.iter().map(|it| name(it).to_owned()).collect();
-    assert_eq!((all.len(), names.len()), (228 + 19, 228 + 19));
+    assert_eq!((all.len(), names.len()), (235 + 19, 235 + 19));
     let core = include_str!("../../../../../workspace-core/src/lib.rs");
     let start = core.find("pub enum Command {").unwrap();
     let end = start + core[start..].find("\nimpl Command {").unwrap();
@@ -466,7 +473,7 @@ fn each_command_gets_what_the_contracts_table_says_with_the_switch_on_and_off() 
             }
         }
     }
-    assert_eq!(given, 2 * 5 * (228 + 12));
+    assert_eq!(given, 2 * 5 * (235 + 12));
 }
 
 /// What Terminal's own rules answer, on a host where the switch was never on: no Control check.
@@ -647,6 +654,6 @@ fn the_host_itself_may_give_every_command_but_those_a_device_gives() {
                 assert_eq!(answer["result"]["reached"], true, "{command}: {answer}");
             }
         }
-        assert_eq!(given, 228 + 19);
+        assert_eq!(given, 235 + 19);
     }
 }

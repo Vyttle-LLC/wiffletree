@@ -127,7 +127,7 @@ The order in which things fail keeps these true: access that is **given** (Allow
 
 | The design or appendix says | It is | Now |
 | --- | --- | --- |
-| 205 commands: 49, 145 and 11 | 228: 49, 145, 22, and 12 of Terminal's own | contract section 12 |
+| 205 commands: 49, 145 and 11 | 235: 50, 151, 22, and 12 of Terminal's own | contract section 12 |
 | "The actor is told the device but not the connection" (S2) | #320 passes the connection [E26] | no new ids are needed |
 | `set_device_level` and `remove_device` write the store first; H2 reverses them (S20) | #320 reversed them [E24] | H2 adds Control's part |
 | After a failed write "the stored key could be checked again on a new connection, until the write succeeds" | Terminal fails closed in memory until saved or restarted [E6, E25] | Control does the same: a level counts as View only, a row as unpaired, and a key or exemption denies Control |
