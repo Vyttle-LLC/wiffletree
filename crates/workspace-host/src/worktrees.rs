@@ -693,10 +693,12 @@ impl std::error::Error for UncommittedRefusal {}
 
 /// Where `commit`'s history meets `base`, the repository's base such as `origin/main`.
 pub(crate) fn merge_base(worktree: &Path, base: &str, commit: &str) -> Result<String> {
-    Ok(runtime::git_output(worktree, &["merge-base", base, commit])
-        .with_context(|| format!("No merge-base with {base}"))?
-        .trim()
-        .to_owned())
+    Ok(
+        runtime::git_output(worktree, &["merge-base", "--end-of-options", base, commit])
+            .with_context(|| format!("No merge-base with {base}"))?
+            .trim()
+            .to_owned(),
+    )
 }
 
 /// The changed-file and line counts between two commits, such as "2 files changed, 9

@@ -312,6 +312,10 @@ fn each_refusal_starts_nothing() {
             "no commit 0123456",
         ),
         (
+            f.args("Code council", "compare", &[&base, " --all"], &three),
+            "A subject commit cannot begin with a dash",
+        ),
+        (
             f.args("Code council", "compare", &[&base, &head, &base], &three),
             "compare takes two commits",
         ),

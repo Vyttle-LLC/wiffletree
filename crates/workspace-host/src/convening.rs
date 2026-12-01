@@ -658,7 +658,8 @@ fn council_worktrees(
         for (letter_at, commit) in subject.iter().enumerate().filter(|_| *starts) {
             let path = member_folder(folder, at).join(letter(letter_at).to_lowercase());
             let made = (path.to_str().context("Invalid worktree path")).and_then(|path| {
-                runtime::git_output(repository, &["worktree", "add", "--detach", path, commit])
+                let add = ["worktree", "add", "--detach", "--end-of-options"];
+                runtime::git_output(repository, &[&add[..], &[path, commit]].concat())
             });
             if let Err(error) = made {
                 remove_worktrees(repository, &[added.concat(), own].concat(), folder);
@@ -686,7 +687,8 @@ fn subject_attempts(ticket: &Ticket, repository: &Path, subject: &[String]) -> V
 }
 /// Whether `tip` reaches `commit`: `commit` is `tip` or one of its ancestors.
 fn reaches(repository: &Path, tip: &str, commit: &str) -> bool {
-    runtime::git_output(repository, &["merge-base", "--is-ancestor", commit, tip]).is_ok()
+    let ancestor = ["merge-base", "--is-ancestor", "--end-of-options"];
+    runtime::git_output(repository, &[&ancestor[..], &[commit, tip]].concat()).is_ok()
 }
 /// Refuses a council a method run does not allow: while a run is going, another council or
 /// rubric, a compare council past its round cap or one not measured against its best commit;
@@ -737,8 +739,13 @@ fn check_run(
 }
 /// The full id of `commit` in the repository, refusing one it does not have.
 fn resolve_commit(repository: &Path, commit: &str) -> Result<String> {
+    ensure!(
+        !commit.trim().starts_with('-'),
+        "A subject commit cannot begin with a dash"
+    );
     let spec = format!("{}^{{commit}}", commit.trim());
-    let resolved = runtime::git_output(repository, &["rev-parse", "--verify", "--quiet", &spec]);
+    let verify = ["rev-parse", "--verify", "--quiet", "--end-of-options"];
+    let resolved = runtime::git_output(repository, &[&verify[..], &[&spec]].concat());
     Ok(resolved
         .map_err(|_| anyhow!("The ticket's repository has no commit {}", commit.trim()))?
         .trim()
@@ -761,7 +768,10 @@ fn remove_worktrees(repository: &Path, worktrees: &[PathBuf], folder: &Path) {
             .to_str()
             .context("Invalid worktree path")
             .and_then(|path| {
-                runtime::git_output(repository, &["worktree", "remove", "--force", path])
+                runtime::git_output(
+                    repository,
+                    &["worktree", "remove", "--force", "--end-of-options", path],
+                )
             });
         if let Err(error) = removed {
             eprintln!(
