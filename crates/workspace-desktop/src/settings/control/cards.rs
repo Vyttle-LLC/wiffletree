@@ -611,7 +611,36 @@ impl Settings {
                 .children(what.lines().map(|line| hint(line, p)))
                 .child(acts().children(remove).child(again))
         });
-        cards.collect()
+        let cards: Vec<_> = cards.collect();
+        let noted = self.control.noted.iter().map(|device| {
+            let (require, forget) = (device.clone(), device.clone());
+            let name = format!("control-noted-{}", device.id);
+            marked(p.yellow, p)
+                .debug_selector(move || name)
+                .child(hint(words::noted_not_saved(device), p))
+                .child(
+                    acts()
+                        .child(self.remove_button("Remove this device…", device, cx))
+                        .child(
+                            device_button("control-require-noted", &device.id)
+                                .label("Require it again")
+                                .disabled(self.control.busy)
+                                .on_click(cx.listener(move |view, _, _, cx| {
+                                    view.require_again(require.clone(), cx)
+                                })),
+                        )
+                        // It may be an ended exemption's, whose key is still to be kept.
+                        .child(
+                            device_button("control-forget-noted", &device.id)
+                                .label(Act::Forget.label())
+                                .disabled(self.control.busy)
+                                .on_click(cx.listener(move |view, _, _, cx| {
+                                    view.ask_first(Take::Forget, forget.clone(), cx)
+                                })),
+                        ),
+                )
+        });
+        cards.into_iter().chain(noted).collect()
     }
     fn take_again(&mut self, device: Named, what: Unsaved, cx: &mut Context<Self>) {
         match what {

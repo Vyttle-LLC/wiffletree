@@ -140,9 +140,10 @@ impl Settings {
         let (bridge, driving) = (hosts.bridge(), hosts.view());
         view.update(cx, |view, cx| {
             view.close_unseen_code(cx);
-            view.leave_control();
+            view.leave_control(cx);
             view.bridge = bridge;
             view.driving = driving;
+            view.recall_control(cx);
             view.host = None;
             view.checked = None;
             view.joined = None;
@@ -209,7 +210,13 @@ impl Settings {
         window.open_dialog(cx, move |dialog, window, _| {
             let viewport = window.viewport_size();
             let (content, guarded) = (view.clone(), guarded.clone());
+            let asked = guarded.clone();
             dialog
+                // Enter answers no question, and takes no recovery code away: it is shown once.
+                .on_ok(move |_, _, cx| {
+                    let open = asked.read_with(cx, |view, _| view.control_sheet_is_open());
+                    !open.unwrap_or(false)
+                })
                 .p_0()
                 .close_button(false)
                 .margin_top(TITLE_BAR_HEIGHT + MARGIN)
@@ -240,7 +247,7 @@ impl Settings {
         // still opening is cancelled too: the host takes commands in the order they were sent.
         cx.on_release(|view, cx| {
             view.close_unseen_code(cx);
-            view.leave_control();
+            view.leave_control(cx);
             let showing = view.remote.as_ref().is_some_and(|r| r.pairing.is_some());
             if showing || view.opening_pairing || view.opening_qr {
                 let _ = view.bridge.ask(ask::cancel_pairing());
@@ -282,6 +289,7 @@ impl Settings {
         };
         view.ask_host(ask::settings(), cx);
         view.check_grants(cx);
+        view.recall_control(cx);
         view.ask_remote_here(cx);
         view.refresh_sync(cx);
         cx.observe_global::<repository::SyncByHost>(|view, cx| view.sync_shown(cx))
@@ -1058,6 +1066,7 @@ impl Render for Settings {
                             .small()
                             .icon(icon("close"))
                             .tooltip("Close")
+                            .tab_stop(!self.recovery_code_is_shown())
                             .on_click(|_, window, cx| window.close_dialog(cx)),
                     ),
             )
@@ -1085,6 +1094,12 @@ impl Render for Settings {
                     .flex()
                     .child(self.sidebar(p, cx))
                     .child(div().flex_1().min_w_0().h_full().child(body));
+                // Nothing under the recovery code is in the keyboard's reach, or it could take
+                // the code's place.
+                let body = match self.recovery_code_is_shown() {
+                    true => div().size_full(),
+                    false => body,
+                };
                 let dialog =
                     (self.confirming).and_then(|confirm| self.confirm_dialog(confirm, p, cx));
                 let dialog = self.control_sheet(p, window, cx).or(dialog);

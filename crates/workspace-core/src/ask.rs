@@ -493,6 +493,9 @@ pub fn terminal_remove_not_allowed(id: String) -> Ask<TerminalAccess> {
 pub fn control_access() -> Ask<ControlAccess> {
     Ask::new(Command::ControlAccess)
 }
+pub fn control_history() -> Ask<ControlHistory> {
+    Ask::new(Command::ControlHistory)
+}
 pub fn control_enroll_open(device_id: String) -> Ask<ControlQr> {
     Ask::new(Command::ControlEnrollOpen { device_id })
 }

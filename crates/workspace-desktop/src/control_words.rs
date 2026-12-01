@@ -282,7 +282,9 @@ pub(crate) fn shown(access: &ControlAccess, mac: Mac, denied: &HashSet<String>) 
         (true, Some(problem)) => Shown::OnBecause(problem),
         (true, None) => Shown::On,
         (false, Some(NotSaved)) => {
-            let next = (access.available && !mac.key_unread).then(|| next(access, mac, denied));
+            // Without remote access and a device nothing can be said of what comes next.
+            let known = !mac.key_unread && (mac.remote_on || mac.has_devices);
+            let next = (access.available && known).then(|| next(access, mac, denied));
             Shown::OffForNow {
                 switch: next == Some(None),
                 retry: !mac.key_unread,
@@ -850,6 +852,19 @@ pub(crate) enum Unsaved {
     Exemption {
         had_key: bool,
     },
+}
+/// What is said of a device of which only the Inbox's note tells, not whether it was its key or
+/// its exemption.
+pub(crate) fn noted_not_saved(device: &Named) -> String {
+    let said = note(&ControlNote {
+        id: String::new(),
+        kind: ControlChangeKind::NotSaved,
+        device_name: device.name.name.clone(),
+        short_id: device.name.id.clone(),
+        at: 0,
+        more: None,
+    });
+    joined(&said).0
 }
 impl Unsaved {
     pub(crate) fn title(self, device: &Named) -> Heading {

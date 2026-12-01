@@ -427,6 +427,56 @@ fn turns_off_from_each_problem(gate: bool, device: bool, remote: bool, cx: &mut 
     }
 }
 
+/// Then remote access itself can't be told, and the switch is turned off all the same.
+#[gpui::test]
+fn with_the_devices_unreadable_it_is_drawn_and_turned_off(cx: &mut TestAppContext) {
+    const ROW: &str = "UPDATE devices SET name = x'ff' WHERE name = 'iPad'";
+    const COLUMN: &str = "ALTER TABLE devices RENAME COLUMN name TO was_name";
+    const MISSING: &str = "DELETE FROM control_switch";
+    for gate in [true, false] {
+        for (damage, switch, why) in [
+            (ROW, MISSING, Shown::OnBecause(Missing)),
+            (ROW, "SELECT 1", Shown::On),
+            (COLUMN, MISSING, Shown::OnBecause(Missing)),
+        ] {
+            let (mut mac, home) = (Mac::start(), tempfile::tempdir().unwrap());
+            ready(&mac, "iPhone");
+            mac.paired("iPad");
+            require(&mac, true);
+            mac.gate = gate;
+            mac.stop();
+            mac.sql(damage);
+            if switch == MISSING {
+                mac.sql(MISSING);
+            }
+            mac.serve();
+            until_answered(&mac);
+            set_up(&mac, home.path(), cx);
+            let mut shown_page = None;
+            let (_, window) = cx.add_window_view(|window, cx| {
+                let view = cx.new(|cx| Settings::new(window, cx));
+                shown_page = Some(view.clone());
+                gpui_component::Root::new(view, window, cx)
+            });
+            window.simulate_resize(gpui::size(gpui::px(900.), gpui::px(6000.)));
+            let view = shown_page.unwrap();
+            await_shown("control-switch-on", window);
+            assert!(view.read_with(window, |view, _| view.remote.is_none()));
+            assert_eq!(shown(&view, window), why, "{damage}, gate {gate}");
+            turn_off_by_the_page(&view, window);
+            assert!(!required(&mac), "{damage}, gate {gate}");
+            assert!(!shows("control-switch-on", window));
+        }
+    }
+}
+fn until_answered(mac: &Mac) {
+    let deadline = std::time::Instant::now() + Duration::from_secs(30);
+    while mac.bridge.ask_now(ask::control_access()).is_err() {
+        assert!(std::time::Instant::now() < deadline);
+        std::thread::sleep(Duration::from_millis(20));
+    }
+}
+
 #[gpui::test]
 fn an_unreadable_setting_offers_nothing_for_a_device_whose_key_was_not_found(
     cx: &mut TestAppContext,

@@ -234,10 +234,12 @@ impl Settings {
                         // A level, a removal or the switch itself changes who may use a terminal,
                         // and who has Face ID.
                         terminal_access::refresh(cx);
-                        view.refresh_control(cx);
                     }
                     Err(error) => view.remote_error = Some(error),
                 }
+                // Asked by itself: what keeps the devices from being read may be why the switch
+                // of Face ID is on, which is turned off here.
+                view.refresh_control(cx);
                 view.watch_remote(cx);
                 cx.notify();
             });
@@ -338,9 +340,9 @@ impl Settings {
             .gap_3()
             .child(section("REMOTE ACCESS", p));
         let Some(remote) = &self.remote else {
-            return section_body.children(
-                (self.remote_error.clone()).map(|error| hint(error, p).text_color(p.red)),
-            );
+            return section_body
+                .children((self.remote_error.clone()).map(|error| hint(error, p).text_color(p.red)))
+                .children(self.control_setup_cards(p, cx));
         };
         let switch = Switch::new("remote-access")
             .checked(remote.enabled)
@@ -399,11 +401,13 @@ impl Settings {
     /// The rest of Remote access, from the switch of Face ID for Control on.
     pub(super) fn devices_section(&self, p: Palette, cx: &mut Context<Self>) -> Div {
         let section_body = div().flex().flex_col().gap_3();
+        let section_body = section_body.children(self.control_unsaved_cards(p, cx));
         let Some(remote) = &self.remote else {
-            return section_body;
+            return section_body
+                .children(self.control_switch_card(p, cx))
+                .children(self.control_not_allowed_card(p, cx));
         };
         let mut section_body = section_body
-            .children(self.control_unsaved_cards(p, cx))
             .children(self.control_switch_card(p, cx))
             .children(self.control_code_cards(p, cx));
         // What something else put in the store is shown whether or not anything can use it.

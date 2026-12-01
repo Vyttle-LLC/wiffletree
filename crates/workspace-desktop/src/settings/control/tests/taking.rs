@@ -11,7 +11,7 @@ fn asks(view: &Entity<Settings>, cx: &mut VisualTestContext) -> Option<String> {
     })
 }
 /// The main window over `mac` with Settings open, whose Inbox the page reads.
-fn over_the_window<'a>(
+pub(super) fn over_the_window<'a>(
     mac: &Mac,
     home: &tempfile::TempDir,
     cx: &'a mut TestAppContext,
@@ -186,6 +186,146 @@ fn view_only_that_was_not_saved_says_whether_the_level_or_the_key_was_kept(
         assert_eq!(listed(&mac, &phone).level, AccessLevel::ViewOnly);
         assert_eq!(mac.count("SELECT count(*) FROM control_keys"), 0);
     }
+}
+
+/// Closes Settings and opens it again, as a person who goes to the Inbox and back does.
+fn reopen(cx: &mut VisualTestContext) -> Entity<Settings> {
+    use gpui_component::WindowExt as _;
+    cx.update(|window, cx| window.close_all_dialogs(cx));
+    until("Settings to close", cx, |cx| {
+        cx.executor().advance_clock(Duration::from_millis(250));
+        draw(cx);
+        cx.update(|_, cx| Settings::shown(cx).is_none())
+    });
+    cx.update(|_, cx| Settings::open_at_face_id(cx));
+    until("Settings", cx, |cx| {
+        cx.update(|_, cx| {
+            Settings::shown(cx).is_some_and(|view| view.read(cx).control.access.is_some())
+        })
+    });
+    draw(cx);
+    cx.update(|_, cx| Settings::shown(cx)).unwrap()
+}
+fn forget_what_the_app_kept(cx: &mut VisualTestContext) {
+    cx.update(|_, cx| cx.set_global(super::super::Kept::default()));
+}
+
+#[gpui::test]
+fn what_was_not_saved_is_there_when_settings_is_opened_again(cx: &mut TestAppContext) {
+    for what in [Unsaved::Forget, Unsaved::Exemption { had_key: true }] {
+        let (mac, home) = (Mac::start(), tempfile::tempdir().unwrap());
+        let phone = ready(&mac, "iPhone");
+        let table = match what {
+            Unsaved::Forget => "control_keys",
+            _ => "control_exempt",
+        };
+        exempt(&mac, &phone, what != Unsaved::Forget);
+        let (view, window) = over_the_window(&mac, &home, cx);
+        fail(&mac, "DELETE", table);
+        let device = view.read_with(window, |view, _| view.control.named(&phone.device.id()));
+        view.update(window, |view, cx| match what {
+            Unsaved::Forget => view.forget_control(device, cx),
+            _ => view.require_again(device, cx),
+        });
+        until("the card", window, |cx| unsaved(&view, cx) == [what]);
+        drop(view);
+        let view = reopen(window);
+        assert_eq!(unsaved(&view, window), [what]);
+        assert!(shows(named("control-unsaved", &phone), window));
+        assert_eq!(acts(&cell(&view, &phone, window)), []);
+        assert!(!shows(named("control-first", &phone), window));
+        mend(&mac, "DELETE", table);
+        do_click(&view, named("control-again", &phone), window);
+        assert!(unsaved(&view, window).is_empty());
+        window.update(|window, cx| {
+            use gpui_component::WindowExt as _;
+            window.close_all_dialogs(cx)
+        });
+    }
+}
+
+/// As after the app alone was started again: only the Inbox's note is there to tell of it.
+#[gpui::test]
+fn with_only_the_note_the_page_offers_to_do_it_again_and_nothing_that_gives(
+    cx: &mut TestAppContext,
+) {
+    let (mut mac, home) = (Mac::start(), tempfile::tempdir().unwrap());
+    let phone = ready(&mac, "iPhone");
+    exempt(&mac, &phone, true);
+    let (view, cx) = over_the_window(&mac, &home, cx);
+    fail(&mac, "DELETE", "control_exempt");
+    let device = view.read_with(cx, |view, _| view.control.named(&phone.device.id()));
+    view.update(cx, |view, cx| view.require_again(device, cx));
+    follow("the note", &view, cx, |cx| {
+        view.read_with(cx, |view, _| view.control.unsaved.iter().any(|u| u.noted))
+    });
+    view.update(cx, |view, _| view.control.unsaved.clear());
+    drop(view);
+    forget_what_the_app_kept(cx);
+    let view = reopen(cx);
+    follow("the card", &view, cx, |cx| {
+        shows(named("control-noted", &phone), cx)
+    });
+    assert_eq!(acts(&cell(&view, &phone, cx)), []);
+    assert!(!shows(named("control-first", &phone), cx));
+    assert!(shows(named("control-remove", &phone), cx));
+    // Forgetting asks, as its key may be meant to stay.
+    do_click(&view, named("control-forget-noted", &phone), cx);
+    assert!(asks(&view, cx).is_some_and(|asks| asks.starts_with("Forget the Face ID key")));
+    do_click(&view, "control-sheet-close", cx);
+    // Again, and it fails: the page knows now what it was.
+    do_click(&view, named("control-require-noted", &phone), cx);
+    assert_eq!(unsaved(&view, cx), [Unsaved::Exemption { had_key: false }]);
+    mend(&mac, "DELETE", "control_exempt");
+    do_click(&view, named("control-again", &phone), cx);
+    follow("it to be saved", &view, cx, |cx| {
+        !shows(named("control-noted", &phone), cx)
+    });
+    let now = listed(&mac, &phone);
+    assert_eq!(
+        (now.standing, now.code_made),
+        (ControlStanding::FaceId, true)
+    );
+    // A note from before a restart tells of nothing that is denied now.
+    fail(&mac, "DELETE", "control_keys");
+    let device = view.read_with(cx, |view, _| view.control.named(&phone.device.id()));
+    view.update(cx, |view, cx| view.forget_control(device, cx));
+    follow("the note", &view, cx, |cx| {
+        view.read_with(cx, |view, _| view.control.unsaved.iter().any(|u| u.noted))
+    });
+    mac.restart(|_| {});
+    follow("the host", &view, cx, |cx| {
+        unsaved(&view, cx).is_empty() && view.read_with(cx, |view, _| view.control.access.is_some())
+    });
+    for _ in 0..10 {
+        tick(&view, cx);
+        std::thread::sleep(Duration::from_millis(20));
+    }
+    assert!(!shows(named("control-noted", &phone), cx));
+    assert!(cell(&view, &phone, cx).text.starts_with("Key "));
+}
+
+/// The store takes no note either, and then both at once, so that the page never sees a note.
+#[gpui::test]
+fn the_card_goes_once_it_is_saved_though_no_note_was_ever_there(cx: &mut TestAppContext) {
+    let (mac, home) = (Mac::start(), tempfile::tempdir().unwrap());
+    let phone = ready(&mac, "iPhone");
+    let (view, cx) = over_the_window(&mac, &home, cx);
+    let lock = mac.lock_store();
+    let device = view.read_with(cx, |view, _| view.control.named(&phone.device.id()));
+    view.update(cx, |view, cx| view.forget_control(device, cx));
+    until("the card", cx, |cx| unsaved(&view, cx) == [Unsaved::Forget]);
+    for _ in 0..5 {
+        tick(&view, cx);
+        std::thread::sleep(Duration::from_millis(20));
+    }
+    assert_eq!(unsaved(&view, cx), [Unsaved::Forget], "it is not saved");
+    drop(lock);
+    follow("the card to go", &view, cx, |cx| {
+        std::thread::sleep(Duration::from_millis(20));
+        unsaved(&view, cx).is_empty() && !shows(named("control-noted", &phone), cx)
+    });
+    assert_eq!(mac.count("SELECT count(*) FROM control_keys"), 0);
 }
 
 /// Both keys were kept: what is said is of the one for Control.
