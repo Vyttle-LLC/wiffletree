@@ -159,11 +159,9 @@ impl Settings {
         device_button("control-decline", &device.device_id)
             .label(words::DECLINE)
             .disabled(self.control.busy)
-            .on_click(
-                cx.listener(move |view, _, _, cx| {
-                    view.decline_control(id.clone(), key.clone(), cx)
-                }),
-            )
+            .on_click(self.pressed(cx, move |view, cx| {
+                view.decline_control(id.clone(), key.clone(), cx)
+            }))
     }
 
     fn remove_button(&self, label: &'static str, named: &Named, cx: &mut Context<Self>) -> Button {
@@ -172,7 +170,7 @@ impl Settings {
             .danger()
             .label(label)
             .disabled(self.control.busy)
-            .on_click(cx.listener(move |view, _, _, cx| view.remove_named(device.clone(), cx)))
+            .on_click(self.pressed(cx, move |view, cx| view.remove_named(device.clone(), cx)))
     }
 
     /// The request has only just come, so nothing is asked yet.

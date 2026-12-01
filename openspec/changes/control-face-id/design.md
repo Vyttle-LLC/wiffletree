@@ -167,7 +167,7 @@ On 29 Nov 2026. Nothing waits for an answer.
 6. **Accepted:** an exemption whose deletion was not saved counts again after a restart, with no face. A trigger that undoes the deletion without an error makes it count at once, with no note.
 7. **Accepted:** an old row put back counts again: a key with its face, an exemption with none, and a recovery code, **a spent one too**, with a new key and no face for whoever kept it and has the pairing key. The Mac and the phone tell the person to destroy a used code.
 
-Some places of the approved screens no longer match this. Tasks 3.4 and 5.4 list them all, and they need Michael's approval before they are built.
+Some places of the approved screens no longer matched this. Tasks 3.4 and 5.4 list them all: the Mac's, 3.4, were approved on 30 Nov 2026 and are built; the phone's, 5.4, need Michael's approval before they are built.
 
 ## Not verified
 
