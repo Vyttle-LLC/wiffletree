@@ -1729,7 +1729,10 @@ pub(crate) mod tests {
             result,
             "has open attempts A and B; keep one with keep_attempt",
         );
-        let Err(merged) = f.host.merge_ticket(&coordinator, &f.ticket.clone(), None) else {
+        let Err(merged) = f
+            .host
+            .merge_ticket(&coordinator, &f.ticket.clone(), None, None)
+        else {
             panic!("merging was not refused");
         };
         let merged = format!("{merged:#}");
