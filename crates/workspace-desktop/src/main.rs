@@ -952,7 +952,7 @@ impl Workspace {
                     }
                     if result.failures.is_empty() {
                         self.creation = None;
-                        window.close_dialog(cx);
+                        settings::Settings::close_answered_dialog(window, cx);
                     }
                 }
                 Err(error) => self.fail(&command, error.to_string(), window, cx),
@@ -960,7 +960,7 @@ impl Workspace {
             return;
         }
         if self.creation.take().is_some() {
-            window.close_dialog(cx);
+            settings::Settings::close_answered_dialog(window, cx);
         }
         match command {
             Command::CreateSession { .. } | Command::AssignTicket { .. } => {

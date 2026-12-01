@@ -133,10 +133,12 @@ impl Settings {
                             .label(words::CANCEL)
                             .on_click(cx.listener(move |view, _, _, cx| {
                                 view.control.qr = None;
+                                // Sent whatever else is on its way: the code is not drawn now.
                                 let close = ask::control_enroll_close(cancel.clone());
-                                view.change_control(close, cx, |view, result, _| {
+                                view.ask_control(close, cx, |view, result, cx| {
                                     view.control.error =
                                         result.err().map(|error| words::sentence(&error));
+                                    cx.notify();
                                 });
                             })),
                     ),
@@ -341,7 +343,7 @@ impl Settings {
     }
     /// The switch was clicked as it was drawn: `on` or off.
     fn switch_clicked(&mut self, on: bool, cx: &mut Context<Self>) {
-        self.control.sheet = Some(match on {
+        self.control.show(match on {
             true => Sheet::TurnOff,
             false => Sheet::TurnOn(HashSet::new()),
         });
@@ -369,7 +371,7 @@ impl Settings {
                 .children(self.all_well().then(|| runs(&words::what_it_stops(), p))),
             Shown::OnBecause(problem) => {
                 let mac = self.mac();
-                let reachable = mac.remote_on && !mac.key_unread;
+                let reachable = mac.may_be_reached();
                 marked(p.yellow, p)
                     .child(self.switch_row(true, cx))
                     .child(

@@ -57,6 +57,42 @@ fn view_only_and_remove_act_at_once_for_a_device_without_a_key(cx: &mut TestAppC
     assert_eq!(asks(&view, cx), None);
 }
 
+/// What can't be told now may be a key.
+#[gpui::test]
+fn view_only_and_remove_ask_where_it_is_not_known_whether_there_is_a_key(cx: &mut TestAppContext) {
+    for unknown in ["access", "device", "setting", "key"] {
+        let (mac, home) = (Mac::start(), tempfile::tempdir().unwrap());
+        let phone = mac.paired("iPhone");
+        let (view, window) = page(&mac, &home, cx);
+        let id = phone.device.id();
+        for remove in [false, true] {
+            view.update(window, |view, cx| {
+                let form = &mut view.control;
+                let mut access = access(&mac);
+                match unknown {
+                    "device" => access.devices.clear(),
+                    "setting" => access.switch_problem = Some(ControlSwitchProblem::Unreadable),
+                    "key" => view.remote.as_mut().unwrap().host_id.clear(),
+                    _ => {}
+                }
+                form.access = (unknown != "access").then_some(access);
+                match remove {
+                    true => view.remove(&id, cx),
+                    false => view.set_level(&id, AccessLevel::ViewOnly, cx),
+                }
+            });
+            let question = match remove {
+                true => format!("Remove iPhone {}?", short(&phone)),
+                false => format!("Change iPhone {} to View only?", short(&phone)),
+            };
+            assert_eq!(asks(&view, window), Some(question), "{unknown}");
+            view.update(window, |view, _| view.control.sheet = None);
+        }
+        window.run_until_parked();
+        assert_eq!(listed(&mac, &phone).level, AccessLevel::Control);
+    }
+}
+
 #[gpui::test]
 fn view_only_and_remove_after_their_question_do_what_they_say(cx: &mut TestAppContext) {
     let (mac, home) = (Mac::start(), tempfile::tempdir().unwrap());

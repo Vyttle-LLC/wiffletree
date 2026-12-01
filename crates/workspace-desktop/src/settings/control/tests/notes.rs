@@ -132,6 +132,43 @@ fn each_note_is_drawn_counted_and_dismissed(cx: &mut TestAppContext) {
     assert_eq!(count(&mac), before);
 }
 
+/// What could not be saved is noted by each with the device's id.
+#[gpui::test]
+fn two_notes_of_one_id_are_dismissed_each_by_its_own_button(cx: &mut TestAppContext) {
+    let (mac, home) = (with_a_project(), tempfile::tempdir().unwrap());
+    put(&mac, "not_saved");
+    mac.sql(
+        "INSERT INTO terminal_notes (id, at, kind, device_id, device_name, more, unsaved)
+         VALUES ('not_saved:x', 1796000000000, 'not_saved', '6d23aaa2', 'iPhone', NULL, 1)",
+    );
+    let (shell, cx) = inbox(&mac, &home, cx);
+    let left = |mac: &Mac| {
+        let count = |table| {
+            let query = format!("SELECT count(*) FROM {table} WHERE id = 'not_saved:x'");
+            mac.count(&query)
+        };
+        (count("terminal_notes"), count("control_notes"))
+    };
+    await_shown(note("seen", "not_saved"), cx);
+    assert_eq!(left(&mac), (1, 1));
+    // The one that is drawn last, and then the other.
+    for after in [1, 0] {
+        click(note("seen", "not_saved"), cx);
+        until("one to be dismissed", cx, |_| {
+            let (terminal, control) = left(&mac);
+            terminal + control == after
+        });
+        until("its card to go", cx, |cx| {
+            refresh(&shell, cx);
+            shows(note("note", "not_saved"), cx) == (after > 0)
+        });
+        for _ in 0..5 {
+            refresh(&shell, cx);
+            draw(cx);
+        }
+    }
+}
+
 #[gpui::test]
 fn remote_access_opens_that_section_and_a_lost_switch_opens_at_the_switch(cx: &mut TestAppContext) {
     use gpui_component::WindowExt as _;

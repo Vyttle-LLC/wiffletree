@@ -117,12 +117,18 @@ pub(crate) fn key_unread() -> Runs {
 /// What is known of this Mac besides its access.
 #[derive(Clone, Copy, Debug)]
 pub(crate) struct Mac {
+    /// The host told of remote access. Otherwise what follows is not so, but not known.
+    pub(crate) known: bool,
     pub(crate) remote_on: bool,
     /// Remote access is on, and the host has not read its own key.
     pub(crate) key_unread: bool,
     pub(crate) has_devices: bool,
 }
 impl Mac {
+    /// A paired device could connect, or it is not known that none could.
+    pub(crate) fn may_be_reached(self) -> bool {
+        !self.known || (self.remote_on && !self.key_unread)
+    }
     /// A device can be set up now.
     pub(crate) fn sets_up(self, access: &ControlAccess) -> bool {
         access.available && self.remote_on && !self.key_unread
@@ -292,6 +298,11 @@ pub(crate) fn shown(access: &ControlAccess, mac: Mac) -> Shown {
             }
         }
         (false, _) if mac.key_unread => Shown::Nothing,
+        // Nor are the devices known, so it is said that it is off and no more.
+        (false, _) if !mac.known => match access.available {
+            true => Shown::Off,
+            false => Shown::Unavailable,
+        },
         (false, _) if !access.available => match something_stored(access) {
             true => Shown::Unavailable,
             false => Shown::Nothing,
@@ -471,6 +482,8 @@ pub(crate) struct Around<'a> {
     pub(crate) mac: Mac,
     /// Not required was chosen for it and not saved.
     pub(crate) exempt_unsaved: bool,
+    /// A code was asked for and may have been made, and was not seen.
+    pub(crate) code_unseen: bool,
     /// The milliseconds left of its check.
     pub(crate) left: Option<u64>,
 }
@@ -506,6 +519,10 @@ pub(crate) fn cell(device: Option<&ControlDevice>, around: &Around) -> Cell {
     let reads_only = || access.required.then(|| Line::Text("Reads only".into()));
     let key = device.key_id.as_deref().map(key_name);
     let code = match device.code_made {
+        _ if around.code_unseen => [
+            Some(Line::Text(CODE_LOST.into())),
+            acts(vec![offers(Act::MakeCode, access.available)]),
+        ],
         true => [
             Some(Line::Text("Recovery code made".into())),
             acts(vec![offers(Act::MakeNewCode, access.available)]),
@@ -586,7 +603,7 @@ pub(crate) struct Question {
 /// What turning the switch off asks.
 pub(crate) fn turn_off(access: &ControlAccess, mac: Mac) -> Question {
     let opens = "very Control device, and anyone with a copy of its pairing key, can then change things here with no face.";
-    let opens = match mac.remote_on && !mac.key_unread {
+    let opens = match mac.may_be_reached() {
         true => format!("E{opens}"),
         false => format!("Once remote access works, e{opens}"),
     };

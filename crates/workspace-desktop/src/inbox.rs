@@ -1068,14 +1068,16 @@ impl Inbox {
                         .flex()
                         .gap_2()
                         .child(
-                            button(SharedString::from(open_name.clone()))
+                            // Terminal's notes and Face ID's can have one id, and two buttons
+                            // with one id take each other's clicks.
+                            button(SharedString::from(format!("{kind} {open_name}")))
                                 .small()
                                 .label("Remote access")
                                 .debug_selector(move || open_name)
                                 .on_click(move |_, _, cx| open(cx)),
                         )
                         .child(
-                            button(SharedString::from(seen_name.clone()))
+                            button(SharedString::from(format!("{kind} {seen_name}")))
                                 .ghost()
                                 .small()
                                 .label("Dismiss")

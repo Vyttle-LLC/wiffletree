@@ -95,7 +95,7 @@ impl Settings {
             .items_start()
             .gap(px(2.))
             .text_size(px(font::CAPTION));
-        let Some(cell) = self.cell_of(&device.id) else {
+        let Some(cell) = self.cell_of(&device.id, cx) else {
             return column;
         };
         let tone = match cell.tone {
@@ -128,13 +128,16 @@ impl Settings {
         column.child(state).children(lines)
     }
 
-    pub(super) fn cell_of(&self, id: &str) -> Option<Cell> {
+    pub(super) fn cell_of(&self, id: &str, cx: &App) -> Option<Cell> {
+        let unseen = cx.try_global::<CodesUnseen>();
         let access = self.control.access.as_ref()?;
         let device = self.control.device(id);
         let around = Around {
             access,
             mac: self.mac(),
             exempt_unsaved: self.control.exempt_unsaved.contains(id),
+            code_unseen: unseen.is_some_and(|unseen| unseen.0.contains(id))
+                && !self.control.holds_code(),
             left: device.and_then(|device| self.control.left(device)),
         };
         Some(words::cell(device, &around))
@@ -155,7 +158,7 @@ impl Settings {
             Act::SetUp | Act::SetUpAgain => self.open_control_code(device.id, cx),
             Act::MakeCode => self.make_control_code(device, cx),
             Act::MakeNewCode => {
-                self.control.sheet = Some(Sheet::NewCode(device));
+                self.control.show(Sheet::NewCode(device));
                 cx.notify();
             }
             Act::Exempt => self.ask_first(Take::Exempt, device, cx),

@@ -220,9 +220,13 @@ impl Settings {
                 return;
             }
         };
+        let turn = self.turn;
         cx.spawn(async move |this, cx| {
             let answer = answer.await;
             let _ = this.update(cx, |view, cx| {
+                if view.turn != turn {
+                    return;
+                }
                 view.opening_pairing = false;
                 match answer {
                     Ok(remote) => {
@@ -257,6 +261,7 @@ impl Settings {
         // The host takes commands in the order they were sent, so this reads the new mode's code.
         let qr = self.bridge.ask(ask::pairing_qr());
         self.opening_qr = true;
+        let turn = self.turn;
         cx.notify();
         cx.spawn(async move |this, cx| {
             let opened = opened.await;
@@ -265,6 +270,9 @@ impl Settings {
                 Err(error) => Err(error),
             };
             let _ = this.update(cx, |view, cx| {
+                if view.turn != turn {
+                    return;
+                }
                 view.opening_qr = false;
                 let shown = opened.and_then(|remote| {
                     let qr = qr?;
@@ -304,11 +312,17 @@ impl Settings {
                 });
                 let Ok(Some(tick)) = tick else { break };
                 cx.background_executor().timer(tick).await;
-                let asked = this.update(cx, |view, _| view.bridge.ask(ask::remote_access()));
-                let Ok(Ok(answer)) = asked else { break };
+                // Settings may have turned to another Mac, which has none of this.
+                let asked = this.update(cx, |view, _| {
+                    view.remote.as_ref()?;
+                    Some((view.turn, view.bridge.ask(ask::remote_access()).ok()?))
+                });
+                let Ok(Some((turn, answer))) = asked else {
+                    break;
+                };
                 let answer = answer.await;
                 let updated = this.update(cx, |view, cx| {
-                    if let Ok(remote) = answer {
+                    if let (Ok(remote), true) = (answer, view.turn == turn) {
                         let key_known = !remote.host_id.is_empty();
                         view.remote = Some(remote);
                         // Nothing is told of a device that just paired, or of what another

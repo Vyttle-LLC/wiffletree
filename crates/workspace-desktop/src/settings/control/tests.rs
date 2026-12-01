@@ -3,7 +3,9 @@
 // Not `super::*`: GPUI's own `test` attribute would shadow the standard one.
 mod another_mac;
 mod gate;
+mod leaving;
 mod notes;
+mod pressing;
 mod setup;
 mod switch;
 mod taking;
@@ -104,6 +106,9 @@ fn place(selector: &'static str, cx: &mut VisualTestContext) -> gpui::Point<gpui
 }
 /// Clicks, and waits for what it sent to be answered.
 fn do_click(view: &Entity<Settings>, selector: &'static str, cx: &mut VisualTestContext) {
+    if selector.starts_with("control-saved-code") {
+        read_it(cx);
+    }
     click(selector, cx);
     cx.run_until_parked();
     until(selector, cx, |cx| {
@@ -111,6 +116,14 @@ fn do_click(view: &Entity<Settings>, selector: &'static str, cx: &mut VisualTest
             !view.control.busy && view.control.opening.is_none()
         })
     });
+    draw(cx);
+}
+
+/// Lets the code be drawn for as long as its button waits.
+fn read_it(cx: &mut VisualTestContext) {
+    draw(cx);
+    cx.executor().advance_clock(Duration::from_secs(2));
+    cx.run_until_parked();
     draw(cx);
 }
 
@@ -162,7 +175,7 @@ fn codes(view: &Entity<Settings>, cx: &mut VisualTestContext) -> Codes {
     view.read_with(cx, |view, _| view.shown_codes())
 }
 fn cell(view: &Entity<Settings>, phone: &Phone, cx: &mut VisualTestContext) -> Cell {
-    view.read_with(cx, |view, _| view.cell_of(&phone.device.id()))
+    view.read_with(cx, |view, cx| view.cell_of(&phone.device.id(), cx))
         .expect("the column is drawn")
 }
 fn acts(cell: &Cell) -> Vec<Act> {

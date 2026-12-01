@@ -224,7 +224,7 @@ fn paired_with(
     if let Some(bridge) = bridge {
         hosts::follow(host.id.clone(), bridge, cx);
     }
-    window.close_dialog(cx);
+    settings::Settings::close_answered_dialog(window, cx);
     toast(format!("Paired with {}", host.name), window, cx);
     // The host's connection is new, so a window that showed it is built again on it.
     show_host(HostChoice::Remote(host.id), true, window, cx);

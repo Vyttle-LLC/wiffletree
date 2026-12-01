@@ -14,12 +14,22 @@ use crate::control_words::{self as words, Mac, Named, NeedsFirst, Take, Unsaved}
 use crate::terminal_access::Asks;
 use crate::terminal_words::{AllowFailed, Asks as RequestAsks};
 use std::{
+    cell::Cell,
     collections::HashSet,
     time::{Duration, Instant},
 };
 
-/// How far the host's two readings of one code's end may be apart, in milliseconds.
-const SAME_CODE_MS: i64 = 1000;
+/// How far the host's two readings of one code's end may be apart, in milliseconds. Another code
+/// opened sooner than that would be taken for it.
+const SAME_CODE_MS: i64 = 50;
+/// How long a recovery code is drawn before its button takes a press.
+const READ_FIRST: Duration = Duration::from_secs(2);
+
+/// The devices of This Mac for which a recovery code was asked for and is not known to have been
+/// seen, whatever became of the page that asked. Nothing of a code is kept.
+#[derive(Default)]
+struct CodesUnseen(HashSet<String>);
+impl Global for CodesUnseen {}
 
 #[derive(Default)]
 pub(super) struct ControlForm {
@@ -33,9 +43,17 @@ pub(super) struct ControlForm {
     qr: Option<(String, PhoneQr)>,
     /// The device whose code is on its way.
     opening: Option<String>,
+    /// How many codes were opened: each voids the one before it.
+    opened: u64,
     /// A change is on its way to the host.
     busy: bool,
     sheet: Option<Sheet>,
+    /// How many sheets were shown. Each has buttons of its own, so that no press is another's.
+    sheets: u64,
+    /// The recovery code's sheet, by its number, and when it was first drawn.
+    code_drawn: Cell<Option<(u64, Instant)>>,
+    /// Another Mac was selected while a recovery code was not to be left.
+    turning: bool,
     /// The device whose key was allowed here, until it has a recovery code.
     allowed: Option<String>,
     refused: Option<Refused>,
@@ -57,6 +75,8 @@ enum Sheet {
     Take(Take, Named),
     NewCode(Named),
     CodeNotMade(Named),
+    /// A code was asked for, and the host has not answered.
+    Making(Named),
     /// The code itself, in no other place.
     Code(Named, ControlCode),
 }
@@ -70,6 +90,18 @@ struct Refused {
 }
 
 impl ControlForm {
+    fn show(&mut self, sheet: Sheet) {
+        self.sheets += 1;
+        self.sheet = Some(sheet);
+    }
+    /// Whether the code opened for the device, the last of its page's, is still on its way.
+    fn is_opening(&self, device: &str, number: u64) -> bool {
+        self.opening.as_deref() == Some(device) && self.opened == number
+    }
+    /// A recovery code is shown, or on its way: it can't be shown again.
+    fn holds_code(&self) -> bool {
+        matches!(self.sheet, Some(Sheet::Making(_) | Sheet::Code(..)))
+    }
     fn device(&self, id: &str) -> Option<&ControlDevice> {
         let devices = &self.access.as_ref()?.devices;
         devices.iter().find(|device| device.device_id == id)
@@ -142,6 +174,7 @@ impl Settings {
     fn mac(&self) -> Mac {
         let remote_on = self.remote.as_ref().is_some_and(|remote| remote.enabled);
         Mac {
+            known: self.remote.is_some(),
             remote_on,
             key_unread: remote_on && !self.host_key_known(),
             has_devices: (self.remote.as_ref()).is_some_and(|remote| !remote.devices.is_empty()),
@@ -152,8 +185,8 @@ impl Settings {
         plain_name(remote.map_or("", |remote| remote.host_name.as_str()))
     }
 
-    /// Asks the host who has what. Called once when the page opens and after what the human does,
-    /// and otherwise only while the host has its key.
+    /// Asks the host who has what. Called once when the page opens, after what the human does and
+    /// after it connects again, and otherwise only while the host has its key.
     pub(super) fn refresh_control(&mut self, cx: &mut Context<Self>) {
         self.ask_control(ask::control_access(), cx, |view, result, cx| {
             // A host from before Face ID for Control has none of it.
@@ -176,13 +209,18 @@ impl Settings {
         }
         let answer = self.bridge.ask(ask);
         let number = self.control.asks.next();
+        let turn = self.turn;
         cx.spawn(async move |this, cx| {
             let answer = match answer {
                 Ok(answer) => answer.await,
                 Err(error) => Err(error),
             };
             let _ = this.update(cx, |view, cx| {
+                if view.turn != turn {
+                    return;
+                }
                 let result = view.take_control(number, answer);
+                view.forget_unseen_codes(cx);
                 view.look_again_at_remote(cx);
                 then(view, result, cx);
             });
@@ -210,16 +248,47 @@ impl Settings {
         let Ok(answer) = self.bridge.ask(ask::remote_access()) else {
             return;
         };
+        let turn = self.turn;
         cx.spawn(async move |this, cx| {
             let answer = answer.await;
             let _ = this.update(cx, |view, cx| {
-                if let (Ok(remote), None) = (answer, &view.driving.remote) {
+                if let (Ok(remote), true) = (answer, view.turn == turn) {
                     view.remote = Some(remote);
                     cx.notify();
                 }
             });
         })
         .detach();
+    }
+
+    /// A code that went with its key is no longer one that may have been made.
+    fn forget_unseen_codes(&mut self, cx: &mut Context<Self>) {
+        let unreadable = Some(ControlSwitchProblem::Unreadable);
+        let told = (self.control.access.as_ref())
+            .is_some_and(|access| access.switch_problem != unreadable)
+            && self.host_key_known()
+            && !self.control.holds_code();
+        if !told {
+            return;
+        }
+        let form = &self.control;
+        let unseen = cx.default_global::<CodesUnseen>();
+        unseen.0.retain(|id| {
+            let device = form.device(id);
+            device.is_some_and(|device| device.key_id.is_some() || !device.not_saved.is_empty())
+        });
+    }
+
+    /// Refuses what gives while there is no connection, which would be given once there is one,
+    /// to whoever is there then. The client keeps none of it either.
+    fn refuse_unconnected(&mut self, cx: &mut Context<Self>) -> bool {
+        if self.bridge.connected() && !self.control.lost {
+            return false;
+        }
+        self.control.sheet = None;
+        self.control.error = Some(words::sentence(DISCONNECTED));
+        cx.notify();
+        true
     }
 
     /// Sends a change. If it failed, what is so now is read before `then` says so.
@@ -291,8 +360,11 @@ impl Settings {
         self.close_unseen_control_code();
         let mut asks = std::mem::take(&mut self.control.asks);
         asks.void();
+        // What an answer still on its way, or a button still drawn, is told apart by goes on.
         self.control = ControlForm {
             asks,
+            opened: self.control.opened,
+            sheets: self.control.sheets,
             ..Default::default()
         };
     }
@@ -311,8 +383,13 @@ impl Settings {
     }
 
     fn open_control_code(&mut self, device: String, cx: &mut Context<Self>) {
+        if self.refuse_unconnected(cx) {
+            return;
+        }
         self.close_unseen_control_code();
         let form = &mut self.control;
+        form.opened += 1;
+        let number = form.opened;
         form.error = None;
         form.refused = None;
         form.choosing = false;
@@ -327,7 +404,7 @@ impl Settings {
             let _ = this.update(cx, |view, cx| {
                 // Settings may have turned to another host or device meanwhile, and the code was
                 // closed.
-                if view.control.opening.as_ref() != Some(&device) {
+                if !view.control.is_opening(&device, number) {
                     return;
                 }
                 let qr = opened.and_then(|qr| PhoneQr::new(&qr.payload, qr.expires_at));
@@ -347,8 +424,9 @@ impl Settings {
 
     /// Shows the code once the host's answer holds it too, so it is never drawn without its state.
     fn show_control_code(&mut self, device: String, qr: PhoneQr, cx: &mut Context<Self>) {
+        let number = self.control.opened;
         self.ask_control(ask::control_access(), cx, move |view, result, cx| {
-            if view.control.opening.as_ref() != Some(&device) {
+            if !view.control.is_opening(&device, number) {
                 return;
             }
             view.control.opening = None;
@@ -363,6 +441,9 @@ impl Settings {
     /// Allows the key the card shows, by its full id. What is said of a failure is what the host
     /// says of that key when it is asked again.
     fn allow_control(&mut self, device: String, key: String, cx: &mut Context<Self>) {
+        if self.refuse_unconnected(cx) {
+            return;
+        }
         if std::mem::replace(&mut self.control.busy, true) {
             return;
         }
@@ -432,32 +513,45 @@ impl Settings {
     /// Makes a recovery code, which the host stores before it answers with it. Only this answer
     /// has it.
     fn make_control_code(&mut self, device: Named, cx: &mut Context<Self>) {
+        if self.refuse_unconnected(cx) {
+            return;
+        }
         if std::mem::replace(&mut self.control.busy, true) {
             return;
         }
         self.control.error = None;
         self.control.refused = None;
-        self.control.sheet = None;
+        self.control.show(Sheet::Making(device.clone()));
         cx.notify();
         let drops = self.bridge.drops();
-        let made = self.bridge.ask(ask::control_make_code(device.id.clone()));
+        // Before it is sent, so that nothing that becomes of this page loses it. It goes once the
+        // code was seen, or none was made.
+        let unseen = cx.default_global::<CodesUnseen>();
+        let before = !unseen.0.insert(device.id.clone());
+        let bridge = self.bridge.clone();
+        let made = bridge.ask(ask::control_make_code(device.id.clone()));
         cx.spawn(async move |this, cx| {
             let made = match made {
                 Ok(made) => made.await,
                 Err(error) => Err(error),
             };
+            let lost = bridge.drops() != drops;
+            if made.is_err() && !lost && !before {
+                cx.update(|cx| cx.default_global::<CodesUnseen>().0.remove(&device.id));
+            }
             let _ = this.update(cx, |view, cx| {
                 view.control.busy = false;
-                let lost = view.bridge.drops() != drops;
+                view.control.sheet = None;
                 match made {
-                    _ if view.driving.remote.is_some() => {}
-                    Ok(code) => view.control.sheet = Some(Sheet::Code(device, code)),
+                    Ok(code) => {
+                        view.control.show(Sheet::Code(device, code));
+                    }
                     Err(error) if lost => {
                         view.control.error =
                             Some(format!("{} {}", words::sentence(&error), words::CODE_LOST));
                     }
                     Err(error) if words::was_not_stored(&error) => {
-                        view.control.sheet = Some(Sheet::CodeNotMade(device));
+                        view.control.show(Sheet::CodeNotMade(device));
                     }
                     Err(error) => {
                         view.control.refused = Some(Refused {
@@ -467,6 +561,7 @@ impl Settings {
                         });
                     }
                 }
+                view.turn_if_asked(cx);
                 view.refresh_control(cx);
                 cx.notify();
             });
@@ -474,9 +569,60 @@ impl Settings {
         .detach();
     }
 
+    /// The human has the code.
+    fn saved_control_code(&mut self, cx: &mut Context<Self>) {
+        if let Some(Sheet::Code(device, _)) = self.control.sheet.take() {
+            cx.default_global::<CodesUnseen>().0.remove(&device.id);
+        }
+        self.turn_if_asked(cx);
+        cx.notify();
+    }
+
+    /// Turns to the Mac that was selected meanwhile, once no code is left by that.
+    fn turn_if_asked(&mut self, cx: &mut Context<Self>) {
+        if !self.control.holds_code() && std::mem::take(&mut self.control.turning) {
+            cx.defer(Self::host_selected);
+        }
+    }
+
+    /// Whether Settings stays with its Mac although another was selected.
+    pub(super) fn stays_for_code(&mut self) -> bool {
+        self.control.turning = self.control.holds_code();
+        self.control.turning
+    }
+
+    /// Whether a press is not a double click's second, which was meant for what was there.
+    fn is_press(event: &ClickEvent) -> bool {
+        match event {
+            ClickEvent::Mouse(click) => click.down.click_count < 2 && click.up.click_count < 2,
+            event => event.click_count() < 2,
+        }
+    }
+
+    /// Whether the code's sheet was drawn long enough for its button. The first draw of it starts
+    /// that time.
+    fn code_was_read(&self, cx: &mut Context<Self>) -> bool {
+        let (sheet, now) = (self.control.sheets, cx.background_executor().now());
+        if let Some((drawn, at)) = self.control.code_drawn.get()
+            && drawn == sheet
+        {
+            return now.duration_since(at) >= READ_FIRST;
+        }
+        self.control.code_drawn.set(Some((sheet, now)));
+        cx.spawn(async move |this, cx| {
+            cx.background_executor().timer(READ_FIRST).await;
+            let _ = this.update(cx, |_, cx| cx.notify());
+        })
+        .detach();
+        false
+    }
+
     /// Turns the switch on, and only once that was saved sets each device of `chosen` to Not
     /// required. They are sent whatever becomes of the page.
     fn require_control(&mut self, chosen: HashSet<String>, cx: &mut Context<Self>) {
+        if self.refuse_unconnected(cx) {
+            return;
+        }
         if std::mem::replace(&mut self.control.busy, true) {
             return;
         }
@@ -484,6 +630,7 @@ impl Settings {
         cx.notify();
         let bridge = self.bridge.clone();
         let number = self.control.asks.next();
+        let turn = self.turn;
         cx.spawn(async move |this, cx| {
             let (mut answer, refusal) = match send(&bridge, ask::control_set_required(true)).await {
                 Ok(access) => (Ok(access), String::new()),
@@ -502,6 +649,9 @@ impl Settings {
                 answer = send(&bridge, ask::control_access()).await;
             }
             let _ = this.update(cx, |view, cx| {
+                if view.turn != turn {
+                    return;
+                }
                 let form = &mut view.control;
                 form.busy = false;
                 form.sheet = None;
@@ -520,10 +670,8 @@ impl Settings {
 
     fn still_off(&mut self, refusal: String, chosen: HashSet<String>) {
         match NeedsFirst::of(&refusal) {
-            Some(first) => self.control.sheet = Some(Sheet::Refused(first)),
-            None if refusal == SWITCH_STILL_OFF => {
-                self.control.sheet = Some(Sheet::StillOff(chosen))
-            }
+            Some(first) => self.control.show(Sheet::Refused(first)),
+            None if refusal == SWITCH_STILL_OFF => self.control.show(Sheet::StillOff(chosen)),
             None => self.control.error = Some(words::sentence(&refusal)),
         }
     }
@@ -568,6 +716,9 @@ impl Settings {
     }
 
     fn exempt_control(&mut self, device: Named, cx: &mut Context<Self>) {
+        if self.refuse_unconnected(cx) {
+            return;
+        }
         self.control.sheet = None;
         let exempt = ask::control_exempt(device.id.clone(), true);
         self.change_control(exempt, cx, move |view, result, _| {
@@ -589,18 +740,25 @@ impl Settings {
         });
     }
 
-    /// Whether the device has a Face ID key, so that View only and Remove ask first.
-    fn has_control_key(&self, device: &str) -> bool {
+    /// Whether the device has a Face ID key or may have one, so that View only and Remove ask
+    /// first.
+    fn may_have_control_key(&self, device: &str) -> bool {
+        let access = self.control.access.as_ref();
+        let readable = access.is_some_and(|access| {
+            access.switch_problem != Some(ControlSwitchProblem::Unreadable) && !self.key_unread()
+        });
         let device = self.control.device(device);
-        device.is_some_and(|device| device.key_id.is_some())
+        !readable || device.is_none_or(|device| device.key_id.is_some())
     }
 
     /// Sets the device's level as its row's button says.
     pub(super) fn set_level(&mut self, device: &str, level: AccessLevel, cx: &mut Context<Self>) {
+        let paired = (self.remote.as_ref())
+            .and_then(|remote| remote.devices.iter().find(|paired| paired.id == device));
         let lowers = level == AccessLevel::ViewOnly
-            && (self.control.device(device)).is_some_and(|d| d.level == AccessLevel::Control);
-        if lowers && self.has_control_key(device) {
-            let named = self.control.named(device);
+            && paired.is_none_or(|paired| paired.level == AccessLevel::Control);
+        if lowers && self.may_have_control_key(device) {
+            let named = self.named_paired(device);
             return self.ask_first(Take::ViewOnly, named, cx);
         }
         self.ask_remote(ask::set_device_level(device.into(), level), cx);
@@ -608,23 +766,35 @@ impl Settings {
 
     /// Removes the device as its row's button says.
     pub(super) fn remove(&mut self, device: &str, cx: &mut Context<Self>) {
-        if self.has_control_key(device) {
-            let named = self.control.named(device);
+        if self.may_have_control_key(device) {
+            let named = self.named_paired(device);
             return self.ask_first(Take::Remove, named, cx);
         }
         self.ask_remote(ask::remove_device(device.into()), cx);
     }
 
+    /// The device as its row names it, where the access does not list it.
+    fn named_paired(&self, id: &str) -> Named {
+        let devices = self.remote.as_ref().map_or(&[][..], |r| &r.devices);
+        match (self.control.device(id), devices.iter().find(|d| d.id == id)) {
+            (None, Some(paired)) => Named {
+                id: id.into(),
+                name: ShownName::of(&paired.name, id),
+            },
+            _ => self.control.named(id),
+        }
+    }
+
     /// Removes it from a card that says what it has, which asks first as its row does.
     fn remove_named(&mut self, device: Named, cx: &mut Context<Self>) {
-        match self.has_control_key(&device.id) {
+        match self.may_have_control_key(&device.id) {
             true => self.ask_first(Take::Remove, device, cx),
             false => self.remove_device(device, cx),
         }
     }
 
     fn ask_first(&mut self, take: Take, device: Named, cx: &mut Context<Self>) {
-        self.control.sheet = Some(Sheet::Take(take, device));
+        self.control.show(Sheet::Take(take, device));
         cx.notify();
     }
 
@@ -657,15 +827,16 @@ impl Settings {
         cx.notify();
         let bridge = self.bridge.clone();
         let number = self.control.asks.next();
+        let turn = self.turn;
         cx.spawn(async move |this, cx| {
             let taken = send(&bridge, ask).await;
             let remote = send(&bridge, ask::remote_access()).await;
             let access = send(&bridge, ask::control_access()).await;
             let _ = this.update(cx, |view, cx| {
-                view.control.busy = false;
-                if view.driving.remote.is_some() {
+                if view.turn != turn {
                     return;
                 }
+                view.control.busy = false;
                 if let Ok(remote) = remote {
                     view.remote = Some(remote);
                 }
@@ -684,8 +855,8 @@ impl Settings {
     pub(super) fn control_sheet_is_open(&self) -> bool {
         self.control.sheet.is_some()
     }
-    pub(super) fn recovery_code_is_shown(&self) -> bool {
-        matches!(self.control.sheet, Some(Sheet::Code(..)))
+    pub(super) fn holds_recovery_code(&self) -> bool {
+        self.control.holds_code()
     }
 
     /// Closes an open question, and says whether one was open. The recovery code stays: it can't
@@ -693,7 +864,7 @@ impl Settings {
     pub(super) fn dismiss_control_sheet(&mut self) -> bool {
         match self.control.sheet {
             None => false,
-            Some(Sheet::Code(..)) => true,
+            Some(Sheet::Making(_) | Sheet::Code(..)) => true,
             Some(_) => {
                 self.control.sheet = None;
                 true

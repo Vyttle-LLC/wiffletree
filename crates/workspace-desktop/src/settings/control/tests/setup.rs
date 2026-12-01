@@ -396,6 +396,57 @@ fn the_code_is_drawn_only_while_it_is_in_force(cx: &mut TestAppContext) {
     assert!(view.read_with(cx, |view, _| view.control.qr.is_none()));
 }
 
+/// Each code voids the one before it, so only the last is drawn.
+#[gpui::test]
+fn of_two_codes_opened_at_once_the_last_is_drawn(cx: &mut TestAppContext) {
+    let (mac, home) = (Mac::start(), tempfile::tempdir().unwrap());
+    let phone = mac.paired("iPhone");
+    let (view, cx) = page(&mac, &home, cx);
+    let open = |cx: &mut VisualTestContext| {
+        view.update(cx, |view, cx| view.open_control_code(phone.device.id(), cx));
+        // The host has answered, and the page has not heard it.
+        mac.ask(ask::control_access());
+    };
+    open(cx);
+    mac.pass(Duration::from_millis(113));
+    open(cx);
+    until("the code", cx, |cx| shows("control-code", cx));
+    let ends = listed(&mac, &phone).setup.unwrap().expires_at;
+    let drawn = view.read_with(cx, |view, _| view.control.qr.as_ref().unwrap().1.expires_at);
+    assert!((ends - drawn).abs() < 50, "{ends} {drawn}");
+}
+
+#[gpui::test]
+fn a_code_another_app_opened_a_moment_later_takes_this_one_away(cx: &mut TestAppContext) {
+    let (mac, home) = (Mac::start(), tempfile::tempdir().unwrap());
+    let phone = mac.paired("iPhone");
+    let (view, cx) = page(&mac, &home, cx);
+    do_click(&view, named("control-set-up", &phone), cx);
+    assert!(shows("control-code", cx));
+    let ends = listed(&mac, &phone).setup.unwrap().expires_at;
+    mac.ask(ask::control_enroll_open(phone.device.id()));
+    let later = listed(&mac, &phone).setup.unwrap().expires_at;
+    mac.pass(Duration::from_millis(
+        (113 - (later - ends).min(113)) as u64,
+    ));
+    mac.ask(ask::control_enroll_open(phone.device.id()));
+    follow("the code to go", &view, cx, |cx| !shows("control-code", cx));
+}
+
+#[gpui::test]
+fn cancel_voids_the_code_whatever_else_is_on_its_way(cx: &mut TestAppContext) {
+    let (mac, home) = (Mac::start(), tempfile::tempdir().unwrap());
+    let phone = mac.paired("iPhone");
+    let (view, cx) = page(&mac, &home, cx);
+    do_click(&view, named("control-set-up", &phone), cx);
+    view.update(cx, |view, _| view.control.busy = true);
+    click(named("control-cancel", &phone), cx);
+    until("the code to be closed", cx, |_| {
+        listed(&mac, &phone).setup.is_none()
+    });
+    assert!(!shows("control-code", cx));
+}
+
 #[gpui::test]
 fn the_page_s_own_clock_takes_the_code_away_too(cx: &mut TestAppContext) {
     let (mac, home) = (Mac::start(), tempfile::tempdir().unwrap());
@@ -478,6 +529,7 @@ fn no_key_takes_the_recovery_code_away_before_it_was_saved(cx: &mut TestAppConte
         press(key, cx);
         assert_eq!(code_shown(&view, cx), Some(code.clone()), "{key}");
     }
+    read_it(cx);
     // At each place Tab reaches, from the start: only its one button closes it.
     let device = view.read_with(cx, |view, _| view.control.named(&phone.device.id()));
     let mut closed = 0;

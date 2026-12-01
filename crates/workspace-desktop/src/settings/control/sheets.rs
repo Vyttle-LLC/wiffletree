@@ -1,6 +1,6 @@
 //! What Face ID for Control asks over the page, and the recovery code. Nothing here is answered by
 //! a key press, and no way out of the code's sheet turns the switch on.
-use super::rows::{acts, device_button, heading, named_button, row, runs};
+use super::rows::{acts, heading, named_button, row, runs};
 use super::*;
 use crate::control_words::{Heading, Question, Runs};
 use gpui_component::button::{Button, ButtonVariants};
@@ -19,6 +19,17 @@ fn sheet(p: Palette) -> Div {
         .border_color(p.edge)
         .bg(p.surface)
         .shadow_lg()
+}
+/// What a sheet holds between its title and its buttons, which are in reach in a low window too.
+fn scrolled(id: &'static str, window: &Window) -> Stateful<Div> {
+    let room = (window.viewport_size().height - px(320.)).max(px(120.));
+    div()
+        .id(id)
+        .max_h(room)
+        .overflow_y_scroll()
+        .flex()
+        .flex_col()
+        .gap_3()
 }
 fn sheet_title(text: &Heading, p: Palette) -> Div {
     div()
@@ -45,9 +56,10 @@ impl Settings {
             Sheet::StillOff(chosen) => {
                 let chosen = chosen.clone();
                 self.question_sheet(&words::still_off(), words::CLOSE, p, cx, |act, cx| {
-                    act.primary().on_click(
-                        cx.listener(move |view, _, _, cx| view.require_control(chosen.clone(), cx)),
-                    )
+                    let require = move |view: &mut Self, cx: &mut Context<Self>| {
+                        view.require_control(chosen.clone(), cx)
+                    };
+                    act.primary().on_click(self.pressed(cx, require))
                 })
             }
             Sheet::Refused(first) => self.refused_sheet(access?, *first, p, cx),
@@ -55,18 +67,16 @@ impl Settings {
                 let question = words::turn_off(access?, self.mac());
                 self.question_sheet(&question, words::CANCEL, p, cx, |act, cx| {
                     act.danger()
-                        .on_click(cx.listener(|view, _, _, cx| view.no_longer_require_control(cx)))
+                        .on_click(self.pressed(cx, |view, cx| view.no_longer_require_control(cx)))
                 })
             }
             Sheet::Take(take, device) => {
                 let (take, named) = (*take, device.clone());
                 let question = words::question(take, device);
                 self.question_sheet(&question, words::CANCEL, p, cx, |act, cx| {
-                    act.danger().on_click(
-                        cx.listener(move |view, _, _, cx| {
-                            view.answer_take(take, named.clone(), cx)
-                        }),
-                    )
+                    act.danger().on_click(self.pressed(cx, move |view, cx| {
+                        view.answer_take(take, named.clone(), cx)
+                    }))
                 })
             }
             Sheet::NewCode(device) => {
@@ -75,9 +85,36 @@ impl Settings {
             Sheet::CodeNotMade(device) => {
                 self.code_sheet(&words::code_not_made(device), words::CLOSE, device, p, cx)
             }
-            Sheet::Code(device, code) => self.shown_code_sheet(device, code, p, cx),
+            Sheet::Making(device) => sheet(p)
+                .child(sheet_title(&words::face_id_for(device), p))
+                .child(
+                    row()
+                        .justify_center()
+                        .debug_selector(|| "control-making".into())
+                        .child(ui::Spinner::new()),
+                ),
+            Sheet::Code(device, code) => self.shown_code_sheet(device, code, p, window, cx),
         };
         Some(sheet.debug_selector(|| "control-sheet".into()))
+    }
+
+    /// A button of this sheet's alone, so that a press that began before the sheet was drawn, on
+    /// whatever was there, is not one of it.
+    fn sheet_button(&self, name: String) -> Button {
+        let id = format!("{name}-{}", self.control.sheets);
+        button(SharedString::from(id)).debug_selector(move || name)
+    }
+    /// What the button does, for a press that is one.
+    fn pressed(
+        &self,
+        cx: &Context<Self>,
+        act: impl Fn(&mut Self, &mut Context<Self>) + 'static,
+    ) -> impl Fn(&ClickEvent, &mut Window, &mut App) + 'static {
+        cx.listener(move |view, event, _, cx| {
+            if Self::is_press(event) {
+                act(view, cx);
+            }
+        })
     }
 
     fn close_button(&self, label: &'static str, cx: &mut Context<Self>) -> Button {
@@ -97,7 +134,8 @@ impl Settings {
         cx: &mut Context<Self>,
         act: impl FnOnce(Button, &mut Context<Self>) -> Button,
     ) -> Div {
-        let button = named_button("control-sheet-act")
+        let button = self
+            .sheet_button("control-sheet-act".into())
             .label(question.act)
             .disabled(self.control.busy);
         let act = act(button, cx);
@@ -117,9 +155,10 @@ impl Settings {
     ) -> Div {
         let device = device.clone();
         self.question_sheet(question, close, p, cx, |act, cx| {
-            act.primary().on_click(
-                cx.listener(move |view, _, _, cx| view.make_control_code(device.clone(), cx)),
-            )
+            let make = self.pressed(cx, move |view, cx| {
+                view.make_control_code(device.clone(), cx)
+            });
+            act.primary().on_click(make)
         })
     }
 
@@ -150,10 +189,11 @@ impl Settings {
                     let option = |name: &str, label: &'static str, on: bool, exempts: bool| {
                         let id = choice.device.id.clone();
                         let name = format!("{name}-{id}");
-                        segment(SharedString::from(name.clone()), label, on)
+                        let own = format!("{name}-{}", self.control.sheets);
+                        segment(SharedString::from(own), label, on)
                             .debug_selector(move || name)
                             .on_click(
-                                cx.listener(move |view, _, _, cx| view.choose(&id, exempts, cx)),
+                                self.pressed(cx, move |view, cx| view.choose(&id, exempts, cx)),
                             )
                     };
                     div()
@@ -180,20 +220,13 @@ impl Settings {
             .map(|said| runs(said, p))
             .collect();
         let chosen = chosen.clone();
-        let require = named_button("control-sheet-act")
+        let require = self
+            .sheet_button("control-sheet-act".into())
             .primary()
             .label(words::REQUIRE)
             .disabled(self.control.busy)
-            .on_click(cx.listener(move |view, _, _, cx| view.require_control(chosen.clone(), cx)));
-        // The whole of it is in reach in a low window too.
-        let room = (window.viewport_size().height - px(320.)).max(px(120.));
-        let body = div()
-            .id("control-turn-on")
-            .max_h(room)
-            .overflow_y_scroll()
-            .flex()
-            .flex_col()
-            .gap_3()
+            .on_click(self.pressed(cx, move |view, cx| view.require_control(chosen.clone(), cx)));
+        let body = scrolled("control-turn-on", window)
             .child(hint(words::TURN_ON_CHOOSE, p))
             .child(
                 div()
@@ -244,10 +277,10 @@ impl Settings {
             },
         };
         let next = device.map(|device| {
-            named_button("control-sheet-act")
+            self.sheet_button("control-sheet-act".into())
                 .primary()
                 .label(first.label(&device))
-                .on_click(cx.listener(move |view, _, _, cx| {
+                .on_click(self.pressed(cx, move |view, cx| {
                     view.control.sheet = None;
                     match first {
                         NeedsFirst::RecoveryCode => view.make_control_code(device.clone(), cx),
@@ -272,6 +305,7 @@ impl Settings {
         device: &Named,
         code: &ControlCode,
         p: Palette,
+        window: &Window,
         cx: &mut Context<Self>,
     ) -> Div {
         let code = match automation::listening() {
@@ -286,22 +320,26 @@ impl Settings {
                 // whatever reads the screen aloud.
                 .children(words::code_lines(&code.code).map(|line| div().child(line))),
         };
+        let name = format!("control-saved-code-{}", device.id);
+        let saved = match self.code_was_read(cx) {
+            true => {
+                let saved = self.pressed(cx, |view, cx| view.saved_control_code(cx));
+                self.sheet_button(name).primary().on_click(saved)
+            }
+            // Another button than the one to come, so that no press of it is that one's.
+            false => button("control-code-unread")
+                .debug_selector(move || name)
+                .disabled(true),
+        };
         let keep: [Runs; 3] = words::keep_code();
         sheet(p)
             .child(sheet_title(&words::save_code(device), p))
-            .child(hint(words::CODE_IS_FOR, p))
-            .child(div().p_3().rounded_lg().bg(p.base).child(code))
-            .children(keep.iter().map(|said| runs(said, p)))
             .child(
-                acts().child(
-                    device_button("control-saved-code", &device.id)
-                        .primary()
-                        .label(words::SAVED_IT)
-                        .on_click(cx.listener(|view, _, _, cx| {
-                            view.control.sheet = None;
-                            cx.notify();
-                        })),
-                ),
+                scrolled("control-code-words", window)
+                    .child(hint(words::CODE_IS_FOR, p))
+                    .child(div().p_3().rounded_lg().bg(p.base).child(code))
+                    .children(keep.iter().map(|said| runs(said, p))),
             )
+            .child(acts().child(saved.label(words::SAVED_IT)))
     }
 }
