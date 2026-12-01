@@ -27,6 +27,8 @@ pub(super) struct ControlForm {
     /// When `access` came, by this Mac's clock and by one that setting it does not move.
     received: Option<(i64, Instant)>,
     asks: Asks,
+    /// The connection was seen to be lost, and the host not asked since.
+    lost: bool,
     /// The code shown and the device it is for. Never logged, copied or kept.
     qr: Option<(String, PhoneQr)>,
     /// The device whose code is on its way.
@@ -261,10 +263,13 @@ impl Settings {
         }
         if !self.bridge.connected() {
             self.control.access = None;
+            self.control.lost = true;
             return cx.notify();
         }
-        // It may be another host, which may not have its key: as when the page opens.
-        if reconnected {
+        // It may be another host, which may not have its key: as when the page opens. The same
+        // one goes on with its events and sends no resync, and what it said was let go.
+        let lost = std::mem::take(&mut self.control.lost);
+        if reconnected || lost {
             return self.ask_remote(ask::remote_access(), cx);
         }
         let devices = (self.control.access.as_ref()).map_or(&[][..], |access| &access.devices);

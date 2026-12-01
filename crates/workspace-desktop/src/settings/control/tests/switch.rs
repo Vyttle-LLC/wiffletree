@@ -586,6 +586,73 @@ fn a_key_that_keeps_failing_is_read_once_at_the_start_and_then_only_for_a_click(
     assert!(shows("control-off-for-now", cx) && shows("control-save-off", cx));
 }
 
+/// Its own asking is not what it asks again for, whatever the host has.
+#[gpui::test]
+fn an_open_page_at_rest_asks_nothing(cx: &mut TestAppContext) {
+    for set_up in [false, true] {
+        let (mac, home) = (Mac::start(), tempfile::tempdir().unwrap());
+        if set_up {
+            ready(&mac, "iPhone");
+            require(&mac, true);
+        }
+        let (view, window) = page(&mac, &home, cx);
+        let ticks = |count: usize, window: &mut VisualTestContext| {
+            for _ in 0..count {
+                tick(&view, window);
+                std::thread::sleep(Duration::from_millis(50));
+            }
+        };
+        // What was announced before it opened is answered first.
+        ticks(20, window);
+        let asked = |mac: &Mac| mac.bridge.sent(|c| matches!(c, Command::ControlAccess));
+        let before = asked(&mac);
+        ticks(40, window);
+        assert_eq!(asked(&mac), before, "set up: {set_up}");
+        require(&mac, false);
+        mac.ask(ask::set_remote_access(false));
+        follow("what changed", &view, window, |_| asked(&mac) > before);
+    }
+}
+
+/// The host went on running, so the app's events go on and it is not told that any were lost.
+#[gpui::test]
+fn the_switch_is_drawn_again_once_the_connection_is_back(cx: &mut TestAppContext) {
+    for (key_fails, remote_on) in [(true, true), (false, false), (false, true)] {
+        let (mut mac, home) = (Mac::start(), tempfile::tempdir().unwrap());
+        ready(&mac, "iPhone");
+        require(&mac, true);
+        if !remote_on {
+            mac.ask(ask::set_remote_access(false));
+        }
+        mac.key_fails.store(key_fails, Ordering::SeqCst);
+        mac.restart(|_| {});
+        let (view, window) = page(&mac, &home, cx);
+        follow("the switch", &view, window, |cx| {
+            shows("control-switch-on", cx)
+        });
+        for _ in 0..10 {
+            tick(&view, window);
+            std::thread::sleep(Duration::from_millis(50));
+        }
+        mac.cut();
+        follow("the loss", &view, window, |cx| {
+            view.read_with(cx, |view, _| view.control.access.is_none())
+        });
+        follow("the switch again", &view, window, |cx| {
+            shows("control-switch-on", cx)
+        });
+        let reads = mac.key_reads.load(Ordering::SeqCst);
+        for _ in 0..20 {
+            tick(&view, window);
+            std::thread::sleep(Duration::from_millis(50));
+        }
+        let after = mac.key_reads.load(Ordering::SeqCst);
+        assert!(after <= reads + 2, "it is asked once: {reads} {after}");
+        turn_off_by_the_page(&view, window);
+        assert!(!required(&mac), "key fails: {key_fails}, on: {remote_on}");
+    }
+}
+
 #[gpui::test]
 fn with_nothing_of_face_id_a_key_that_fails_shows_only_that(cx: &mut TestAppContext) {
     let (mut mac, home) = (Mac::start(), tempfile::tempdir().unwrap());
