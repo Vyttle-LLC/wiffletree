@@ -1,14 +1,15 @@
 //! A button that takes a press only once it has stood at one place for a while with nothing over
 //! it. What was pressed before is meant for what was there before: another button came there, or
 //! what covered it went. Its place is measured where it is drawn, whatever moved it.
+use crate::dialogs;
 use gpui::{
-    App, Bounds, Context, FocusHandle, Hitbox, HitboxBehavior, InteractiveElement as _,
-    IntoElement as _, ParentElement as _, Pixels, Stateful, Styled as _, WeakEntity, Window,
-    canvas, div, point, px,
+    App, Bounds, Context, Hitbox, HitboxBehavior, InteractiveElement as _, IntoElement as _,
+    ParentElement as _, Pixels, Stateful, Styled as _, WeakEntity, Window, canvas, div, point, px,
 };
 use std::{
     cell::{Cell, RefCell},
     collections::HashMap,
+    rc::Weak,
     time::{Duration, Instant},
 };
 
@@ -33,6 +34,10 @@ impl Standing {
     pub(crate) fn next_frame(&self) {
         let mut buttons = self.buttons.borrow_mut();
         buttons.retain(|_, stood| std::mem::take(&mut stood.drawn));
+    }
+    /// What has stood until now counts no more: all that is drawn next stands anew.
+    pub(crate) fn begin_anew(&self) {
+        self.buttons.borrow_mut().clear();
     }
     /// The number of this stand, once it has lasted for `long`.
     pub(crate) fn stood(&self, key: &str, long: Duration, now: Instant) -> Option<u64> {
@@ -62,10 +67,10 @@ impl Standing {
     }
 }
 
-/// Whether another dialog than the one `within` is of is open: it takes the presses on all that is
-/// under it, and the window's focus with them.
-pub(crate) fn is_under_a_dialog(within: &FocusHandle, window: &Window, cx: &App) -> bool {
-    window.focused(cx).is_some() && !within.contains_focused(window, cx)
+/// Whether another dialog is open over `within`: it takes the presses on all that is under it.
+fn is_under_a_dialog(within: &Weak<()>, window: &Window, cx: &App) -> bool {
+    let topmost = dialogs::topmost(window, cx);
+    !topmost.is_some_and(|topmost| topmost.ptr_eq(within))
 }
 
 /// Whether all of the button is in view with nothing over it that takes a press. A dialog's
@@ -85,11 +90,11 @@ fn is_free(hitbox: &Hitbox, window: &Window) -> bool {
 
 /// Draws `button`, and measures it for the view's `standing` each time it is drawn. The view is
 /// drawn again when a stand begins or ends, and when it has lasted for `long`. `within`: the
-/// dialog's that it is in, if it is in one.
+/// dialog that it is in, if it is in one.
 pub(crate) fn measured<V: 'static>(
     key: String,
     long: Duration,
-    within: Option<FocusHandle>,
+    within: Option<Weak<()>>,
     button: impl gpui::IntoElement,
     standing: fn(&V) -> &Standing,
     cx: &Context<V>,

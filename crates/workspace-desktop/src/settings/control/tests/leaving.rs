@@ -159,6 +159,81 @@ fn says_lost_now(view: &Entity<Settings>, phone: &Phone, cx: &mut VisualTestCont
     says_lost(view, phone, cx)
 }
 
+/// View only was sent before the loss. What is read after it comes before or after what the page
+/// asked itself on the new connection.
+#[gpui::test]
+fn view_only_confirmed_as_the_connection_drops_leaves_the_page_current(cx: &mut TestAppContext) {
+    for page_first in [true, false] {
+        let (mac, home) = (Mac::start(), tempfile::tempdir().unwrap());
+        let phone = ready(&mac, "iPhone");
+        let (view, window) = page(&mac, &home, cx);
+        let device = view.read_with(window, |view, _| view.control.named(&phone.device.id()));
+        let before = mac.bridge.drops();
+        view.update(window, |view, cx| view.lower_device(device, cx));
+        window.run_until_parked();
+        mac.cut();
+        while mac.bridge.drops() == before || mac.bridge.ask_now(ask::control_access()).is_err() {
+            std::thread::sleep(Duration::from_millis(1));
+        }
+        if page_first {
+            // Nothing of the page ran since, so this is sent before what View only reads.
+            view.update(window, |view, cx| view.tick_control(cx));
+        }
+        until("View only", window, |cx| {
+            view.read_with(cx, |view, _| !view.control.busy)
+        });
+        // The answers that are on their way.
+        std::thread::sleep(Duration::from_millis(200));
+        window.run_until_parked();
+        if !page_first {
+            follow("the page", &view, window, |cx| {
+                view.read_with(cx, |view, _| view.mac().current)
+            });
+        }
+        assert!(
+            view.read_with(window, |view, _| view.mac().current),
+            "{page_first}"
+        );
+        assert!(view.read_with(window, |view, _| view.remote.is_some()));
+    }
+}
+
+/// One of an earlier connection changes nothing once there is one of a later.
+#[gpui::test]
+fn an_answer_of_an_earlier_connection_is_refused(cx: &mut TestAppContext) {
+    let (mac, home) = (Mac::start(), tempfile::tempdir().unwrap());
+    let (view, cx) = page(&mac, &home, cx);
+    view.update(cx, |view, _| {
+        let answer = view.remote.clone().unwrap();
+        let of = |name: &str| RemoteAccess {
+            host_name: name.into(),
+            ..answer.clone()
+        };
+        view.keep_remote(of("Later"), 5);
+        view.keep_remote(of("Earlier"), 4);
+        assert_eq!((view.host_shown().as_str(), view.remote_of), ("Later", 5));
+        view.keep_remote(of("The same"), 5);
+        assert_eq!(view.host_shown(), "The same");
+        // With none, as when the page turned to another Mac, any is kept.
+        view.remote = None;
+        view.keep_remote(of("Another"), 0);
+        assert_eq!((view.host_shown().as_str(), view.remote_of), ("Another", 0));
+        view.keep_remote(of("Later"), 5);
+    });
+    // Nor does an error of an earlier one take the later one's answer.
+    view.update(cx, |view, cx| {
+        view.ask_remote(
+            ask::set_device_level("none".into(), AccessLevel::ViewOnly),
+            cx,
+        )
+    });
+    until("the error", cx, |cx| {
+        view.read_with(cx, |view, _| view.remote_error.is_some())
+    });
+    let held = view.read_with(cx, |view, _| view.host_shown());
+    assert_eq!(held, "Later");
+}
+
 /// Seen lost and back within a tick, it is asked anew before anything is given.
 #[gpui::test]
 fn what_gives_is_refused_until_the_page_has_asked_after_a_lost_connection(cx: &mut TestAppContext) {

@@ -2,6 +2,7 @@
 //! needs to see what it is for.
 use super::pressing::{down, press, up};
 use super::*;
+use crate::dialogs::Dialogs as _;
 use gpui::{Pixels, Point, point, px, size};
 use gpui_component::WindowExt as _;
 use workspace_core::pairing::KeyPair;
@@ -320,27 +321,220 @@ fn an_allow_that_was_gone_for_a_frame_stands_anew(cx: &mut TestAppContext) {
     takes_none_until_it_stood(&mac, &phone, &view, cx);
 }
 
-/// Nothing lists what can be over it.
-#[gpui::test]
-fn an_allow_that_another_dialog_was_over_stands_anew(cx: &mut TestAppContext) {
-    let (mac, home) = (Mac::start(), tempfile::tempdir().unwrap());
+/// The question in Settings as the app opens it, a dialog over the main window.
+fn asked_in_a_dialog<'a>(
+    mac: &Mac,
+    home: &tempfile::TempDir,
+    cx: &'a mut TestAppContext,
+) -> (Entity<Settings>, Phone, &'a mut VisualTestContext) {
     let mut phone = mac.paired("iPhone");
-    phone.offer_control(&mac);
-    let (view, cx) = super::unsaved::over_the_window(&mac, &home, cx);
+    phone.offer_control(mac);
+    let (view, cx) = super::unsaved::over_the_window(mac, home, cx);
     mac.settle();
     follow("the question", &view, cx, |cx| shows(allow(&phone), cx));
+    (view, phone, cx)
+}
+
+/// Nothing lists what can be over it, and the focus does not tell it.
+fn another_dialog_was_over_it(focus: &str, cx: &mut TestAppContext) {
+    let (mac, home) = (Mac::start(), tempfile::tempdir().unwrap());
+    let (view, phone, cx) = asked_in_a_dialog(&mac, &home, cx);
     wait(2100, cx);
-    cx.update(|window, cx| window.open_dialog(cx, |dialog, _, _| dialog.title("Over it")));
+    let of_settings = cx.update(|window, cx| window.focused(cx));
+    cx.update(|window, cx| {
+        window.show_dialog(cx, |dialog, _, _| dialog.title("Over it"));
+        match focus {
+            "blurred" => window.blur(cx),
+            "on nothing drawn" => cx.focus_handle().focus(window, cx),
+            "on Settings" => of_settings.unwrap().focus(window, cx),
+            _ => assert_eq!(focus, "on it"),
+        }
+    });
     drawn(&view, cx);
     wait(2100, cx);
     cx.update(|window, cx| window.close_dialog(cx));
     drawn(&view, cx);
-    let here = at(&phone, cx);
-    press(here, 1, cx);
-    assert_eq!(allows(&mac), 0);
+    takes_none_until_it_stood(&mac, &phone, &view, cx);
+}
+#[gpui::test]
+fn an_allow_that_another_dialog_was_over_stands_anew(cx: &mut TestAppContext) {
+    another_dialog_was_over_it("on it", cx);
+}
+#[gpui::test]
+fn an_allow_under_a_dialog_with_no_focus_stands_anew(cx: &mut TestAppContext) {
+    another_dialog_was_over_it("blurred", cx);
+}
+#[gpui::test]
+fn an_allow_under_a_dialog_with_the_focus_on_nothing_drawn_stands_anew(cx: &mut TestAppContext) {
+    another_dialog_was_over_it("on nothing drawn", cx);
+}
+#[gpui::test]
+fn an_allow_under_a_dialog_with_the_focus_below_it_stands_anew(cx: &mut TestAppContext) {
+    another_dialog_was_over_it("on Settings", cx);
+}
+
+/// The focus stays on the input that Save takes away.
+#[gpui::test]
+fn allow_stands_once_the_assistant_was_renamed(cx: &mut TestAppContext) {
+    let (mac, home) = (Mac::start(), tempfile::tempdir().unwrap());
+    let (view, phone, cx) = asked_in_a_dialog(&mac, &home, cx);
+    until("the name", cx, |cx| {
+        view.read_with(cx, |view, _| view.host.is_some())
+    });
+    click("rename-assistant", cx);
+    cx.run_until_parked();
+    click("save-assistant-name", cx);
+    until("the rename", cx, |cx| {
+        view.read_with(cx, |view, _| !view.renaming_assistant)
+    });
+    drawn(&view, cx);
     wait(2100, cx);
     press(at(&phone, cx), 1, cx);
     assert_eq!(allows(&mac), 1);
+}
+
+/// What had the focus is drawn no more once the sheet has gone.
+#[gpui::test]
+fn allow_stands_once_a_sheet_took_a_focused_input_away(cx: &mut TestAppContext) {
+    let (mac, home) = (Mac::start(), tempfile::tempdir().unwrap());
+    let other = mac.control_phone("iPad");
+    let (view, phone, cx) = asked_in_a_dialog(&mac, &home, cx);
+    until("the name", cx, |cx| {
+        view.read_with(cx, |view, _| view.host.is_some())
+    });
+    click("rename-assistant", cx);
+    cx.run_until_parked();
+    draw(cx);
+    let device = view.read_with(cx, |view, _| view.control.named(&other.device.id()));
+    view.update(cx, |view, cx| view.make_control_code(device, cx));
+    let saved = named("control-saved-code", &other);
+    await_shown(saved, cx);
+    view.update(cx, |view, _| view.renaming_assistant = false);
+    do_click(&view, saved, cx);
+    wait(2100, cx);
+    press(at(&phone, cx), 1, cx);
+    assert_eq!(allows(&mac), 1);
+}
+
+/// Wherever it has to be put, all of it is in view once it is scrolled to. The name is of the
+/// greatest length that is shown.
+fn can_be_pressed(letter: &str, width: f32, cx: &mut TestAppContext) {
+    let (mut mac, home) = (Mac::start(), tempfile::tempdir().unwrap());
+    mac.name = letter.repeat(40);
+    mac.restart(|_| {});
+    let (view, phone, cx) = asked_in_a_dialog(&mac, &home, cx);
+    assert_eq!(view.read_with(cx, |view, _| view.host_shown()), mac.name);
+    cx.simulate_resize(size(px(width), px(600.)));
+    drawn(&view, cx);
+    view.update(cx, |view, cx| {
+        view.holding = None;
+        view.scroll.set_offset(point(px(0.), px(0.)));
+        cx.notify();
+    });
+    let below = at(&phone, cx).y - px(300.);
+    view.update(cx, |view, cx| {
+        view.scroll.set_offset(point(px(0.), -below));
+        cx.notify();
+    });
+    drawn(&view, cx);
+    let button = cx.debug_bounds(allow(&phone)).unwrap();
+    let card = cx.debug_bounds("control-request").unwrap();
+    let decline = cx.debug_bounds(named("control-decline", &phone)).unwrap();
+    assert!(button.left() > card.left() && button.right() < card.right());
+    assert!(button.top() > decline.bottom(), "a line of its own");
+    takes_none_until_it_stood(&mac, &phone, &view, cx);
+}
+#[gpui::test]
+fn allow_with_40_wide_letters_can_be_pressed_in_the_smallest_window(cx: &mut TestAppContext) {
+    can_be_pressed("W", 960., cx);
+}
+#[gpui::test]
+fn allow_with_40_wide_letters_can_be_pressed_in_a_wide_window(cx: &mut TestAppContext) {
+    can_be_pressed("W", 2400., cx);
+}
+#[gpui::test]
+fn allow_with_40_of_a_wide_script_can_be_pressed_in_the_smallest_window(cx: &mut TestAppContext) {
+    can_be_pressed("漢", 960., cx);
+}
+#[gpui::test]
+fn allow_with_40_of_a_wide_script_can_be_pressed_in_a_wide_window(cx: &mut TestAppContext) {
+    can_be_pressed("漢", 2400., cx);
+}
+
+/// Narrower than the app lets a window be: not even a line of its own holds the whole label.
+#[gpui::test]
+fn allow_whose_label_is_wider_than_its_line_can_be_pressed(cx: &mut TestAppContext) {
+    can_be_pressed("W", 800., cx);
+}
+
+/// The other buttons that hold a name: the switch's next step, and the sheet that refuses it.
+fn is_not_cut_off(selector: &str, has_key: bool, cx: &mut TestAppContext) {
+    for letter in ["W", "漢"] {
+        let (mac, home) = (Mac::start(), tempfile::tempdir().unwrap());
+        let name = letter.repeat(40);
+        let phone = match has_key {
+            true => mac.control_phone(&name),
+            false => mac.paired(&name),
+        };
+        let (view, window) = page(&mac, &home, cx);
+        await_shown(named(selector, &phone), window);
+        let button = window.debug_bounds(named(selector, &phone)).unwrap();
+        let card = window.debug_bounds("control-required-card").unwrap();
+        assert!(button.right() < card.right(), "{button:?} {card:?}");
+        assert!(button.left() > card.left(), "{button:?} {card:?}");
+        let text = window.debug_bounds("control-first-text").unwrap();
+        assert!(button.top() > text.bottom(), "{button:?} {text:?}");
+        let first = match has_key {
+            true => crate::control_words::NeedsFirst::RecoveryCode,
+            false => crate::control_words::NeedsFirst::FaceId,
+        };
+        view.update(window, |view, cx| {
+            view.control.show(Sheet::Refused(first));
+            cx.notify();
+        });
+        draw(window);
+        let act = window.debug_bounds("control-sheet-act").unwrap();
+        let sheet = window.debug_bounds("control-sheet").unwrap();
+        assert!(act.right() < sheet.right(), "{act:?} {sheet:?}");
+        assert!(act.left() > sheet.left(), "{act:?} {sheet:?}");
+        let close = window.debug_bounds("control-sheet-close").unwrap();
+        assert!(act.top() > close.bottom(), "{act:?} {close:?}");
+    }
+}
+#[gpui::test]
+fn set_up_of_a_long_name_is_not_cut_off(cx: &mut TestAppContext) {
+    is_not_cut_off("control-first", false, cx);
+}
+#[gpui::test]
+fn make_a_code_of_a_long_name_is_not_cut_off(cx: &mut TestAppContext) {
+    is_not_cut_off("control-first-code", true, cx);
+}
+
+/// The click that brings the window to the front is none, and what stood before it stands anew.
+#[gpui::test]
+fn a_click_that_brings_the_window_to_the_front_allows_nothing(cx: &mut TestAppContext) {
+    let (mac, home) = (Mac::start(), tempfile::tempdir().unwrap());
+    let (view, phone, cx) = asked_by_one(&mac, &home, cx);
+    wait(2100, cx);
+    let here = at(&phone, cx);
+    cx.simulate_event(gpui::MouseDownEvent {
+        position: here,
+        button: gpui::MouseButton::Left,
+        modifiers: Modifiers::default(),
+        click_count: 1,
+        first_mouse: true,
+    });
+    up(here, 1, cx);
+    assert_eq!(allows(&mac), 0, "the first click");
+    // Without the first click's mark, as a press that comes just after it.
+    cx.update(|window, _| window.activate_window());
+    cx.run_until_parked();
+    wait(2100, cx);
+    cx.deactivate_window();
+    wait(2100, cx);
+    cx.update(|window, _| window.activate_window());
+    cx.run_until_parked();
+    takes_none_until_it_stood(&mac, &phone, &view, cx);
 }
 
 /// One that is only partly in view does not stand.

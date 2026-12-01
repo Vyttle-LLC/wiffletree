@@ -54,6 +54,8 @@ pub(crate) struct Mac {
     /// Whether reading the host's key fails, and how often that was tried.
     pub(crate) key_fails: Arc<AtomicBool>,
     pub(crate) key_reads: Arc<AtomicU64>,
+    /// What the host calls itself from its next start on.
+    pub(crate) name: String,
     pub(crate) bridge: Bridge,
 }
 /// The app's connection, which passes through here for a test to cut as a host's end does, and to
@@ -134,6 +136,7 @@ impl Mac {
             gate: true,
             key_fails: Arc::default(),
             key_reads: Arc::default(),
+            name: "Studio Mac".into(),
             bridge: Bridge::unavailable(String::new()),
         };
         mac.serve();
@@ -161,7 +164,7 @@ impl Mac {
                     false => Ok(key.clone()),
                 }
             }),
-            name: Some("Studio Mac".into()),
+            name: Some(self.name.clone()),
             binary: binary.clone(),
             control: control::Options {
                 available: self.gate,

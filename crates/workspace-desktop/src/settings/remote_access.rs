@@ -209,8 +209,12 @@ fn last_connected(device: &PairedDevice) -> String {
 }
 
 impl Settings {
-    /// Keeps the host's answer to what was asked when the connection had dropped `drops` times.
+    /// Keeps the host's answer to what was asked when the connection had dropped `drops` times,
+    /// unless there is one of a later connection.
     pub(super) fn keep_remote(&mut self, remote: RemoteAccess, drops: u64) {
+        if self.remote.is_some() && drops < self.remote_of {
+            return;
+        }
         self.remote = Some(remote);
         self.remote_of = drops;
     }
@@ -247,7 +251,7 @@ impl Settings {
                     Err(error) => {
                         view.remote_error = Some(error);
                         // What an earlier host said is not this one's.
-                        if view.remote_of != drops {
+                        if view.remote_of < drops {
                             view.remote = None;
                         }
                     }

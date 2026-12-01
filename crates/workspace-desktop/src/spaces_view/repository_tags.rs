@@ -129,7 +129,7 @@ impl SpacesPage {
         }
         let (weak, name) = (cx.weak_entity(), kind.label().to_lowercase());
         let body = removal_sentence(&users, &name);
-        window.open_alert_dialog(cx, move |dialog, _, _| {
+        window.show_alert_dialog(cx, move |dialog, _, _| {
             let (weak, value) = (weak.clone(), value.clone());
             dialog
                 .title(format!("Remove the {name} {value}?"))

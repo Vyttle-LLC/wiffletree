@@ -567,7 +567,7 @@ impl Inspector {
                                     (preview.clone(), from.clone(), name.clone());
                                 let links = links.clone();
                                 let p = palette(is_dark(cx));
-                                window.open_alert_dialog(cx, move |dialog, _, _| {
+                                window.show_alert_dialog(cx, move |dialog, _, _| {
                                     let (weak, move_to) = (weak.clone(), move_to.clone());
                                     let summary = Self::move_summary(&preview, &from, &to, p);
                                     dialog

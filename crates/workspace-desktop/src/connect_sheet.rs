@@ -38,7 +38,7 @@ pub(super) struct ConnectSheet {
 /// Opens Connect a computer over `window`.
 pub(super) fn open(window: &mut Window, cx: &mut App) {
     let sheet = cx.new(|cx| ConnectSheet::new(window, cx));
-    window.open_dialog(cx, move |dialog, _, cx| {
+    window.show_dialog(cx, move |dialog, _, cx| {
         let title = sheet.read(cx).title();
         dialog.title(title).width(px(480.)).child(sheet.clone())
     });

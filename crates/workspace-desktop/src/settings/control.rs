@@ -63,7 +63,7 @@ pub(super) struct ControlForm {
     /// The recovery code's sheet, by its number, and when it was first drawn.
     code_drawn: Cell<Option<(u64, Instant)>>,
     /// Each Allow's, by its device and the key it names.
-    standing: Standing,
+    pub(super) standing: Standing,
     /// Another Mac was selected while a recovery code was not to be left.
     turning: bool,
     /// The device whose key was allowed here, until it has a recovery code.
