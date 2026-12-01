@@ -1,7 +1,7 @@
 //! Councils: a council skill's header, the reply format Wiffletree fixes for every member, how
 //! members' replies combine, and the result kept on the ticket. A council's result never gates a
 //! ticket; review does.
-use crate::{IfSpent, ModelProfile, Provider};
+use crate::{IfSpent, ModelProfile, Provider, breaks_or_hides};
 use anyhow::{Context, Result, bail, ensure};
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
@@ -151,6 +151,19 @@ fn one_line(what: &str, text: &str) -> Result<()> {
     Ok(())
 }
 
+/// An agent's line as it comes in, returned as it is kept: `one_line`, and nothing that
+/// `breaks_or_hides` names. A council's header is the human's, read from its file, so it keeps
+/// `one_line` alone.
+fn agents_line(what: &str, text: &str) -> Result<String> {
+    one_line(what, text)?;
+    let text = text.trim();
+    ensure!(
+        !text.chars().any(breaks_or_hides),
+        "{what} must be one line, with no invisible or direction characters"
+    );
+    Ok(text.to_owned())
+}
+
 /// A council skill as the Skills page and the coordinator see it.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct CouncilSkill {
@@ -231,10 +244,9 @@ pub fn rubric(criteria: &[String]) -> Result<Vec<Criterion>> {
     );
     (criteria.iter().enumerate())
         .map(|(at, text)| {
-            one_line(&format!("Criterion {}", at + 1), text)?;
             Ok(Criterion {
                 id: format!("R{}", at + 1),
-                text: text.trim().to_owned(),
+                text: agents_line(&format!("Criterion {}", at + 1), text)?,
             })
         })
         .collect()
@@ -324,9 +336,9 @@ impl Reply {
             missing.join(", ")
         );
         let letters: Vec<String> = (0..commits).map(letter).collect();
-        for criterion in &self.criteria {
+        for criterion in &mut self.criteria {
             let id = &criterion.id;
-            one_line(&format!("{id}'s why"), &criterion.why)?;
+            criterion.why = agents_line(&format!("{id}'s why"), &criterion.why)?;
             match mode {
                 Mode::Compare => {
                     ensure!(
@@ -378,7 +390,7 @@ impl Reply {
                 "A rank council gives no overall verdict"
             ),
         }
-        one_line("next", &self.next)?;
+        self.next = agents_line("next", &self.next)?;
         let at = |id: &str| rubric.iter().position(|c| c.id == id);
         self.criteria.sort_by_key(|c| at(&c.id));
         Ok(self)
