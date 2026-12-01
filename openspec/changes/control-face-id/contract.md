@@ -2,7 +2,7 @@
 
 What the host (H1, H2, H3) and the iPhone (K1, A2) both build against. It wins over the approved design where they differ. Revision 2, 29 Nov 2026: the switch is a sealed row in the store, and no longer in the Keychain. Change it only through the coordinator, so that both sides hear.
 
-`[E12]` names a line of the evidence table in `openspec/changes/control-face-id/design.md` of the wiffletree repository, which quotes the host's code at `6dc0f91c`. "The host" is the Mac's `wiffletree-host`. "The device" is a paired device. **H1 and H2 are built: the store, setup, the recovery code, the sealed row, the check and the switch. The Mac's screens and the iPhone's part are not.** A statement about code that exists has an `[E…]`; every other statement is what must be built.
+`[E12]` names a line of the evidence table in `openspec/changes/control-face-id/design.md` of the wiffletree repository, which quotes the host's code at `6dc0f91c`. "The host" is the Mac's `wiffletree-host`. "The device" is a paired device. **H1, H2 and H3 are built: the store, setup, the recovery code, the sealed row, the check, the switch and the Mac's screens. The iPhone's part is not.** A statement about code that exists has an `[E…]`; every other statement is what must be built.
 
 ## 1. What it is
 
@@ -354,7 +354,7 @@ History kinds: `key_allowed`, `declined`, `expired`, `withdrawn`, `forgotten`, `
 | --- | --- |
 | `note` | `control`, always; what the filters match on, for a client whose `Hello` does not list `control-check` and for a script, which has no `Hello` [E42] |
 | `id` | a string to dismiss it by; nothing is read out of it. A later note with the same id takes the earlier one's place |
-| `kind` | `recovered`, `key_allowed`, `exempted`, `required_off`, `switch_lost`, `not_allowed` or `not_saved`, or one of a later version, for which nothing is shown |
+| `kind` | `recovered`, `key_allowed`, `exempted`, `required_off`, `switch_lost`, `not_allowed` or `not_saved`, or one of a later version, for which the Mac shows a plain line with Dismiss and the phone nothing |
 | `device_name`, `short_id` | strings, both empty when it is about no one device, as for `required_off` and `switch_lost` |
 | `at` | Unix milliseconds, an integer |
 | `more` | null, or for `not_allowed` about more rows than are listed, how many |
