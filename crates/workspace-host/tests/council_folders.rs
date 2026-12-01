@@ -20,6 +20,7 @@ Judge only what the rubric asks.
 ";
 const NAME_REFUSED: &str = "That is not a council's folder name";
 const LINK_REFUSED: &str = "A link is in its folder, which is not followed";
+const ENTRY_UNREADABLE: &str = "This entry could not be read";
 /// What the planted files hold, which no answer may.
 const PLANTED: &str = "planted text";
 const ENTRY: &str = "2026-11-30T09-30-00.000Z";
@@ -173,6 +174,8 @@ fn a_name_that_is_no_councils_folder_name_is_refused_to_every_client() {
         &absolute,
         ".hidden",
         "..\\planted",
+        "ux-council\\planted",
+        "c:planted",
         "C:",
         "C:planted",
         "ux-council\0",
@@ -262,7 +265,7 @@ fn a_linked_history_entry_is_not_followed() {
         assert!(!listed.to_string().contains(PLANTED));
         let entries = listed["entries"].as_array().unwrap();
         let linked = entries.iter().find(|e| e["name"] == ENTRY).unwrap();
-        assert!(linked["entry"]["Err"].is_string(), "{linked}");
+        assert_eq!(linked["entry"]["Err"], ENTRY_UNREADABLE);
     }
     clients.studio.host(restore.clone()).unwrap_err();
     clients.control.call(restore.clone()).unwrap_err();
@@ -318,6 +321,11 @@ fn a_folder_no_council_is_saved_under_is_not_listed() {
     }
     for snapshot in clients.snapshots() {
         assert!(!snapshot.to_string().contains(PLANTED));
+        let councils = snapshot["councils"].as_array().unwrap();
+        let slugs: Vec<&str> = (councils.iter())
+            .map(|c| c["slug"].as_str().unwrap())
+            .collect();
+        assert_eq!(slugs, ["code-council", "second-opinion", "ux-council"]);
     }
 }
 
@@ -349,4 +357,138 @@ fn every_client_still_reads_and_changes_a_council_by_its_folder_name() {
     assert_eq!(listed["entries"].as_array().unwrap().len(), 7, "{listed}");
     let rewrite = std::fs::read_to_string(clients.council().join("rewrite.md")).unwrap();
     assert_eq!(rewrite, COUNCIL);
+}
+
+#[test]
+fn a_history_entry_that_cannot_be_read_is_answered_without_its_text_or_path() {
+    let mut clients = Clients::new();
+    let slug = || String::from("ux-council");
+    for bad in [
+        json!({"change": {"kind": PLANTED}, "stock_version": "", "rules": ""}).to_string(),
+        format!("{PLANTED:?}"),
+        String::new(),
+    ] {
+        let entry = format!("history/{ENTRY}.json");
+        std::fs::write(clients.council().join(entry), bad).unwrap();
+        let history = Command::CouncilHistory { slug: slug() };
+        for answer in [
+            clients.studio.host(history.clone()),
+            clients.control.call(history.clone()),
+            clients.view_only.call(history.clone()),
+        ] {
+            let listed = answer.unwrap();
+            let entries = listed["entries"].as_array().unwrap();
+            let bad = entries.iter().find(|e| e["name"] == ENTRY).unwrap();
+            assert_eq!(bad["entry"], json!({"Err": ENTRY_UNREADABLE}));
+        }
+        let restore = Command::RestoreCouncil {
+            slug: slug(),
+            entry: ENTRY.into(),
+        };
+        let own = clients.studio.host(restore.clone()).unwrap_err();
+        let device = clients.control.call(restore).unwrap_err();
+        assert_eq!([own, device], [ENTRY_UNREADABLE, ENTRY_UNREADABLE]);
+    }
+}
+
+#[test]
+fn a_change_that_cannot_be_saved_is_answered_without_a_path() {
+    use std::os::unix::fs::PermissionsExt as _;
+    let mut clients = Clients::new();
+    let lock = |folder: &Path, mode| {
+        std::fs::set_permissions(folder, std::fs::Permissions::from_mode(mode)).unwrap();
+    };
+    plant(&clients.skills().join("bake-off"));
+    plant(&clients.council());
+    let slug = || String::from("ux-council");
+    let method = Skill::BakeOff;
+    let commands = [
+        save(Some("ux-council")),
+        Command::DeleteCouncil { slug: slug() },
+        Command::RestoreCouncil {
+            slug: slug(),
+            entry: ENTRY.into(),
+        },
+        Command::SaveCouncilRules {
+            slug: "code-council".into(),
+            rules: "Rules".into(),
+        },
+        Command::ResetCouncil {
+            slug: "code-council".into(),
+        },
+        Command::ResetSkill { skill: method },
+    ];
+    let locked = [
+        clients.council(),
+        clients.skills().join("councils"),
+        clients.skills().join("bake-off"),
+    ];
+    locked.iter().for_each(|folder| lock(folder, 0o555));
+    let answers: Vec<_> = (commands.iter())
+        .flat_map(|command| {
+            [
+                clients.studio.host(command.clone()),
+                clients.control.call(command.clone()),
+            ]
+        })
+        .collect();
+    locked.iter().for_each(|folder| lock(folder, 0o755));
+    for answer in answers {
+        assert_eq!(
+            answer.unwrap_err(),
+            "The change could not be saved. Wiffletree's log on its Mac says why."
+        );
+    }
+}
+
+#[test]
+fn a_link_in_a_methods_folder_is_not_followed() {
+    for file in ["", "rewrite.md", "base.md", "additions.md", "history"] {
+        let mut clients = Clients::new();
+        let elsewhere = clients.studio.data.path().join("elsewhere");
+        plant(&elsewhere);
+        let method = clients.skills().join("bake-off");
+        if file.is_empty() {
+            symlink(&elsewhere, &method).unwrap();
+        } else {
+            std::fs::create_dir_all(&method).unwrap();
+            symlink(elsewhere.join(file), method.join(file)).unwrap();
+        }
+        let before = files(clients.studio.data.path());
+        let skill = Skill::BakeOff;
+        let entry = String::from(ENTRY);
+        for command in [
+            Command::SaveSkillRules {
+                skill,
+                rules: "Rules".into(),
+            },
+            Command::StartSkillRewrite { skill },
+            Command::ResetSkill { skill },
+            Command::RestoreSkill { skill, entry },
+        ] {
+            let refused = match command {
+                Command::RestoreSkill { .. } => "That history entry does not exist",
+                _ => LINK_REFUSED,
+            };
+            let own = clients.studio.host(command.clone()).unwrap_err();
+            let device = clients.control.call(command).unwrap_err();
+            assert_eq!(
+                (own.as_str(), device.as_str()),
+                (refused, refused),
+                "{file}"
+            );
+        }
+        let history = Command::SkillHistory { skill };
+        for answer in [
+            clients.studio.host(history.clone()),
+            clients.control.call(history.clone()),
+            clients.view_only.call(history),
+        ] {
+            assert_eq!(answer.unwrap()["entries"], json!([]), "{file}");
+        }
+        for snapshot in clients.snapshots() {
+            assert!(!snapshot.to_string().contains(PLANTED), "{file}");
+        }
+        assert_eq!(files(clients.studio.data.path()), before, "{file}");
+    }
 }

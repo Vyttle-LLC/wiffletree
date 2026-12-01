@@ -187,11 +187,22 @@ impl SkillStore<'_> {
         }
         Ok(())
     }
+    /// Refuses a link in a method's folder. A role skill's may be a link the human made.
+    fn refuse_method_links(&self, skill: Skill) -> Result<()> {
+        match skill.is_method() {
+            true => self.refuse_links(skill.folder()),
+            false => Ok(()),
+        }
+    }
     fn read(&self, skill: Skill) -> (Edits, Option<String>) {
-        read_edits(&self.folder(skill))
+        match self.refuse_method_links(skill) {
+            Ok(()) => read_edits(&self.folder(skill)),
+            Err(refused) => (Edits::default(), Some(refused.to_string())),
+        }
     }
     /// What the human has written, refused while a file cannot be read, so no change drops it.
     fn readable(&self, skill: Skill) -> Result<Edits> {
+        self.refuse_method_links(skill)?;
         readable_edits(&self.folder(skill))
     }
     pub fn state(&self, skill: Skill) -> SkillState {
@@ -559,10 +570,31 @@ impl SkillStore<'_> {
         workspace_core::skills::History { entries, machine }
     }
     fn entries(&self, skill: Skill) -> Vec<Recorded> {
-        history_entries(&self.folder(skill))
+        match self.refuse_method_links(skill) {
+            Ok(()) => history_entries(&self.folder(skill)),
+            Err(_) => vec![],
+        }
     }
     fn change(&self, skill: Skill, change: Change, edits: Edits) -> Result<()> {
-        self.change_at(&self.place(skill), change, edits)
+        self.refuse_method_links(skill)?;
+        let place = self.place(skill);
+        match skill.is_method() {
+            true => self.change_council_or_method(&place, change, edits),
+            false => self.change_at(&place, change, edits),
+        }
+    }
+    /// `change_at`, with a failure's cause, which can name this Mac's folders, in the host's log
+    /// and not in the answer.
+    pub(crate) fn change_council_or_method(
+        &self,
+        place: &Place,
+        change: Change,
+        edits: Edits,
+    ) -> Result<()> {
+        self.change_at(place, change, edits).map_err(|error| {
+            eprintln!("Changing {}: {error:#}", place.key);
+            anyhow::anyhow!("The change could not be saved. Wiffletree's log on its Mac says why.")
+        })
     }
     /// Makes the files hold `edits` and records the change, all or nothing: the new files are
     /// staged first, then each file the change touches is moved aside and its new one renamed
@@ -705,7 +737,7 @@ pub(crate) fn readable_edits(folder: &Path) -> Result<Edits> {
         (_, Some(unreadable)) => bail!("{unreadable}"),
     }
 }
-/// Oldest first, the history entries in a skill's `folder`, one that cannot be read with why. A
+/// Oldest first, the history entries in a skill's `folder`, one that cannot be read marked so. A
 /// history that cannot be read counts as none.
 pub(crate) fn history_entries(folder: &Path) -> Vec<Recorded> {
     let Ok(files) = fs::read_dir(folder.join(HISTORY)) else {
@@ -719,11 +751,12 @@ pub(crate) fn history_entries(folder: &Path) -> Vec<Recorded> {
                 .to_str()?
                 .strip_suffix(".json")?
                 .to_owned();
-            let entry = read_unlinked(&path)
-                .map_err(|error| error.to_string())
-                .and_then(|bytes| {
-                    serde_json::from_slice(&bytes).map_err(|error| error.to_string())
-                });
+            let read = || -> Result<Entry> { Ok(serde_json::from_slice(&read_unlinked(&path)?)?) };
+            // The cause can hold the file's text, so it stays in the host's log.
+            let entry = read().map_err(|error| {
+                eprintln!("Reading {}: {error:#}", path.display());
+                "This entry could not be read".to_owned()
+            });
             Some(Recorded { name, entry })
         })
         .collect::<Vec<_>>();

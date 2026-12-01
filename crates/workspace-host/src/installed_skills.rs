@@ -87,6 +87,15 @@ impl Found {
             skill.providers.push(provider);
         }
     }
+    /// Notes that some of the provider's skills could not be read. The cause can name this Mac's
+    /// folders or quote a file, so it stays in the host's log.
+    fn note(&mut self, cause: String) {
+        eprintln!("Reading installed skills: {cause}");
+        let noted = format!("some of {}'s skills", self.provider.label());
+        if !self.unreadable.contains(&noted) {
+            self.unreadable.push(noted);
+        }
+    }
     /// The entries of `folder`, or none when it is missing; one that cannot be read is noted.
     fn entries(&mut self, folder: &Path) -> Vec<PathBuf> {
         match fs::read_dir(folder) {
@@ -97,7 +106,7 @@ impl Found {
             }
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => vec![],
             Err(e) => {
-                self.unreadable.push(format!("{}: {e}", folder.display()));
+                self.note(format!("{}: {e}", folder.display()));
                 vec![]
             }
         }
@@ -125,7 +134,7 @@ impl Found {
                     );
                 }
                 Err(e) if e.kind() != std::io::ErrorKind::NotFound => {
-                    self.unreadable.push(format!("{}: {e}", path.display()));
+                    self.note(format!("{}: {e}", path.display()));
                 }
                 _ if depth > 1 => self.skill_folders(&path, namespace, depth - 1),
                 _ => {}
@@ -161,7 +170,7 @@ impl Found {
                 .collect())
         };
         read().unwrap_or_else(|e| {
-            self.unreadable.push(format!("{e:#}"));
+            self.note(format!("{e:#}"));
             vec![]
         })
     }
@@ -172,14 +181,14 @@ impl Found {
             Ok(text) => text,
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => return vec![],
             Err(e) => {
-                self.unreadable.push(format!("{}: {e}", config.display()));
+                self.note(format!("{}: {e}", config.display()));
                 return vec![];
             }
         };
         let table: toml::Table = match toml::from_str(&text) {
             Ok(table) => table,
             Err(e) => {
-                self.unreadable.push(format!("{}: {e}", config.display()));
+                self.note(format!("{}: {}", config.display(), e.message()));
                 return vec![];
             }
         };
@@ -410,8 +419,20 @@ mod tests {
             providers(&installed),
             [("nix".into(), vec![Provider::Claude])]
         );
-        assert_eq!(installed.unreadable.len(), 1);
-        assert!(installed.unreadable[0].starts_with(&locked.display().to_string()));
+        assert_eq!(installed.unreadable, ["some of Codex's skills"]);
+    }
+
+    #[test]
+    fn a_settings_file_that_cannot_be_read_is_noted_without_its_text_or_path() {
+        let home = tempfile::tempdir().unwrap();
+        let home = home.path();
+        write(&home.join(".codex/config.toml"), "key = planted text\n");
+        write(&home.join(".claude/settings.json"), "planted text");
+        let installed = read(&folders(home), 1);
+        assert_eq!(
+            installed.unreadable,
+            ["some of Claude's skills", "some of Codex's skills"]
+        );
     }
 
     #[test]
@@ -430,8 +451,7 @@ mod tests {
             providers(&installed),
             [("nix".into(), vec![Provider::Claude])]
         );
-        assert_eq!(installed.unreadable.len(), 1);
-        assert!(installed.unreadable[0].starts_with(&locked.display().to_string()));
+        assert_eq!(installed.unreadable, ["some of Claude's skills"]);
     }
 
     #[test]
