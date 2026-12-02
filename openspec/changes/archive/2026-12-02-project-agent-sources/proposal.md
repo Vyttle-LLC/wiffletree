@@ -4,11 +4,11 @@ Only the Assistant and loops can read the apps a Space lists as sources. A proje
 
 ## What Changes
 
-- A project's coordinator and implementers are offered the read tools of the MCP sources their own project's Space lists, read at each turn's start. Every other project role gets none.
+- A project's coordinator and implementers on Claude are offered the read tools of the MCP sources their own project's Space lists, read at each turn's start. Every other project role gets none, and so does every project agent on Codex (design decision 4).
 - Enforcement is the Assistant's: `mcp-filter` for command-line servers, denial by name for servers reached by URL, the restart when a start reports an unseen tool, and the check of every call in the stream. A `PreToolUse` hook, which Claude honours in YOLO mode, also refuses any MCP call that is not listed.
 - Claude keeps `--strict-mcp-config`; claude.ai connectors are skipped. A Space with no usable source launches Claude exactly as before.
-- Codex project agents, in every role and in compactions, load only `agent_workspace` and their sources: the host asks `codex mcp list` for the servers Codex would load and turns the others off, and turns off Codex's `apps` server. The rest of the human's Codex configuration stays.
-- These agents' instructions name their sources and say how to treat what they read.
+- Codex project agents, in every role and in compactions, load only `agent_workspace`: the host asks `codex mcp list` for the servers Codex would load and turns the others off, and turns off Codex's `apps` server. The rest of the human's Codex configuration stays.
+- The instructions of the agents that get sources name them and say how to treat what they read.
 - Claude's `ReadMcpResourceDirTool`, new in 2.1.334, joins the resource tools that are denied, for the Assistant too.
 
 ## Capabilities

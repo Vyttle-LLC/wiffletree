@@ -1,6 +1,6 @@
-//! Which MCP servers a project agent's Codex loads: the workspace's and its sources, and none of
-//! the others its configuration names. The human's own configuration stays in force for
-//! everything else, and Codex merges `-c` into it, so each other server is turned off by name.
+//! Which MCP servers a project agent's Codex loads: the workspace's, and none of the others its
+//! configuration names. The human's own configuration stays in force for everything else, and
+//! Codex merges `-c` into it, so each other server is turned off by name.
 use super::*;
 
 /// How long Codex may take to list its servers. It asks each server reached by URL about its
@@ -27,7 +27,7 @@ pub(super) fn list(codex: &Path, cwd: &Path) -> Result<Vec<Listed>> {
             "Codex could not list its MCP servers, so Wiffletree could not turn off the ones this agent is not given. Run codex mcp list to see why.",
         )
 }
-fn parsed(output: &[u8]) -> Option<Vec<Listed>> {
+pub(super) fn parsed(output: &[u8]) -> Option<Vec<Listed>> {
     let servers: Vec<Value> = serde_json::from_slice(output).ok()?;
     (servers.iter())
         .map(|server| {
@@ -39,34 +39,22 @@ fn parsed(output: &[u8]) -> Option<Vec<Listed>> {
         .collect()
 }
 
-/// The settings that leave Codex the workspace's server and `sources`, each limited to its read
-/// tools and none of them required. A server is turned off with a whole definition of its own
-/// transport: Codex refuses `enabled=false` alone for one only a plugin defines. ChatGPT's apps
-/// are one more server, which the list leaves out.
-pub(super) fn settings(listed: &[Listed], sources: &SourceLaunch) -> Vec<String> {
-    let off = (listed.iter())
-        .filter(|server| {
-            server.name != "agent_workspace" && !sources.servers.contains_key(&server.name)
-        })
+/// The settings that leave Codex the workspace's server alone. Another is turned off with a whole
+/// definition of its own transport: Codex refuses `enabled=false` alone for one only a plugin
+/// defines. ChatGPT's apps are one more server, which the list leaves out.
+pub(super) fn settings(listed: &[Listed]) -> Vec<String> {
+    let off: Vec<String> = (listed.iter())
+        .filter(|server| server.name != "agent_workspace")
         .map(|server| {
             let transport = match server.by_url {
                 true => "url=\"http://127.0.0.1\"",
                 false => "command=\"true\"",
             };
             format!("{}={{{transport}, enabled=false}}", json!(server.name))
-        });
-    let on = (sources.servers.iter()).map(|(server, source)| {
-        let offered: Vec<&String> = source.offered().collect();
-        format!(
-            "{}={{required=false, default_tools_approval_mode=\"approve\", enabled_tools={}}}",
-            json!(server),
-            json!(offered)
-        )
-    });
-    let servers: Vec<String> = off.chain(on).collect();
-    let servers = (!servers.is_empty()).then(|| format!("mcp_servers={{{}}}", servers.join(", ")));
-    servers
-        .into_iter()
+        })
+        .collect();
+    let off = (!off.is_empty()).then(|| format!("mcp_servers={{{}}}", off.join(", ")));
+    off.into_iter()
         .chain(["features.apps=false".into()])
         .collect()
 }
@@ -76,41 +64,22 @@ mod tests {
     use super::*;
 
     #[test]
-    fn every_listed_server_but_the_sources_is_turned_off_and_they_are_limited_to_reads() {
+    fn every_listed_server_but_the_workspaces_is_turned_off() {
         let listed = parsed(
             br#"[{"name":"agent_workspace","transport":{"type":"stdio","command":"x"}},
                 {"name":"notes","transport":{"type":"stdio","command":"notes-mcp"}},
-                {"name":"web notes","transport":{"type":"streamable_http","url":"https://notes.example"}},
-                {"name":"mixpanel","transport":{"type":"streamable_http","url":"https://m.example"}}]"#,
+                {"name":"web notes","transport":{"type":"streamable_http","url":"https://notes.example"}}]"#,
         )
         .unwrap();
-        let mut sources = SourceLaunch::default();
-        let (reads, acts) = (
-            ["get_events".into(), "both".into()],
-            ["create_dashboard".into(), "both".into()],
-        );
-        sources.add("mixpanel", json!({}), &reads, &acts);
-        let table = |settings: &[String]| settings[0].parse::<toml::Table>().unwrap();
-        let with = settings(&listed, &sources);
+        let with = settings(&listed);
         assert_eq!(with.last().unwrap(), "features.apps=false");
-        let servers = &table(&with)["mcp_servers"];
-        assert_eq!(servers.as_table().unwrap().len(), 3);
+        let servers = &with[0].parse::<toml::Table>().unwrap()["mcp_servers"];
+        assert_eq!(servers.as_table().unwrap().len(), 2);
         assert_eq!(servers["notes"]["enabled"].as_bool(), Some(false));
         assert_eq!(servers["notes"]["command"].as_str(), Some("true"));
         assert_eq!(servers["web notes"]["enabled"].as_bool(), Some(false));
         assert!(servers["web notes"].get("command").is_none());
-        let mixpanel = &servers["mixpanel"];
-        assert_eq!(mixpanel["enabled_tools"].to_string(), r#"["get_events"]"#);
-        assert_eq!(mixpanel["required"].as_bool(), Some(false));
-
-        // An agent with no sources has that server off too.
-        let without = table(&settings(&listed, &SourceLaunch::default()));
-        let off = without["mcp_servers"]["mixpanel"]["enabled"].as_bool();
-        assert_eq!(off, Some(false));
-        assert_eq!(
-            settings(&[], &SourceLaunch::default()),
-            ["features.apps=false"]
-        );
+        assert_eq!(settings(&[]), ["features.apps=false"]);
     }
 
     #[test]

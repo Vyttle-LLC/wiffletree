@@ -130,7 +130,7 @@ pub struct Turn {
     pub evaluator: Option<EvaluatorLaunch>,
     /// The Assistant conversation's launch: YOLO with its tools and its sources' read tools.
     pub conversation: Option<SourceLaunch>,
-    /// The sources a project's coordinator or implementer is offered; none for other roles.
+    /// The sources a project's coordinator or implementer on Claude is offered; otherwise none.
     pub sources: SourceLaunch,
     /// The one branch the guard lets this turn's shell push, an implementer's own; see `guard`.
     pub push_branch: Option<String>,
@@ -544,7 +544,7 @@ fn configure(cmd: &mut ProcessCommand, turn: &Turn, codex_servers: &[codex_serve
                 .args(["-m", &turn.profile.model]);
             }
             // Before the workspace's own server: a later `mcp_servers` table would replace it.
-            for setting in codex_servers::settings(codex_servers, &turn.sources) {
+            for setting in codex_servers::settings(codex_servers) {
                 cmd.args(["-c", &setting]);
             }
             cmd.args(["-c",&format!("model_reasoning_effort={}",json!(turn.profile.effort))])
@@ -1656,11 +1656,20 @@ mod tests {
 
     #[test]
     fn a_codex_compaction_starts_the_app_server_with_a_turns_overrides_and_no_prompt() {
-        let mut turn = turn(Provider::Codex, Some("thread"), vec![]);
-        turn.sources = mixpanel();
+        let listed = codex_servers::parsed(
+            br#"[{"name":"notes","transport":{"command":"n"}},{"name":"mixpanel","transport":{"url":"https://m.example"}}]"#,
+        )
+        .unwrap();
+        let arguments = |turn: &Turn| -> Vec<String> {
+            let mut cmd = ProcessCommand::new("codex");
+            configure(&mut cmd, turn, &listed);
+            cmd.get_args()
+                .map(|a| a.to_string_lossy().into_owned())
+                .collect()
+        };
+        let turn = turn(Provider::Codex, Some("thread"), vec![]);
         let mut compaction = self::turn(Provider::Codex, Some("thread"), vec![]);
         compaction.kind = TurnKind::CodexCompaction { before: None };
-        compaction.sources = mixpanel();
         let overrides = |turn: &Turn| -> Vec<String> {
             let args = arguments(turn);
             let pairs = args.iter().zip(args.iter().skip(1));
@@ -1672,20 +1681,42 @@ mod tests {
         // are a turn's own, so the summary request shares the turns' prefix.
         let shared = overrides(&turn);
         assert_eq!(overrides(&compaction), shared);
-        // Codex applies them in order, and a whole `mcp_servers` table replaces what came
-        // before it, so the workspace's own server follows it.
-        let names = [
-            "mcp_servers={\"mixpanel\"={required=false",
-            "features.apps=false",
-            "model_reasoning_effort=",
-            "developer_instructions=",
-            "mcp_servers.agent_workspace=",
-            "allow_login_shell=false",
-        ];
-        assert_eq!(shared.len(), names.len());
-        for (value, name) in shared.iter().zip(names) {
-            assert!(value.starts_with(name), "{value}");
+        // As Codex applies them: in order, each replacing whatever the same key held before it.
+        let mut settings = toml::Table::new();
+        for value in &shared {
+            let mut given = &toml::Value::Table(value.parse().unwrap());
+            let mut table = &mut settings;
+            let path: Vec<&str> = value.split_once('=').unwrap().0.split('.').collect();
+            let (last, parents) = path.split_last().unwrap();
+            for key in parents {
+                given = &given[*key];
+                table = (table.entry(*key))
+                    .or_insert(toml::Table::new().into())
+                    .as_table_mut()
+                    .unwrap();
+            }
+            table.insert((*last).into(), given[*last].clone());
         }
+        let mut names: Vec<&String> = settings.keys().collect();
+        names.sort();
+        assert_eq!(
+            names,
+            [
+                "allow_login_shell",
+                "developer_instructions",
+                "features",
+                "mcp_servers",
+                "model_reasoning_effort",
+            ]
+        );
+        assert_eq!(settings["features"]["apps"].as_bool(), Some(false));
+        let servers = settings["mcp_servers"].as_table().unwrap();
+        assert_eq!(servers.len(), 3);
+        assert_eq!(servers["notes"]["enabled"].as_bool(), Some(false));
+        assert_eq!(servers["mixpanel"]["enabled"].as_bool(), Some(false));
+        let workspace = &servers["agent_workspace"];
+        assert_eq!(workspace["required"].as_bool(), Some(true));
+        assert!(workspace.get("enabled").is_none());
         // Nothing else: `exec`'s flags are not the app-server's, and there is no prompt.
         assert_eq!(args[0], "app-server");
         assert_eq!(args.len(), 1 + 2 * shared.len());

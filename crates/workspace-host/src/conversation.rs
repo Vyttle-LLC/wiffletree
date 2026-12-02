@@ -390,12 +390,16 @@ impl Host {
             });
         self.source_launch(session.provider, sources)
     }
-    /// The sources a project agent is offered: for a coordinator or an implementer, the read
-    /// tools of its own project's Space's MCP sources; for every other role, none. A claude.ai
-    /// connector is skipped, since Claude loads one only without `--strict-mcp-config`, as is a
-    /// server whose tools Claude would name as the workspace's own or as another server's.
+    /// The sources a project agent is offered: for a coordinator or an implementer on Claude, the
+    /// read tools of its own project's Space's MCP sources; for every other role, and on Codex,
+    /// none, since nothing Wiffletree may set keeps Codex from reading a loaded server's MCP
+    /// resources. A claude.ai connector is skipped, since Claude loads one only without
+    /// `--strict-mcp-config`, as is a server whose tools Claude would name as the workspace's own
+    /// or as another server's.
     pub(crate) fn project_sources(&self, session: &Session) -> Result<provider::SourceLaunch> {
-        if !matches!(session.role, Role::ProjectOrchestrator | Role::Implementer) {
+        if session.provider != Provider::Claude
+            || !matches!(session.role, Role::ProjectOrchestrator | Role::Implementer)
+        {
             return Ok(Default::default());
         }
         let space = self.find_space(&self.project_space(&session.project_id)?)?;
@@ -696,6 +700,26 @@ mod tests {
             .project_sources_section(&as_role(Role::Tester))
             .unwrap();
         assert_eq!(tester, "");
+
+        // On Codex neither has any, nor is told of one, though Codex's configuration defines it.
+        fs::create_dir(home.path().join(".codex")).unwrap();
+        fs::write(
+            home.path().join(".codex/config.toml"),
+            "[mcp_servers.mixpanel]\nurl = \"https://mcp.example\"\n",
+        )
+        .unwrap();
+        assert!(provider::server_definition(Provider::Codex, home.path(), "mixpanel").is_some());
+        for role in [Role::ProjectOrchestrator, Role::Implementer] {
+            let codex = Session {
+                provider: Provider::Codex,
+                ..as_role(role)
+            };
+            assert_eq!(offered(&host, &codex), [], "{role:?}");
+            let told = host.session_instructions(&codex).unwrap();
+            assert!(!told.contains("## Sources"), "{role:?}");
+            let told = host.session_instructions(&as_role(role)).unwrap();
+            assert!(told.contains("## Sources"), "{role:?}");
+        }
 
         // Each turn reads them again, so a removed source is gone from the next one.
         set_sources(&mut host, &celadon, json!([]));

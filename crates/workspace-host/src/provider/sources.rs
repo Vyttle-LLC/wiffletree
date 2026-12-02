@@ -1,6 +1,6 @@
 //! The MCP sources a YOLO turn is offered for their read tools alone, and what holds it to them:
 //! the Assistant's conversation gets every enabled Space's, and a project's coordinator and
-//! implementers get their own project's Space's.
+//! implementers on Claude get their own project's Space's.
 //!
 //! Claude offers every tool a server lists. A command-line server is started through the
 //! helper's `mcp-filter`, which lists only its read tools. A server reached by URL (HTTP or SSE)
@@ -9,8 +9,9 @@
 //! reported stops the turn as it is made. A project agent's Claude also runs the helper's
 //! `source-check` before every MCP call, which refuses a tool that appears during the turn.
 //!
-//! On Codex, `enabled_tools` limits each server. A project agent's Codex loads the human's own
-//! configuration, so every other server it names is turned off (see `codex_servers`).
+//! On Codex, `enabled_tools` limits each of the Assistant's servers, but not its MCP resources:
+//! stopping the turn at such a read can be too late. So a project agent's Codex gets no source,
+//! and every server the human's configuration names is turned off (see `codex_servers`).
 //!
 //! A claude.ai connector, such as "claude.ai Gmail", cannot be named in an MCP configuration:
 //! Claude loads the human's connectors itself, only without `--strict-mcp-config`. So when a

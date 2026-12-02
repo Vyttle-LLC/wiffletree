@@ -187,37 +187,30 @@ fn a_turn_is_held_to_its_sources_reads_and_outlives_a_source_that_does_not_conne
     }
     assert_eq!(hooked("unreadable"), Some(2));
 
-    // Codex starts with the human's server off, and its stream is checked in every role.
-    let codex = |sources: &SourceLaunch, server: &str, tool: &str| {
+    // Codex, which gets no source, starts with the human's server off, and its stream is checked.
+    let none = SourceLaunch::default();
+    let codex = |server: &str, tool: &str| {
         let item = json!({"type":"mcp_tool_call","server":server,"tool":tool,"id":"i","status":"in_progress"});
         let stream = [
             json!({"type":"thread.started","thread_id":"t"}),
             json!({"type":"item.started","item":item}),
             json!({"type":"turn.completed","usage":{}}),
         ];
-        run(home.path(), Provider::Codex, sources, &stream).error
+        run(home.path(), Provider::Codex, &none, &stream).error
     };
-    assert_eq!(codex(&sources, "mixpanel", "get_events"), None);
+    assert_eq!(codex("agent_workspace", "report"), None);
+    assert_eq!(codex("codex", "list_mcp_resources"), None);
     let arguments = std::fs::read_to_string(home.path().join("arguments")).unwrap();
     assert!(
         arguments.contains(r#""notes"={command="true", enabled=false}"#),
         "{arguments}"
     );
-    for (server, tool) in [
-        ("mixpanel", "create_dashboard"),
-        ("mixpanel", "read_mcp_resource"),
-        ("codex", "list_mcp_resources"),
-        ("notes", "read"),
-    ] {
-        assert!(codex(&sources, server, tool).is_some(), "{server} {tool}");
+    for (server, tool) in [("notes", "read"), ("notes", "read_mcp_resource")] {
+        assert!(codex(server, tool).is_some(), "{server} {tool}");
     }
-    let none = SourceLaunch::default();
-    assert_eq!(codex(&none, "agent_workspace", "report"), None);
-    assert_eq!(codex(&none, "codex", "list_mcp_resources"), None);
-    assert!(codex(&none, "mixpanel", "get_events").is_some());
 
     // Servers that cannot be listed cannot be turned off, so the turn does not start.
     std::fs::write(&servers, "broken").unwrap();
-    let error = codex(&none, "agent_workspace", "report").unwrap();
+    let error = codex("agent_workspace", "report").unwrap();
     assert!(error.contains("could not list its MCP servers"), "{error}");
 }
