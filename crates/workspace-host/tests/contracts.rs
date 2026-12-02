@@ -481,7 +481,7 @@ fn bundled_instructions_describe_the_flat_hierarchy() {
     }
     for role in agent_roles() {
         let core = core(role);
-        assert!(core.contains("Wiffletree communication contract — v15"));
+        assert!(core.contains("Wiffletree communication contract — v16"));
         assert!(
             core.contains(
                 "a coordinator may name a provider for an agent it assigns, never a model"
@@ -501,6 +501,13 @@ fn bundled_instructions_describe_the_flat_hierarchy() {
         assert!(core.contains("save its process id from `$!` and kill those ids"));
         assert!(core.contains("do not use `jobs -p`, which is empty in a zsh subshell"));
         assert!(core.contains("confirm by name"));
+        // Every role is told to copy files into containers, since a bind mount keeps a
+        // worktree from being deleted until the container VM restarts.
+        assert!(
+            core.contains("Never bind-mount your worktree or any folder in it into a container")
+        );
+        assert!(core.contains("Wiffletree cannot delete the worktree until then"));
+        assert!(core.contains("or bind-mount a temporary copy outside the worktree"));
         // Every role is told not to end a turn while it waits on work.
         assert!(core.contains("Do not end a turn while you wait on checks"));
         assert!(core.contains("Results the workspace delivers"));

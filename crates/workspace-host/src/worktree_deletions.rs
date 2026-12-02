@@ -10,7 +10,8 @@
 //! used by a process, as its working directory or through an open file, is not deleted, since
 //! its open files would keep their space: the ticket's recorded processes are stopped once its
 //! worktree is removed, and any other holder is named in the failure and waited out, never
-//! signalled.
+//! signalled. A container VM that alone holds a folder is waited out without telling the human,
+//! since it lets go once it restarts.
 use crate::*;
 use std::{
     collections::HashSet,
@@ -27,6 +28,15 @@ const HELD: i64 = i64::MAX;
 /// The wait after the first failed attempt; it doubles with each further one.
 const FIRST_RETRY_MS: i64 = 15_000;
 const LONGEST_RETRY_MS: i64 = 10 * 60_000;
+/// The start of the command lsof shows, truncated, for the Virtualization.framework VM that
+/// Docker Desktop, OrbStack, Colima and Podman run.
+const CONTAINER_VM_COMMAND: &str = "com.apple.Virtualization";
+/// A container VM as a holder. It keeps open every file a container touched through a bind
+/// mount, until the VM restarts.
+const CONTAINER_VM: &str = "the container VM (Podman or Docker)";
+/// Why a folder only a container VM holds is not deleted yet.
+const CONTAINER_VM_HOLDS: &str =
+    "the container VM (Podman or Docker) keeps files in it open until it restarts";
 
 /// A failed attempt: why, and how much the folder still holds on disk.
 type Failure = (String, u64);
@@ -96,8 +106,24 @@ fn within(path: &Path, folders: &[PathBuf]) -> bool {
     folders.iter().any(|folder| path.starts_with(folder))
 }
 
+/// A process holding a folder, as "pid (command)", or a container VM in the human's terms.
+fn holder(pid: &str, command: &str) -> String {
+    match command.starts_with(CONTAINER_VM_COMMAND) {
+        true => CONTAINER_VM.into(),
+        false => format!("{pid} ({command})"),
+    }
+}
+
+/// Why `holders`, none of them empty, keep a folder from being deleted.
+fn held_reason(holders: &[String]) -> String {
+    match holders.iter().all(|holder| holder == CONTAINER_VM) {
+        true => CONTAINER_VM_HOLDS.into(),
+        false => format!("processes still use files in it: {}", holders.join(", ")),
+    }
+}
+
 /// This user's processes whose working directory or an open file is inside one of `folders`,
-/// each as "pid (command)". Deleting under them would leave their open files' space allocated,
+/// each named by `holder`. Deleting under them would leave their open files' space allocated,
 /// and moving a folder from under a build would break it. The folders must be canonical.
 #[cfg(target_os = "macos")]
 pub(crate) fn holders(folders: &[PathBuf]) -> Result<Vec<String>, String> {
@@ -114,7 +140,7 @@ pub(crate) fn holders(folders: &[PathBuf]) -> Result<Vec<String>, String> {
             Some(("p", value)) => (pid, command) = (value.to_owned(), String::new()),
             Some(("c", value)) => command = value.to_owned(),
             Some(("n", name)) if within(Path::new(name), folders) => {
-                let holder = format!("{pid} ({command})");
+                let holder = holder(&pid, &command);
                 if !holders.contains(&holder) {
                     holders.push(holder);
                 }
@@ -144,7 +170,7 @@ pub(crate) fn holders(folders: &[PathBuf]) -> Result<Vec<String>, String> {
             .any(|path| within(&path, folders))
         {
             let command = fs::read_to_string(proc.join("comm")).unwrap_or_default();
-            holders.push(format!("{pid} ({})", command.trim()));
+            holders.push(holder(&pid, command.trim()));
         }
     }
     Ok(holders)
@@ -155,10 +181,7 @@ fn attempt(folder: &Path) -> Result<(), String> {
     let canonical = fs::canonicalize(folder).map_err(|e| e.to_string())?;
     let holders = holders(&[canonical])?;
     if !holders.is_empty() {
-        return Err(format!(
-            "processes still use files in it: {}",
-            holders.join(", ")
-        ));
+        return Err(held_reason(&holders));
     }
     let deleted = fs::remove_dir_all(folder);
     match is_gone(folder) {
@@ -422,7 +445,8 @@ impl Host {
             params![path, attempts, error, at + backoff(attempts), size],
         )?;
         eprintln!("Delete {} (attempt {attempts}): {error}", folder.display());
-        if attempts < REPORT_AFTER || reported {
+        // A container VM lets go once it restarts, so the delete finishes without the human.
+        if attempts < REPORT_AFTER || reported || error == CONTAINER_VM_HOLDS {
             return Ok(());
         }
         let notice = format!(
@@ -664,6 +688,43 @@ mod tests {
         archive(&host, &second);
         assert_eq!(told(&host, Some(&first)), None);
         assert!(!host.tell_inbox(None, "notice:1", "Nobody to tell").unwrap());
+    }
+
+    #[test]
+    fn a_delete_only_a_container_vm_holds_waits_without_telling_the_inbox() {
+        let home = tempfile::tempdir().unwrap();
+        let mut host = Host::open_set_up(home.path()).unwrap();
+        host.create_project("Disk").unwrap();
+        let vm = holder("54910", "com.apple.Virtualization.Virtua");
+        let build = holder("4512", "cargo");
+        let fail_three_times = |host: &mut Host, folder: &str, holders: &[String]| {
+            let folder = home.path().join(folder);
+            host.record_worktree_deletion(&folder, None).unwrap();
+            for _ in 0..REPORT_AFTER {
+                let failure = (held_reason(holders), 0);
+                host.record_attempt(&folder, Err(failure), now()).unwrap();
+            }
+        };
+
+        fail_three_times(&mut host, "web/.removing-1", &[vm.clone(), vm.clone()]);
+        let waiting = host.pending_deletes().unwrap().remove(0);
+        assert_eq!(
+            waiting.last_error.as_deref(),
+            Some("the container VM (Podman or Docker) keeps files in it open until it restarts")
+        );
+        assert!(!waiting.failing);
+        assert!(!host.take_inbox_changed());
+
+        fail_three_times(&mut host, "web/.removing-2", &[build, vm]);
+        let failing = host.pending_deletes().unwrap().remove(1);
+        assert_eq!(
+            failing.last_error.as_deref(),
+            Some(
+                "processes still use files in it: 4512 (cargo), the container VM (Podman or Docker)"
+            )
+        );
+        assert!(failing.failing);
+        assert!(host.take_inbox_changed());
     }
 
     #[test]
