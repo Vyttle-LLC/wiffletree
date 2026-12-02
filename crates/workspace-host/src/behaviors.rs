@@ -425,8 +425,8 @@ impl Host {
     }
     /// What a session's turns are sent: the core, its skill's stock text or the human's
     /// rewrite, the resolved Behaviors, then the additions of the Workspace, its Space and, for
-    /// ticket work, its repository, in that order. A thread's say which issue it was opened on
-    /// before its Space's additions.
+    /// ticket work, its repository, in that order. A thread's say which issue it was opened on,
+    /// and a project agent's which sources it has, before those additions.
     pub fn session_instructions(&self, session: &Session) -> Result<String> {
         // A council member gets its council's text, and no Behaviors or additions.
         if session.role == Role::CouncilMember {
@@ -449,6 +449,7 @@ impl Host {
                 text.push_str(&space_additions(space, "for requests in it", &changed));
             }
         }
+        text.push_str(&self.project_sources_section(session)?);
         // Who changed them comes from Git, asked only when there are additions to name.
         let changed_by = (layers.space.as_ref())
             .filter(|_| layers.has_additions())

@@ -26,7 +26,7 @@ use workspace_host::{Host, now, service::Service};
 /// providers run a tool command: as the leader of a session and process group of its own. Other
 /// invocations, such as the host's `auth status` check, exit at once.
 const PROVIDER: &str = r#"#!/bin/sh
-case "$1" in -p|exec) ;; *) exit 0;; esac
+case "$1" in -p|exec) ;; mcp) echo '[]'; exit 0;; *) exit 0;; esac
 prompt=$(cat)
 echo $$ >> "$WORKSPACE_TEST_GROUPS"
 printf '%s\n=====\n' "$prompt" >> "$WORKSPACE_TEST_PROMPTS"

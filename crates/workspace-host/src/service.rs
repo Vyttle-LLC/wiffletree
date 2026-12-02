@@ -188,12 +188,13 @@ fn stopped_at_startup(stopped_at: Option<i64>) -> String {
     })
 }
 /// Names the turn that took this message and stopped before finishing, so a retry can find its partial work.
+/// One that met unseen source tools stopped before the model acted, so it left none.
 fn interrupted_turn_note(host: &Host, message_id: &str) -> Result<String> {
     let run = host
         .db
         .query_row(
-            "SELECT id,started_at,json_extract(detail,'$.process_stopped_at') FROM provider_runs WHERE outcome IN ('failed','interrupted') AND EXISTS (SELECT 1 FROM json_each(messages) WHERE value=?1) ORDER BY started_at DESC LIMIT 1",
-            [message_id],
+            "SELECT id,started_at,json_extract(detail,'$.process_stopped_at') FROM provider_runs WHERE outcome IN ('failed','interrupted') AND instr(COALESCE(json_extract(detail,'$.result.error'),''),?2)!=1 AND EXISTS (SELECT 1 FROM json_each(messages) WHERE value=?1) ORDER BY started_at DESC LIMIT 1",
+            [message_id, provider::NEW_SOURCE_TOOLS],
             |r| Ok((r.get::<_, String>(0)?, r.get::<_, i64>(1)?, r.get(2)?)),
         )
         .optional()?;
@@ -4043,13 +4044,18 @@ impl Actor {
                 // Only our own cancellation counts; a real failure keeps its error and held input.
                 let stop_reason = active.stopped_by_parent.take().filter(|_| cancelled);
                 let error = error.filter(|_| stop_reason.is_none());
-                // The Assistant's turn, or a loop's run that loads a claude.ai connector, that
+                // A turn with sources, or a loop's run that loads a claude.ai connector, that
                 // met source tools or servers not seen before stopped before the model acted;
                 // its input starts again at once, with them denied.
                 // A Stop that crossed the failed start wins: nothing starts again.
-                let start_again = matches!(session.role, Role::Conversation | Role::JobRun)
-                    && (error.as_deref())
-                        .is_some_and(|e| e.starts_with(provider::NEW_SOURCE_TOOLS))
+                let start_again = matches!(
+                    session.role,
+                    Role::Conversation
+                        | Role::JobRun
+                        | Role::ProjectOrchestrator
+                        | Role::Implementer
+                ) && (error.as_deref())
+                    .is_some_and(|e| e.starts_with(provider::NEW_SOURCE_TOOLS))
                     && !cancelled
                     && !active.stopped_by_human
                     && session.status != Status::Paused;
@@ -4229,6 +4235,7 @@ impl Actor {
                     && session.role != Role::Keeper
                     && !self.host.session(parent)?.archived
                     && stop_reason.is_none()
+                    && !start_again
                     && !active.stopped_by_human
                     && (error.is_some() || (session.role.is_worker() && !active.reported))
                 {
@@ -5404,6 +5411,7 @@ impl Actor {
         );
         self.state_changed();
         let role_instructions = self.host.session_instructions(&session)?;
+        let sources = self.host.project_sources(&session)?;
         let kind = match session.provider {
             Provider::Claude => TurnKind::Compaction(instructions),
             // Codex's own total for the whole context, as the card shows it.
@@ -5439,6 +5447,7 @@ impl Actor {
             thread: None,
             evaluator: None,
             conversation: None,
+            sources,
             // A compaction runs no shell command.
             push_branch: None,
         };
@@ -5802,6 +5811,7 @@ impl Actor {
             ),
             _ => (None, None),
         };
+        let sources = self.host.project_sources(&session)?;
         if evaluator.is_some() {
             self.host.evaluation_turn_started(&session.id)?;
         }
@@ -5844,6 +5854,7 @@ impl Actor {
             thread,
             evaluator,
             conversation,
+            sources,
             push_branch,
         };
         let mut active = Active::new(
@@ -13354,6 +13365,20 @@ echo '{"type":"result","subtype":"success","is_error":false,"result":"SECRET REP
             cancelled: false,
         };
         actor.provider_event(&session.id, run, finished).unwrap();
+    }
+
+    #[test]
+    fn an_implementer_that_meets_unseen_source_tools_starts_again_and_its_parent_hears_nothing() {
+        let (_home, mut actor, implementer, _, input) = implementer_taking_input();
+        let stopped = format!("{} (mixpanel delete_report)", provider::NEW_SOURCE_TOOLS);
+        fail_turn(&mut actor, &implementer, "run", None, &stopped);
+
+        assert_eq!(actor.host.message(&input).unwrap().receipt, Receipt::Queued);
+        let session = actor.host.session(&implementer.id).unwrap();
+        assert_eq!(session.status, Status::Ready);
+        assert!(actor.host.message(&turn_result_id("run")).is_err());
+        // The model never acted, so there is no partial work to look for.
+        assert_eq!(interrupted_turn_note(&actor.host, &input).unwrap(), "");
     }
 
     #[test]

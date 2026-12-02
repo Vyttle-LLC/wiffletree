@@ -16,6 +16,9 @@ if args[:2]==['login','status']:
     # Codex prints its sign-in status on stderr.
     print('Logged in using ChatGPT',file=sys.stderr)
     sys.exit(0)
+if args==['mcp','list','--json']:
+    print(json.dumps([{'name':'notes','transport':{'type':'stdio','command':'notes-mcp'}}]))
+    sys.exit(0)
 if '/context' in args:
     assert args[args.index('--system-prompt-snapshot')+1]=='off', args
     if os.environ.get('WORKSPACE_TEST_PROMPT_DIR'):
@@ -55,7 +58,9 @@ if args[:1]==['app-server']:
     scratch=Path(os.environ['WORKSPACE_TEST_USAGE_DIR']);streams=Path(__file__).parent/'streams'
     plan=json.loads((scratch/'codex-compact.json').read_text()) if (scratch/'codex-compact.json').exists() else {}
     overrides=[tomllib.loads(o) for o in args[2::2]]
-    assert args[1::2]==['-c']*4 and [list(o)[0] for o in overrides]==['model_reasoning_effort','developer_instructions','mcp_servers','allow_login_shell'],args
+    assert args[1::2]==['-c']*6 and [list(o)[0] for o in overrides]==['model_reasoning_effort','developer_instructions','mcp_servers','allow_login_shell','mcp_servers','features'],args
+    # The human's own server is off in a compaction as in a turn.
+    assert overrides[4]['mcp_servers']['notes']['enabled'] is False,args
     requests=[json.loads(sys.stdin.readline()) for _ in range(4)]
     assert [(r.get('method'),r.get('id')) for r in requests]==[('initialize',1),('initialized',None),('thread/resume',2),('thread/compact/start',3)],requests
     # The real server ends when its input closes, whatever it was doing. The double logs
@@ -142,6 +147,7 @@ else:
     import tomllib
     assert '--dangerously-bypass-approvals-and-sandbox' in args, args
     assert not any('sandbox_mode=' in a for a in args), args
+    assert 'mcp_servers={"notes"={command="true", enabled=false}}' in args, args
     config=next(tomllib.loads(args[i+1])['mcp_servers']['agent_workspace'] for i,a in enumerate(args[:-1]) if a=='-c' and args[i+1].startswith('mcp_servers.'))
     resumed=args[args.index('resume')+1] if 'resume' in args else None
 mcp=subprocess.Popen([config['command'],'agent-mcp'],stdin=subprocess.PIPE,stdout=subprocess.PIPE,text=True)

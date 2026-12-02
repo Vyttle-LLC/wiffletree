@@ -596,7 +596,7 @@ mod tests {
 
     /// A provider whose turn runs until `$WIFFLETREE_TEST_RELEASE` exists, then finishes.
     const WAITING_PROVIDER: &str = r#"#!/bin/sh
-case "$1" in -p|exec) ;; *) exit 0;; esac
+case "$1" in -p|exec) ;; mcp) echo '[]'; exit 0;; *) exit 0;; esac
 cat >/dev/null
 echo '{"type":"system","subtype":"init","session_id":"s","mcp_servers":[{"name":"agent_workspace","status":"connected"}]}'
 while [ ! -e "$WIFFLETREE_TEST_RELEASE" ]; do sleep 0.05; done

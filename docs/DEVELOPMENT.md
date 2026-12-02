@@ -510,6 +510,15 @@ The conversation runs in YOLO mode, as a coordinator does, in `<data folder>/ass
 
 The host reads every tool call in the run's stream. A call to a source's tool it has not seen stops the turn as it is made; a Claude start that reports a tool or server not yet denied stops before the model acts and starts again with it denied, under the same time limit, and `record_source_tools` keeps what it reported so later turns and runs deny it from their first start.
 
+### Project agents' sources
+
+`Host::project_sources` gives a project's coordinator and implementers the MCP sources of their own project's Space, read at every launch, and every other role none. They share `provider/sources.rs` (`SourceLaunch`) with the Assistant: the filter, the denials, the restart for unseen tools and the stream check. What differs on the project launch (`provider::configure`):
+
+- **Claude** always has `--strict-mcp-config`, so claude.ai connectors are skipped. With a source, `--settings` adds a `PreToolUse` hook, `wiffletree-host source-check <offered tools>`, which exits 2 for any MCP call but the workspace's and the offered reads, also for a tool the server adds during the turn. With none, the arguments are the plain launch's. A restart for unseen tools tells the parent nothing and adds no interrupted-turn note. A compaction gets the same arguments and is not stopped for unseen tools, since it calls none.
+- **Codex**, in every role and in `app-server` compactions, loads the human's configuration except its MCP servers. The host first runs `codex mcp list --json` in the agent's directory, for at most 20 seconds, and turns off by name each server that is not a source (`provider/codex_servers.rs`), plus `features.apps`. A list it cannot read fails the turn. Each source keeps the human's definition, with `enabled_tools` and `required=false` over it. Codex cannot hide its MCP resource tools, so with a source a call to one stops the turn as it starts.
+
+`project_sources_section` names the sources in the agents' instructions. `tests/project_sources.rs` runs the launch, the stream check and the hook with a provider double. The archived OpenSpec change `project-agent-sources` records what was probed in Claude Code 2.1.334 and codex-cli 0.172.0.
+
 ### Held turns
 
 `TurnGuard` holds a turn to cards once it has read text written by others: when no message from the human started it, when a report, loop result or Wiffletree notice is in its input beside the human's message, or from the first source read tool, web search or fetch in its stream (`ProviderEvent::ReadOthers`), `read_source`, `list_issues`, `read_issue`, `query_brain`, `work_status` or report. In a held turn `act` raises an action card even for a kind marked Do without asking, and a loop tool raises a loop card; each card names what the turn read. A message sent with a Space picked carries it, and in its turn the host refuses a Space-taking tool naming another Space. Files the Assistant reads with its shell and pages it fetches with `curl` are not seen; reading them as instructions is ruled out only by the Assistant core.
@@ -528,7 +537,7 @@ An act on a server reached by URL or on a claude.ai connector runs through `prov
 
 A Space may list a claude.ai connector as an MCP source by its name in `claude mcp list`, such as `claude.ai Gmail` (`provider::is_claude_ai`). No configuration defines one, and Claude loads connectors only without `--strict-mcp-config`, reporting them at its start only with `MCP_CONNECTION_NONBLOCKING=false`. So when any Space lists one, the conversation starts that way, which also loads the human's other connectors and servers; each server no Space lists is denied whole once a start has reported it (`conversation_other_servers`). An act run for a connector does the same with `--setting-sources local`, denying every other server it loads. A loop whose recipe lists a connector runs only on Claude, with `--setting-sources ""`, offered the connector's read tools alone. On Codex the Spaces list in the conversation's instructions says a connector is unavailable, it is not offered, and `act` on it is refused. Add source does not list connectors yet.
 
-`tests/conversation.rs` checks the conversation's work, held turns and cards with a provider double, `tests/assistant.rs` the `act-check` hook, and the unit tests of `provider/conversation.rs` and `provider/act_run.rs` the launches.
+`tests/conversation.rs` checks the conversation's work, held turns and cards with a provider double, `tests/assistant.rs` the `act-check` hook, and the unit tests of `provider/sources.rs` and `provider/act_run.rs` the launches.
 
 ## Assistant threads
 

@@ -24,7 +24,7 @@ fn main() -> Result<()> {
     {
         return workspace_host::desktop_driver::serve_stdio(socket.as_ref(), folder.as_ref());
     }
-    // An MCP source the Assistant's Claude is offered for its read tools alone.
+    // An MCP source a YOLO Claude is offered for its read tools alone.
     if let [first, allowed, command, server_args @ ..] = &args[..]
         && first == "mcp-filter"
     {
@@ -65,6 +65,22 @@ fn main() -> Result<()> {
             input.clear();
         }
         if let Some(why) = workspace_host::provider::act_call_refused(folder.as_ref(), &input) {
+            let _ = writeln!(io::stderr(), "{why}");
+            std::process::exit(2);
+        }
+        return Ok(());
+    }
+    // Claude's hook before every MCP call of a project agent with sources, refusing as
+    // job-bash-check does: exit 2 for anything but the workspace's and the offered tools.
+    if let [first, offered] = &args[..]
+        && first == "source-check"
+    {
+        let offered: Vec<String> = serde_json::from_str(offered).unwrap_or_default();
+        let mut input = vec![];
+        if io::stdin().read_to_end(&mut input).is_err() {
+            input.clear();
+        }
+        if let Some(why) = workspace_host::provider::source_call_refused(&offered, &input) {
             let _ = writeln!(io::stderr(), "{why}");
             std::process::exit(2);
         }

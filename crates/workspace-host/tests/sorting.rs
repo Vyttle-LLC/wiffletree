@@ -78,6 +78,7 @@ fn sort(folder: &std::path::Path, body: &str) -> (Vec<ProviderEvent>, anyhow::Re
         thread: None,
         evaluator: None,
         conversation: None,
+        sources: Default::default(),
         push_branch: None,
     };
     let mut events = vec![];

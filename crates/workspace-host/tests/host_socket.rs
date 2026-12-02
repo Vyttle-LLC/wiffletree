@@ -309,7 +309,7 @@ fn with_no_common_protocol_the_host_refuses_and_takes_only_restart_host() {
 
 /// A provider whose turns run until they are stopped. Its `auth status` check passes.
 const LINGERING_PROVIDER: &str = r#"#!/bin/sh
-case "$1" in -p|exec) ;; *) exit 0;; esac
+case "$1" in -p|exec) ;; mcp) echo '[]'; exit 0;; *) exit 0;; esac
 cat >/dev/null
 echo '{"type":"system","subtype":"init","session_id":"s","mcp_servers":[{"name":"agent_workspace","status":"connected"}]}'
 exec sleep 60

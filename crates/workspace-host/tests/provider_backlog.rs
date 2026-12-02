@@ -24,6 +24,7 @@ use workspace_host::{
 /// UNTERMINATED, no newline after the final event.
 /// Files go to $FIXTURE_DIR, starting with the provider's own pid.
 const PROVIDER: &str = r#"#!/bin/sh
+case "$1" in mcp) echo '[]'; exit 0;; esac
 echo $$ > "$FIXTURE_DIR/leader.pid"
 prompt=$(cat)
 steps=$(echo "$prompt" | sed -n 's/.*STEPS=\([0-9]*\).*/\1/p')
@@ -95,6 +96,7 @@ fn run(home: &Path, prompt: &str, hold_until_closed: bool) -> Outcome {
         thread: None,
         evaluator: None,
         conversation: None,
+        sources: Default::default(),
         push_branch: None,
     };
     let mut outcome = Outcome {

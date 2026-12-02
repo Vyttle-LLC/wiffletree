@@ -610,7 +610,7 @@ pub fn compile_tools() -> Value {
         "inputSchema": {"type":"object","properties":{"summary":string},"required":["summary"],"additionalProperties":false}
     }])
 }
-/// Serves an MCP source to the Assistant's Claude with only its `allowed` read tools: starts the
+/// Serves an MCP source to a YOLO turn's Claude with only its `allowed` read tools: starts the
 /// server `command` with `args`, lists only those tools and answers a call to any other with
 /// an error, never passing it on. Claude offers every tool a server lists, so this is what
 /// keeps a source's act tools and unlisted tools from it.
@@ -682,7 +682,7 @@ fn filter(
                 (listings.lock().expect("one reader at a time")).push(request["id"].clone())
             }
             Some("tools/call") if !is_allowed(&request["params"]["name"]) => {
-                let refused = json!({"jsonrpc":"2.0","id":request["id"],"error":{"code":-32601,"message":"Wiffletree offers the Assistant only this source's read tools; acting in the app goes through act"}});
+                let refused = json!({"jsonrpc":"2.0","id":request["id"],"error":{"code":-32601,"message":"Wiffletree offers only this source's read tools; only the Assistant acts in the app, through act"}});
                 send(&output, &refused)?;
                 continue;
             }

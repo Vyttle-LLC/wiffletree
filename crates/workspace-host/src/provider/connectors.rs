@@ -3,7 +3,7 @@
 //! `claude -p` run is given a one-word message and stopped at that event, before the model
 //! answers. It is offered no built-in tool and allowed no tool at all, and it loads none of the
 //! human's settings, so even a model that answered could call nothing.
-use super::conversation::{claude_server_name, is_claude_ai};
+use super::sources::{claude_server_name, is_claude_ai};
 use super::*;
 
 /// A claude.ai connector as a Claude start reported it.

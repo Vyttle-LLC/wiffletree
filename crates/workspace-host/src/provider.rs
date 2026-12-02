@@ -3,6 +3,7 @@
 mod act_run;
 mod app_target;
 mod codex_compaction;
+mod codex_servers;
 mod connectors;
 mod constrained;
 mod conversation;
@@ -10,6 +11,7 @@ mod desktop_helper;
 mod evaluator;
 mod output;
 mod restricted;
+mod sources;
 use crate::compaction::CompactionRecord;
 use crate::processes::{self, Sighting, Watch};
 use crate::runtime::LowPriority as _;
@@ -18,8 +20,6 @@ use crate::*;
 pub use act_run::{UrlAct, act_call_refused, act_run};
 pub use app_target::AppLaunch;
 pub use connectors::{Connector, claude_ai_connectors};
-use conversation::tool_calls;
-pub use conversation::{ConversationLaunch, SourceTools, is_claude_ai};
 pub use desktop_helper::{
     DesktopLaunch, EVALUATOR_APP, STOPPED_BY_ESCAPE, STOPPED_FROM_MENU, bundle_of, bundled_helper,
     helper_app, install_helper,
@@ -28,6 +28,9 @@ pub use evaluator::{EvaluatorLaunch, prepare_codex_home};
 pub use output::{MAX_BYTES_AFTER_EXIT, READ_LIMIT};
 use output::{Next, Output, StopReading};
 pub use restricted::{ThreadLaunch, configured_servers, server_definition, shell_text_refused};
+pub(crate) use sources::claude_server_name;
+use sources::tool_calls;
+pub use sources::{SourceLaunch, SourceTools, is_claude_ai, source_call_refused};
 use std::os::unix::process::CommandExt;
 use std::{
     io::{Read, Write},
@@ -71,8 +74,8 @@ pub enum ProviderEvent {
     /// The Assistant's turn read text written by others through a call the host sees, such
     /// as "gmail search_threads" or "a web page".
     ReadOthers(String),
-    /// What the Assistant's Claude reported at its start: the tools each source's server
-    /// offers, and the servers no Space lists.
+    /// What a Claude with sources reported at its start: the tools each source's server
+    /// offers, and the servers that are not its sources.
     SourceTools(SourceTools),
     /// The human stopped a full-desktop run on the screen, with Esc or the menu bar's Stop; the
     /// turn is already cancelled, and this is why.
@@ -85,7 +88,7 @@ pub enum ProviderEvent {
         cancelled: bool,
     },
 }
-/// Why the Assistant's turn stopped at its start: a source's server offered tools Wiffletree
+/// Why a turn with sources stopped at its start: a source's server offered tools Wiffletree
 /// had not seen. The host starts the same input again at once, with them denied.
 pub(crate) const NEW_SOURCE_TOOLS: &str =
     "Stopped before acting: a source offered tools Wiffletree had not seen";
@@ -126,9 +129,28 @@ pub struct Turn {
     /// A UI evaluator run's launch, which has no workspace server, credential or instructions.
     pub evaluator: Option<EvaluatorLaunch>,
     /// The Assistant conversation's launch: YOLO with its tools and its sources' read tools.
-    pub conversation: Option<ConversationLaunch>,
+    pub conversation: Option<SourceLaunch>,
+    /// The sources a project's coordinator or implementer is offered; none for other roles.
+    pub sources: SourceLaunch,
     /// The one branch the guard lets this turn's shell push, an implementer's own; see `guard`.
     pub push_branch: Option<String>,
+}
+impl Turn {
+    /// Whether it starts as a project's agents do, rather than with a launch of its own. The
+    /// Assistant's compaction does too.
+    fn on_project_launch(&self) -> bool {
+        self.evaluator.is_none()
+            && self.thread.is_none()
+            && self.conversation.is_none()
+            && !matches!(self.kind, TurnKind::Sort)
+    }
+    /// The sources its MCP calls are held to. A project agent's Claude with none loads only the
+    /// workspace's server, strictly; its Codex is checked all the same.
+    fn held_to(&self) -> Option<&SourceLaunch> {
+        let checked = self.session.provider == Provider::Codex || !self.sources.servers.is_empty();
+        (self.conversation.as_ref())
+            .or((self.on_project_launch() && checked).then_some(&self.sources))
+    }
 }
 pub fn executable(provider: Provider) -> Result<PathBuf> {
     let name = match provider {
@@ -408,11 +430,17 @@ pub fn command(turn: &Turn) -> Result<ProcessCommand> {
             || turn.thread.as_ref().is_none_or(ThreadLaunch::codex_may_run),
         "A job with a CLI source or a claude.ai connector runs only on Claude: Codex cannot yet hold a CLI to its listed commands, and cannot reach a connector"
     );
-    let mut cmd = ProcessCommand::new(executable(turn.session.provider)?);
-    configure(&mut cmd, turn);
+    let executable = executable(turn.session.provider)?;
+    let codex_servers = match turn.session.provider == Provider::Codex && turn.on_project_launch() {
+        true => codex_servers::list(&executable, &turn.cwd)?,
+        false => vec![],
+    };
+    let mut cmd = ProcessCommand::new(executable);
+    configure(&mut cmd, turn, &codex_servers);
     Ok(cmd)
 }
-fn configure(cmd: &mut ProcessCommand, turn: &Turn) {
+/// `codex_servers` are the MCP servers a project agent's Codex would load.
+fn configure(cmd: &mut ProcessCommand, turn: &Turn, codex_servers: &[codex_servers::Listed]) {
     cmd.current_dir(&turn.cwd)
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
@@ -446,9 +474,7 @@ fn configure(cmd: &mut ProcessCommand, turn: &Turn) {
         }
         return;
     }
-    if let Some(launch) = &turn.conversation
-        && matches!(turn.kind, TurnKind::Prompt)
-    {
+    if let Some(launch) = &turn.conversation {
         conversation::configure(cmd, turn, launch);
         return;
     }
@@ -457,15 +483,41 @@ fn configure(cmd: &mut ProcessCommand, turn: &Turn) {
     let role = tag(&turn.session.role).unwrap_or_default();
     match turn.session.provider {
         Provider::Claude => {
-            cmd.args(["-p","--output-format","stream-json","--verbose","--include-partial-messages","--strict-mcp-config","--no-chrome"])
-                .args(["--model",&turn.profile.model,"--effort",&turn.profile.effort])
-                .args(["--append-system-prompt",instructions])
-                // Otherwise a resumed session is sent its first turn's instructions.
-                .args(["--system-prompt-snapshot","off"])
-                .args(["--mcp-config",&json!({"mcpServers":{"agent_workspace":{"command":turn.helper,"args":["agent-mcp",role]}}}).to_string()])
-                .args(["--allowedTools","mcp__agent_workspace__*"])
-                // Agents work only in the directory Wiffletree assigned them.
-                .args(["--disallowedTools","EnterWorktree,ExitWorktree"]);
+            let mut servers =
+                json!({"agent_workspace":{"command":turn.helper,"args":["agent-mcp",role]}});
+            for (server, filtered) in turn.sources.claude_servers(&turn.helper) {
+                servers[server] = filtered;
+            }
+            // Agents work only in the directory Wiffletree assigned them.
+            let mut denied = "EnterWorktree,ExitWorktree".to_owned();
+            if !turn.sources.servers.is_empty() {
+                denied = turn.sources.claude_denied().join(",");
+            }
+            cmd.args([
+                "-p",
+                "--output-format",
+                "stream-json",
+                "--verbose",
+                "--include-partial-messages",
+                "--strict-mcp-config",
+                "--no-chrome",
+            ])
+            .args([
+                "--model",
+                &turn.profile.model,
+                "--effort",
+                &turn.profile.effort,
+            ])
+            .args(["--append-system-prompt", instructions])
+            // Otherwise a resumed session is sent its first turn's instructions.
+            .args(["--system-prompt-snapshot", "off"])
+            .args(["--mcp-config", &json!({"mcpServers":servers}).to_string()])
+            .args(["--allowedTools", "mcp__agent_workspace__*"])
+            .args(["--disallowedTools", &denied]);
+            if !turn.sources.servers.is_empty() {
+                let hook = turn.sources.claude_hook(&turn.helper);
+                cmd.args(["--settings", &hook.to_string()]);
+            }
             cmd.args(["--dangerously-skip-permissions", "--tools", "default"]);
             if images(turn).next().is_some() {
                 cmd.args(["--input-format", "stream-json"]);
@@ -496,6 +548,9 @@ fn configure(cmd: &mut ProcessCommand, turn: &Turn) {
                 .args(["-c",&format!("mcp_servers.agent_workspace={{required=true, default_tools_approval_mode=\"approve\", command={}, args=[\"agent-mcp\",{}], env_vars=[\"WORKSPACE_SOCKET\",\"WORKSPACE_TOKEN\"] }}",json!(turn.helper),json!(role))])
                 // A login shell rebuilds PATH, which would put the guard's folder behind others.
                 .args(["-c", "allow_login_shell=false"]);
+            for setting in codex_servers::settings(codex_servers, &turn.sources) {
+                cmd.args(["-c", &setting]);
+            }
             if compaction {
                 return;
             }
@@ -897,12 +952,14 @@ fn run_turn(
                 launch.check_model(&turn.profile, &model)?;
             }
         }
-        // The Assistant's calls of a source's other tools stop its turn, and what it reads that
-        // others wrote holds the rest of the turn to cards.
-        if let Some(launch) = &turn.conversation {
+        // A call of a source's other tools stops the turn, and what the Assistant reads that
+        // others wrote holds the rest of its turn to cards.
+        if let Some(launch) = turn.held_to() {
             for call in tool_calls(turn.session.provider, &value) {
                 launch.check_call(&call)?;
-                if let Some(read) = launch.others_text(&call) {
+                if turn.conversation.is_some()
+                    && let Some(read) = launch.others_text(&call)
+                {
                     emit(ProviderEvent::ReadOthers(read));
                 }
             }
@@ -989,8 +1046,8 @@ fn run_turn(
                         launch.check_claude_start(&value)?;
                     }
                     // What each source's server offers, so its other tools are denied by name
-                    // from the next turn on.
-                    if let Some(launch) = &turn.conversation {
+                    // from the next turn on. A compaction calls no tool.
+                    if let Some(launch) = turn.held_to().filter(|_| !compaction) {
                         let reported = launch.reported_by_claude(&value);
                         if !reported.is_empty() {
                             emit(ProviderEvent::SourceTools(reported));
@@ -1239,10 +1296,11 @@ mod tests {
             thread: None,
             evaluator: None,
             conversation: None,
+            sources: SourceLaunch::default(),
             push_branch: None,
         };
         let mut cmd = ProcessCommand::new("claude");
-        configure(&mut cmd, &turn);
+        configure(&mut cmd, &turn, &[]);
         let args: Vec<_> = cmd.get_args().map(|a| a.to_string_lossy()).collect();
         let denied = args.iter().position(|a| a == "--disallowedTools").unwrap();
         assert_eq!(args[denied + 1], "EnterWorktree,ExitWorktree");
@@ -1254,7 +1312,7 @@ mod tests {
         let mut claude = turn(Provider::Claude, Some("earlier"), vec![]);
         claude.instructions = "Changed instructions".into();
         let mut cmd = ProcessCommand::new("claude");
-        configure(&mut cmd, &claude);
+        configure(&mut cmd, &claude, &[]);
         let args: Vec<_> = cmd.get_args().map(|a| a.to_string_lossy()).collect();
         let after = |flag: &str| &args[args.iter().position(|a| a == flag).unwrap() + 1];
         assert_eq!(after("--append-system-prompt"), "Changed instructions");
@@ -1262,7 +1320,7 @@ mod tests {
         let mut codex = turn(Provider::Codex, Some("earlier"), vec![]);
         codex.instructions = "Changed instructions".into();
         let mut cmd = ProcessCommand::new("codex");
-        configure(&mut cmd, &codex);
+        configure(&mut cmd, &codex, &[]);
         let args: Vec<_> = cmd.get_args().map(|a| a.to_string_lossy()).collect();
         assert!(args.contains(&r#"developer_instructions="Changed instructions""#.into()));
     }
@@ -1330,7 +1388,7 @@ mod tests {
     fn a_ticket_turn_has_its_scratch_folder_as_tmpdir() {
         let tmpdir = |turn: &Turn| {
             let mut cmd = ProcessCommand::new("claude");
-            configure(&mut cmd, turn);
+            configure(&mut cmd, turn, &[]);
             cmd.get_envs()
                 .find(|(name, _)| *name == "TMPDIR")
                 .and_then(|(_, value)| value.map(PathBuf::from))
@@ -1351,7 +1409,7 @@ mod tests {
             ..turn(Provider::Claude, Some("earlier"), vec![])
         };
         let mut cmd = ProcessCommand::new("claude");
-        configure(&mut cmd, &sort);
+        configure(&mut cmd, &sort, &[]);
         let args: Vec<String> = cmd.get_args().map(|a| a.to_string_lossy().into()).collect();
         let after = |flag: &str| {
             let at = args.iter().position(|a| a == flag).unwrap();
@@ -1428,6 +1486,7 @@ mod tests {
             thread: None,
             evaluator: None,
             conversation: None,
+            sources: SourceLaunch::default(),
             push_branch: None,
         }
     }
@@ -1452,7 +1511,7 @@ mod tests {
 
     fn arguments(turn: &Turn) -> Vec<String> {
         let mut cmd = ProcessCommand::new("provider");
-        configure(&mut cmd, turn);
+        configure(&mut cmd, turn, &[]);
         cmd.get_args()
             .map(|a| a.to_string_lossy().into_owned())
             .collect()
@@ -1532,11 +1591,75 @@ mod tests {
         assert!(!args.iter().any(|a| a == "--input-format"));
     }
 
+    fn mixpanel() -> SourceLaunch {
+        let mut sources = SourceLaunch::default();
+        let (reads, acts) = (["get_events".into()], ["create_dashboard".into()]);
+        let definition = json!({"type":"http","url":"https://mixpanel.example/mcp"});
+        sources.add("mixpanel", definition, &reads, &acts);
+        sources
+    }
+
+    #[test]
+    fn a_project_agents_claude_gets_its_sources_strictly_and_none_changes_nothing() {
+        let after = |args: &[String], flag: &str| {
+            args[args.iter().position(|a| a == flag).unwrap() + 1].clone()
+        };
+        let servers = |args: &[String]| -> Value {
+            let config: Value = serde_json::from_str(&after(args, "--mcp-config")).unwrap();
+            config["mcpServers"].clone()
+        };
+        let mut turn = turn(Provider::Claude, Some("earlier"), vec![]);
+        let none = arguments(&turn);
+        assert_eq!(
+            servers(&none),
+            json!({"agent_workspace":{"command":"/tmp/helper","args":["agent-mcp","project_orchestrator"]}})
+        );
+        assert_eq!(
+            after(&none, "--disallowedTools"),
+            "EnterWorktree,ExitWorktree"
+        );
+        assert!(!none.iter().any(|a| a == "--settings"));
+
+        // The same session resumed once its Space lists sources.
+        turn.sources = mixpanel();
+        (turn.sources).add(
+            "local",
+            json!({"command":"local-mcp"}),
+            &["list".into()],
+            &[],
+        );
+        let with = arguments(&turn);
+        assert!(with.iter().any(|a| a == "--strict-mcp-config"));
+        assert_eq!(after(&with, "--resume"), "earlier");
+        let given = servers(&with);
+        assert_eq!(given["agent_workspace"], servers(&none)["agent_workspace"]);
+        assert_eq!(given["mixpanel"]["url"], "https://mixpanel.example/mcp");
+        assert_eq!(
+            given["local"]["args"],
+            json!(["mcp-filter", "[\"list\"]", "local-mcp"])
+        );
+        let denied = after(&with, "--disallowedTools");
+        for tool in [
+            "EnterWorktree",
+            "ReadMcpResourceDirTool",
+            "mcp__mixpanel__create_dashboard",
+        ] {
+            assert!(denied.split(',').any(|d| d == tool), "{tool}");
+        }
+        assert!(after(&with, "--settings").contains("source-check"));
+
+        // And once it lists none again, the arguments are as they were.
+        turn.sources = SourceLaunch::default();
+        assert_eq!(arguments(&turn), none);
+    }
+
     #[test]
     fn a_codex_compaction_starts_the_app_server_with_a_turns_overrides_and_no_prompt() {
-        let turn = turn(Provider::Codex, Some("thread"), vec![]);
+        let mut turn = turn(Provider::Codex, Some("thread"), vec![]);
+        turn.sources = mixpanel();
         let mut compaction = self::turn(Provider::Codex, Some("thread"), vec![]);
         compaction.kind = TurnKind::CodexCompaction { before: None };
+        compaction.sources = mixpanel();
         let overrides = |turn: &Turn| -> Vec<String> {
             let args = arguments(turn);
             let pairs = args.iter().zip(args.iter().skip(1));
@@ -1544,16 +1667,20 @@ mod tests {
             values.map(|(_, value)| value.clone()).collect()
         };
         let args = arguments(&compaction);
-        // The reasoning effort, the role instructions, the workspace's tool server and the
-        // shell setting are a turn's own, so the summary request shares the turns' prefix.
+        // The reasoning effort, the role instructions, the tool servers and the shell setting
+        // are a turn's own, so the summary request shares the turns' prefix.
         let shared = overrides(&turn);
         assert_eq!(overrides(&compaction), shared);
-        for (value, name) in shared.iter().zip([
+        let names = [
             "model_reasoning_effort=",
             "developer_instructions=",
             "mcp_servers.agent_workspace=",
             "allow_login_shell=false",
-        ]) {
+            "mcp_servers={\"mixpanel\"={required=false",
+            "features.apps=false",
+        ];
+        assert_eq!(shared.len(), names.len());
+        for (value, name) in shared.iter().zip(names) {
             assert!(value.starts_with(name), "{value}");
         }
         // Nothing else: `exec`'s flags are not the app-server's, and there is no prompt.
@@ -1644,7 +1771,7 @@ mod tests {
         // The Assistant's conversation launches its own way, and keeps the guard first too.
         let mut conversation = turn(Provider::Codex, None, vec![]);
         conversation.session.role = Role::Conversation;
-        conversation.conversation = Some(ConversationLaunch::default());
+        conversation.conversation = Some(SourceLaunch::default());
         for turn in [
             turn(Provider::Codex, None, vec![]),
             compaction,
@@ -1696,7 +1823,7 @@ mod tests {
         let expected_niceness = own_niceness.max(crate::runtime::AGENT_NICENESS).to_string();
         for provider in [Provider::Claude, Provider::Codex] {
             let mut cmd = ProcessCommand::new(&script);
-            configure(&mut cmd, &turn(provider, None, vec![]));
+            configure(&mut cmd, &turn(provider, None, vec![]), &[]);
             let output = cmd.stdin(Stdio::null()).output().unwrap();
             let output = String::from_utf8(output.stdout).unwrap();
             let lines: Vec<Vec<&str>> = output
@@ -1748,7 +1875,7 @@ mod tests {
                         let mut outputs = vec![];
                         for _ in 0..ROUNDS {
                             let mut cmd = ProcessCommand::new(&script);
-                            configure(&mut cmd, &turn);
+                            configure(&mut cmd, &turn, &[]);
                             together.wait();
                             // Waiting for the output reaps the child, which exits on its own.
                             outputs.push(cmd.spawn().and_then(|child| child.wait_with_output()));
