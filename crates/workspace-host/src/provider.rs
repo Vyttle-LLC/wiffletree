@@ -543,14 +543,15 @@ fn configure(cmd: &mut ProcessCommand, turn: &Turn, codex_servers: &[codex_serve
                 .arg("--dangerously-bypass-approvals-and-sandbox")
                 .args(["-m", &turn.profile.model]);
             }
+            // Before the workspace's own server: a later `mcp_servers` table would replace it.
+            for setting in codex_servers::settings(codex_servers, &turn.sources) {
+                cmd.args(["-c", &setting]);
+            }
             cmd.args(["-c",&format!("model_reasoning_effort={}",json!(turn.profile.effort))])
                 .args(["-c",&format!("developer_instructions={}",json!(instructions))])
                 .args(["-c",&format!("mcp_servers.agent_workspace={{required=true, default_tools_approval_mode=\"approve\", command={}, args=[\"agent-mcp\",{}], env_vars=[\"WORKSPACE_SOCKET\",\"WORKSPACE_TOKEN\"] }}",json!(turn.helper),json!(role))])
                 // A login shell rebuilds PATH, which would put the guard's folder behind others.
                 .args(["-c", "allow_login_shell=false"]);
-            for setting in codex_servers::settings(codex_servers, &turn.sources) {
-                cmd.args(["-c", &setting]);
-            }
             if compaction {
                 return;
             }
@@ -1671,13 +1672,15 @@ mod tests {
         // are a turn's own, so the summary request shares the turns' prefix.
         let shared = overrides(&turn);
         assert_eq!(overrides(&compaction), shared);
+        // Codex applies them in order, and a whole `mcp_servers` table replaces what came
+        // before it, so the workspace's own server follows it.
         let names = [
+            "mcp_servers={\"mixpanel\"={required=false",
+            "features.apps=false",
             "model_reasoning_effort=",
             "developer_instructions=",
             "mcp_servers.agent_workspace=",
             "allow_login_shell=false",
-            "mcp_servers={\"mixpanel\"={required=false",
-            "features.apps=false",
         ];
         assert_eq!(shared.len(), names.len());
         for (value, name) in shared.iter().zip(names) {
