@@ -2051,6 +2051,7 @@ mod tests {
             options: vec![],
             answer: None,
             repository_request: None,
+            hand_check: None,
             route: Default::default(),
         };
         let with_publish = |stamp| {
