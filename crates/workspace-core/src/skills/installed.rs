@@ -14,7 +14,7 @@ pub struct InstalledSkills {
     /// When the folders were read, in milliseconds; `None` before the first read.
     #[serde(default)]
     pub read_at: Option<i64>,
-    /// Each folder or file that exists but could not be read, with why.
+    /// What could not be read, as "some of Claude's skills"; the host's log has the cause.
     #[serde(default)]
     pub unreadable: Vec<String>,
 }

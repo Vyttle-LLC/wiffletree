@@ -2156,9 +2156,9 @@ impl BehaviorsPage {
                     viewed.then_some(text),
                 )
             }
-            Err(error) => (
-                div().text_color(p.red).child("Could not be read"),
-                hint(format!("{name}.json: {error}"), p),
+            Err(unreadable) => (
+                div().text_color(p.red).child(unreadable.clone()),
+                hint(format!("{name}.json"), p),
                 div(),
                 None,
             ),

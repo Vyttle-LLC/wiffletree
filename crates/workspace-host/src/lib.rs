@@ -2673,7 +2673,7 @@ impl Host {
             }
             Command::SkillHistory { skill } => serde_json::to_value(self.skills().listing(skill))?,
             Command::CouncilHistory { slug } => {
-                serde_json::to_value(self.skills().council_history(&slug))?
+                serde_json::to_value(self.skills().council_history(&slug)?)?
             }
             Command::BehaviorCatalog => serde_json::to_value(behaviors::catalog())?,
             Command::LayerValues { scope } => serde_json::to_value(self.layer_values(&scope)?)?,

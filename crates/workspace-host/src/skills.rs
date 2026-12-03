@@ -3,7 +3,10 @@
 //! write here; no agent tool reaches it. A missing file means none, so a fresh install or an
 //! update needs nothing.
 use crate::*;
-use std::io::{ErrorKind, Write as _};
+use std::collections::BTreeSet;
+use std::io::{ErrorKind, Read as _, Write as _};
+use std::os::unix::fs::OpenOptionsExt as _;
+use std::sync::{Mutex, PoisonError};
 
 pub mod merge;
 pub(crate) mod model;
@@ -174,11 +177,34 @@ impl SkillStore<'_> {
             stock_version: stock_version(skill).into(),
         }
     }
+    /// Refuses a symbolic link on the way to a skill's or council's `folder` or its files: a
+    /// settings repository could hold one that leads elsewhere.
+    pub(crate) fn refuse_links(&self, folder: &str) -> Result<()> {
+        let shared = (self.root.parent()).context("The skills are in the shared folder")?;
+        let skills = (self.root.file_name()).context("The skills are in a folder")?;
+        for file in CURRENT.into_iter().chain([HISTORY]) {
+            let path = Path::new(skills).join(folder).join(file);
+            brain_sync::refuse_links(shared, &path.to_string_lossy())
+                .map_err(|_| anyhow::anyhow!("A link is in its folder, which is not followed"))?;
+        }
+        Ok(())
+    }
+    /// Refuses a link in a method's folder. A role skill's may be a link the human made.
+    fn refuse_method_links(&self, skill: Skill) -> Result<()> {
+        match skill.is_method() {
+            true => self.refuse_links(skill.folder()),
+            false => Ok(()),
+        }
+    }
     fn read(&self, skill: Skill) -> (Edits, Option<String>) {
-        read_edits(&self.folder(skill))
+        match self.refuse_method_links(skill) {
+            Ok(()) => read_edits(&self.folder(skill)),
+            Err(refused) => (Edits::default(), Some(refused.to_string())),
+        }
     }
     /// What the human has written, refused while a file cannot be read, so no change drops it.
     fn readable(&self, skill: Skill) -> Result<Edits> {
+        self.refuse_method_links(skill)?;
         readable_edits(&self.folder(skill))
     }
     pub fn state(&self, skill: Skill) -> SkillState {
@@ -546,10 +572,31 @@ impl SkillStore<'_> {
         workspace_core::skills::History { entries, machine }
     }
     fn entries(&self, skill: Skill) -> Vec<Recorded> {
-        history_entries(&self.folder(skill))
+        match self.refuse_method_links(skill) {
+            Ok(()) => history_entries(&self.folder(skill)),
+            Err(_) => vec![],
+        }
     }
     fn change(&self, skill: Skill, change: Change, edits: Edits) -> Result<()> {
-        self.change_at(&self.place(skill), change, edits)
+        self.refuse_method_links(skill)?;
+        let place = self.place(skill);
+        match skill.is_method() {
+            true => self.change_council_or_method(&place, change, edits),
+            false => self.change_at(&place, change, edits),
+        }
+    }
+    /// `change_at`, with a failure's cause, which can name this Mac's folders, in the host's log
+    /// and not in the answer.
+    pub(crate) fn change_council_or_method(
+        &self,
+        place: &Place,
+        change: Change,
+        edits: Edits,
+    ) -> Result<()> {
+        self.change_at(place, change, edits).map_err(|error| {
+            eprintln!("Changing {}: {error:#}", place.key);
+            anyhow::anyhow!("The change could not be saved. Wiffletree's log on its Mac says why.")
+        })
     }
     /// Makes the files hold `edits` and records the change, all or nothing: the new files are
     /// staged first, then each file the change touches is moved aside and its new one renamed
@@ -662,14 +709,15 @@ impl SkillStore<'_> {
     }
 }
 /// The rules or rewrite in a skill's `folder`. A file that cannot be read counts as missing,
-/// and says why. In Rewrite mode the rules are not read, since none are sent.
+/// and is named. In Rewrite mode the rules are not read, since none are sent.
 pub(crate) fn read_edits(folder: &Path) -> (Edits, Option<String>) {
     let mut unreadable = vec![];
     let mut read = |file: &str| match fs::read_to_string(folder.join(file)) {
         Ok(text) => Some(text),
         Err(error) if error.kind() == ErrorKind::NotFound => None,
         Err(error) => {
-            unreadable.push(format!("{file} could not be read: {error}"));
+            log_once(&folder.join(file), &error.to_string());
+            unreadable.push(format!("{file} could not be read"));
             None
         }
     };
@@ -692,7 +740,7 @@ pub(crate) fn readable_edits(folder: &Path) -> Result<Edits> {
         (_, Some(unreadable)) => bail!("{unreadable}"),
     }
 }
-/// Oldest first, the history entries in a skill's `folder`, one that cannot be read with why. A
+/// Oldest first, the history entries in a skill's `folder`, one that cannot be read marked so. A
 /// history that cannot be read counts as none.
 pub(crate) fn history_entries(folder: &Path) -> Vec<Recorded> {
     let Ok(files) = fs::read_dir(folder.join(HISTORY)) else {
@@ -706,16 +754,39 @@ pub(crate) fn history_entries(folder: &Path) -> Vec<Recorded> {
                 .to_str()?
                 .strip_suffix(".json")?
                 .to_owned();
-            let entry = fs::read(&path)
-                .map_err(|error| error.to_string())
-                .and_then(|bytes| {
-                    serde_json::from_slice(&bytes).map_err(|error| error.to_string())
-                });
+            let read = || -> Result<Entry> { Ok(serde_json::from_slice(&read_unlinked(&path)?)?) };
+            // The cause can hold the file's text, so it stays in the host's log.
+            let entry = read().map_err(|error| {
+                log_once(&path, &format!("{error:#}"));
+                "This entry could not be read".to_owned()
+            });
             Some(Recorded { name, entry })
         })
         .collect::<Vec<_>>();
     entries.sort_by(|a, b| a.name.cmp(&b.name));
     entries
+}
+/// Logs why a file could not be read, once for each file and cause while the host runs, as a
+/// snapshot reads the same files again. Whether it logged.
+pub(crate) fn log_once(path: &Path, cause: &str) -> bool {
+    static LOGGED: Mutex<BTreeSet<String>> = Mutex::new(BTreeSet::new());
+    let line = format!("Reading {}: {cause}", path.display());
+    let mut logged = LOGGED.lock().unwrap_or_else(PoisonError::into_inner);
+    let new = logged.insert(line.clone());
+    if new {
+        eprintln!("{line}");
+    }
+    new
+}
+/// A file's content, refusing to follow a link.
+fn read_unlinked(path: &Path) -> std::io::Result<Vec<u8>> {
+    let mut content = vec![];
+    fs::OpenOptions::new()
+        .read(true)
+        .custom_flags(libc::O_NOFOLLOW)
+        .open(path)?
+        .read_to_end(&mut content)?;
+    Ok(content)
 }
 /// A file's new text, written beside it to be renamed into place.
 fn stage(folder: &Path, text: &str) -> Result<tempfile::NamedTempFile> {
@@ -1219,6 +1290,34 @@ mod tests {
         assert!(!rules_file(&host).exists());
         assert!(!host.instructions(Role::Implementer).contains(RULES_HEADING));
         assert_eq!(changes(&host, Skill::Implementing).len(), 2);
+    }
+
+    #[test]
+    fn why_a_file_cannot_be_read_is_logged_once_and_not_answered() {
+        let (_home, host) = host();
+        let rules = rules_file(&host);
+        let folder = rules.parent().unwrap();
+        let entry = folder.join("history/2026-11-30T09-30-00.000Z.json");
+        fs::create_dir_all(entry.parent().unwrap()).unwrap();
+        fs::write(&rules, b"\xff\xfe not text").unwrap();
+        fs::write(&entry, "{").unwrap();
+        let (_, unreadable) = read_edits(folder);
+        assert_eq!(unreadable.unwrap(), "additions.md could not be read");
+        let listed = history_entries(folder).pop().unwrap().entry;
+        assert_eq!(listed.unwrap_err(), "This entry could not be read");
+        // Each was logged as it was read, so it isn't again; another cause is.
+        let causes = [
+            (&rules, fs::read_to_string(&rules).unwrap_err().to_string()),
+            (
+                &entry,
+                serde_json::from_str::<Entry>("{").unwrap_err().to_string(),
+            ),
+        ];
+        for (path, cause) in causes {
+            assert!(!log_once(path, &cause), "{cause}");
+            assert!(log_once(path, "Another cause"));
+            assert!(!log_once(path, "Another cause"));
+        }
     }
 
     #[test]
