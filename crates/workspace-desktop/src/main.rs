@@ -24,6 +24,7 @@ mod conversation_header;
 mod creation;
 mod device_name;
 mod disk_use;
+mod draft_files;
 mod effective_view;
 mod evaluation_page;
 mod evaluations;

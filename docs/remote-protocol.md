@@ -169,7 +169,7 @@ The level is read from the store for every command, so a change at the host appl
 `docs/host-protocol.md` lists the roots. Every path is resolved, symlinks and `..` included, before it is checked. A `resolve_paths` whose references times bases pass 250,000 is refused with "Ask for fewer paths at once". A refused command runs nothing and answers with one of these errors:
 
 - "View only: Studio Mac refuses changes from this device"
-- "Remote devices attach files by uploading them", for `inspect_attachments` and for a `send` with `attachments`
+- "Remote devices attach files by uploading them", for `inspect_attachments` and for a `send` or `send_to_assistant` with `attachments`
 - "Only Studio Mac itself can change remote access"
 - "Only Studio Mac itself can stop or restart Wiffletree's host"
 
@@ -185,9 +185,9 @@ A device attaches a file by uploading it, since the host cannot read the device'
 
 1. Choose an `upload_id` and send the file in pieces of at most 128 KiB with `upload_attachment`: `upload_id`, the file's `name`, the piece's `offset` and its `bytes` in base64. This keeps each request under the 256 KiB bound.
 2. The host stores a piece only where the upload ends, so a piece sent again changes nothing. It answers `{"upload_id": "…", "stored": 131072}`: where the next piece starts. After a dropped connection, resume from the `stored` of the last answer.
-3. Name the finished upload in `send`'s `uploads`, in place of `attachments`. Sent again with the same message `id`, the message is stored once, with its uploads.
+3. Name the finished upload in `send`'s `uploads`, in place of `attachments`, or in `send_to_assistant`'s on a host that lists `assistant-uploads`. Sent again with the same message `id`, the message is stored once, with its uploads.
 
-The 50 MB attachment limit applies. An upload no `send` names is deleted after an hour. Two upload ids may not differ only in what the host's file system ignores, such as case; use random ones. The host holds a bounded number of uploads and bytes at once and refuses more with a sentence for a person.
+The 50 MB attachment limit applies. An upload no message names is deleted after an hour. Two upload ids may not differ only in what the host's file system ignores, such as case; use random ones. The host holds a bounded number of uploads and bytes at once and refuses more with a sentence for a person.
 
 ## Terminal
 

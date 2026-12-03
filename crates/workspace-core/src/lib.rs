@@ -4217,6 +4217,9 @@ pub enum Command {
         body: String,
         #[serde(default, skip_serializing_if = "Vec::is_empty")]
         attachments: Vec<PathBuf>,
+        /// Uploads a remote device made with `UploadAttachment`, attached as files would be.
+        #[serde(default, skip_serializing_if = "Vec::is_empty")]
+        uploads: Vec<String>,
         #[serde(default, skip_serializing_if = "Option::is_none")]
         space_id: Option<SpaceId>,
     },
@@ -5830,6 +5833,9 @@ impl Command {
                 discard_uncommitted: Some(_),
                 ..
             } => Some(capability::DISCARD_UNCOMMITTED),
+            Self::SendToAssistant { uploads, .. } if !uploads.is_empty() => {
+                Some(capability::ASSISTANT_UPLOADS)
+            }
             command if command.is_device_terminal() => Some(capability::TERMINAL),
             _ => None,
         }

@@ -24,7 +24,7 @@ use workspace_core::*;
 const MAX_CONNECTIONS: usize = 64;
 /// Requests one connection may have waiting for a reply.
 const MAX_IN_FLIGHT: usize = 64;
-const CAPABILITIES: [&str; 8] = [
+const CAPABILITIES: [&str; 9] = [
     capability::EVENTS,
     capability::FILES,
     capability::FOLDERS,
@@ -33,6 +33,7 @@ const CAPABILITIES: [&str; 8] = [
     capability::ATTENTION,
     capability::RESUBSCRIBE,
     capability::DISCARD_UNCOMMITTED,
+    capability::ASSISTANT_UPLOADS,
 ];
 /// How long a stopping listener waits for the replies still being written, such as the answer
 /// to the `StopAgentsAndQuit` that stopped the host.

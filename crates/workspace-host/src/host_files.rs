@@ -59,7 +59,7 @@ impl DenyList {
 #[derive(Clone, Debug)]
 pub struct Roots {
     /// Project homes, ticket worktrees, attached repositories, the workspace folder and every
-    /// project's attachment store.
+    /// attachment store.
     roots: Vec<PathBuf>,
     /// The data folder, of which only `inside_data` is served.
     data: PathBuf,
@@ -170,10 +170,11 @@ fn resolve(path: &Path) -> Result<PathBuf> {
 
 impl Host {
     /// What `ReadFile` and `ListFolder` serve now: every project's home and attachment store,
-    /// every ticket's worktree, every repository and the workspace folder.
+    /// the Assistant's attachment store, every ticket's worktree, every repository and the
+    /// workspace folder.
     pub fn file_roots(&self) -> Result<Roots> {
         let mut roots = vec![PathBuf::from(self.settings().workspaces_dir)];
-        let mut projects = vec![];
+        let mut projects = vec![crate::assistant::attachment_store(&self.home)];
         for project in self.projects()? {
             projects.push(self.project_directory(&project.id)?);
             projects.push(

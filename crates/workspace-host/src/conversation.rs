@@ -198,12 +198,23 @@ impl Host {
         files: &[PathBuf],
         space: Option<&SpaceId>,
     ) -> Result<Message> {
+        self.send_uploaded_to_assistant(id, body, files, &[], space)
+    }
+    /// `send_to_assistant`, recording which uploads `files` ends with, as `send_uploaded` does.
+    pub(crate) fn send_uploaded_to_assistant(
+        &mut self,
+        id: &str,
+        body: &str,
+        files: &[PathBuf],
+        uploads: &[String],
+        space: Option<&SpaceId>,
+    ) -> Result<Message> {
         if let Some(space) = space {
             self.space(space)?;
         }
         let assistant = self.assistant()?;
         self.atomically(|host| {
-            let message = host.send_with_files(id, None, &assistant.id, body, files)?;
+            let message = host.send_uploaded(id, None, &assistant.id, body, files, uploads)?;
             if let Some(space) = space {
                 host.db.execute(
                     "INSERT OR IGNORE INTO conversation_picks VALUES (?1,?2)",
@@ -731,6 +742,42 @@ mod tests {
             json!([source("mail", "search", "send")]),
         );
         assert_eq!(offered(&host, &coordinator)[0].0, "mail");
+    }
+
+    #[test]
+    fn files_and_uploads_reach_the_assistants_message_once() {
+        use base64::Engine as _;
+        let (home, mut host, assistant, _) = assistant_with_space();
+        let notes = home.path().join("notes.md");
+        fs::write(&notes, "notes").unwrap();
+        let png = base64::engine::general_purpose::STANDARD.encode(b"png");
+        host.upload_piece("u1", "shot.png", 0, &png, 0).unwrap();
+        let send = |upload: &str| Command::SendToAssistant {
+            id: "m1".into(),
+            body: String::new(),
+            attachments: vec![notes.clone()],
+            uploads: vec![upload.into()],
+            space_id: None,
+        };
+
+        let sent: Message = serde_json::from_value(host.execute(send("u1")).unwrap()).unwrap();
+
+        let names: Vec<_> = sent.attachments.iter().map(|a| a.name()).collect();
+        assert_eq!(names, ["notes.md", "shot.png"], "a message of files only");
+        assert_eq!(fs::read(&sent.attachments[1].path).unwrap(), b"png");
+        assert!(!home.path().join("uploads/u1/shot.png").exists(), "used up");
+        // A client reads it through the host, for its thumbnail and to open it from afar.
+        let roots = host.file_roots().unwrap();
+        let read = host_files::read_file(&roots, &sent.attachments[1].path, MAX_ATTACHMENT_BYTES);
+        assert_eq!(read.unwrap().data, png, "base64 of the file");
+        // Its reply lost, it is sent again and answered from the store.
+        let again: Message = serde_json::from_value(host.execute(send("u1")).unwrap()).unwrap();
+        assert_eq!(again.attachments, sent.attachments);
+        let stored = host.messages(&assistant.id, None, 50).unwrap();
+        assert_eq!(stored.iter().filter(|m| m.id == "m1").count(), 1);
+        host.upload_piece("u2", "other.png", 0, &png, 0).unwrap();
+        let reused = host.execute(send("u2")).unwrap_err().to_string();
+        assert_eq!(reused, "Message ID reused with a different payload");
     }
 
     #[test]

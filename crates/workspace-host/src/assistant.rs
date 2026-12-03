@@ -17,13 +17,17 @@ const MAX_CARD_TEXT: usize = 16 * 1024;
 pub(crate) fn scratch_folder(home: &Path, thread: &str) -> PathBuf {
     home.join("assistant").join("threads").join(thread)
 }
+/// Where the Assistant's conversation and threads keep their messages' attachments.
+pub(crate) fn attachment_store(home: &Path) -> PathBuf {
+    home.join("assistant").join("attachments")
+}
 /// Where a message to a thread keeps its attachments.
 pub(crate) fn attachments_folder(home: &Path, message: &str) -> Result<PathBuf> {
     ensure!(
         Path::new(message).file_name() == Some(message.as_ref()),
         "Message ID cannot name a folder"
     );
-    Ok(home.join("assistant").join("attachments").join(message))
+    Ok(attachment_store(home).join(message))
 }
 /// This Mac's private board store, a local Git repository with a folder per Space.
 pub(crate) fn board_store(home: &Path) -> PathBuf {

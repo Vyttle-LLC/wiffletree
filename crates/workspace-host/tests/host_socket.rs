@@ -240,7 +240,8 @@ fn the_handshake_chooses_the_newest_common_protocol() {
             "uploads",
             "attention",
             "resubscribe",
-            "discard-uncommitted"
+            "discard-uncommitted",
+            "assistant-uploads"
         ]
     );
     assert_eq!(welcome.host_version, env!("CARGO_PKG_VERSION"));
