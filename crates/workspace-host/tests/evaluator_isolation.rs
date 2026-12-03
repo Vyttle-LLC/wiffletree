@@ -61,6 +61,7 @@ fn evaluate(
             desktop: None,
         }),
         conversation: None,
+        sources: Default::default(),
         push_branch: None,
     };
     let (mut reply, mut failure, mut reported) = (String::new(), None, None);

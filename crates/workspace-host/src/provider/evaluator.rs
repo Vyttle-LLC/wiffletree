@@ -372,7 +372,7 @@ mod tests {
         turn.helper = "/app/wiffletree-host".into();
         turn.evaluator = Some(launch);
         let mut cmd = ProcessCommand::new("provider");
-        configure(&mut cmd, &turn);
+        configure(&mut cmd, &turn, &[]);
         let args = (cmd.get_args())
             .map(|arg| arg.to_string_lossy().into_owned())
             .collect();
@@ -437,7 +437,7 @@ mod tests {
             turn.scratch = Some(scratch.clone());
             turn.evaluator = Some(launch());
             let mut cmd = ProcessCommand::new("provider");
-            configure(&mut cmd, &turn);
+            configure(&mut cmd, &turn, &[]);
 
             let env: Vec<_> = cmd.get_envs().collect();
             assert!(

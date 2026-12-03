@@ -107,6 +107,7 @@ fn launched_turn(
         thread: Some(launch),
         evaluator: None,
         conversation: None,
+        sources: Default::default(),
         push_branch: None,
     };
     let mut reply = String::new();

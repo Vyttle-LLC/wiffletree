@@ -7,7 +7,7 @@
 //! connectors, still with none of the human's settings: each server no source lists is denied
 //! whole once Claude has reported it (a start that offers one not yet denied stops and starts
 //! again with it denied), and the connector's tools but its reads are denied by name.
-use super::conversation::{SourceTools, claude_server_name, is_claude_ai};
+use super::sources::{SourceTools, claude_server_name, is_claude_ai};
 use super::*;
 use std::collections::{BTreeMap, BTreeSet};
 use workspace_core::Source;

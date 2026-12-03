@@ -16,6 +16,9 @@ if args[:2]==['login','status']:
     # Codex prints its sign-in status on stderr.
     print('Logged in using ChatGPT',file=sys.stderr)
     sys.exit(0)
+if args==['mcp','list','--json']:
+    print(json.dumps([{'name':'notes','transport':{'type':'stdio','command':'notes-mcp'}}]))
+    sys.exit(0)
 if '/context' in args:
     assert args[args.index('--system-prompt-snapshot')+1]=='off', args
     if os.environ.get('WORKSPACE_TEST_PROMPT_DIR'):
@@ -47,15 +50,27 @@ def wait_for(gate):
     scratch=Path(os.environ['WORKSPACE_TEST_USAGE_DIR']);(scratch/f'{gate}.waiting').touch()
     deadline=time.time()+30
     while not (scratch/gate).exists() and time.time()<deadline:time.sleep(0.02)
+def codex_settings():
+    # As Codex applies `-c`: in order, each replacing whatever the same key held before it.
+    import tomllib
+    settings={}
+    for flag,override in zip(args,args[1:]):
+        if flag!='-c':continue
+        path=override.split('=',1)[0].split('.');value=tomllib.loads(override);table=settings
+        for key in path[:-1]:table=table.setdefault(key,{});value=value[key]
+        table[path[-1]]=value[path[-1]]
+    return settings
 if args[:1]==['app-server']:
     # Codex's app-server for one compaction, not a turn: it checks the four requests it reads
     # and replays the server side of a recorded exchange. `codex-compact.json` in the test's
     # scratch directory chooses the recording and what to change in it.
-    import threading,tomllib
+    import threading
     scratch=Path(os.environ['WORKSPACE_TEST_USAGE_DIR']);streams=Path(__file__).parent/'streams'
     plan=json.loads((scratch/'codex-compact.json').read_text()) if (scratch/'codex-compact.json').exists() else {}
-    overrides=[tomllib.loads(o) for o in args[2::2]]
-    assert args[1::2]==['-c']*4 and [list(o)[0] for o in overrides]==['model_reasoning_effort','developer_instructions','mcp_servers','allow_login_shell'],args
+    settings=codex_settings()
+    assert args[1::2]==['-c']*6 and set(settings)=={'model_reasoning_effort','developer_instructions','mcp_servers','allow_login_shell','features'},args
+    # The human's own server is off in a compaction as in a turn.
+    assert settings['mcp_servers']['notes']['enabled'] is False,args
     requests=[json.loads(sys.stdin.readline()) for _ in range(4)]
     assert [(r.get('method'),r.get('id')) for r in requests]==[('initialize',1),('initialized',None),('thread/resume',2),('thread/compact/start',3)],requests
     # The real server ends when its input closes, whatever it was doing. The double logs
@@ -70,11 +85,11 @@ if args[:1]==['app-server']:
         # Past the interpreter's shutdown, which cannot take the input from a thread reading it.
         sys.stdout.flush();sys.stderr.flush();os._exit(code)
     # A turn's token lets the workspace's tools answer; a compaction's must not.
-    helper=overrides[2]['mcp_servers']['agent_workspace']['command']
+    helper=settings['mcp_servers']['agent_workspace']['command']
     call=json.dumps({'jsonrpc':'2.0','id':1,'method':'tools/call','params':{'name':'workspace_context','arguments':{}}})
     answer=json.loads(subprocess.run([helper,'agent-mcp'],input=call+'\n',capture_output=True,text=True,timeout=10).stdout)
     with open(Path(os.environ['WORKSPACE_TEST_PROMPT_DIR'])/'codex-compactions.txt','a') as log:
-        log.write(json.dumps({'cwd':os.getcwd(),'effort':overrides[0]['model_reasoning_effort'],'instructions':overrides[1]['developer_instructions'],'tools_refused':'error' in answer or answer['result']['isError'],'requests':requests})+'\n')
+        log.write(json.dumps({'cwd':os.getcwd(),'effort':settings['model_reasoning_effort'],'instructions':settings['developer_instructions'],'tools_refused':'error' in answer or answer['result']['isError'],'requests':requests})+'\n')
     if plan.get('helper'):
         # A tool server of the app-server's own, started as the real one starts them: as the
         # leader of a session and process group of its own. Its id is saved for the test.
@@ -139,10 +154,11 @@ if claude:
     config=json.loads(args[args.index('--mcp-config')+1])['mcpServers']['agent_workspace']
     resumed=args[args.index('--resume')+1] if '--resume' in args else None
 else:
-    import tomllib
     assert '--dangerously-bypass-approvals-and-sandbox' in args, args
     assert not any('sandbox_mode=' in a for a in args), args
-    config=next(tomllib.loads(args[i+1])['mcp_servers']['agent_workspace'] for i,a in enumerate(args[:-1]) if a=='-c' and args[i+1].startswith('mcp_servers.'))
+    servers=codex_settings()['mcp_servers']
+    assert servers['notes']=={'command':'true','enabled':False}, args
+    config=servers['agent_workspace']
     resumed=args[args.index('resume')+1] if 'resume' in args else None
 mcp=subprocess.Popen([config['command'],'agent-mcp'],stdin=subprocess.PIPE,stdout=subprocess.PIPE,text=True)
 def rpc(method,params):

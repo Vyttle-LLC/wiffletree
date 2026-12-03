@@ -16,7 +16,7 @@
 //! with none of the human's settings. Each of those is denied whole by name, and a start that
 //! offers one not yet denied starts again with it denied, so the run is still offered only the
 //! act tool.
-use super::conversation::{SourceTools, claude_server_name, is_claude_ai};
+use super::sources::{SourceTools, claude_server_name, is_claude_ai};
 use super::*;
 use anyhow::anyhow;
 use std::collections::BTreeSet;
