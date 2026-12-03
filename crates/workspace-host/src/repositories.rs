@@ -623,7 +623,7 @@ impl Host {
         ensure!(
             (project.repository_use(repository, Some(&space), &open_tickets)).is_some(),
             "Project {project} does not use repository {repository}: {space} does not list it and it was not added to this project. A coordinator asks for it with request_repository, and the human answers in the Inbox.",
-            project = project.name,
+            project = on_one_line(&project.name),
             repository = repository.name,
             space = space.name,
         );

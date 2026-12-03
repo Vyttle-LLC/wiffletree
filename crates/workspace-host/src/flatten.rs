@@ -88,7 +88,7 @@ fn retire(db: &Connection, sessions: &[Session], retired: &Session) -> Result<()
         ensure!(
             !owns,
             "{} has no project coordinator to take over its work",
-            retired.name
+            on_one_line(&retired.name)
         );
         return archive(db, retired, "Retired; it had no work to move");
     };
@@ -145,7 +145,9 @@ fn retire(db: &Connection, sessions: &[Session], retired: &Session) -> Result<()
                     main.id,
                     format!(
                         "Re-sent after {} was retired; original message {}:\n{}",
-                        retired.name, message.id, message.body
+                        on_one_line(&retired.name),
+                        message.id,
+                        message.body
                     ),
                     now()
                 ],
@@ -168,7 +170,7 @@ fn retire(db: &Connection, sessions: &[Session], retired: &Session) -> Result<()
             Ok(format!(
                 "- {} \"{}\"",
                 r.get::<_, String>(0)?,
-                r.get::<_, String>(1)?
+                on_one_line(&r.get::<_, String>(1)?)
             ))
         })?
         .collect::<rusqlite::Result<_>>()?;
@@ -196,7 +198,7 @@ fn retire(db: &Connection, sessions: &[Session], retired: &Session) -> Result<()
     archive(
         db,
         retired,
-        &format!("Tickets and agents moved to {}", main.name),
+        &format!("Tickets and agents moved to {}", on_one_line(&main.name)),
     )?;
 
     let notice = notice(db, retired, &tickets, &resent, &listed, &timers)?;
@@ -238,14 +240,15 @@ fn notice(
 ) -> Result<String> {
     let mut lines = vec![format!(
         "Wiffletree retired the repository coordinator \"{}\" ({}). You now own its tickets and agents directly; its conversation stays readable in the archive.",
-        retired.name, retired.id
+        on_one_line(&retired.name),
+        retired.id
     )];
     lines.push("\nTickets:".into());
     for ticket in tickets {
         let agents: Vec<String> = db
             .prepare("SELECT s.data FROM runtimes r JOIN sessions s ON s.id=r.session_id WHERE json_extract(r.data,'$.ticket_id')=?1 ORDER BY s.rowid")?
             .query_map([&ticket.id], |r| decode::<Session>(r, 0))?
-            .map(|s| s.map(|s| format!("{} ({})", s.name, s.id)))
+            .map(|s| s.map(|s| format!("{} ({})", on_one_line(&s.name), s.id)))
             .collect::<rusqlite::Result<_>>()?;
         lines.push(format!(
             "- \"{}\" ({}): {}, branch {}, worktree {}; agents: {}",

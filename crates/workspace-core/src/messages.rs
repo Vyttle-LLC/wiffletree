@@ -5,7 +5,7 @@
 use crate::{
     CompactionResult, KEEPER_NOTICE_PREFIX, MIGRATION_PREFIX, PR_NOTICE_PREFIX,
     PROCESS_NOTICE_PREFIX, PUBLISH_PREFIX, VERIFICATION_NOTICE_PREFIX, WORKTREE_KEPT_PREFIX,
-    compact_tokens, host_notice,
+    compact_tokens, host_notice, on_one_line,
 };
 use serde::{Deserialize, Serialize};
 
@@ -67,11 +67,11 @@ impl ReportKind {
 
 /// A report as its parent receives it: `[kind] sender\nbody`.
 pub fn report_body(kind: ReportKind, sender: &str, body: &str) -> String {
-    format!("[{}] {sender}\n{body}", kind.name())
+    format!("[{}] {}\n{body}", kind.name(), on_one_line(sender))
 }
 /// A timer's fire: `[timer] label\ntext`.
 pub fn timer_body(label: &str, text: &str) -> String {
-    format!("{TIMER_TAG}{label}\n{text}")
+    format!("{TIMER_TAG}{}\n{text}", on_one_line(label))
 }
 /// The host checking in on a long turn: `[check-in] text`.
 pub fn check_in_body(text: &str) -> String {
@@ -85,6 +85,7 @@ pub fn turn_result_id(run_id: &str) -> String {
 }
 /// A child's turn that stopped with an error, told to its coordinator.
 pub fn turn_error_body(name: &str, error: &str) -> String {
+    let name = on_one_line(name);
     format!(
         "{name}{TURN_ERROR}{error}. Inspect its worktree, then resume it with resume_agent, choosing held: retry or skip."
     )
@@ -92,12 +93,14 @@ pub fn turn_error_body(name: &str, error: &str) -> String {
 /// A child's turn that failed on its provider's usage limit, told to its coordinator. It is
 /// no failure to act on: the host retries the held input itself `when`.
 pub fn turn_limit_body(name: &str, provider: &str, when: &str) -> String {
+    let name = on_one_line(name);
     format!(
         "{name} hit {provider}'s usage limit. Its held input is retried automatically {when}, with a note that the turn was interrupted; nothing is needed from you. resume_agent with held: retry runs it now, held: skip drops it."
     )
 }
 /// A child's turn that ended without a report, told to its coordinator with its reply.
 pub fn turn_finished_body(name: &str, output: &str) -> String {
+    let name = on_one_line(name);
     format!("{name} finished a turn. This is not ticket acceptance.\n{output}")
 }
 

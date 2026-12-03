@@ -31,29 +31,29 @@ impl Host {
             ensure!(
                 side.assistant_work.is_none(),
                 "\"{}\" is the Assistant's work, which lives under the Assistant and is never filed under or over another project",
-                side.name
+                on_one_line(&side.name)
             );
         }
         ensure!(
             parent.space == project.space,
             "A parent must be in the same Space: \"{}\" and \"{}\" are in different Spaces",
-            parent.name,
-            project.name
+            on_one_line(&parent.name),
+            on_one_line(&project.name)
         );
         ensure!(
             parent.parent_id.is_none(),
             "\"{}\" is a child, and a child cannot have children",
-            parent.name
+            on_one_line(&parent.name)
         );
         ensure!(
             self.child_projects(&project.id)?.is_empty(),
             "\"{}\" has children, and a project with children cannot have a parent",
-            project.name
+            on_one_line(&project.name)
         );
         ensure!(
             !self.project_archived(&parent.id)?,
             "\"{}\" is archived; restore it before filing projects under it",
-            parent.name
+            on_one_line(&parent.name)
         );
         Ok(())
     }
@@ -80,8 +80,9 @@ impl Host {
     pub(crate) fn join_parent(&self, project: &mut Project, parent: &Project) -> Result<()> {
         project.parent_id = Some(parent.id.clone());
         self.save_project(project)?;
-        Self::event(&self.db, &project.id, None, MOVED_UNDER, &parent.name)?;
-        Self::event(&self.db, &parent.id, None, MOVED_UNDER, &project.name)
+        let (above, below) = (on_one_line(&parent.name), on_one_line(&project.name));
+        Self::event(&self.db, &project.id, None, MOVED_UNDER, &above)?;
+        Self::event(&self.db, &parent.id, None, MOVED_UNDER, &below)
     }
     /// Makes `project` loose, if it has a parent, and records it on both. Its questions still
     /// with the old parent go to the human in the same change, and the old parent's wakes for
@@ -100,8 +101,9 @@ impl Host {
             )?;
         }
         let old = self.project(&old)?;
-        Self::event(&self.db, &project.id, None, MOVED_OUT, &old.name)?;
-        Self::event(&self.db, &old.id, None, MOVED_OUT, &project.name)
+        let (above, below) = (on_one_line(&old.name), on_one_line(&project.name));
+        Self::event(&self.db, &project.id, None, MOVED_OUT, &above)?;
+        Self::event(&self.db, &old.id, None, MOVED_OUT, &below)
     }
     /// The human's Standing flag, which keeps a project out of Ready to close.
     pub fn set_project_standing(&mut self, project: &str, standing: bool) -> Result<Project> {
@@ -209,7 +211,8 @@ impl Host {
                 &parent.id,
                 &format!(
                     "Your child project \"{}\" asks, as question {}:\n{question}{choices}\nAnswer it with answer_question only from decisions already made, or send it to the human with escalate_question. Escalate every product, security and approval question.",
-                    child.name, item.id
+                    on_one_line(&child.name),
+                    item.id
                 ),
             )?;
             Ok(item)
@@ -234,7 +237,8 @@ impl Host {
                 &item.session_id,
                 &format!(
                     "Answer from your parent project \"{}\" to {}: {answer}",
-                    parent.name, item.prompt
+                    on_one_line(&parent.name),
+                    item.prompt
                 ),
             )?;
             Ok(item)
@@ -327,7 +331,7 @@ impl Host {
             &parent,
             &format!(
                 "The human {what} your child project \"{}\": {line}",
-                project.name
+                on_one_line(&project.name)
             ),
             &[],
             &[],
@@ -372,22 +376,21 @@ impl Host {
                 let mut open = vec![];
                 for child in self.child_projects(&project.id)? {
                     if !self.project_archived(&child.id)? {
-                        open.push(format!("\"{}\"", child.name));
+                        open.push(format!("\"{}\"", on_one_line(&child.name)));
                     }
                 }
                 ensure!(
                     open.is_empty(),
                     "\"{}\" has open child projects; archive {} first",
-                    project.name,
+                    on_one_line(&project.name),
                     open.join(", ")
                 );
             } else if let Some(parent) = &project.parent_id {
                 let parent = self.project(parent)?;
+                let name = on_one_line(&parent.name);
                 ensure!(
                     !self.project_archived(&parent.id)?,
-                    "\"{}\" is archived; restore \"{}\" first",
-                    parent.name,
-                    parent.name
+                    "\"{name}\" is archived; restore \"{name}\" first"
                 );
             }
         }
