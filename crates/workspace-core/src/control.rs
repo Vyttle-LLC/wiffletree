@@ -26,6 +26,28 @@ pub const FACE_ID_NOT_SET_UP: &str = "face_id_not_set_up";
 pub const CONTROL_ONLY_FROM_A_DEVICE: &str =
     "Face ID can only be checked on a paired device's own connection";
 
+// The host's sentences that both sides name. What the app tells from its other answers it compares
+// whole: an answer may hold a device's name, which is the device's to choose. Terminal's answers
+// only start with ACCESS_NOT_SAVED.
+/// What gives was not stored, and what there was is as it was.
+pub const CONTROL_NOT_STORED: &str = "It could not be saved";
+/// What was taken away was not stored, so it stays away only while the host runs.
+pub const ACCESS_NOT_SAVED: &str = "The change could not be saved, so access is refused only until Wiffletree restarts. It keeps trying to save it";
+/// The host's own key could not be read.
+pub const HOST_KEY_UNREAD: &str = "Read the host's key";
+pub const REMOTE_ACCESS_FIRST: &str = "Turn on remote access first";
+/// The request that was to be allowed or declined is gone, or another is in its place.
+pub const REQUEST_GONE: &str = "That request is no longer waiting";
+/// Why the switch is not turned on: no device's key is in force.
+pub const FACE_ID_FIRST: &str = "Set up Face ID for a device first";
+/// Or none of those has a recovery code.
+pub const RECOVERY_CODE_FIRST: &str = "Make a recovery code for a device first";
+/// Or it was not stored.
+pub const SWITCH_STILL_OFF: &str = "Require Face ID could not be saved, so it is still off";
+/// The switch was turned off, and that was not stored.
+pub const SWITCH_OFF_FOR_NOW: &str =
+    "Require Face ID could not be saved, so it is off only until Wiffletree restarts";
+
 /// Which of the two a device has in force, if either.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
@@ -180,6 +202,35 @@ pub struct ControlDevice {
     /// The milliseconds left of the device's checked connection.
     pub ends_in_ms: Option<u64>,
     pub setup: Option<TerminalSetup>,
+    /// What was taken from the device and not saved, which the host denies it only until it
+    /// restarts. A host from before this sends none.
+    #[serde(
+        default,
+        deserialize_with = "known_unsaved",
+        skip_serializing_if = "Vec::is_empty"
+    )]
+    pub not_saved: Vec<ControlUnsaved>,
+}
+/// One thing that was taken from a device and not saved.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ControlUnsaved {
+    /// Its Control key was to be forgotten.
+    Key,
+    /// Its exemption was to end.
+    Exemption,
+    /// Its level was to be View only.
+    Level,
+    /// It was to be removed.
+    Row,
+}
+/// Those this version knows.
+fn known_unsaved<'de, D: serde::Deserializer<'de>>(
+    list: D,
+) -> Result<Vec<ControlUnsaved>, D::Error> {
+    let list = Option::<Vec<serde_json::Value>>::deserialize(list)?.unwrap_or_default();
+    let known = list.into_iter();
+    Ok(known.flat_map(serde_json::from_value).collect())
 }
 /// A key or an exemption the store holds that this host did not put there.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -233,13 +284,12 @@ pub enum ControlChangeKind {
     NotSaved,
     /// The store took nothing for so long that some records were lost; `more` says how many.
     NotRecorded,
-    /// One of a later version, of which nothing is shown.
+    /// One of a later version.
     #[serde(other)]
     Unknown,
 }
 
-/// An Inbox note about Face ID for Control, which only the host itself dismisses. A client shows
-/// nothing for a kind it does not know.
+/// An Inbox note about Face ID for Control, which only the host itself dismisses.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ControlNote {
     /// What it is dismissed by.
@@ -345,6 +395,38 @@ mod tests {
         let refused = r#"{"version":2,"id":"r","result":null,"error":"No"}"#;
         let refused: crate::Response = serde_json::from_str(refused).unwrap();
         assert_eq!(refused.code, None);
+    }
+
+    /// Absent, null and words of another version are nothing.
+    #[test]
+    fn what_was_not_saved_is_read_as_far_as_it_is_known() {
+        use ControlUnsaved::{Exemption, Key, Level, Row};
+        let read = |not_saved: Option<Value>| {
+            let mut device = json!({
+                "device_id": "d", "short_id": "d", "name": "iPhone", "level": "control",
+                "standing": "no_key", "key_id": null, "code_made": false, "ends_in_ms": null,
+                "setup": null,
+            });
+            let bare = device.clone();
+            if let Some(list) = not_saved {
+                device["not_saved"] = list;
+            }
+            let device: ControlDevice = serde_json::from_value(device).unwrap();
+            if device.not_saved.is_empty() {
+                assert_eq!(serde_json::to_value(&device).unwrap(), bare);
+            }
+            device.not_saved
+        };
+        let all = json!(["key", "exemption", "level", "row"]);
+        assert_eq!(read(Some(all.clone())), [Key, Exemption, Level, Row]);
+        assert_eq!(
+            serde_json::to_value([Key, Exemption, Level, Row]).unwrap(),
+            all
+        );
+        for nothing in [None, Some(json!(null)), Some(json!([]))] {
+            assert_eq!(read(nothing), []);
+        }
+        assert_eq!(read(Some(json!(["network", "row", 7, {}]))), [Row]);
     }
 
     #[test]
@@ -619,12 +701,8 @@ mod tests {
             value["kind"] = kind.into();
             value["of a later version"] = 1.into();
             let note: WorkspaceNote = serde_json::from_value(value).unwrap();
-            let counts = kinds.contains(&kind);
-            assert_eq!(
-                (note.needs_you(), note.is_for("p")),
-                (counts, counts),
-                "{kind}"
-            );
+            // Each is drawn, one that is not known too.
+            assert!(note.needs_you() && note.is_for("p"), "{kind}");
         }
     }
 

@@ -435,7 +435,7 @@ pub(super) trait Requests: Sized + 'static {
                 }),
                 Ok(ArchiveOutcome::UncommittedWork { tickets }) => {
                     let weak = cx.weak_entity();
-                    window.open_alert_dialog(cx, move |dialog, _, cx| {
+                    window.show_alert_dialog(cx, move |dialog, _, cx| {
                         let (weak, session_id) = (weak.clone(), session_id.clone());
                         dialog
                             .title("Discard uncommitted work?")

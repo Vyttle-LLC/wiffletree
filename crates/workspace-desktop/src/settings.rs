@@ -6,6 +6,7 @@
 //! computers it is paired with, and the host the window drives, with its workspace folder, builds
 //! at once and, on This Mac, its remote access. A setting belongs to the Mac whose agents it runs.
 mod appearance;
+mod control;
 mod disk;
 mod remote_access;
 mod repository;
@@ -31,6 +32,15 @@ const MAX_WIDTH: Pixels = px(900.);
 
 pub(super) struct Settings {
     bridge: Bridge,
+    /// On which connection `remote` was asked for, and the last ask for it was made. A later one
+    /// may be to a host that restarted.
+    remote_of: u64,
+    remote_asked: u64,
+    /// The dialog it is in, as `dialogs::topmost` knows it.
+    dialog: Option<std::rc::Weak<()>>,
+    /// How many times Settings turned to another host. An answer to what was asked before it last
+    /// did is about that one.
+    turn: u64,
     /// The host the window drives, as the switcher selected it.
     driving: HostView,
     host: Option<HostSettings>,
@@ -62,6 +72,7 @@ pub(super) struct Settings {
     /// The QR code last read, shown while its pairing mode is open.
     phone_qr: Option<remote_access::PhoneQr>,
     terminal: terminal::TerminalForm,
+    control: control::ControlForm,
     /// The assistant's name while the user renames it.
     assistant_input: Entity<InputState>,
     renaming_assistant: bool,
@@ -116,9 +127,21 @@ impl Settings {
     pub(super) fn open_at_remote_access(cx: &mut App) {
         Self::open_at(Some(Block::RemoteAccess), cx);
     }
+    /// Opens Settings scrolled to the switch of Face ID for Control.
+    pub(super) fn open_at_face_id(cx: &mut App) {
+        Self::open_at(Some(Block::FaceId), cx);
+    }
     /// The open Settings, if any.
     fn shown(cx: &App) -> Option<Entity<Self>> {
         cx.try_global::<SettingsDialog>()?.0.upgrade()
+    }
+    /// Closes the dialog an answer was waited for in. It may be closed already and Settings be the
+    /// topmost, which stays while it has a recovery code to show.
+    pub(super) fn close_answered_dialog(window: &mut Window, cx: &mut App) {
+        let held = Self::shown(cx).is_some_and(|view| view.read(cx).holds_recovery_code());
+        if !held {
+            window.close_dialog(cx);
+        }
     }
     #[cfg(test)]
     pub(super) fn at_remote_access(cx: &App) -> bool {
@@ -132,7 +155,18 @@ impl Settings {
         let hosts = cx.global::<Hosts>();
         let (bridge, driving) = (hosts.bridge(), hosts.view());
         view.update(cx, |view, cx| {
+            // It turns once the code was seen.
+            if view.stays_for_code() {
+                return;
+            }
             view.close_unseen_code(cx);
+            view.leave_control();
+            view.turn += 1;
+            view.remote = None;
+            view.remote_error = None;
+            view.phone_qr = None;
+            view.opening_pairing = false;
+            view.opening_qr = false;
             view.bridge = bridge;
             view.driving = driving;
             view.host = None;
@@ -192,16 +226,26 @@ impl Settings {
     /// Opens Settings as a dialog over `window`, sized from the window on every frame.
     fn open_in(at: Option<Block>, window: &mut Window, cx: &mut App) {
         window.activate_window();
+        // Closing what is under it would close it, and a recovery code with it.
+        if window.has_active_dialog(cx) {
+            return;
+        }
         let view = cx.new(|cx| Self::new(window, cx));
         if let Some(block) = at {
             view.update(cx, |view, cx| view.scroll_to(block, cx));
         }
         cx.set_global(SettingsDialog(view.downgrade()));
-        let guarded = view.downgrade();
-        window.open_dialog(cx, move |dialog, window, _| {
+        let (guarded, opened) = (view.downgrade(), view.downgrade());
+        window.show_dialog(cx, move |dialog, window, _| {
             let viewport = window.viewport_size();
             let (content, guarded) = (view.clone(), guarded.clone());
+            let asked = guarded.clone();
             dialog
+                // Enter answers no question, and takes no recovery code away: it is shown once.
+                .on_ok(move |_, _, cx| {
+                    let open = asked.read_with(cx, |view, _| view.control_sheet_is_open());
+                    !open.unwrap_or(false)
+                })
                 .p_0()
                 .close_button(false)
                 .margin_top(TITLE_BAR_HEIGHT + MARGIN)
@@ -214,6 +258,8 @@ impl Settings {
                     !dismissed.unwrap_or(false)
                 })
         });
+        let dialog = dialogs::topmost(window, cx);
+        let _ = opened.update(cx, |view, _| view.dialog = dialog);
     }
     fn new(window: &mut Window, cx: &mut Context<Self>) -> Self {
         let hosts = cx.global::<Hosts>();
@@ -232,6 +278,7 @@ impl Settings {
         // still opening is cancelled too: the host takes commands in the order they were sent.
         cx.on_release(|view, cx| {
             view.close_unseen_code(cx);
+            view.leave_control();
             let showing = view.remote.as_ref().is_some_and(|r| r.pairing.is_some());
             if showing || view.opening_pairing || view.opening_qr {
                 let _ = view.bridge.ask(ask::cancel_pairing());
@@ -239,7 +286,12 @@ impl Settings {
         })
         .detach();
         let mut view = Self {
+            control: Default::default(),
             bridge,
+            remote_of: 0,
+            remote_asked: 0,
+            dialog: None,
+            turn: 0,
             driving,
             host: None,
             folder_error: None,
@@ -272,6 +324,8 @@ impl Settings {
         };
         view.ask_host(ask::settings(), cx);
         view.check_grants(cx);
+        // What it heard before this page it is asked now.
+        view.bridge.take_reconnected();
         view.ask_remote_here(cx);
         view.refresh_sync(cx);
         cx.observe_global::<repository::SyncByHost>(|view, cx| view.sync_shown(cx))
@@ -279,6 +333,12 @@ impl Settings {
         cx.observe_global::<terminal_access::Terminals>(|view, cx| view.terminals_changed(cx))
             .detach();
         view.terminals_changed(cx);
+        // What brings the window to the front is meant for that.
+        cx.observe_window_activation(window, |view, _, cx| {
+            view.control.standing.begin_anew();
+            cx.notify();
+        })
+        .detach();
         cx.spawn(async move |this, cx| {
             loop {
                 cx.background_executor()
@@ -287,6 +347,7 @@ impl Settings {
                 let ticked = this.update(cx, |view, cx| {
                     view.follow_link(cx);
                     view.tick_terminal(cx);
+                    view.tick_control(cx);
                 });
                 if ticked.is_err() {
                     break;
@@ -298,13 +359,16 @@ impl Settings {
     }
     /// Closes an open confirmation, and says whether one was open.
     fn dismiss_confirmation(&mut self, cx: &mut Context<Self>) -> bool {
-        let open = self.confirming.take().is_some();
+        let open = self.dismiss_control_sheet() || self.confirming.take().is_some();
         cx.notify();
         open
     }
 
     fn scroll_to(&mut self, block: Block, cx: &mut Context<Self>) {
-        self.highlighted = Some(block);
+        self.highlighted = Some(match block {
+            Block::FaceId => Block::RemoteAccess,
+            block => block,
+        });
         self.holding = Some(block);
         cx.notify();
     }
@@ -423,6 +487,13 @@ impl Settings {
                     p,
                 ),
             },
+            // The rest of that section, so that it can be scrolled to by itself.
+            Block::FaceId => {
+                return match self.driving.name() {
+                    None => self.devices_section(p, cx),
+                    Some(_) => div(),
+                };
+            }
         };
         let follows_a_part = BLOCKS
             .get(block.index().wrapping_sub(1))
@@ -666,6 +737,7 @@ impl Settings {
                 )
                 .child(
                     button("save-assistant-name")
+                        .debug_selector(|| "save-assistant-name".into())
                         .primary()
                         .small()
                         .label("Save")
@@ -678,6 +750,7 @@ impl Settings {
                 .child(name.clone().unwrap_or_default())
                 .child(
                     button("rename-assistant")
+                        .debug_selector(|| "rename-assistant".into())
                         .small()
                         .label("Rename")
                         .disabled(name.is_none())
@@ -824,8 +897,9 @@ enum Block {
     ScreenControl,
     Disk,
     RemoteAccess,
+    FaceId,
 }
-const BLOCKS: [Block; 15] = [
+const BLOCKS: [Block; 16] = [
     Block::Shared,
     Block::Assistant,
     Block::CheckIns,
@@ -841,6 +915,7 @@ const BLOCKS: [Block; 15] = [
     Block::ScreenControl,
     Block::Disk,
     Block::RemoteAccess,
+    Block::FaceId,
 ];
 impl Block {
     /// Its place among the body's children, which scrolling to it names.
@@ -1035,6 +1110,7 @@ impl Render for Settings {
                             .small()
                             .icon(icon("close"))
                             .tooltip("Close")
+                            .tab_stop(!self.holds_recovery_code())
                             .on_click(|_, window, cx| window.close_dialog(cx)),
                     ),
             )
@@ -1062,8 +1138,15 @@ impl Render for Settings {
                     .flex()
                     .child(self.sidebar(p, cx))
                     .child(div().flex_1().min_w_0().h_full().child(body));
+                // Nothing under the recovery code is in the keyboard's reach, or it could take
+                // the code's place.
+                let body = match self.holds_recovery_code() {
+                    true => div().size_full(),
+                    false => body,
+                };
                 let dialog =
                     (self.confirming).and_then(|confirm| self.confirm_dialog(confirm, p, cx));
+                let dialog = self.control_sheet(p, window, cx).or(dialog);
                 match dialog {
                     // A click on the dimmed page, outside the card, closes the confirmation. The
                     // dimming occludes what is under it, so the click is taken by a layer over

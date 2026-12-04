@@ -1,7 +1,6 @@
 //! The actor's side of remote access: the host's own remote-access commands, and what paired
 //! devices' connections send, checked against each device's level in the store.
 use super::control::{Asked, CLOSED, Refused};
-use super::terminals::NOT_SAVED;
 use super::{Actor, Event, Reply};
 use crate::control::class::{Class, control_class};
 use crate::host_files::{self, Reader};
@@ -14,13 +13,30 @@ use std::sync::Arc;
 /// a second's work, and more than the longest request the app sends.
 const MAX_DEVICE_PATHS: usize = 250_000;
 
+/// An answer the app acts on is one of these and nothing more, so that no device's name makes
+/// another answer look like it. Why it failed is for the log.
+fn answered_whole(error: anyhow::Error) -> anyhow::Error {
+    let told = error.to_string();
+    let whole = [CONTROL_NOT_STORED, ACCESS_NOT_SAVED, HOST_KEY_UNREAD];
+    match whole.into_iter().find(|whole| *whole == told) {
+        Some(whole) => {
+            eprintln!("Remote access: {error:#}");
+            anyhow::anyhow!(whole)
+        }
+        None => error,
+    }
+}
+
 impl Actor {
     /// Runs a remote-access command from the host itself.
     pub(super) fn remote_access(&mut self, command: &Command) -> Result<Value> {
         self.wait_briefly();
         let answer = self.run_remote_access(command);
         self.wait_as_usual();
-        answer
+        match command.is_control_access() {
+            true => answer.map_err(answered_whole),
+            false => answer,
+        }
     }
 
     fn run_remote_access(&mut self, command: &Command) -> Result<Value> {
@@ -55,7 +71,7 @@ impl Actor {
                 if lowered {
                     self.read_key_for_control();
                     forgotten = self.forget_device(device_id, None, ended).1;
-                    taken = self.take_all_control(device_id);
+                    taken = (self.take_all_control(device_id)).map_err(answered_whole);
                 }
                 let set = self.host.set_device_level(device_id, *level);
                 let saved = self.row_saved(device_id, &set);
@@ -69,10 +85,13 @@ impl Actor {
                 }
                 // Naming what failed only where that leaves something refused in memory.
                 match set {
-                    Err(error) if lowered && !saved => return Err(error.context(NOT_SAVED)),
+                    Err(error) if lowered && !saved => {
+                        return Err(answered_whole(error.context(ACCESS_NOT_SAVED)));
+                    }
                     // The row is gone, but not what stood beside it.
                     Err(error) => return taken.and(Err(error)),
-                    Ok(()) => forgotten.and(taken)?,
+                    // Terminal's says which table it was, and Control's is told apart as a whole.
+                    Ok(()) => taken.and(forgotten)?,
                 }
             }
             Command::RemoveDevice { device_id } => {
@@ -82,13 +101,15 @@ impl Actor {
                 self.read_key_for_control();
                 // With the row removed, what became of these does not matter.
                 let _ = self.forget_device(device_id, None, ended);
-                let taken = self.take_all_control(device_id);
+                let taken = (self.take_all_control(device_id)).map_err(answered_whole);
                 let removed = self
                     .with_switch(|store, seal| store.remove_device_and_control(device_id, seal));
                 let saved = self.row_saved(device_id, &removed);
                 self.saved(Unsaved::Row(device_id.clone()), saved);
                 match removed {
-                    Err(error) if !saved => return Err(error.context(NOT_SAVED)),
+                    Err(error) if !saved => {
+                        return Err(answered_whole(error.context(ACCESS_NOT_SAVED)));
+                    }
                     // The row is gone, but not what stood beside it.
                     Err(error) => return taken.and(Err(error)),
                     Ok(()) => self.saved_with_row(device_id),

@@ -567,7 +567,7 @@ impl Inspector {
                                     (preview.clone(), from.clone(), name.clone());
                                 let links = links.clone();
                                 let p = palette(is_dark(cx));
-                                window.open_alert_dialog(cx, move |dialog, _, _| {
+                                window.show_alert_dialog(cx, move |dialog, _, _| {
                                     let (weak, move_to) = (weak.clone(), move_to.clone());
                                     let summary = Self::move_summary(&preview, &from, &to, p);
                                     dialog
@@ -1116,6 +1116,7 @@ impl Inspector {
                     WorkspaceNote::Alert(_)
                         | WorkspaceNote::DevicePaired(_)
                         | WorkspaceNote::Terminal(_)
+                        | WorkspaceNote::Control(_)
                 )
             });
         let (issues, others): (Vec<&WorkspaceNote>, Vec<&WorkspaceNote>) =
@@ -1179,8 +1180,9 @@ impl Inspector {
             WorkspaceNote::Terminal(note) => self
                 .inbox
                 .update(cx, |inbox, cx| inbox.terminal_card(note, p, cx)),
-            // Its card comes with the screens of Face ID for Control.
-            WorkspaceNote::Control(_) => div(),
+            WorkspaceNote::Control(note) => self
+                .inbox
+                .update(cx, |inbox, cx| inbox.control_card(note, p, cx)),
             WorkspaceNote::Issue(note) => {
                 let (inspector, id) = (cx.entity().downgrade(), note.id.clone());
                 let open: inbox::OpenIssue = Rc::new(move |_, cx| {

@@ -44,6 +44,13 @@ struct Wakes {
     needs_you: Arc<Mutex<Option<usize>>>,
     /// Set by `resync`: the host may have restarted, and its progress revisions with it.
     progress_resynced: Arc<AtomicBool>,
+    /// Set by `state` and `resync`, beside their wakes, for a page that looks at its own pace.
+    state_announced: Arc<AtomicBool>,
+    /// Set by `resync` alone.
+    reconnected: Arc<AtomicBool>,
+    /// Every command sent, for a test that counts them.
+    #[cfg(test)]
+    sent: Arc<Mutex<Vec<Command>>>,
     /// Whose steps changed since the step wake was last read.
     changed_steps: Arc<Mutex<ChangedSteps>>,
 }
@@ -60,6 +67,10 @@ impl Wakes {
             terminal: wake(),
             needs_you: Arc::default(),
             progress_resynced: Arc::default(),
+            state_announced: Arc::default(),
+            reconnected: Arc::default(),
+            #[cfg(test)]
+            sent: Arc::default(),
             changed_steps: Arc::default(),
         }
     }
@@ -68,7 +79,10 @@ impl Wakes {
     }
     fn wake(&self, kind: &EventKind) {
         let woken = match kind {
-            EventKind::State => vec![&self.state, &self.menu_bar],
+            EventKind::State => {
+                self.state_announced.store(true, Ordering::Relaxed);
+                vec![&self.state, &self.menu_bar]
+            }
             EventKind::Steps { sessions } => {
                 (self.changed_steps().sessions).extend(sessions.iter().cloned());
                 vec![&self.steps]
@@ -82,6 +96,8 @@ impl Wakes {
             EventKind::Terminal { .. } => vec![&self.terminal],
             EventKind::Resync => {
                 self.progress_resynced.store(true, Ordering::Relaxed);
+                self.state_announced.store(true, Ordering::Relaxed);
+                self.reconnected.store(true, Ordering::Relaxed);
                 self.changed_steps().all = true;
                 vec![
                     &self.state,
@@ -315,6 +331,8 @@ impl Bridge {
             return Err(reason);
         }
         let client = self.client.as_ref().map_err(Clone::clone)?;
+        #[cfg(test)]
+        self.wakes.sent.lock().unwrap().push(command.clone());
         crate::render_counts::timed("submit", || client.request(command))
     }
     /// Why a paired host takes no change now: it does not answer, so the change would wait and
@@ -367,6 +385,12 @@ impl Bridge {
         let reply = client.request_blocking(ask.command().clone(), timeout)?;
         ask.decode(reply)
     }
+    /// How many of the commands the app has sent `is` picks.
+    #[cfg(test)]
+    pub(crate) fn sent(&self, is: impl Fn(&Command) -> bool) -> usize {
+        let sent = self.wakes.sent.lock().unwrap();
+        sent.iter().filter(|command| is(command)).count()
+    }
     /// Disconnects. A child host stops, which stops its running turns; a launchd host keeps
     /// running.
     pub(crate) fn shutdown(&self) {
@@ -386,6 +410,15 @@ impl Bridge {
     /// Wakes when the snapshot should be read again.
     pub(crate) fn changes(&self) -> Option<Receiver<()>> {
         self.wake(&self.wakes.state)
+    }
+    /// Whether the host said that its state changed since this was last asked.
+    pub(crate) fn take_state_changed(&self) -> bool {
+        self.wakes.state_announced.swap(false, Ordering::Relaxed)
+    }
+    /// Whether events may have been lost since this was last asked, as when the app connected
+    /// again, perhaps to a host that restarted.
+    pub(crate) fn take_reconnected(&self) -> bool {
+        self.wakes.reconnected.swap(false, Ordering::Relaxed)
     }
     /// Wakes the menu bar icon when the snapshot, and so how many agents work, may have changed.
     pub(crate) fn menu_bar_changes(&self) -> Option<Receiver<()>> {

@@ -970,8 +970,13 @@ impl Inbox {
         let dismiss = Command::DismissPairedNotice {
             device_id: notice.device_id.clone(),
         };
-        let (id, text) = (&notice.device_id, paired_text(notice));
-        self.remote_card(id, "New device", text, dismiss, p, cx)
+        let card = RemoteCard {
+            id: &notice.device_id,
+            kind: "New device",
+            dismiss,
+            open: settings::Settings::open_at_remote_access,
+        };
+        self.remote_card(card, paired_text(notice), p, cx)
     }
     /// Something about terminals the human should know; `kind` says what.
     pub(super) fn terminal_card(
@@ -983,19 +988,63 @@ impl Inbox {
         let dismiss = Command::TerminalDismissNote {
             note_id: note.id.clone(),
         };
-        self.remote_card(&note.id, "Terminal", terminal_text(note), dismiss, p, cx)
+        let card = RemoteCard {
+            id: &note.id,
+            kind: "Terminal",
+            dismiss,
+            open: settings::Settings::open_at_remote_access,
+        };
+        self.remote_card(card, terminal_text(note), p, cx)
+    }
+    /// Something about Face ID for Control the human should know. One of a kind this version does
+    /// not know is drawn too: it is counted.
+    pub(super) fn control_card(
+        &self,
+        note: &ControlNote,
+        p: Palette,
+        cx: &mut Context<Self>,
+    ) -> Div {
+        let dismiss = Command::ControlDismissNote {
+            note_id: note.id.clone(),
+        };
+        let bold = HighlightStyle {
+            font_weight: Some(FontWeight::SEMIBOLD),
+            ..Default::default()
+        };
+        let (text, marked) = control_words::joined(&control_words::note(note));
+        let text = StyledText::new(text).with_highlights(marked.into_iter().map(|r| (r, bold)));
+        let card = RemoteCard {
+            id: &note.id,
+            kind: "Face ID",
+            dismiss,
+            open: match note.kind {
+                // The device's card is there, if the host still denies it something.
+                ControlChangeKind::SwitchLost | ControlChangeKind::NotSaved => {
+                    settings::Settings::open_at_face_id
+                }
+                _ => settings::Settings::open_at_remote_access,
+            },
+        };
+        self.remote_card(card, text, p, cx)
     }
     fn remote_card(
         &self,
-        id: &str,
-        kind: &'static str,
-        text: String,
-        dismiss: Command,
+        note: RemoteCard,
+        text: impl IntoElement,
         p: Palette,
         cx: &mut Context<Self>,
     ) -> Div {
         let on_this_mac = self.bridge.remote().is_none();
+        let RemoteCard {
+            id,
+            kind,
+            dismiss,
+            open,
+        } = note;
+        let [card_name, open_name, seen_name] =
+            ["note", "remote", "seen"].map(|start| format!("{start}-{id}"));
         card(p)
+            .debug_selector(move || card_name)
             .bg(p.surface)
             .border_color(p.yellow.opacity(0.55))
             .child(
@@ -1019,16 +1068,20 @@ impl Inbox {
                         .flex()
                         .gap_2()
                         .child(
-                            button(SharedString::from(format!("remote-{id}")))
+                            // Terminal's notes and Face ID's can have one id, and two buttons
+                            // with one id take each other's clicks.
+                            button(SharedString::from(format!("{kind} {open_name}")))
                                 .small()
                                 .label("Remote access")
-                                .on_click(|_, _, cx| settings::Settings::open_at_remote_access(cx)),
+                                .debug_selector(move || open_name)
+                                .on_click(move |_, _, cx| open(cx)),
                         )
                         .child(
-                            button(SharedString::from(format!("seen-{id}")))
+                            button(SharedString::from(format!("{kind} {seen_name}")))
                                 .ghost()
                                 .small()
                                 .label("Dismiss")
+                                .debug_selector(move || seen_name)
                                 .on_click(cx.listener(move |inbox, _, window, cx| {
                                     inbox.request(dismiss.clone(), window, cx);
                                 })),
@@ -1169,6 +1222,15 @@ fn escalated_from(item: &Attention, projects: &[Project]) -> Option<Escalated> {
 /// human.
 pub(super) fn escalated_via(item: &Attention, project_id: &str) -> bool {
     matches!(&item.route, QuestionRoute::Escalated { parent_id, .. } if parent_id == project_id)
+}
+
+/// An Inbox note about remote access, beside what it says.
+struct RemoteCard<'a> {
+    id: &'a str,
+    kind: &'static str,
+    dismiss: Command,
+    /// Opens Settings where it is about.
+    open: fn(&mut App),
 }
 
 fn paired_text(notice: &PairedNotice) -> String {

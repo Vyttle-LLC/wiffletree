@@ -569,7 +569,7 @@ impl SpacesPage {
     fn confirm_remove(&mut self, space: &Space, window: &mut Window, cx: &mut Context<Self>) {
         let (id, name) = (space.id.clone(), space.name.clone());
         let weak = cx.weak_entity();
-        window.open_alert_dialog(cx, move |dialog, _, _| {
+        window.show_alert_dialog(cx, move |dialog, _, _| {
             let (weak, id) = (weak.clone(), id.clone());
             dialog
                 .title(format!("Remove {name}?"))
@@ -599,7 +599,7 @@ impl SpacesPage {
         let (title, line, ok) = prefix_question(space, current.as_deref(), &prefix);
         let id = space.id.clone();
         let weak = cx.weak_entity();
-        window.open_alert_dialog(cx, move |dialog, _, _| {
+        window.show_alert_dialog(cx, move |dialog, _, _| {
             let (weak, id, prefix) = (weak.clone(), id.clone(), prefix.clone());
             let setting_up = current.is_none();
             dialog

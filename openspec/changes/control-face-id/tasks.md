@@ -54,10 +54,10 @@ Mutations: the code not asked when switching on; asked of any device, in force o
 
 ## 3. H3: Remote access and the Inbox (wiffletree)
 
-- [ ] 3.1 The switch with its devices, Set up, Allow, the code, Forget, Not required, what is not allowed, as the approved screens.
-- [ ] 3.2 Each of the seven notes, with Dismiss. `switch_lost` leads to the switch.
-- [ ] 3.3 As a client of another Mac: what the app sends by itself fails quietly.
-- [ ] 3.4 **Screens need Michael's approval before building**, as the approved ones no longer match:
+- [x] 3.1 The switch with its devices, Set up, Allow, the code, Forget, Not required, what is not allowed, as the approved screens.
+- [x] 3.2 Each of the seven notes, with Dismiss. `switch_lost` leads to the switch.
+- [x] 3.3 As a client of another Mac: what the app sends by itself fails quietly.
+- [x] 3.4 **Screens need Michael's approval before building**, as the approved ones no longer match. **Approved by Michael on 30 Nov 2026**, with yes to: turning the switch off asks once; View only and Remove ask first for a device with a Face ID key, each in its own words, and act at once otherwise.
   - the recovery code without Skip;
   - Require Face ID refused until a code was made, with where to make it;
   - the switch on with no code, for one device and for any, with how to make one;

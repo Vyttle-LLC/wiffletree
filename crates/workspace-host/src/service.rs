@@ -3113,7 +3113,8 @@ impl Actor {
             Event::Command(command, reply) if command.is_remote_access() => {
                 let result = self.remote_access(&command);
                 let _ = reply.try_send(result.map_err(|e| format!("{e:#}")));
-                true
+                // What a read finds changed is announced where it is found.
+                !command.is_read()
             }
             Event::Command(command, reply) => {
                 match self.scan_in_background(&command, &reply) {

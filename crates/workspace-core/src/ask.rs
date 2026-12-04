@@ -490,6 +490,36 @@ pub fn terminal_set_network(network: String, allowed: bool) -> Ask<TerminalAcces
 pub fn terminal_remove_not_allowed(id: String) -> Ask<TerminalAccess> {
     Ask::new(Command::TerminalRemoveNotAllowed { id })
 }
+pub fn control_access() -> Ask<ControlAccess> {
+    Ask::new(Command::ControlAccess)
+}
+pub fn control_enroll_open(device_id: String) -> Ask<ControlQr> {
+    Ask::new(Command::ControlEnrollOpen { device_id })
+}
+pub fn control_enroll_close(device_id: String) -> Ask<ControlAccess> {
+    Ask::new(Command::ControlEnrollClose { device_id })
+}
+pub fn control_allow(device_id: String, key_id: String) -> Ask<ControlAccess> {
+    Ask::new(Command::ControlAllow { device_id, key_id })
+}
+pub fn control_decline(device_id: String, key_id: String) -> Ask<ControlAccess> {
+    Ask::new(Command::ControlDecline { device_id, key_id })
+}
+pub fn control_disable(device_id: String) -> Ask<ControlAccess> {
+    Ask::new(Command::ControlDisable { device_id })
+}
+pub fn control_exempt(device_id: String, exempt: bool) -> Ask<ControlAccess> {
+    Ask::new(Command::ControlExempt { device_id, exempt })
+}
+pub fn control_make_code(device_id: String) -> Ask<ControlCode> {
+    Ask::new(Command::ControlMakeCode { device_id })
+}
+pub fn control_set_required(required: bool) -> Ask<ControlAccess> {
+    Ask::new(Command::ControlSetRequired { required })
+}
+pub fn control_remove_not_allowed(id: String) -> Ask<ControlAccess> {
+    Ask::new(Command::ControlRemoveNotAllowed { id })
+}
 pub fn upload_attachment(
     upload_id: String,
     name: String,

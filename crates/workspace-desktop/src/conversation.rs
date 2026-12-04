@@ -305,6 +305,23 @@ impl Conversation {
         })
         .detach();
     }
+    /// Types `words` in place of the draft and sends it, as the Send button does.
+    #[cfg(test)]
+    pub(super) fn send_for_test(
+        &mut self,
+        words: &str,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let words = words.to_owned();
+        self.input
+            .update(cx, |input, cx| input.set_value(words, window, cx));
+        self.send(window, cx);
+    }
+    #[cfg(test)]
+    pub(super) fn typed(&self, cx: &App) -> String {
+        self.input.read(cx).value().to_string()
+    }
     fn reconcile(&mut self, retry: bool, window: &mut Window, cx: &mut Context<Self>) {
         if let Some(session_id) = self.shared.selected.clone() {
             self.request(Command::ReconcileSession { session_id, retry }, window, cx);

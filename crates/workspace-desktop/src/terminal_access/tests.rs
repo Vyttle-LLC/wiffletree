@@ -32,7 +32,7 @@ use workspace_core::{
     remote_client::{self, RemoteSocket},
     *,
 };
-use workspace_host::{Host, remote, service::Service, socket, terminal};
+use workspace_host::{Host, control, remote, service::Service, socket, terminal};
 
 /// This Mac's host with remote access on, reached as the app reaches it.
 pub(crate) struct Mac {
@@ -49,6 +49,13 @@ pub(crate) struct Mac {
     /// Whether the host's build has terminals, and whether the app's has.
     on: bool,
     pub(crate) app_on: bool,
+    /// Whether the host's build sets Face ID for Control up.
+    pub(crate) gate: bool,
+    /// Whether reading the host's key fails, and how often that was tried.
+    pub(crate) key_fails: Arc<AtomicBool>,
+    pub(crate) key_reads: Arc<AtomicU64>,
+    /// What the host calls itself from its next start on.
+    pub(crate) name: String,
     pub(crate) bridge: Bridge,
 }
 /// The app's connection, which passes through here for a test to cut as a host's end does, and to
@@ -57,6 +64,9 @@ pub(crate) struct Mac {
 struct Line {
     ends: Arc<Mutex<Vec<UnixStream>>>,
     loses: Arc<[AtomicBool; 2]>,
+    /// The host is one from before Face ID for Control: it knows no `control_access`, and says so
+    /// itself.
+    before_face_id: Arc<AtomicBool>,
 }
 impl Line {
     /// The app's end of a new connection to `host`.
@@ -69,7 +79,10 @@ impl Line {
         for (way, (from, to)) in ways.into_iter().enumerate() {
             self.ends.lock().unwrap().push(from.try_clone()?);
             let loses = self.loses.clone();
-            std::thread::spawn(move || pass(from, to, &loses[way]));
+            let before = self.before_face_id.clone();
+            let mut names = [*b"control_access", *b"unheard_access"];
+            names.rotate_left(way);
+            std::thread::spawn(move || pass(from, to, &loses[way], &before, names));
         }
         Ok(app)
     }
@@ -79,10 +92,22 @@ impl Line {
         }
     }
 }
-fn pass(mut from: UnixStream, mut to: UnixStream, loses: &AtomicBool) {
+fn pass(
+    mut from: UnixStream,
+    mut to: UnixStream,
+    loses: &AtomicBool,
+    before_face_id: &AtomicBool,
+    [name, other]: [[u8; 14]; 2],
+) {
     let mut bytes = [0; 16 * 1024];
     loop {
         let read = from.read(&mut bytes).unwrap_or(0);
+        if before_face_id.load(Ordering::SeqCst) {
+            let found = bytes[..read].windows(name.len()).position(|at| at == name);
+            if let Some(at) = found {
+                bytes[at..at + name.len()].copy_from_slice(&other);
+            }
+        }
         let lost = loses.load(Ordering::SeqCst);
         if read == 0 || (!lost && to.write_all(&bytes[..read]).is_err()) {
             break;
@@ -106,7 +131,7 @@ impl Mac {
     pub(crate) fn start() -> Self {
         Self::start_with(|_| {})
     }
-    fn start_with(prepare: impl FnOnce(&mut Host)) -> Self {
+    pub(crate) fn start_with(prepare: impl FnOnce(&mut Host)) -> Self {
         let data = tempfile::Builder::new().tempdir_in("/tmp").unwrap();
         let mut host = Host::open_set_up(data.path()).unwrap();
         let workspaces = data.path().join("workspaces");
@@ -126,6 +151,10 @@ impl Mac {
             line: Line::default(),
             on: true,
             app_on: true,
+            gate: true,
+            key_fails: Arc::default(),
+            key_reads: Arc::default(),
+            name: "Studio Mac".into(),
             bridge: Bridge::unavailable(String::new()),
         };
         mac.serve();
@@ -141,13 +170,23 @@ impl Mac {
     }
     pub(crate) fn serve(&mut self) {
         let (key, passed, started) = (self.key.clone(), self.passed.clone(), self.started);
+        let (fails, reads) = (self.key_fails.clone(), self.key_reads.clone());
         let home = self.data.path().join("home");
         let binary = std::env::current_exe().unwrap();
         let options = remote::Options {
             port: self.port,
-            key: Box::new(move || Ok(key.clone())),
-            name: Some("Studio Mac".into()),
+            key: Box::new(move || {
+                reads.fetch_add(1, Ordering::SeqCst);
+                match fails.load(Ordering::SeqCst) {
+                    true => Err(anyhow::anyhow!("The key cannot be read")),
+                    false => Ok(key.clone()),
+                }
+            }),
+            name: Some(self.name.clone()),
             binary: binary.clone(),
+            control: control::Options {
+                available: self.gate,
+            },
             terminal: terminal::Options {
                 on: self.on,
                 uptime: Arc::new(move || {
@@ -197,6 +236,10 @@ impl Mac {
         self.line.loses[0].store(asked, Ordering::SeqCst);
         self.line.loses[1].store(answered, Ordering::SeqCst);
     }
+    /// Has the host be one from before Face ID for Control, or of now.
+    pub(crate) fn be_before_face_id(&self, before: bool) {
+        self.line.before_face_id.store(before, Ordering::SeqCst);
+    }
     /// How many keys the store holds, read without the app's connection.
     pub(crate) fn keys_stored(&self) -> i64 {
         let store = rusqlite::Connection::open(self.path().join("workspace.sqlite3")).unwrap();
@@ -204,8 +247,66 @@ impl Mac {
             .query_row("SELECT count(*) FROM terminal_keys", [], |row| row.get(0))
             .unwrap()
     }
+    /// A host with remote access on and no network of Terminal's, in a build whose app and host
+    /// have no terminals, as a release's do not.
+    pub(crate) fn without_terminals() -> Self {
+        let mut mac = Self::start();
+        mac.ask(ask::terminal_set_network("127.0.0.1/32".into(), false));
+        mac.turn_off();
+        mac
+    }
+    /// Starts the host again once `between` has changed what is stored, and waits for the app's
+    /// connection.
+    pub(crate) fn restart(&mut self, between: impl FnOnce(&Self)) {
+        self.stop();
+        between(self);
+        self.serve();
+        let deadline = Instant::now() + Duration::from_secs(30);
+        while self.bridge.ask_now(ask::remote_access()).is_err() {
+            assert!(Instant::now() < deadline, "the host did not come back");
+            std::thread::sleep(Duration::from_millis(20));
+        }
+    }
+    /// Turns remote access off and on, which may listen on another port.
+    pub(crate) fn turn_remote_access(&mut self, on: bool) {
+        let remote = self.ask(ask::set_remote_access(on));
+        self.port = remote.port.unwrap_or(self.port);
+    }
+    /// A paired device whose Face ID key for Control is in force.
+    pub(crate) fn control_phone(&self, name: &str) -> Phone {
+        let mut phone = self.paired(name);
+        phone.offer_control(self);
+        self.settle();
+        self.ask(ask::control_allow(phone.device.id(), phone.face.id()));
+        phone
+    }
+    /// The device's connection to this host as another Mac's app keeps one.
+    pub(crate) fn bridge_of(&self, phone: &Phone) -> Bridge {
+        let name = RemoteName {
+            id: "away".into(),
+            name: "Studio Mac".into(),
+        };
+        let launcher = remote_launch::RemoteLaunch::new(
+            self.key.public_key(),
+            phone.device.clone(),
+            vec![self.address()],
+            Box::new(Default::default),
+        );
+        Bridge::remote_host(name, launcher)
+    }
+    /// Holds the store's write lock until what it returns is dropped.
+    pub(crate) fn lock_store(&self) -> rusqlite::Connection {
+        let store = rusqlite::Connection::open(self.path().join("workspace.sqlite3")).unwrap();
+        store.execute_batch("BEGIN IMMEDIATE").unwrap();
+        store
+    }
+    /// What the one row of a query that gives a number says.
+    pub(crate) fn count(&self, query: &str) -> i64 {
+        let store = rusqlite::Connection::open(self.path().join("workspace.sqlite3")).unwrap();
+        store.query_row(query, [], |row| row.get(0)).unwrap()
+    }
     /// Moves the clock deadlines are on.
-    fn pass(&self, time: Duration) {
+    pub(crate) fn pass(&self, time: Duration) {
         (self.passed).fetch_add(time.as_millis() as u64, Ordering::SeqCst);
     }
     /// Lets a request stand until it may be allowed.
@@ -317,6 +418,41 @@ impl Phone {
         }))
         .unwrap()
     }
+    /// Scans a new code of Control's, shown for it, and offers its key.
+    pub(crate) fn offer_control(&mut self, mac: &Mac) -> Vec<u8> {
+        let qr = mac.ask(ask::control_enroll_open(self.device.id()));
+        let secret = BASE64.decode(qr.payload.control_secret).unwrap();
+        self.offer_control_with(mac, &secret);
+        secret
+    }
+    pub(crate) fn offer_control_with(&mut self, mac: &Mac, secret: &[u8]) -> Value {
+        let key = self.face.public_key();
+        let (host, device) = (mac.key.id(), self.device.id());
+        let message = face_id::setup_message(CONTROL_SETUP_LABEL, &key, &host, &device).unwrap();
+        self.call(json!({
+            "type": "control_enroll", "public_key": BASE64.encode(key),
+            "proof": BASE64.encode(face_id::setup_proof(secret, &message)),
+        }))
+        .unwrap()
+    }
+    /// The same device, with a Face ID key for Control in force too.
+    pub(crate) fn with_control_key(mut self, mac: &Mac) -> Self {
+        self.face = KeyPair::generate().unwrap();
+        self.offer_control(mac);
+        mac.settle();
+        mac.ask(ask::control_allow(self.device.id(), self.face.id()));
+        self
+    }
+    /// Recovers with a code the human wrote down, with a new key.
+    pub(crate) fn recover(&mut self, shown: &str) {
+        self.face = KeyPair::generate().unwrap();
+        let code = read_recovery_code(shown).unwrap();
+        self.call(json!({
+            "type": "control_recover", "code": BASE64.encode(code),
+            "public_key": BASE64.encode(self.face.public_key()),
+        }))
+        .unwrap();
+    }
     fn signed(&mut self, mac: &Mac, action: &str, terminal: &str) -> (String, String) {
         let nonce = self.call(json!({"type": "terminal_nonce"})).unwrap();
         let nonce = nonce["nonce"].as_str().unwrap().to_owned();
@@ -346,7 +482,7 @@ impl Phone {
             .unwrap();
     }
     /// Drops the connection and connects again, attached to nothing.
-    fn drop_line(&mut self, mac: &Mac) {
+    pub(crate) fn drop_line(&mut self, mac: &Mac) {
         self.line = mac.connect(&self.device);
     }
     fn attach(&mut self, mac: &Mac, terminal: &str) {
@@ -420,6 +556,10 @@ pub(crate) fn main_window<'a>(
     cx: &'a mut TestAppContext,
 ) -> (Entity<HostWindow>, &'a mut VisualTestContext) {
     set_up(mac, home, cx);
+    host_window(cx)
+}
+/// The main window over the host that is selected.
+pub(crate) fn host_window(cx: &mut TestAppContext) -> (Entity<HostWindow>, &mut VisualTestContext) {
     let mut shell = None;
     let (_, cx) = cx.add_window_view(|window, cx| {
         crate::terminal::watch_focus(window, cx);

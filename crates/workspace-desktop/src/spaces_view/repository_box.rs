@@ -316,7 +316,7 @@ impl SpacesPage {
         cx: &mut Context<Self>,
     ) {
         let weak = cx.weak_entity();
-        window.open_alert_dialog(cx, move |dialog, _, _| {
+        window.show_alert_dialog(cx, move |dialog, _, _| {
             let (weak, space_id) = (weak.clone(), space_id.clone());
             dialog
                 .title(format!("Move into {DEFAULT_ROOT}/?"))

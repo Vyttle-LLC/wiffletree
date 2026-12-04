@@ -2,7 +2,7 @@
 
 What the host (H1, H2, H3) and the iPhone (K1, A2) both build against. It wins over the approved design where they differ. Revision 2, 29 Nov 2026: the switch is a sealed row in the store, and no longer in the Keychain. Change it only through the coordinator, so that both sides hear.
 
-`[E12]` names a line of the evidence table in `openspec/changes/control-face-id/design.md` of the wiffletree repository, which quotes the host's code at `6dc0f91c`. "The host" is the Mac's `wiffletree-host`. "The device" is a paired device. **H1 and H2 are built: the store, setup, the recovery code, the sealed row, the check and the switch. The Mac's screens and the iPhone's part are not.** A statement about code that exists has an `[E…]`; every other statement is what must be built.
+`[E12]` names a line of the evidence table in `openspec/changes/control-face-id/design.md` of the wiffletree repository, which quotes the host's code at `6dc0f91c`. "The host" is the Mac's `wiffletree-host`. "The device" is a paired device. **H1, H2 and H3 are built: the store, setup, the recovery code, the sealed row, the check, the switch and the Mac's screens. The iPhone's part is not.** A statement about code that exists has an `[E…]`; every other statement is what must be built.
 
 ## 1. What it is
 
@@ -206,6 +206,8 @@ Every one of these takes access away, and acts **on memory first, then on the st
 
 **When the store read fails.** A device's command is refused, as today [E12]. Its own `control_forget` still ends what is in memory, if this connection is checked. `control_access` lists what it can.
 
+**What is denied is told to the Mac's own app alone**, for each device and as it is in memory, by `control_access` in `not_saved`, a device whose row is no longer in the store among them, with its short id; what the Mac draws of it is that list and nothing else.
+
 **A new connection that could use a key still stored** is refused while the host runs: the denial is asked about in memory before the key is read. The sign-in of a denied row is answered `unpaired`. **Pairing again** is refused if the old key, code or exemption cannot be deleted, as Terminal's is [E33].
 
 **Switching on is not a revocation from memory first.** It takes nothing from a device that has been checked, and the person is there to see it fail. It writes the switch's row, and only then changes memory, where every device's revocation number rises. If that fails it says so and stays off. **Switching off writes first too, and goes off even if that fails**, until the host restarts (section 10): the Mac is always the way back. It is the one thing given that a failed write does not keep back, and it is asked for at the Mac only. It ends no check.
@@ -270,7 +272,7 @@ On the local socket, with the app's credential, and refused to every device with
 
 | Command | Fields | What it does |
 | --- | --- | --- |
-| `control_access` | none | `{required, switch_problem, available, devices: [{device_id, short_id, name, level, standing, key_id, code_made, ends_in_ms, setup}], not_allowed, not_allowed_more}`. `switch_problem` is null, `missing`, `not_sealed` or `unreadable` (why it is on, as below), or `not_saved` (off only until the host restarts); it comes with H2. `ends_in_ms` is of the device's checked connection, null when it has none. `setup` is Terminal's shape [E7], whose `shown_at`, `expires_at`, `asked_at` and `allow_at` are Unix milliseconds |
+| `control_access` | none | `{required, switch_problem, available, devices: [{device_id, short_id, name, level, standing, key_id, code_made, ends_in_ms, setup, not_saved?}], not_allowed, not_allowed_more}`. `not_saved` is a list of `key`, `exemption`, `level` and `row`, what the host denies the device (section 7), left out when it denies nothing and by a host from before it; a word that is not known is nothing. `switch_problem` is null, `missing`, `not_sealed` or `unreadable` (why it is on, as below), or `not_saved` (off only until the host restarts); it comes with H2. `ends_in_ms` is of the device's checked connection, null when it has none. `setup` is Terminal's shape [E7], whose `shown_at`, `expires_at`, `asked_at` and `allow_at` are Unix milliseconds |
 | `control_history` | none | The last 30 days; each entry's `at` is Unix milliseconds |
 | `control_enroll_open` | `device_id` | `{payload, expires_at}`; `expires_at` is Unix milliseconds |
 | `control_enroll_close` | `device_id` | Voids the code and request |
@@ -354,7 +356,7 @@ History kinds: `key_allowed`, `declined`, `expired`, `withdrawn`, `forgotten`, `
 | --- | --- |
 | `note` | `control`, always; what the filters match on, for a client whose `Hello` does not list `control-check` and for a script, which has no `Hello` [E42] |
 | `id` | a string to dismiss it by; nothing is read out of it. A later note with the same id takes the earlier one's place |
-| `kind` | `recovered`, `key_allowed`, `exempted`, `required_off`, `switch_lost`, `not_allowed` or `not_saved`, or one of a later version, for which nothing is shown |
+| `kind` | `recovered`, `key_allowed`, `exempted`, `required_off`, `switch_lost`, `not_allowed` or `not_saved`, or one of a later version, for which the Mac shows a plain line with Dismiss and the phone nothing |
 | `device_name`, `short_id` | strings, both empty when it is about no one device, as for `required_off` and `switch_lost` |
 | `at` | Unix milliseconds, an integer |
 | `more` | null, or for `not_allowed` about more rows than are listed, how many |

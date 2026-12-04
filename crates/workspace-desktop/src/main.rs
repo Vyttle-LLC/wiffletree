@@ -19,10 +19,12 @@ mod composer_focus;
 mod conflict_card;
 mod connect_sheet;
 mod context_view;
+mod control_words;
 mod conversation;
 mod conversation_header;
 mod creation;
 mod device_name;
+mod dialogs;
 mod disk_use;
 mod draft_files;
 mod effective_view;
@@ -70,6 +72,7 @@ mod sidebar;
 mod skills_view;
 mod spaces_view;
 mod staging;
+mod standing;
 mod storage_move_view;
 mod team_view;
 mod terminal;
@@ -95,6 +98,7 @@ use bridge::{Bridge, ChangedSteps};
 use click_slop::ClickSlop;
 use creation::{Creation, CreationForm, FromIssue};
 use device_name::{ShownName, plain_name};
+use dialogs::Dialogs as _;
 use gpui::{prelude::*, *};
 use gpui_component::{
     Root, Sizable, Theme, ThemeMode, TitleBar, WindowExt,
@@ -440,7 +444,7 @@ impl Workspace {
         render_counts::watch_stalls(cx);
         view.count_notifies(cx);
         view.refresh(window, cx);
-        view.refresh_quota(window, cx);
+        view.refresh_quota(false, window, cx);
         view.refresh_repositories(false, window, cx);
         // A host that outlived the last app read the CLIs' skills when it started, not now.
         view.ask(
@@ -473,7 +477,7 @@ impl Workspace {
                     .update(|window, cx| {
                         this.update(cx, |view, cx| {
                             if minute == 0 {
-                                view.refresh_quota(window, cx);
+                                view.refresh_quota(false, window, cx);
                             } else {
                                 view.read_quotas(window, cx);
                             }
@@ -543,7 +547,7 @@ impl Workspace {
             Intent::MessagesShown | Intent::DoneTicketsShown => {
                 return self.sync_archive(window, cx);
             }
-            Intent::RefreshQuotas => self.refresh_quota(window, cx),
+            Intent::RefreshQuotas => self.refresh_quota(true, window, cx),
             Intent::Archived {
                 archived,
                 affected,
@@ -886,20 +890,28 @@ impl Workspace {
             });
         }
     }
-    /// Reads Codex's account limits again, one reading at a time.
-    fn refresh_quota(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+    /// Reads Codex's account limits again, one reading at a time. What the app asks another Mac by
+    /// itself may be refused there without a check, and only a click's refusal is shown.
+    fn refresh_quota(&mut self, clicked: bool, window: &mut Window, cx: &mut Context<Self>) {
         self.read_quotas(window, cx);
         if self.shared.quota_pending {
             return;
         }
         self.shared.quota_pending = true;
+        let quiet = !clicked && self.bridge.remote().is_some();
         self.ask(
             ask::refresh_codex_quota(),
             window,
             cx,
-            |view, quotas, window, cx| {
+            move |view, quotas, window, cx| {
                 view.shared.quota_pending = false;
-                view.quotas_read(Command::RefreshCodexQuota, quotas, window, cx);
+                match quotas {
+                    Err(error) if quiet => {
+                        eprintln!("Codex quota: {error}");
+                        view.share(window, cx);
+                    }
+                    quotas => view.quotas_read(Command::RefreshCodexQuota, quotas, window, cx),
+                }
             },
         );
     }
@@ -943,7 +955,7 @@ impl Workspace {
                     }
                     if result.failures.is_empty() {
                         self.creation = None;
-                        window.close_dialog(cx);
+                        settings::Settings::close_answered_dialog(window, cx);
                     }
                 }
                 Err(error) => self.fail(&command, error.to_string(), window, cx),
@@ -951,7 +963,7 @@ impl Workspace {
             return;
         }
         if self.creation.take().is_some() {
-            window.close_dialog(cx);
+            settings::Settings::close_answered_dialog(window, cx);
         }
         match command {
             Command::CreateSession { .. } | Command::AssignTicket { .. } => {
@@ -1006,7 +1018,7 @@ impl Workspace {
         let kind = Creation::ProjectFromIssue;
         let weak = cx.weak_entity();
         let cancel = weak.clone();
-        window.open_alert_dialog(cx, move |dialog, window, _| {
+        window.show_alert_dialog(cx, move |dialog, window, _| {
             let weak = weak.clone();
             let cancel = cancel.clone();
             dialog
@@ -1285,7 +1297,7 @@ impl Workspace {
         let focused_form = form.clone();
         let weak = cx.weak_entity();
         let cancel = weak.clone();
-        window.open_alert_dialog(cx, move |dialog, window, _| {
+        window.show_alert_dialog(cx, move |dialog, window, _| {
             let weak = weak.clone();
             let cancel = cancel.clone();
             dialog

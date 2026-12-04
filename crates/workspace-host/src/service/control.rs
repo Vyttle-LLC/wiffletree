@@ -3,7 +3,6 @@
 #[cfg(test)]
 mod tests;
 
-use super::terminals::NOT_SAVED;
 use super::{Actor, GivenBy};
 use crate::control::store::{About, Record, Row, Table, USE_A_NEW_KEY, WRONG_RECOVERY_CODE};
 use crate::control::switch::{Held, Seal, Switch};
@@ -19,6 +18,8 @@ use workspace_core::{face_id, pairing::KeyPair};
 const MAX_NOT_ALLOWED: usize = 50;
 /// The answer to what a device asked on a connection that has closed since.
 pub(super) const CLOSED: &str = "The connection closed";
+/// The answer to a command that is not for where it came.
+const NOT_ABOUT_FACE_ID: &str = "Not a command about Face ID";
 
 /// Why a device's command was not run. What an app acts on is the code, when there is one.
 pub(super) struct Refused {
@@ -91,7 +92,7 @@ impl Actor {
         let Command::ControlCheck { nonce, .. } = command else {
             return false;
         };
-        let given = BASE64.decode(nonce).unwrap_or_default();
+        let given = decoded(nonce);
         let now = self.terminals.now();
         let checks = &mut self.remote.control.checks;
         checks.spend_nonce(connection.id, &given, now)
@@ -198,7 +199,7 @@ impl Actor {
                 Ok(value(checked_for(&token, crate::control::checks::LIFE))?)
             }
             Command::ControlResume { resume_token } => {
-                let token = BASE64.decode(resume_token).unwrap_or_default();
+                let token = decoded(&resume_token);
                 let has_key = self.control_in_force(device)?.key.is_some();
                 let checks = &mut self.remote.control.checks;
                 let left = match has_key {
@@ -222,19 +223,18 @@ impl Actor {
 
     /// Whether the device's key in force made the signature over this nonce, host and device.
     fn control_signed(&self, device: &Device, nonce: &str, signature: &str) -> Result<bool> {
-        let decode = |text: &str| BASE64.decode(text).unwrap_or_default();
         let Some(row) = self.control_in_force(device)?.key else {
             return Ok(false);
         };
         let message = face_id::signed_message(
             CONTROL_SIGNATURE_LABEL,
             CONTROL_CHECK,
-            &decode(nonce),
+            &decoded(nonce),
             &self.remote.host_id(),
             &device.id,
             "",
         )?;
-        Ok(pairing::verify(&row.key, &message, &decode(signature)))
+        Ok(pairing::verify(&row.key, &message, &decoded(signature)))
     }
 
     /// Puts a new key in the place of one whose face is gone, by its recovery code. A wrong code
@@ -244,8 +244,7 @@ impl Actor {
             !self.terminals.denies_control(&device.id),
             WRONG_RECOVERY_CODE
         );
-        let decode = |text: &str| BASE64.decode(text).unwrap_or_default();
-        let (code, public_key) = (decode(code), decode(public_key));
+        let (code, public_key) = (decoded(code), decoded(public_key));
         let terminal = self.allowed_key(device)?;
         let terminal = terminal.as_deref();
         let host = self.read_host_key()?;
@@ -293,8 +292,7 @@ impl Actor {
             }
             Command::ControlEnroll { public_key, proof } => {
                 self.refuse_denied_control(device)?;
-                let decode = |text: &str| BASE64.decode(text).unwrap_or_default();
-                let (key, proof) = (decode(&public_key), decode(&proof));
+                let (key, proof) = (decoded(&public_key), decoded(&proof));
                 let (host_id, now) = (self.remote.host_id(), self.terminals.now());
                 let setups = &self.remote.control.setups;
                 if setups.proves(&host_id, &device.id, &key, &proof, now) {
@@ -316,7 +314,7 @@ impl Actor {
                 self.state_changed();
                 value(enrolled)
             }
-            _ => bail!("Not a command about Face ID"),
+            _ => bail!(NOT_ABOUT_FACE_ID),
         }
     }
 
@@ -324,11 +322,10 @@ impl Actor {
     /// no device's command is decided before the switch is known. Without the key no row can be
     /// checked, so a host that has anything of Control's is on until it can.
     pub(super) fn read_host_key(&mut self) -> Result<KeyPair> {
+        let before = self.told_by_the_key();
         let read = self.remote.read_key().cloned();
-        if self.remote.control.switch.settled {
-            return read;
-        }
         match &read {
+            _ if self.remote.control.switch.settled => {}
             Ok(host) => {
                 let switch = self.host.read_control_switch(host);
                 let lost = switch.required && switch.problem.is_some();
@@ -345,8 +342,17 @@ impl Actor {
             }
             Err(_) => {}
         }
-        self.state_changed();
+        // Who hears of it asks, which may read a key that cannot be read again.
+        if self.told_by_the_key() != before {
+            self.state_changed();
+        }
         read
+    }
+
+    /// What is told of the host that reading its key can change.
+    fn told_by_the_key(&self) -> (bool, bool, Option<ControlSwitchProblem>) {
+        let switch = &self.remote.control.switch;
+        (self.remote.key().is_some(), switch.required, switch.problem)
     }
 
     /// Reads the key for a host that has anything of Control's, and says whether it has: remote
@@ -390,14 +396,11 @@ impl Actor {
                 keys.extend(self.control_in_force(&device)?.key);
             }
         }
-        ensure!(!keys.is_empty(), "Set up Face ID for a device first");
-        ensure!(
-            keys.iter().any(Row::has_code),
-            "Make a recovery code for a device first"
-        );
+        ensure!(!keys.is_empty(), FACE_ID_FIRST);
+        ensure!(keys.iter().any(Row::has_code), RECOVERY_CODE_FIRST);
         let row = self
             .write_control_switch(true)
-            .map_err(|error| not_saved(error, "it is still off"))?;
+            .map_err(|error| not_saved(error, SWITCH_STILL_OFF))?;
         self.remote.control.switch = Switch {
             required: true,
             problem: None,
@@ -436,7 +439,7 @@ impl Actor {
             let kind = ControlChangeKind::RequiredOff;
             self.keep_control(kind, About::Switch, Place::Both);
         }
-        saved.map_err(|error| not_saved(error, "it is off only until Wiffletree restarts"))
+        saved.map_err(|error| not_saved(error, SWITCH_OFF_FOR_NOW))
     }
 
     fn write_control_switch(&self, required: bool) -> Result<Held> {
@@ -474,7 +477,7 @@ impl Actor {
             Command::ControlEnrollOpen { device_id } => {
                 let device = self.control_device(device_id)?;
                 self.refuse_denied_control(&device)?;
-                ensure!(self.remote.port().is_some(), "Turn on remote access first");
+                ensure!(self.remote.port().is_some(), REMOTE_ACCESS_FIRST);
                 let host_id = self.remote.host_id();
                 self.withdraw_control_request(device_id);
                 let now = self.terminals.now();
@@ -496,7 +499,7 @@ impl Actor {
             }
             Command::ControlAllow { device_id, key_id } => {
                 let device = self.control_device(device_id)?;
-                ensure!(self.remote.port().is_some(), "Turn on remote access first");
+                ensure!(self.remote.port().is_some(), REMOTE_ACCESS_FIRST);
                 self.refuse_denied_control(&device)?;
                 let host = self.read_host_key()?;
                 let now = self.terminals.now();
@@ -506,7 +509,8 @@ impl Actor {
                 self.with_switch(|store, seal| {
                     let kept = store.allow_control_key(&host, &device, &key, seal.switch)?;
                     Ok(((), kept))
-                })?;
+                })
+                .context(CONTROL_NOT_STORED)?;
                 self.record_control(ControlChangeKind::KeyAllowed, device_id, Place::Both);
             }
             Command::ControlDecline { device_id, key_id } => {
@@ -534,7 +538,8 @@ impl Actor {
                 self.with_switch(|store, seal| {
                     let kept = store.exempt_from_control(&host, &device, seal.switch)?;
                     Ok(((), kept))
-                })?;
+                })
+                .context(CONTROL_NOT_STORED)?;
                 if row.is_none() {
                     self.record_control(ControlChangeKind::Exempted, device_id, Place::Both);
                 }
@@ -562,7 +567,8 @@ impl Actor {
                     })?
                     .key;
                 let code = crate::remote::random_bytes(RECOVERY_CODE_BYTES)?;
-                self.host.set_control_code(&host, &device, &key, &code)?;
+                (self.host.set_control_code(&host, &device, &key, &code))
+                    .context(CONTROL_NOT_STORED)?;
                 self.record_control(ControlChangeKind::CodeMade, device_id, Place::History);
                 let code = code.try_into().ok().context("The code has its length")?;
                 return Ok(serde_json::to_value(ControlCode {
@@ -586,7 +592,7 @@ impl Actor {
             }
             Command::ControlSetRequired { required: true } => self.require_control()?,
             Command::ControlSetRequired { required: false } => self.no_longer_require_control()?,
-            _ => bail!("Not a command about Face ID"),
+            _ => bail!(NOT_ABOUT_FACE_ID),
         }
         Ok(serde_json::to_value(self.control_access())?)
     }
@@ -671,7 +677,7 @@ impl Actor {
         if matches!(taken, Ok(true)) || (taken.is_err() && had) {
             self.record_control(kind, device, Place::History);
         }
-        (changed, taken.context(NOT_SAVED).map(drop))
+        (changed, taken.context(ACCESS_NOT_SAVED).map(drop))
     }
 
     /// Ends every check and voids every setup code and request, as remote access turned off does.
@@ -779,7 +785,9 @@ impl Actor {
 
     /// Who has what. What cannot be read allows nothing.
     fn control_access(&self) -> ControlAccess {
-        let devices = or_default(self.host.devices()).into_iter().map(|device| {
+        let mut unsaved = self.terminals.unsaved_of_control();
+        let stored = or_default(self.host.devices());
+        let devices = stored.into_iter().map(|device| {
             let in_force = or_default(self.control_in_force(&device).map(Some));
             let setup = self.remote.control.setups.get(&device.id);
             let left = (self.remote.control.checks).left_of(&device.id, self.terminals.now());
@@ -792,9 +800,24 @@ impl Actor {
                 code_made: in_force.as_ref().is_some_and(InForce::code_made),
                 ends_in_ms: left.map(milliseconds),
                 setup: setup.map(|setup| self.setup_shown(setup)),
+                not_saved: unsaved.remove(&device.id).unwrap_or_default(),
                 device_id: device.id,
             }
         });
+        let mut devices: Vec<_> = devices.collect();
+        // One whose row is gone, or can't be read, is denied all the same.
+        devices.extend(unsaved.into_iter().map(|(id, not_saved)| ControlDevice {
+            short_id: pairing::name_id(&id),
+            name: "A device".into(),
+            level: AccessLevel::ViewOnly,
+            standing: ControlStanding::NoKey,
+            key_id: None,
+            code_made: false,
+            ends_in_ms: None,
+            setup: None,
+            not_saved,
+            device_id: id,
+        }));
         let NotAllowed { listed, more, .. } = or_default(self.control_rows_not_allowed());
         let not_allowed = listed.into_iter().map(|(row, device)| ControlNotAllowed {
             id: row.id(),
@@ -806,7 +829,7 @@ impl Actor {
             required: self.remote.control.switch.required,
             switch_problem: self.remote.control.switch.problem,
             available: self.remote.control.options.available,
-            devices: devices.collect(),
+            devices,
             not_allowed: not_allowed.collect(),
             not_allowed_more: more as u64,
         }
@@ -818,9 +841,9 @@ fn value(reply: impl serde::Serialize) -> Result<Value> {
 }
 
 /// What the human is told when the switch was not saved. Why is for the log.
-fn not_saved(error: anyhow::Error, so: &str) -> anyhow::Error {
+fn not_saved(error: anyhow::Error, told: &'static str) -> anyhow::Error {
     log(Err(error));
-    anyhow::anyhow!("Require Face ID could not be saved, so {so}")
+    anyhow::anyhow!(told)
 }
 
 fn milliseconds(time: Duration) -> u64 {
@@ -832,6 +855,11 @@ fn checked_for(token: &[u8], left: Duration) -> ControlChecked {
         resume_token: BASE64.encode(token),
         ends_in_ms: milliseconds(left),
     }
+}
+
+/// What base64 stands for, or nothing for what is not base64.
+fn decoded(text: &str) -> Vec<u8> {
+    BASE64.decode(text).unwrap_or_default()
 }
 
 /// What was read, or nothing when the store could not be.

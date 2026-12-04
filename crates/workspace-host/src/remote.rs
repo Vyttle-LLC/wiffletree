@@ -557,7 +557,7 @@ impl Remote {
     /// The host's key, read from where it is kept the first time it is needed.
     pub(crate) fn read_key(&mut self) -> Result<&KeyPair> {
         if self.key.is_none() {
-            self.key = Some((self.options.key)().context("Read the host's key")?);
+            self.key = Some((self.options.key)().context(workspace_core::HOST_KEY_UNREAD)?);
         }
         self.key.as_ref().context("The key was just read")
     }

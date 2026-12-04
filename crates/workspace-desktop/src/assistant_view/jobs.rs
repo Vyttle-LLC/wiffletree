@@ -373,7 +373,7 @@ impl AssistantPage {
             recipe.name.clone(),
         );
         let weak = cx.weak_entity();
-        window.open_alert_dialog(cx, move |dialog, _, _| {
+        window.show_alert_dialog(cx, move |dialog, _, _| {
             let (weak, space, id) = (weak.clone(), space.clone(), id.clone());
             dialog
                 .title(format!("Delete the loop {name}?"))
