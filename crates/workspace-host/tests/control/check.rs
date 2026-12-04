@@ -38,6 +38,28 @@ fn an_unchecked_send_is_the_contracts_refusal_stores_nothing_and_wakes_no_one() 
     assert_eq!(answer.get("code"), None);
 }
 
+/// A file a device sends the Assistant is a change: refused unchecked, and its upload is kept.
+#[test]
+fn an_unchecked_send_to_the_assistant_spends_no_upload() {
+    let studio = studio();
+    let mut phone = required(&studio, "iPhone");
+    phone.check(&studio);
+    let piece = json!({"type": "upload_attachment", "upload_id": "u1", "name": "shot.png",
+                       "offset": 0, "bytes": BASE64.encode(b"png")});
+    assert_eq!(phone.raw(piece)["error"], Value::Null);
+    let uploaded = studio.data.path().join("uploads/u1/shot.png");
+    assert!(uploaded.exists());
+    let send = json!({"type": "send_to_assistant", "id": "m1", "body": "",
+                      "uploads": ["u1"]});
+    phone.reconnect(&studio);
+    let refused = phone.raw(send.clone());
+    assert_eq!(refused["code"], "face_id_needed", "{refused}");
+    assert!(uploaded.exists(), "kept");
+    phone.check(&studio);
+    let sent = phone.raw(send);
+    assert_eq!(sent.get("code"), None, "{sent}");
+}
+
 #[test]
 fn a_check_lasts_its_five_minutes_on_one_connection_and_is_shown() {
     let studio = studio();
