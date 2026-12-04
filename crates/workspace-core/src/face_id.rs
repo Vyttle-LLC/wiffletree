@@ -5,8 +5,8 @@ use anyhow::Result;
 use hmac::{Hmac, KeyInit, Mac};
 use sha2::Sha256;
 
-/// The one decision whether releases have terminals and set Face ID for Control up. It never
-/// decides whether a device's change is checked.
+/// Whether releases set Face ID for Control up. It never decides whether a device's change is
+/// checked, nor whether releases have terminals, which they may only once this is so.
 pub const FACE_ID_IN_RELEASES: bool = false;
 
 /// The length of a nonce and of a resume token.

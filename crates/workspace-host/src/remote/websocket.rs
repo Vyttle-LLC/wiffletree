@@ -680,6 +680,26 @@ mod tests {
         assert_eq!((reply.id.as_str(), reply.error), ("2", None));
     }
 
+    /// A code is of its own refusal: it would have the device ask for a face for another.
+    #[test]
+    fn a_refusals_code_is_sent_with_it_and_with_no_other_answer() {
+        let (told, heard) = async_channel::unbounded();
+        let mut device = Connected::to(Requests::telling(told), Duration::from_secs(3600));
+        for fits in [true, false] {
+            let held = REPLY_BYTES - 10;
+            assert!(fits || device.frames.held.reserve(held));
+            device.ask("1", Command::Settings);
+            let Ok(ToActor::Command { reply, code, .. }) = heard.recv_blocking() else {
+                panic!("the actor is asked")
+            };
+            code.set("face_id_needed").unwrap();
+            reply.try_send(Err("Face ID is needed".into())).unwrap();
+            let answer = device.reply();
+            let code = fits.then(|| "face_id_needed".to_owned());
+            assert_eq!(answer.code, code, "{:?}", answer.error);
+        }
+    }
+
     #[test]
     fn a_connection_gives_its_share_back_however_it_ends() {
         let devices = Devices::new(Duration::from_secs(3600));

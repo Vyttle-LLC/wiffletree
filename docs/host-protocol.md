@@ -43,7 +43,7 @@ Requests are answered in any order; match a response to its request by `id`. Wri
 {"version": 2, "id": "c4a1…", "result": {…}, "error": null}
 ```
 
-`command` is tagged by `type` in snake_case, with the fields below. A response has `result` or, when the command failed or was refused, `error`, a sentence for a person. `version` in a response is the request's. `host_ms`, when present, is how long the host took from reading the request to writing the reply.
+`command` is tagged by `type` in snake_case, with the fields below. A response has `result` or, when the command failed or was refused, `error`, a sentence for a person. `version` in a response is the request's. `code`, left out when there is none, is what an app acts on in place of the words: `face_id_needed` or `face_id_not_set_up` ([Face ID for Control](remote-protocol.md#face-id-for-control)). An unknown one is a plain error. `host_ms`, when present, is how long the host took from reading the request to writing the reply.
 
 Types in the command table are Rust's: `String` and `PathBuf` are JSON strings, `Option<T>` is `T` or `null`, `Vec<T>` an array, integers are numbers, and named types are the `workspace-core` structs and enums of that name in their serde form. A field marked `?` may be left out.
 
@@ -88,8 +88,9 @@ A client never sends a command for a capability the host did not list.
 | `resubscribe` | `subscribe` again on a subscribed connection, to change its `kinds` |
 | `assistant-uploads` | `send_to_assistant`'s `uploads`, which an older host drops unread |
 | `terminal` | the terminal commands a device gives; listed only for a remote device with Control. In a client's `Hello` it asks for the `terminal` event and for the `terminal` notes in `snapshot`, which an older client could not read. Standard input has no `Hello`, so its snapshots leave them out |
+| `control-check` | the check of Face ID for Control; listed only for a remote device with Control, by every host that makes the check. In a client's `Hello` it asks for the `control` notes in `snapshot`, likewise |
 
-This host lists `events`, `files`, `folders`, `restart-when-idle`, `uploads`, `attention`, `resubscribe`, `discard-uncommitted` and `assistant-uploads`, and to a remote device with Control also `terminal`, except in a release, the beta included, which has no terminals for now and refuses what gives access to one ([General](remote-protocol.md#general)). It refuses a command whose capability it does not list.
+This host lists `events`, `files`, `folders`, `restart-when-idle`, `uploads`, `attention`, `resubscribe`, `discard-uncommitted` and `assistant-uploads`, and to a remote device with Control also `control-check`, and `terminal`, except in a release, the beta included, which has no terminals for now and refuses what gives access to one ([General](remote-protocol.md#general)). It refuses a command whose capability it does not list.
 
 ### Ending the host
 
@@ -264,7 +265,7 @@ The reason is the coordinator's own text. It is on the ticket and in this list, 
 - **The data folder.** Inside it, only the attachment stores and project homes are served, and only one reached through real folders: a store or home that is a symlink, or lies under one inside the data folder, serves nothing. Whatever the root, the store (`workspace.sqlite3`, its `-wal` and `-shm` files and earlier copies such as `.pre-flatten`), `backups/`, `host/`, `logs/` and the host's settings (`settings.json`, `shared/`) are never served.
 - **Credentials.** Over every root, these are refused: `~/.ssh`, `~/.config/gh`, `~/.gnupg`, `~/.aws`, `~/.netrc`, `~/.git-credentials`, `~/.config/git/credentials`, `$XDG_CONFIG_HOME/git/credentials`, `~/.claude/.credentials.json`, `~/.claude.json`, `~/.codex/auth.json`, `$CODEX_HOME/auth.json` and `~/Library/Keychains`. A listing leaves them out too.
 - **Size.** `read_file` refuses a file larger than `max_bytes` or 50 MB, whichever is less. It answers `FileContents`, whose `data` is the file's bytes in standard base64.
-- **Listings.** `list_folder` answers `FolderListing`: the folders in the path, each with its name and whether it is a Git repository, and nothing about files. The host's own clients and Control devices may also list folders under the host's home folder, which choosing a new repository needs, and may name it with a leading `~`, as `~` or `~/dev`, since a remote client does not know the host's home folder. A View only device lists only within the roots, and a `~` path is refused. `resolve_paths` takes `~/` references from every client, and for a remote device answers only files within the roots.
+- **Listings.** `list_folder` answers `FolderListing`: the folders in the path, each with its name and whether it is a Git repository, and nothing about files. The host's own clients and Control devices may also list folders under the host's home folder, which choosing a new repository needs, and may name it with a leading `~`, as `~` or `~/dev`, since a remote client does not know the host's home folder. A View only device lists only within the roots, and a `~` path is refused; so it is for a Control device without a check while Require Face ID for Control is on ([remote protocol](remote-protocol.md#face-id-for-control)). `resolve_paths` takes `~/` references from every client, and for a remote device answers only files within the roots.
 
 All three run off the host's main thread.
 
@@ -472,7 +473,7 @@ Every `Command`, by `type`. A read changes nothing in the store, so no event fol
 | `ping` | — | read | Socket only: answered with nothing by the connection itself, without waiting for the host's actor. A client that has heard nothing for a while sends it to tell a quiet or busy host from one that is gone. |
 | `resolve_paths` | `references: Vec<String>`, `bases: Vec<PathBuf>` | read | Which `references` name a file, each as it is or, when relative, under the first of `bases` that holds it; a `~/` reference is under the host's home folder. Answered with one `Option<ResolvedPath>` per reference, in order. Reads no file's contents. |
 | `read_file` | `path: PathBuf`, `max_bytes: u64` | read | Reads a file under the roots `docs/host-protocol.md` lists, refusing one larger than `max_bytes` or `MAX_ATTACHMENT_BYTES`; answered with `FileContents`. |
-| `list_folder` | `path: PathBuf` | read | Names the folders in `path` and which are Git repositories; answered with `FolderListing`, whose `path` is the resolved one. A leading `~` is the host's home folder, except for a View only device. |
+| `list_folder` | `path: PathBuf` | read | Names the folders in `path` and which are Git repositories; answered with `FolderListing`, whose `path` is the resolved one. A leading `~` is the host's home folder, except for a View only device, and for a Control device without a check while Require Face ID for Control is on. |
 | `core_instructions` | — | read | The fixed core instructions the host gives agents, each with its text; answered with `Vec<CoreText>`, each part's `name`, `audience`, `version` and `text`. The snapshot's `core_instructions` carries the same parts without their text, and its `brain_procedures` the bundled brain procedures likewise. |
 | `refresh_installed_skills` | — | change | Reads the Claude and Codex CLIs' skill folders again, off the host's thread, which the host also does as it starts; answered with `InstalledSkills`: each skill's `name`, `description`, the `providers` that have it and the configured verifiers whose instruction names it (`uses`, each `by` and the `provider` its row resolves to), with `read_at` and the folders that could not be read. The snapshot's `installed_skills` carries the same. |
 | `stop_agents_and_quit` | — | change | Stops every running turn as a quit does, then ends the host; answered with nothing once the turns are stopped. Only the human's client sends it. |
@@ -509,13 +510,13 @@ Every `Command`, by `type`. A read changes nothing in the store, so no event fol
 | `terminal_set_network` | `network: String`, `allowed: bool` | change, human only | Adds or removes a network terminals work from, such as `192.168.2.0/24`; one address is a /32. A network holding public addresses is refused. Removing one ends the terminals attached from it. |
 | `terminal_dismiss_note` | `note_id: String` | change, human only | Closes an Inbox note about a terminal, the snapshot's `terminal` workspace note. |
 | `terminal_remove_not_allowed` | `id: String` | change, human only | Deletes an entry of `not_allowed`, whatever it holds. Refused for what the host allowed. |
-| `control_status` | — | read | This and the commands down to `control_forget` are given only by a paired Control device; the socket refuses them, with or without the credential. Whether Face ID for Control is set up for the device; answered with `ControlStatus`. No host makes the check yet, so `required` is false and the host does not list `control-check`. |
-| `control_enroll` | `public_key: String`, `proof: String` | change | Offers the device's Face ID key with the proof of having scanned the host's code; answered with `ControlEnrolled`. |
-| `control_nonce` | — | change | Refused: no host makes the check yet. So are the four below. |
-| `control_check` | `nonce: String`, `signature: String` | change | Refused. |
-| `control_resume` | `resume_token: String` | change | Refused. |
-| `control_recover` | `code: String`, `public_key: String` | change | Refused. |
-| `control_forget` | — | change | Refused. |
+| `control_status` | — | read | This and the commands down to `control_forget` are given only by a paired Control device; the socket refuses them, with or without the credential. Whether Face ID for Control is set up for the device; answered with `ControlStatus`, about that device and, in `ends_in_ms`, that connection. `switch_number` and `switch_change` are of the switch's row, for the device to compare. |
+| `control_enroll` | `public_key: String`, `proof?: String` | change | Offers the device's Face ID key with the proof of having scanned the host's code; answered with `ControlEnrolled`. |
+| `control_nonce` | — | change | 32 bytes for one signature on this connection within 60 seconds; answered with `ControlNonce`. Refused, with the code `face_id_not_set_up`, for a device with no key in force. |
+| `control_check` | `nonce: String`, `signature: String` | change | Checks this connection for 5 minutes, and no other of the device; answered with `ControlChecked`. Any attempt spends the nonce. |
+| `control_resume` | `resume_token: String` | change | Moves the device's check to this connection, extending nothing; answered with `ControlChecked`. |
+| `control_recover` | `code: String`, `public_key: String` | change | Puts a new key in the place of the device's, spending its recovery code; answered with `ControlRecovered`. Every failure is the one error, but a key that may not be one. |
+| `control_forget` | — | change | Forgets the device's own key with its recovery code; answered with `{}`. Needs a check on this connection, whatever the switch says. |
 | `control_access` | — | read, human only | This and the commands after it are only the host's own, never a remote device's. Who has Face ID for Control set up and what waits for the human; answered with `ControlAccess`, as each command after it that changes something is but `control_enroll_open` and `control_make_code`. |
 | `control_history` | — | read, human only | The changes of the last 30 days; answered with `ControlHistory`. |
 | `control_enroll_open` | `device_id: String` | change, human only | Shows a new setup code for a Control device, voiding the last with any request made with it; answered with `ControlQr`. |
@@ -525,9 +526,9 @@ Every `Command`, by `type`. A read changes nothing in the store, so no event fol
 | `control_disable` | `device_id: String` | change, human only | Forgets the device's key, its recovery code and its request. |
 | `control_exempt` | `device_id: String`, `exempt: bool` | change, human only | Exempts the device from the check, or ends that. |
 | `control_make_code` | `device_id: String` | change, human only | Makes a recovery code for the device's key in place of the last, shown only in this answer. |
-| `control_set_required` | `required: bool` | change, human only | Refused: no host has the switch yet. |
+| `control_set_required` | `required: bool` | change, human only | Turns Require Face ID for Control on, which is refused unless some Control device has a key in force and a recovery code, or off, which takes effect whatever the store does. `switch_problem` in `ControlAccess` says why it is on although no one may have turned it on, or that it is off only until the host restarts. |
 | `control_dismiss_note` | `note_id: String` | change, human only | Closes an Inbox note about Face ID for Control, the snapshot's `control` workspace note, which only a client that lists `control-check` in its `Hello` is sent. |
-| `control_remove_not_allowed` | `id: String` | change, human only | Deletes an entry of `not_allowed`. Refused for what the host allowed. |
+| `control_remove_not_allowed` | `id: String` | change, human only | Deletes an entry of `not_allowed`. Refused for what the host allowed, and while that cannot be told. |
 
 ## The brain index and `query_brain`
 

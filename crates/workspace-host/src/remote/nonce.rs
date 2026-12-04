@@ -5,7 +5,7 @@ use workspace_core::face_id::{NONCE_BYTES, same_bytes};
 
 const LIFE: Duration = Duration::from_secs(60);
 
-/// The one nonce a connection holds, which goes with the connection.
+/// The one nonce of one use of Face ID on a connection.
 #[derive(Default)]
 pub(crate) struct NonceSlot(Mutex<Option<(Vec<u8>, Duration)>>);
 impl NonceSlot {
