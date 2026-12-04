@@ -648,13 +648,20 @@ pub fn source_candidates() -> Ask<Vec<SourceCandidate>> {
 pub fn probe_source(kind: SourceKind, name: String) -> Ask<SourceProbe> {
     Ask::new(Command::ProbeSource { kind, name })
 }
-/// The human's message to the Assistant's one conversation; `space_id` is the Space picked in
-/// the composer, if any.
-pub fn send_to_assistant(id: String, body: String, space_id: Option<SpaceId>) -> Ask<Message> {
+/// The human's message to the Assistant's one conversation, with files on This Mac's host or
+/// uploads on a remote one; `space_id` is the Space picked in the composer, if any.
+pub fn send_to_assistant(
+    id: String,
+    body: String,
+    attachments: Vec<PathBuf>,
+    uploads: Vec<String>,
+    space_id: Option<SpaceId>,
+) -> Ask<Message> {
     Ask::new(Command::SendToAssistant {
         id,
         body,
-        attachments: vec![],
+        attachments,
+        uploads,
         space_id,
     })
 }

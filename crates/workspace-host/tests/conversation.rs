@@ -82,6 +82,7 @@ fn say(service: &Service, id: &str, body: &str) {
             id: id.into(),
             body: body.into(),
             attachments: vec![],
+            uploads: vec![],
             space_id: None,
         },
     );
@@ -664,6 +665,7 @@ fn a_space_picked_in_the_composer_holds_the_turn_to_it_and_the_brain_takes_the_s
             ]
             .join("\n"),
             attachments: vec![],
+            uploads: vec![],
             space_id: Some(personal.clone()),
         },
     );

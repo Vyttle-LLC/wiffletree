@@ -41,6 +41,8 @@ pub mod capability {
     pub const RESUBSCRIBE: &str = "resubscribe";
     /// `SetArchived`'s `discard_uncommitted` and its `ArchiveOutcome` reply.
     pub const DISCARD_UNCOMMITTED: &str = "discard-uncommitted";
+    /// `SendToAssistant`'s `uploads`, which an older host would drop unread.
+    pub const ASSISTANT_UPLOADS: &str = "assistant-uploads";
     /// The terminal commands, listed only for a Control device. In a client's `Hello` it asks
     /// for the `terminal` event.
     pub const TERMINAL: &str = "terminal";

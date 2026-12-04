@@ -3,54 +3,16 @@
 use super::*;
 use composer_focus::{ComposerFocus, ComposerInput};
 use conversation_header::ConversationHeader;
+use draft_files::{AttachesFiles, DraftFiles};
 use gpui_base::TextSelection;
 use gpui_component::{
     Disableable,
     button::ButtonVariants,
     menu::{DropdownMenu, PopupMenuItem},
 };
-use staging::{Hold, Staging};
 use transcript::Transcript;
 use ui::{banner, hint, icon};
 use wording::{effort_label, plural};
-
-/// The files dropped on each session's draft that the host is still checking, and the send
-/// pressed on each meanwhile, with the text it was pressed on.
-#[derive(Default)]
-struct DropChecks {
-    checking: BTreeMap<String, usize>,
-    waiting: BTreeMap<String, String>,
-}
-impl DropChecks {
-    fn started(&mut self, session: &str) {
-        *self.checking.entry(session.to_owned()).or_default() += 1;
-    }
-    /// Whether a send of `body` must wait for `session`'s dropped files; it waits with that text.
-    fn hold(&mut self, session: &str, body: &str) -> bool {
-        let holds = self.checking.contains_key(session);
-        if holds {
-            self.waiting.insert(session.to_owned(), body.to_owned());
-        }
-        holds
-    }
-    /// One of `session`'s checks came back. Returns the text of the send to make now: one that
-    /// waited for this, the last check. A failed check drops the waiting send for good.
-    fn finished(&mut self, session: &str, succeeded: bool) -> Option<String> {
-        if let Some(count) = self.checking.get_mut(session) {
-            *count -= 1;
-            if *count == 0 {
-                self.checking.remove(session);
-            }
-        }
-        if !succeeded {
-            self.waiting.remove(session);
-            return None;
-        }
-        (!self.checking.contains_key(session))
-            .then(|| self.waiting.remove(session))
-            .flatten()
-    }
-}
 
 /// Wide enough for tables to keep readable columns, narrow enough that message lines stay
 /// readable.
@@ -73,16 +35,10 @@ pub(super) struct Conversation {
     input: Entity<TextareaState>,
     drafts: BTreeMap<String, String>,
     /// Files dropped on each session's conversation, waiting to go with its draft.
-    attached: BTreeMap<String, Vec<Attachment>>,
-    /// The drafts' holds on their staged copies, by path. Dropped with the view, so no copy
-    /// outlives its draft.
-    staged: BTreeMap<PathBuf, Hold>,
-    /// The names of each session's pasted images still being saved or checked.
-    pasting: BTreeMap<String, BTreeSet<String>>,
+    files: DraftFiles,
     /// Why files in the selected conversation's last drop were not attached.
     refused_files: Vec<String>,
     sending: BTreeSet<String>,
-    drop_checks: DropChecks,
     /// Projects whose decision card is folded to one row. Kept in memory only.
     minimized_decisions: BTreeSet<String>,
     /// The ticket table's "N done" line is open. Kept in memory only.
@@ -129,12 +85,9 @@ impl Conversation {
             transcript,
             input,
             drafts: BTreeMap::new(),
-            attached: BTreeMap::new(),
-            staged: BTreeMap::new(),
-            pasting: BTreeMap::new(),
+            files: DraftFiles::default(),
             refused_files: vec![],
             sending: BTreeSet::new(),
-            drop_checks: DropChecks::default(),
             minimized_decisions: BTreeSet::new(),
             done_tickets_open: false,
             chat_models: Rc::default(),
@@ -261,43 +214,11 @@ impl Conversation {
             input.set_placeholder(placeholder, window, cx)
         });
     }
-    /// Adds dropped files to the selected session's draft as copies made now, while macOS still
-    /// lets this app read them. Each refused file is named with its reason; the rest are still
-    /// attached.
+    /// Adds dropped files to the selected session's draft.
     fn attach_files(&mut self, paths: Vec<PathBuf>, window: &mut Window, cx: &mut Context<Self>) {
-        let Some(session) = self.shared.selected.clone() else {
-            return;
-        };
-        let staging = cx.global::<Staging>().clone();
-        let staged = cx.background_spawn(async move {
-            (paths.into_iter())
-                .map(|path| {
-                    let copy = staging.stage(&path);
-                    (path, copy)
-                })
-                .collect()
-        });
-        self.attach_staged(session, staged, window, cx);
-    }
-    /// Adds a pasted image to the selected session's draft as a PNG, as a dropped file is.
-    fn attach_image(&mut self, image: Image, window: &mut Window, cx: &mut Context<Self>) {
-        let Some(session) = self.shared.selected.clone() else {
-            return;
-        };
-        let attached = self.attached.get(&session).map(Vec::as_slice);
-        let pasting = self.pasting.entry(session.clone()).or_default();
-        let taken = |name: &str| {
-            (attached.unwrap_or_default().iter()).any(|a| same_file_name(&a.name(), name))
-                || pasting.iter().any(|pasted| same_file_name(pasted, name))
-        };
-        let name = staging::pasted_image_name(chrono::Local::now(), taken);
-        pasting.insert(name.clone());
-        let staging = cx.global::<Staging>().clone();
-        let staged = cx.background_spawn(async move {
-            let copy = staging.stage_image(&name, &image);
-            vec![(PathBuf::from(name), copy)]
-        });
-        self.attach_staged(session, staged, window, cx);
+        if let Some(session) = self.shared.selected.clone() {
+            draft_files::attach_files(self, session, paths, window, cx);
+        }
     }
     /// Takes a paste of copied files or an image, attaching them; text is left for the input.
     fn paste(
@@ -306,91 +227,10 @@ impl Conversation {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> bool {
-        match clipboard.entries().first() {
-            Some(ClipboardEntry::ExternalPaths(paths)) => {
-                self.attach_files(paths.paths().to_vec(), window, cx)
-            }
-            Some(ClipboardEntry::Image(image)) => self.attach_image(image.clone(), window, cx),
-            _ => return false,
-        }
-        true
-    }
-    /// Has This Mac's host check the staged copies, whichever host shows, since the files are
-    /// this Mac's.
-    fn attach_staged(
-        &mut self,
-        session: String,
-        staged: Task<Vec<attachment_chips::Staged>>,
-        window: &mut Window,
-        cx: &mut Context<Self>,
-    ) {
-        self.drop_checks.started(&session);
-        let inspector = match self.bridge.remote() {
-            Some(_) => cx.global::<Hosts>().this_mac.clone(),
-            None => self.bridge.clone(),
-        };
-        cx.spawn_in(window, async move |this, cx| {
-            let staged = staged.await;
-            let copies = (staged.iter())
-                .filter_map(|(_, copy)| Some(copy.as_ref().ok()?.path().to_path_buf()))
-                .collect();
-            let inspected = match inspector.ask(ask::inspect_attachments(copies)) {
-                Ok(reply) => reply.await,
-                Err(error) => Err(error),
-            };
-            let _ = this.update_in(cx, |view, window, cx| {
-                view.checked(session, staged, inspected, window, cx)
-            });
-        })
-        .detach();
-    }
-    /// Attaches the staged files the check accepted, and makes a send held for the check.
-    fn checked(
-        &mut self,
-        session: String,
-        staged: Vec<attachment_chips::Staged>,
-        inspected: Result<Vec<Result<Attachment, String>>, String>,
-        window: &mut Window,
-        cx: &mut Context<Self>,
-    ) {
-        if let Some(pasting) = self.pasting.get_mut(&session) {
-            for (path, _) in &staged {
-                pasting.remove(path.to_string_lossy().as_ref());
-            }
-        }
-        let inspected = match inspected {
-            Ok(inspected) => inspected,
-            Err(error) => {
-                // A send pressed meanwhile is not made; its draft stays to send again.
-                self.drop_checks.finished(&session, false);
-                return toast_error(error, window, cx);
-            }
-        };
-        let attached = self.attached.entry(session.clone()).or_default();
-        let (refused, holds) = attachment_chips::add_staged(attached, staged, inspected);
-        (self.staged).extend(
-            holds
-                .into_iter()
-                .map(|hold| (hold.path().to_path_buf(), hold)),
-        );
-        // Why files were refused shows only with the conversation they were dropped on.
-        if self.shared.selected.as_ref() == Some(&session) {
-            self.refused_files = refused;
-        }
-        if let Some(body) = self.drop_checks.finished(&session, true) {
-            self.send_draft(session, body, window, cx);
-        }
-        cx.notify();
-    }
-    fn remove_attachment(&mut self, path: &std::path::Path, cx: &mut Context<Self>) {
         let Some(session) = self.shared.selected.clone() else {
-            return;
+            return false;
         };
-        if let Some(files) = self.attached.get_mut(&session) {
-            files.retain(|a| a.path != path);
-        }
-        self.staged.remove(path);
-        cx.notify();
+        draft_files::paste(self, session, clipboard, window, cx)
     }
     /// Sends the selected session's draft as it reads now, or once its dropped files are checked.
     fn send(&mut self, window: &mut Window, cx: &mut Context<Self>) {
@@ -398,7 +238,7 @@ impl Conversation {
         let Some(recipient) = self.shared.selected.clone() else {
             return;
         };
-        if !self.drop_checks.hold(&recipient, &body) {
+        if !self.files.hold(&recipient, &body) {
             self.send_draft(recipient, body, window, cx);
         }
     }
@@ -411,11 +251,7 @@ impl Conversation {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        let attachments = self
-            .attached
-            .get(&recipient)
-            .map(|files| files.iter().map(|f| f.path.clone()).collect::<Vec<_>>())
-            .unwrap_or_default();
+        let attachments = self.files.paths(&recipient);
         if (body.trim().is_empty() && attachments.is_empty()) || self.sending.contains(&recipient) {
             return;
         }
@@ -425,10 +261,7 @@ impl Conversation {
             self.refused_files.clear();
         }
         self.sending.insert(recipient.clone());
-        // The copies stay until the host has read them, even if taken out of the draft meanwhile.
-        let holds: Vec<Hold> = (attachments.iter())
-            .filter_map(|path| self.staged.get(path).cloned())
-            .collect();
+        let holds = self.files.holds(&attachments);
         // The message has its id from now on, so however often it is sent, it is stored once.
         let id = new_id();
         if self.bridge.remote().is_none() || attachments.is_empty() {
@@ -442,36 +275,22 @@ impl Conversation {
             };
             return self.request_keeping(send, holds, window, cx);
         }
-        // A remote host stores this Mac's files from uploads, which the message names. The
-        // worker sends the message itself, so it goes even if this view closes meanwhile, as
-        // when the app goes to the background; the view only shows the answer.
-        let bridge = self.bridge.clone();
-        let (sender, answered) = async_channel::bounded(1);
-        std::thread::spawn(move || {
-            let _holds = holds;
-            let uploads: Result<Vec<_>, _> = (attachments.iter())
-                .map(|path| uploads::upload(&bridge, path))
-                .collect();
-            let send = uploads.map(|uploads| Command::Send {
+        // A remote host stores this Mac's files from uploads, which the message names.
+        let message = {
+            let recipient = recipient.clone();
+            move |uploads| Command::Send {
                 id,
                 sender: None,
-                recipient: recipient.clone(),
+                recipient,
                 body,
                 attachments: vec![],
                 uploads,
-            });
-            let reply = (send.clone()).and_then(|send| bridge.request(send));
-            let _ = sender.send_blocking((recipient, send, reply));
-        });
+            }
+        };
+        let sent = draft_files::send_uploaded(self.bridge.clone(), attachments, holds, message);
         cx.spawn_in(window, async move |this, cx| {
-            let Ok((recipient, send, reply)) = answered.recv().await else {
+            let Some((send, answer)) = sent.await else {
                 return;
-            };
-            let answer = match reply {
-                Ok(reply) => {
-                    (reply.recv().await).unwrap_or_else(|_| Err("Host disconnected".into()))
-                }
-                Err(error) => Err(error),
             };
             let _ = this.update_in(cx, |view, window, cx| match send {
                 Ok(send) => view.accept(send, answer, window, cx),
@@ -984,7 +803,7 @@ impl Conversation {
         cx: &mut Context<Self>,
     ) -> Div {
         let sending = self.sending.contains(&session.id);
-        let attached = self.attached.get(&session.id).cloned().unwrap_or_default();
+        let attached = self.files.attached(&session.id).to_vec();
         let empty = self.input.read(cx).value().trim().is_empty() && attached.is_empty();
         let unsendable = empty || sending || session.archived;
         div()
@@ -1030,7 +849,7 @@ impl Conversation {
                     .pt_2()
                     .pb_2()
                     .when(!attached.is_empty(), |composer| {
-                        composer.child(self.pending_attachments(&attached, p, cx))
+                        composer.child(draft_files::pending(&attached, &session.id, p, cx))
                     })
                     .child(
                         Textarea::new(&self.input)
@@ -1082,40 +901,26 @@ impl Conversation {
                     ),
             )
     }
-    /// Dropped files waiting in the composer, each with a button to take it back out.
-    fn pending_attachments(
-        &self,
-        attached: &[Attachment],
-        p: Palette,
+}
+impl AttachesFiles for Conversation {
+    fn draft_files(&mut self) -> &mut DraftFiles {
+        &mut self.files
+    }
+    fn files_checked(
+        &mut self,
+        session: String,
+        refused: Vec<String>,
+        send: Option<String>,
+        window: &mut Window,
         cx: &mut Context<Self>,
-    ) -> Div {
-        div()
-            .pt_1()
-            .pb_2()
-            .flex()
-            .flex_wrap()
-            .gap_2()
-            .children(attached.iter().enumerate().map(|(index, attachment)| {
-                let path = attachment.path.clone();
-                attachment_chips::chip(
-                    ("pending-attachment", index),
-                    attachment,
-                    attachment_chips::Stored::Draft,
-                    p,
-                )
-                // Keeps a file's name clear of the remove button.
-                .when(attachment.image.is_none(), |chip| chip.pr_7())
-                .child(
-                    div().absolute().top(px(2.)).right(px(2.)).child(
-                        button(("remove-attachment", index))
-                            .ghost()
-                            .xsmall()
-                            .icon(icon("close"))
-                            .tooltip(format!("Remove {}", attachment.name()))
-                            .on_click(cx.listener(move |v, _, _, c| v.remove_attachment(&path, c))),
-                    ),
-                )
-            }))
+    ) {
+        // Why files were refused shows only with the conversation they were dropped on.
+        if self.shared.selected.as_ref() == Some(&session) {
+            self.refused_files = refused;
+        }
+        if let Some(body) = send {
+            self.send_draft(session, body, window, cx);
+        }
     }
 }
 impl Requests for Conversation {
@@ -1146,15 +951,8 @@ impl Requests for Conversation {
             return;
         };
         // A remote host's message carries uploads of the files attached, in their place.
-        if !uploads.is_empty()
-            || self
-                .attached
-                .get(&recipient)
-                .is_some_and(|files| files.iter().map(|f| &f.path).eq(attachments.iter()))
-        {
-            for file in self.attached.remove(&recipient).unwrap_or_default() {
-                self.staged.remove(&file.path);
-            }
+        if !uploads.is_empty() || self.files.paths(&recipient) == attachments {
+            self.files.clear(&recipient);
         }
         let selected = self.shared.selected.as_deref() == Some(&recipient);
         if selected && self.input.read(cx).value().as_str() == body {
@@ -1221,7 +1019,7 @@ impl Render for Conversation {
 
 #[cfg(test)]
 mod tests {
-    use super::{DropChecks, forget_settled};
+    use super::forget_settled;
     use std::collections::BTreeSet;
     use workspace_core::Attention;
 
@@ -1238,42 +1036,6 @@ mod tests {
             repository_request: None,
             route: Default::default(),
         }
-    }
-
-    #[test]
-    fn a_send_pressed_while_files_are_checked_goes_with_its_own_text_after_the_last_check() {
-        let mut checks = DropChecks::default();
-        assert!(!checks.hold("s", "Now"), "nothing is being checked");
-        checks.started("s");
-        checks.started("s");
-        assert!(checks.hold("s", "Look at these"));
-        assert!(
-            !checks.hold("t", "Elsewhere"),
-            "another session's send goes at once"
-        );
-        assert_eq!(
-            checks.finished("s", true),
-            None,
-            "a check is still on its way"
-        );
-        assert_eq!(checks.finished("s", true).as_deref(), Some("Look at these"));
-        assert_eq!(checks.finished("s", true), None, "it went once");
-    }
-
-    #[test]
-    fn a_failed_check_drops_the_waiting_send_and_no_later_drop_makes_it() {
-        let mut checks = DropChecks::default();
-        checks.started("s");
-        checks.started("s");
-        assert!(checks.hold("s", "Look at these"));
-        assert_eq!(checks.finished("s", false), None);
-        assert_eq!(
-            checks.finished("s", true),
-            None,
-            "the other check sends nothing"
-        );
-        checks.started("s");
-        assert_eq!(checks.finished("s", true), None, "nor does a later drop");
     }
 
     #[test]

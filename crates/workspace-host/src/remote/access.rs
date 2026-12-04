@@ -403,4 +403,30 @@ mod tests {
         };
         assert!(check(&attach, AccessLevel::Control, host).is_err());
     }
+
+    #[test]
+    fn a_device_attaches_files_for_the_assistant_by_uploading_them() {
+        let send =
+            |attachments: Vec<std::path::PathBuf>, uploads: Vec<String>| Command::SendToAssistant {
+                id: "m".into(),
+                body: String::new(),
+                attachments,
+                uploads,
+                space_id: None,
+            };
+        let host = "Studio Mac";
+        let uploaded = send(vec![], vec!["u1".into()]);
+        assert!(check(&uploaded, AccessLevel::Control, host).is_ok());
+        assert!(check(&uploaded, AccessLevel::ViewOnly, host).is_err());
+        let local = send(vec!["/Users/me/.ssh/id_ed25519".into()], vec![]);
+        assert_eq!(
+            check(&local, AccessLevel::Control, host).unwrap_err(),
+            "Remote devices attach files by uploading them"
+        );
+        // An older host would drop the uploads unread, so a client sends them only to a host
+        // that lists the capability.
+        use workspace_core::capability::ASSISTANT_UPLOADS;
+        assert_eq!(uploaded.capability(), Some(ASSISTANT_UPLOADS));
+        assert_eq!(send(vec![], vec![]).capability(), None);
+    }
 }

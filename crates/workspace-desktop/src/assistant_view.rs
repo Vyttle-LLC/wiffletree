@@ -11,6 +11,7 @@ mod rail;
 pub(crate) mod work;
 
 use super::*;
+use draft_files::{AttachesFiles, DraftFiles};
 use gpui_component::{
     Disableable, Selectable, Sizable,
     button::ButtonVariants,
@@ -28,6 +29,8 @@ use workspace_core::assistant::{
 /// What the composer says the Assistant may do, as the mockup words it.
 const AUTHORITY: &str = "Can act on this Mac · repositories change through work";
 const GOES_TO: &str = "The Assistant passes a follow-up to the work it is about and tags your message; Change on the tag moves it.";
+/// The composer's one draft, as its files are kept.
+const DRAFT: &str = "assistant";
 
 /// The assistant's name as the snapshot carries it; "Assistant" until the user names it.
 pub(super) fn assistant_name(snapshot: Option<&Snapshot>) -> String {
@@ -99,6 +102,10 @@ pub(super) struct AssistantPage {
     /// Assistant infer it.
     chosen_space: Option<SpaceId>,
     composer: Entity<TextareaState>,
+    /// Files dropped on the chat or pasted into its composer, waiting to go with the draft.
+    files: DraftFiles,
+    /// Why files in the last drop or paste were not attached.
+    refused_files: Vec<String>,
     /// The human's unsent draft was read into the composer.
     draft_read: bool,
     sending: bool,
@@ -173,6 +180,8 @@ impl AssistantPage {
             pane: Pane::Chat,
             chosen_space: None,
             composer,
+            files: DraftFiles::default(),
+            refused_files: vec![],
             draft_read: false,
             sending: false,
             named: DEFAULT_NAME.into(),
@@ -352,12 +361,21 @@ impl AssistantPage {
         cx.notify();
     }
 
+    /// Sends the draft as it reads now, or once its dropped files are checked.
     fn send(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         let body = self.composer.read(cx).value().to_string();
-        if body.trim().is_empty() || self.sending {
+        if !self.files.hold(DRAFT, &body) {
+            self.send_draft(body, window, cx);
+        }
+    }
+    /// Sends `body` with the draft's files: their paths to This Mac's host, uploads to another.
+    fn send_draft(&mut self, body: String, window: &mut Window, cx: &mut Context<Self>) {
+        let files = self.files.paths(DRAFT);
+        if (body.trim().is_empty() && files.is_empty()) || self.sending {
             return;
         }
         self.sending = true;
+        self.refused_files.clear();
         // A turn the human stopped waits for a resume, which their next message gives.
         let stopped = self
             .conversation_state()
@@ -370,19 +388,62 @@ impl AssistantPage {
             self.request(resume, window, cx);
         }
         let picked = self.chosen_space.clone();
-        let ask = ask::send_to_assistant(new_id(), body, picked.clone());
-        self.ask(ask, window, cx, move |view, sent, window, cx| {
-            view.sending = false;
-            match sent {
-                Ok(_) => {
-                    view.chosen_space = space_after_send(view.chosen_space.take(), &picked);
-                    view.clear_composer(window, cx);
-                }
-                // The message is still in the composer, so its Space stays with it.
-                Err(error) => toast_error(error, window, cx),
+        let holds = self.files.holds(&files);
+        // The message has its id from now on, so however often it is sent, it is stored once.
+        let id = new_id();
+        if self.bridge.remote().is_none() || files.is_empty() {
+            let ask = ask::send_to_assistant(id, body, files.clone(), vec![], picked.clone());
+            self.ask(ask, window, cx, move |view, sent, window, cx| {
+                drop(holds);
+                view.sent(sent.map(drop), &picked, &files, window, cx);
+            });
+            return;
+        }
+        let message = {
+            let picked = picked.clone();
+            move |uploads| Command::SendToAssistant {
+                id,
+                body,
+                attachments: vec![],
+                uploads,
+                space_id: picked,
             }
-            cx.notify();
-        });
+        };
+        let sent = draft_files::send_uploaded(self.bridge.clone(), files.clone(), holds, message);
+        cx.spawn_in(window, async move |this, cx| {
+            let Some((send, answer)) = sent.await else {
+                return;
+            };
+            let sent = send.and(answer).map(drop);
+            let _ = this.update_in(cx, |view, window, cx| {
+                view.sent(sent, &picked, &files, window, cx)
+            });
+        })
+        .detach();
+    }
+    /// The answer to a message sent with the Space `picked` and `files`.
+    fn sent(
+        &mut self,
+        sent: Result<(), String>,
+        picked: &Option<SpaceId>,
+        files: &[PathBuf],
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.sending = false;
+        match sent {
+            Ok(()) => {
+                self.chosen_space = space_after_send(self.chosen_space.take(), picked);
+                self.clear_composer(window, cx);
+                // Files dropped while it was sending stay for the next message.
+                for file in files {
+                    self.files.remove(DRAFT, file);
+                }
+            }
+            // The message is still in the composer, so its Space and files stay with it.
+            Err(error) => toast_error(error, window, cx),
+        }
+        cx.notify();
     }
     /// Stop on the Assistant's running turn, as an agent's Stop does.
     pub(crate) fn stop_turn(&mut self, window: &mut Window, cx: &mut Context<Self>) {
@@ -532,10 +593,8 @@ impl AssistantPage {
 
     fn chat_body(&mut self, p: Palette, cx: &mut Context<Self>) -> AnyElement {
         let Some(state) = self.conversation_state().cloned() else {
-            return div()
-                .flex_1()
-                .flex()
-                .flex_col()
+            return self
+                .drop_zone(p, cx)
                 .child(
                     div().flex_1().flex().items_center().justify_center().child(hint(
                         format!(
@@ -587,14 +646,22 @@ impl AssistantPage {
             self.chat_scroll.scroll_to_bottom();
         }
         self.chat_shown = shown;
+        self.drop_zone(p, cx)
+            .child(column)
+            .child(self.composer_box(p, cx))
+            .into_any_element()
+    }
+    /// The chat, which tints while files are dragged over it and attaches those dropped.
+    fn drop_zone(&self, p: Palette, cx: &mut Context<Self>) -> Div {
         div()
             .flex_1()
             .min_h_0()
             .flex()
             .flex_col()
-            .child(column)
-            .child(self.composer_box(p, cx))
-            .into_any_element()
+            .drag_over::<ExternalPaths>(move |style, _, _, _| style.bg(p.overlay))
+            .on_drop(cx.listener(|v, paths: &ExternalPaths, w, c| {
+                draft_files::attach_files(v, DRAFT.into(), paths.paths().to_vec(), w, c)
+            }))
     }
 
     /// While the Assistant is in a turn: that it is working, with Stop and, past 30 minutes,
@@ -649,7 +716,12 @@ impl AssistantPage {
                 .flex_col()
                 .items_end()
                 .gap_1()
-                .child(Self::bubble(&message.body, p))
+                .when(!message.body.is_empty(), |d| {
+                    d.child(Self::bubble(&message.body, p))
+                })
+                .when(!message.attachments.is_empty(), |d| {
+                    d.child(attachment_chips::sent(message, p).max_w(relative(0.85)))
+                })
                 .children(route.map(|route| self.route_tag(route, p, cx)))
                 .into_any_element();
         }
@@ -840,7 +912,8 @@ impl AssistantPage {
             .child("Goes to · auto")
             .tooltip(|window, cx| gpui_component::tooltip::Tooltip::new(GOES_TO).build(window, cx));
         let model = self.model_chip(cx);
-        let empty = self.composer.read(cx).value().trim().is_empty();
+        let attached = self.files.attached(DRAFT).to_vec();
+        let empty = self.composer.read(cx).value().trim().is_empty() && attached.is_empty();
         div()
             .flex_none()
             .m_4()
@@ -855,8 +928,26 @@ impl AssistantPage {
             .bg(p.surface)
             .key_context("ChatComposer")
             .on_action(cx.listener(|v, _: &SendMessage, w, c| v.send(w, c)))
+            .when(!attached.is_empty(), |composer| {
+                composer.child(draft_files::pending(&attached, DRAFT, p, cx))
+            })
+            .children(self.refused_files.iter().map(|reason| {
+                div()
+                    .text_size(px(font::CAPTION))
+                    .text_color(p.red)
+                    .child(reason.clone())
+            }))
             .child(
                 Textarea::new(&self.composer)
+                    .on_paste({
+                        let view = cx.weak_entity();
+                        move |clipboard, window, cx| {
+                            (view.update(cx, |v, cx| {
+                                draft_files::paste(v, DRAFT.into(), clipboard, window, cx)
+                            }))
+                            .unwrap_or(false)
+                        }
+                    })
                     .w_full()
                     .appearance(false)
                     .bordered(false),
@@ -1267,6 +1358,24 @@ impl AssistantPage {
         self.request(send, window, cx);
     }
 }
+impl AttachesFiles for AssistantPage {
+    fn draft_files(&mut self) -> &mut DraftFiles {
+        &mut self.files
+    }
+    fn files_checked(
+        &mut self,
+        _: String,
+        refused: Vec<String>,
+        send: Option<String>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.refused_files = refused;
+        if let Some(body) = send {
+            self.send_draft(body, window, cx);
+        }
+    }
+}
 impl Requests for AssistantPage {
     fn bridge(&self) -> &Bridge {
         &self.bridge
@@ -1382,6 +1491,96 @@ mod tests {
         assert_eq!(space_after_send(home.clone(), &home), None);
         assert_eq!(space_after_send(work.clone(), &home), work);
         assert_eq!(space_after_send(None, &home), None);
+    }
+
+    /// A file dropped on the chat goes with a draft that has no text; a send the host refuses
+    /// keeps it, with the picked Space, and a staged copy is gone once its message is stored.
+    #[gpui::test]
+    fn a_draft_of_files_goes_with_its_files_and_a_refused_send_keeps_them(
+        cx: &mut gpui::TestAppContext,
+    ) {
+        use gpui::AppContext as _;
+        use std::time::{Duration, Instant};
+        // Paused, the Assistant keeps the message without starting a turn, so the test never
+        // runs a real provider.
+        let served = crate::bridge::tests::serve(|host| {
+            let first = host.send_to_assistant("m1", "Hello", &[], None).unwrap();
+            (host.set_status(&first.recipient, workspace_core::Status::Paused)).unwrap();
+        });
+        let home = tempfile::tempdir().unwrap();
+        let notes = home.path().join("notes.md");
+        std::fs::write(&notes, "notes").unwrap();
+        // The host's replies wake the app from its client's thread.
+        cx.executor().allow_parking();
+        cx.update(|cx| {
+            gpui_component::init(cx);
+            cx.set_global(crate::Preferences::load(home.path()));
+            cx.set_global(crate::staging::Staging::open(home.path()));
+        });
+        let mut made = None;
+        let (_, cx) = cx.add_window_view(|window, cx| {
+            let page = cx.new(|cx| super::AssistantPage::new(served.bridge.clone(), window, cx));
+            made = Some(page.clone());
+            gpui_component::Root::new(page, window, cx)
+        });
+        let page = made.unwrap();
+        let wait_until = |cx: &mut gpui::VisualTestContext,
+                          what: &str,
+                          done: &dyn Fn(&super::AssistantPage) -> bool| {
+            let deadline = Instant::now() + Duration::from_secs(30);
+            while !cx.update(|_, cx| done(page.read(cx))) {
+                assert!(Instant::now() < deadline, "{what}");
+                std::thread::sleep(Duration::from_millis(20));
+                cx.run_until_parked();
+            }
+        };
+
+        page.update_in(cx, |page, window, cx| {
+            super::draft_files::attach_files(page, super::DRAFT.into(), vec![notes], window, cx)
+        });
+        wait_until(cx, "the drop was never checked", &|page| {
+            !page.files.attached(super::DRAFT).is_empty()
+        });
+        let staged = page.read_with(cx, |page, _| page.files.paths(super::DRAFT));
+        assert!(staged[0].starts_with(home.path().join("staged-attachments")));
+
+        let missing = Some(SpaceId("missing".into()));
+        page.update_in(cx, |page, window, cx| {
+            page.chosen_space = missing.clone();
+            page.send(window, cx);
+        });
+        wait_until(cx, "the refused send never ended", &|page| !page.sending);
+        page.read_with(cx, |page, _| {
+            assert_eq!(page.files.paths(super::DRAFT), staged, "the files stay");
+            assert_eq!(page.chosen_space, missing, "and so does the Space");
+        });
+
+        page.update_in(cx, |page, window, cx| {
+            page.chosen_space = None;
+            page.send(window, cx);
+        });
+        wait_until(cx, "the send never ended", &|page| !page.sending);
+        assert!(page.read_with(cx, |page, _| page.files.attached(super::DRAFT).is_empty()));
+        assert!(!staged[0].exists(), "the staged copy is gone");
+        let snapshot = (served.bridge.ask_now(workspace_core::ask::snapshot())).unwrap();
+        let session = snapshot.conversation.unwrap().session_id;
+        let runtime = (snapshot.runtimes.iter()).find(|r| r.session_id == session);
+        assert!(
+            runtime.is_none_or(|r| r.last_started_at.is_none()),
+            "no turn started"
+        );
+        let messages = (served.bridge)
+            .ask_now(workspace_core::ask::messages(session, None, 50))
+            .unwrap();
+        let [_, message] = &messages[..] else {
+            panic!("{messages:?}")
+        };
+        assert_eq!(message.body, "");
+        assert_eq!(message.attachments[0].name(), "notes.md");
+        assert_eq!(
+            std::fs::read(&message.attachments[0].path).unwrap(),
+            b"notes"
+        );
     }
 
     #[test]

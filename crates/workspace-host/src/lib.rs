@@ -1968,13 +1968,26 @@ impl Host {
                 id,
                 body,
                 attachments,
+                uploads,
                 space_id,
-            } => serde_json::to_value(self.send_to_assistant(
-                &id,
-                &body,
-                &attachments,
-                space_id.as_ref(),
-            )?)?,
+            } => {
+                // As `Send`: a message sent again with its uploads is answered from the store.
+                if let Some(files) = self.resent_files(&id, &attachments, &uploads)? {
+                    let message = self.send_to_assistant(&id, &body, &files, space_id.as_ref())?;
+                    return Ok(serde_json::to_value(message)?);
+                }
+                let mut files = attachments;
+                files.extend(self.upload_files(&uploads)?);
+                let message = self.send_uploaded_to_assistant(
+                    &id,
+                    &body,
+                    &files,
+                    &uploads,
+                    space_id.as_ref(),
+                )?;
+                self.uploads_used(&uploads, now());
+                serde_json::to_value(message)?
+            }
             Command::ConversationCards => json!({
                 "session": self.assistant_session()?,
                 "cards": self.conversation_cards()?,
@@ -2159,20 +2172,9 @@ impl Host {
                 attachments,
                 uploads,
             } => {
-                // A message sent again, its reply lost, is answered from the store, even once
-                // its uploads are gone, when it names exactly the uploads it was stored with.
-                // It consumes nothing.
-                if !uploads.is_empty()
-                    && let Ok(stored) = self.message(&id)
-                {
-                    ensure!(
-                        self.message_uploads(&id)? == uploads
-                            && stored.attachments.len() == attachments.len() + uploads.len(),
-                        "Message ID reused with a different payload"
-                    );
-                    let mut files = attachments;
-                    let uploaded = stored.attachments.into_iter().skip(files.len());
-                    files.extend(uploaded.map(|a| a.path));
+                // A message sent again, its reply lost, is answered from the store. It consumes
+                // nothing.
+                if let Some(files) = self.resent_files(&id, &attachments, &uploads)? {
                     let message =
                         self.send_with_files(&id, sender.as_deref(), &recipient, &body, &files)?;
                     return Ok(serde_json::to_value(message)?);

@@ -64,12 +64,39 @@ pub(crate) fn record_message_uploads(
 
 impl Host {
     /// The upload ids a message was stored with, in order.
-    pub(crate) fn message_uploads(&self, message: &str) -> Result<Vec<String>> {
+    fn message_uploads(&self, message: &str) -> Result<Vec<String>> {
         let mut statement = self.db.prepare(
             "SELECT upload_id FROM message_uploads WHERE message_id = ?1 ORDER BY position",
         )?;
         let ids = statement.query_map([message], |r| r.get(0))?;
         Ok(ids.collect::<rusqlite::Result<_>>()?)
+    }
+    /// The files of message `id` sent again with `uploads`, its reply lost: `attachments`, then
+    /// the copies stored from its uploads, even once those are gone, when it names exactly the
+    /// uploads it was stored with. `None` when the message is new or names no upload.
+    pub(crate) fn resent_files(
+        &self,
+        id: &str,
+        attachments: &[PathBuf],
+        uploads: &[String],
+    ) -> Result<Option<Vec<PathBuf>>> {
+        if uploads.is_empty() {
+            return Ok(None);
+        }
+        let Ok(stored) = self.message(id) else {
+            return Ok(None);
+        };
+        ensure!(
+            self.message_uploads(id)? == uploads
+                && stored.attachments.len() == attachments.len() + uploads.len(),
+            "Message ID reused with a different payload"
+        );
+        let uploaded = stored.attachments.into_iter().skip(attachments.len());
+        Ok(Some(
+            (attachments.iter().cloned())
+                .chain(uploaded.map(|a| a.path))
+                .collect(),
+        ))
     }
     fn uploads_folder(&self) -> PathBuf {
         self.home.join(FOLDER)
