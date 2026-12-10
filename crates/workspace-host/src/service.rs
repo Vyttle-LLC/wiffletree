@@ -3484,6 +3484,21 @@ impl Actor {
                             });
                             return Ok(None);
                         }
+                        // `gh` waits on GitHub, so the pull request is sent off the host thread.
+                        "publish_branch" => {
+                            only_arguments(
+                                "publish_branch",
+                                &args,
+                                &["repository_id", "branch", "base", "title", "body"],
+                            )?;
+                            let publish = self.host.prepare_branch_publish(&id, &args)?;
+                            let (gh, reply) = (self.publish_tools.gh.clone(), reply.clone());
+                            std::thread::spawn(move || {
+                                let sent = publish.run(&gh).map_err(|e| format!("{e:#}"));
+                                let _ = reply.try_send(sent);
+                            });
+                            return Ok(None);
+                        }
                         "merge_ticket" => {
                             only_arguments(
                                 "merge_ticket",

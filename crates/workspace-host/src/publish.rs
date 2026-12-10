@@ -431,6 +431,22 @@ fn edit_pull_request(job: &Job, tools: &Tools) -> StepResult {
     }
 }
 
+/// Refuses a pull request title GitHub would not take, or a description over the message bound.
+pub(crate) fn pull_request_words(title: Option<&str>, body: Option<&str>) -> Result<()> {
+    if let Some(title) = title {
+        ensure!(
+            !title.trim().is_empty()
+                && title.chars().count() <= TITLE_CHARS
+                && !title.contains('\n'),
+            "Give the pull request a one-line title of at most {TITLE_CHARS} characters"
+        );
+    }
+    if let Some(body) = body {
+        text(body, MAX_TEXT_BYTES)?;
+    }
+    Ok(())
+}
+
 pub(crate) fn check_with_size(
     ticket: &Ticket,
     repository: Repository,
@@ -524,17 +540,7 @@ impl Host {
             ticket.open_pull_request().is_some() || (title.is_some() && body.is_some()),
             "This ticket has no open pull request, so publishing it opens one: give its title and body"
         );
-        if let Some(title) = title {
-            ensure!(
-                !title.trim().is_empty()
-                    && title.chars().count() <= TITLE_CHARS
-                    && !title.contains('\n'),
-                "Give the pull request a one-line title of at most {TITLE_CHARS} characters"
-            );
-        }
-        if let Some(body) = body {
-            text(body, MAX_TEXT_BYTES)?;
-        }
+        pull_request_words(title, body)?;
         Ok(ticket)
     }
     /// Publishes a ticket for its coordinator or implementer: checks it, freezes what will be
@@ -1528,6 +1534,27 @@ pub(crate) mod tests {
                     Some(error) => answer(1, String::new(), error),
                     None => answer(0, String::new(), ""),
                 };
+            }
+            // The open pull requests between two branches, as `publish_branch` lists them: those
+            // this fake opened, numbered as it numbered them.
+            if args[..2] == ["pr", "list"] {
+                let flag = |args: &[&str], name: &str| {
+                    let at = args.iter().position(|a| *a == name)?;
+                    args.get(at + 1).map(|value| value.to_string())
+                };
+                let wanted = (flag(args, "--head"), flag(args, "--base"));
+                let listed: Vec<Value> = (state.created.iter().enumerate())
+                    .filter(|(_, created)| {
+                        let created: Vec<&str> = created.iter().map(String::as_str).collect();
+                        (flag(&created, "--head"), flag(&created, "--base")) == wanted
+                    })
+                    .map(|(i, created)| {
+                        let number = 45 + i;
+                        json!({"number": number,
+                            "url": format!("https://{}/pull/{number}", created[3])})
+                    })
+                    .collect();
+                return answer(0, Value::from(listed).to_string(), "");
             }
             assert_eq!(
                 args[..2],
