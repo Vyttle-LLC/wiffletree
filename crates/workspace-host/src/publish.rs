@@ -1447,6 +1447,8 @@ pub(crate) mod tests {
         pub git: Vec<Vec<String>>,
         /// The local bare repository behind each GitHub URL.
         pub urls: Vec<(String, String)>,
+        /// Open pull requests from forks, listed first, as head branch, base and number.
+        pub fork_prs: Vec<(String, String, u64)>,
     }
     pub(crate) struct Remote {
         /// The bare repository behind `ORIGIN`.
@@ -1535,25 +1537,32 @@ pub(crate) mod tests {
                     None => answer(0, String::new(), ""),
                 };
             }
-            // The open pull requests between two branches, as `publish_branch` lists them: those
-            // this fake opened, numbered as it numbered them.
+            // The open pull requests between two branches, as `publish_branch` lists them: forks'
+            // with the same branch name first, as GitHub matches names only, then those this
+            // fake opened, numbered as it numbered them.
             if args[..2] == ["pr", "list"] {
                 let flag = |args: &[&str], name: &str| {
                     let at = args.iter().position(|a| *a == name)?;
                     args.get(at + 1).map(|value| value.to_string())
                 };
                 let wanted = (flag(args, "--head"), flag(args, "--base"));
-                let listed: Vec<Value> = (state.created.iter().enumerate())
+                let forks = (state.fork_prs.iter())
+                    .filter(|(head, base, _)| (Some(head.clone()), Some(base.clone())) == wanted)
+                    .map(|(_, _, number)| {
+                        json!({"number": number, "isCrossRepository": true,
+                            "url": format!("https://github.com/allowed-org/app/pull/{number}")})
+                    });
+                let own = (state.created.iter().enumerate())
                     .filter(|(_, created)| {
                         let created: Vec<&str> = created.iter().map(String::as_str).collect();
                         (flag(&created, "--head"), flag(&created, "--base")) == wanted
                     })
                     .map(|(i, created)| {
                         let number = 45 + i;
-                        json!({"number": number,
+                        json!({"number": number, "isCrossRepository": false,
                             "url": format!("https://{}/pull/{number}", created[3])})
-                    })
-                    .collect();
+                    });
+                let listed: Vec<Value> = forks.chain(own).collect();
                 return answer(0, Value::from(listed).to_string(), "");
             }
             assert_eq!(

@@ -117,7 +117,8 @@ impl BranchPublish {
         Ok(reply("updated", number, &url))
     }
 
-    /// The open pull request from the branch into the base, if there is one.
+    /// The open pull request from the branch into the base, if there is one. `--head` matches
+    /// the branch name only, so a fork's pull request from a branch of the same name is skipped.
     fn open_pull_request(
         &self,
         gh: &publish::Tool<runtime::GhAnswer>,
@@ -134,10 +135,13 @@ impl BranchPublish {
             "--state",
             "open",
             "--json",
-            "number,url",
+            "number,url,isCrossRepository",
         ];
         let listed: Vec<Value> = serde_json::from_str(&self.gh(gh, &args)?)?;
-        let Some(pr) = listed.first() else {
+        let own = listed
+            .iter()
+            .find(|pr| pr["isCrossRepository"].as_bool() == Some(false));
+        let Some(pr) = own else {
             return Ok(None);
         };
         let number = pr["number"].as_u64().context("gh pr list gave no number")?;
@@ -216,6 +220,23 @@ mod tests {
         );
         // Nothing reached Git: no push, no fetch.
         assert!(github.git.is_empty());
+    }
+
+    #[test]
+    fn a_forks_pull_request_from_a_branch_of_the_same_name_is_left_alone() {
+        let f = fixture();
+        let r = remote(&f);
+        r.github.lock().unwrap().fork_prs = vec![("feature/plan".into(), "main".into(), 7)];
+        let args = json!({"branch": "feature/plan", "title": "Login flow", "body": "The plan"});
+        let opened = publish(&f, &r, &f.coordinator.id, args).unwrap();
+        assert_eq!(opened["status"], "opened");
+        assert_eq!(opened["number"], 45);
+        let args = json!({"branch": "feature/plan", "title": "Login flow, v2"});
+        let updated = publish(&f, &r, &f.coordinator.id, args).unwrap();
+        assert_eq!(updated["number"], 45);
+        let github = r.github.lock().unwrap();
+        assert_eq!(github.created.len(), 1);
+        assert!(github.edited.iter().all(|edit| edit[2] == "45"));
     }
 
     #[test]
