@@ -207,6 +207,8 @@ fn an_app_that_does_not_read_councils_reads_every_answer_and_none_names_a_member
             // A Space's own rows are read as plain JSON and saved back whole by `UpdateSpace`.
             let spaces = answer["spaces"].take();
             assert!(has_council_row(&spaces[0]["models"]["rows"]), "{spaces:#}");
+            // Nor the list of council skills.
+            assert!(answer.get("councils").is_none());
         }
         let text = answer.to_string();
         assert!(
@@ -340,6 +342,7 @@ fn an_app_that_reads_councils_gets_everything() {
     for method in ["standard", "bake-off", "hill-climb"] {
         assert!(skills.contains(&format!("\"{method}\"")), "{method}");
     }
+    assert!(!snapshot["councils"].as_array().unwrap().is_empty());
     assert!(
         !snapshot["tickets"][0]["councils"]
             .as_array()
