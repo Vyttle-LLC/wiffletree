@@ -179,7 +179,7 @@ impl Role {
     /// A ticket agent's short name: its role, plus its focus when others share that role.
     pub fn agent_label(self, focus: Option<&str>) -> String {
         match focus {
-            Some(focus) => format!("{} · {focus}", self.label()),
+            Some(focus) => format!("{} · {}", self.label(), on_one_line(focus)),
             None => self.label().to_owned(),
         }
     }
@@ -2208,8 +2208,13 @@ impl VerificationSettings {
                     "{name} names the verifier \"{focus}\" twice"
                 );
             }
+            // The human's own words, checked again on every stored and synced setting, so not
+            // by an agent's rule.
+            let use_when = level.use_when.trim();
             ensure!(
-                one_line_reason(&level.use_when).is_ok(),
+                !use_when.is_empty()
+                    && !use_when.chars().any(char::is_control)
+                    && use_when.chars().count() <= MAX_REASON_CHARS,
                 "Say when to use {name}, in one line of at most {MAX_REASON_CHARS} characters"
             );
         }

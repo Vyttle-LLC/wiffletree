@@ -22,6 +22,10 @@ impl Host {
         service::only_arguments("start_work", args, &START_WORK_ARGUMENTS)?;
         let space = self.named_space(args, guard)?;
         let title = args["title"].as_str().context("Missing title")?;
+        ensure!(
+            !title.trim().chars().any(breaks_or_hides),
+            "A work item's title is one line, with no invisible or direction characters"
+        );
         let brief = (args["brief"].as_str().map(str::trim))
             .filter(|brief| !brief.is_empty())
             .context("Brief must not be empty")?;
@@ -37,7 +41,7 @@ impl Host {
         };
         let header = format!(
             "Brief from {name}, the human's Assistant, which started this project with start_work and is your parent: report to it, and send it your questions with ask_user; it answers what it can and brings the human the decisions only they can make. These are the Assistant's words relaying the human's request. Approvals only the human gives, such as publishing to an owner that is not allowed or a merge after a blocked review, still come from the human through the Inbox.\n\n",
-            name = assistant.name
+            name = on_one_line(&assistant.name)
         );
         let tail = if small { SMALL_WORK } else { "" };
         let allowed = MAX_TEXT_BYTES - header.len() - tail.len();
@@ -115,7 +119,7 @@ impl Host {
         ensure!(
             state != WorkState::Stopped,
             "“{}” was stopped; start new work instead",
-            project.name
+            on_one_line(&project.name)
         );
         let body = args["body"].as_str().context("Missing body")?;
         let id = format!("agent:{}:{}", assistant.id, new_id());
@@ -156,7 +160,7 @@ impl Host {
         ensure!(
             !matches!(work.state, WorkState::Stopped | WorkState::Done),
             "“{}” is {}; start new work instead",
-            project.name,
+            on_one_line(&project.name),
             work.state.label().to_lowercase()
         );
         work.state = state;
@@ -282,6 +286,7 @@ impl Host {
         for option in &options {
             text(option, 200)?;
         }
+        ensure_option_lines(&options)?;
         let project_id = match args.get("work_id").filter(|v| !v.is_null()) {
             Some(_) => Some(self.own_work(assistant, args)?.0.id),
             None => None,
@@ -367,7 +372,7 @@ impl Host {
         self.raise_card(kind, &TurnGuard::default())?;
         let body = format!(
             "Work “{}” waits for the human's approval in the Inbox, which only they can give and you cannot answer: {}",
-            project.name,
+            on_one_line(&project.name),
             attention.prompt.chars().take(2000).collect::<String>()
         );
         let id = format!("{ASSISTANT_NOTICE_PREFIX}approval:{}", attention.id);
@@ -398,14 +403,14 @@ impl Host {
                 Some(to) => {
                     let args = json!({"work_id": to});
                     let (project, coordinator) = host.own_work(&assistant, &args)?;
+                    let name = on_one_line(&project.name);
                     ensure!(
                         work_state(&project) != WorkState::Stopped,
-                        "“{}” was stopped",
-                        project.name
+                        "“{name}” was stopped"
                     );
                     host.send(&format!("moved:{moved}"), None, &coordinator.id, &text)?;
                     host.record_human_message(&coordinator.id)?;
-                    format!("work “{}”", project.name)
+                    format!("work “{name}”")
                 }
                 None => "you alone".into(),
             };
@@ -508,6 +513,31 @@ pub(crate) mod tests {
         );
         host.move_routed_message("m1", None).unwrap();
         assert_eq!(host.conversation_routes().unwrap()[0].project_id, None);
+    }
+
+    #[test]
+    fn a_works_title_and_a_decisions_options_are_one_line_each_as_the_assistant_gives_them() {
+        use crate::test_support::{NOT_IN_ONE_LINE, WITH_EMOJI};
+        let (_home, mut host, assistant, celadon) = assistant_with_space();
+        let work = |title: &str| json!({"space": celadon, "title": title, "brief": "Make it so"});
+        let asked = |option: &str| json!({"question": "Which?", "recommendation": "Teal", "options": ["Teal", option]});
+        let guard = TurnGuard::default();
+        for c in NOT_IN_ONE_LINE {
+            let line = format!("one{c}two");
+            let started = host.start_work(&assistant, &work(&line), &guard);
+            let raised = host.raise_decision(&assistant, &asked(&line), &guard);
+            for (refused, why) in [
+                (started, "A work item's title is one line"),
+                (raised, "An option is one line"),
+            ] {
+                let error = format!("{:#}", refused.unwrap_err());
+                assert!(error.contains(why), "{c:?}: {error}");
+            }
+        }
+        host.start_work(&assistant, &work(WITH_EMOJI), &guard)
+            .unwrap();
+        host.raise_decision(&assistant, &asked(WITH_EMOJI), &guard)
+            .unwrap();
     }
 
     #[test]

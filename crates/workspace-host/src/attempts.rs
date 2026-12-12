@@ -141,7 +141,7 @@ impl Host {
             if let Some(busy) = theirs.iter().find(|s| s.status == Status::Working) {
                 bail!(
                     "{} is still working in attempt {}; keep an attempt once it reports",
-                    busy.name,
+                    on_one_line(&busy.name),
                     attempt.letter
                 );
             }

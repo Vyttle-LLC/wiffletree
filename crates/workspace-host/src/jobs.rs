@@ -792,9 +792,10 @@ impl Host {
             });
         }
         let existed = self.recipe(&recipe.key()).is_ok();
+        let name = on_one_line(&recipe.name);
         let message = match existed {
-            true => format!("{}: changed the job {}", record.space.name, recipe.name),
-            false => format!("{}: added the job {}", record.space.name, recipe.name),
+            true => format!("{}: changed the job {name}", record.space.name),
+            false => format!("{}: added the job {name}", record.space.name),
         };
         self.store_recipe(&record.space, &recipe, &message)?;
         self.job_state(&recipe)
@@ -827,7 +828,7 @@ impl Host {
         ensure!(
             recipe.sharing == Sharing::OneRunner && self.not_here(&recipe, &record.space).is_some(),
             "This Mac already runs {}, or every member runs their own",
-            recipe.name
+            on_one_line(&recipe.name)
         );
         let machine = sync::machine_name();
         recipe.runner = Some(Runner {
@@ -836,7 +837,8 @@ impl Host {
         });
         let message = format!(
             "{}: {machine} took over running {}",
-            record.space.name, recipe.name
+            record.space.name,
+            on_one_line(&recipe.name)
         );
         self.store_recipe(&record.space, &recipe, &message)?;
         (self.db).execute(
@@ -852,7 +854,7 @@ impl Host {
             let space = self.space(&recipe.space_id)?.space.name;
             bail!(
                 "A job named {} already exists in {space}. Change it on its page, or give this one another name.",
-                taken.name
+                on_one_line(&taken.name)
             );
         }
         Ok(())
@@ -878,7 +880,8 @@ impl Host {
             "Stop the job's run before deleting it"
         );
         let record = self.space(space)?;
-        let message = format!("{}: removed the job {}", record.space.name, recipe.name);
+        let name = on_one_line(&recipe.name);
+        let message = format!("{}: removed the job {name}", record.space.name);
         self.atomically(|host| {
             for table in ["jobs", "job_due", "job_runs", "job_approvals"] {
                 host.db
@@ -1108,7 +1111,7 @@ impl Host {
             let recipe = self.recipe(key)?;
             let space = self.space(&recipe.space_id)?.space;
             if let Some(why) = self.not_here(&recipe, &space) {
-                bail!("This Mac does not run {}: {why}", recipe.name);
+                bail!("This Mac does not run {}: {why}", on_one_line(&recipe.name));
             }
         }
         let running =
@@ -1242,8 +1245,8 @@ impl Host {
         let when = (zone.timestamp_millis_opt(at).single())
             .map(|t| t.format("%a %b %-d %H:%M").to_string())
             .unwrap_or_default();
-        let title =
-            workspace_core::assistant::title_from_message(&format!("{} · {when}", recipe.name));
+        let name = on_one_line(&recipe.name);
+        let title = workspace_core::assistant::title_from_message(&format!("{name} · {when}"));
         let first = assistant::FirstMessage {
             id: &new_id(),
             body: &recipe.prompt,
@@ -1465,7 +1468,8 @@ impl Host {
             return Ok(None);
         }
         let kept_here = self.keep_replaced_here(space, recipe, title, &metadata, &record)?;
-        let message = format!("{}: saved an output of {}", space.name, recipe.name);
+        let name = on_one_line(&recipe.name);
+        let message = format!("{}: saved an output of {name}", space.name);
         self.write_output(space, &base, file, bytes, about, &message)?;
         let pushed = folder::saves(&storage, &root, &metadata).unwrap_or(0);
         Ok(Some(pushed + kept_here + 1))
@@ -1561,7 +1565,7 @@ impl Host {
             ensure!(
                 runs_here(&recipe),
                 "This Mac no longer runs {}, so it cannot share its output",
-                recipe.name
+                on_one_line(&recipe.name)
             );
             let file = about["file"].as_str().unwrap_or_default().to_owned();
             let path = store.join(&folder).join(&file);

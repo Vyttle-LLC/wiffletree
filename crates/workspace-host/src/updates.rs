@@ -253,7 +253,7 @@ fn changes(old: &ProjectFacts, new: &ProjectFacts) -> Vec<String> {
         n => changes.push(format!("{n} questions settled")),
     }
     for (id, agent) in &new.agents {
-        let name = &agent.name;
+        let name = on_one_line(&agent.name);
         let Some(before) = old.agents.get(id) else {
             changes.push(format!("{name} started"));
             continue;
@@ -273,7 +273,7 @@ fn changes(old: &ProjectFacts, new: &ProjectFacts) -> Vec<String> {
     }
     for (id, agent) in &old.agents {
         if !new.agents.contains_key(id) {
-            changes.push(format!("{} archived", agent.name));
+            changes.push(format!("{} archived", on_one_line(&agent.name)));
         }
     }
     changes
