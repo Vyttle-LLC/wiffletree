@@ -303,7 +303,7 @@ pub struct SkillState {
     pub rules: String,
     /// The human's rewrite, sent in place of the stock text with no separate rules.
     pub rewrite: Option<Rewrite>,
-    /// Why the skill's files could not be read; until they can, they count as missing.
+    /// Which of the skill's files could not be read; until they can, they count as missing.
     pub unreadable: Option<String>,
     /// A stock version newer than this release's, recorded in the history by another machine.
     #[serde(default)]
@@ -4890,8 +4890,8 @@ pub enum Command {
         #[serde(default)]
         repository: Option<String>,
     },
-    /// Read-only: a skill's history, newest first, each entry with why it could not be read
-    /// when it cannot.
+    /// Read-only: a skill's history, newest first, an entry that cannot be read marked so
+    /// with a fixed sentence; the host's log has the cause.
     SkillHistory {
         skill: Skill,
     },

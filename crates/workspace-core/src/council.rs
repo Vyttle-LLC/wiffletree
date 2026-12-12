@@ -168,7 +168,7 @@ pub struct CouncilSkill {
     /// What a council's result records as its version: the stock version, or the time of the
     /// change in effect.
     pub version: String,
-    /// Why a file could not be read. Such a council is left out of the coordinator's context
+    /// Which file could not be read, or that a link is in its folder. Such a council is left out of the coordinator's context
     /// and cannot be convened.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub unreadable: Option<String>,

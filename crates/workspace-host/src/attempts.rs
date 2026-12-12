@@ -98,7 +98,10 @@ impl Host {
         });
         if let Err(error) = saved {
             remove_attempt_worktree(&repository, &added);
-            let _ = runtime::git_output(&repository, &["branch", "-D", &added.branch]);
+            let _ = runtime::git_output(
+                &repository,
+                &["branch", "-D", "--end-of-options", &added.branch],
+            );
             return Err(error);
         }
         Ok(added)
@@ -305,7 +308,13 @@ fn remove_attempt_worktree(repository: &Path, attempt: &Attempt) {
     if Path::new(&attempt.worktree).exists() {
         let removed = runtime::git_output(
             repository,
-            &["worktree", "remove", "--force", &attempt.worktree],
+            &[
+                "worktree",
+                "remove",
+                "--force",
+                "--end-of-options",
+                &attempt.worktree,
+            ],
         );
         if let Err(error) = removed {
             eprintln!(

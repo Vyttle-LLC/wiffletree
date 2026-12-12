@@ -115,7 +115,8 @@ pub enum Change {
         machine: String,
     },
 }
-/// A history entry by its name, the time it was written, or why it could not be read.
+/// A history entry by its name, the time it was written, or a fixed sentence when it could not
+/// be read; the host's log has the cause.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Recorded {
     pub name: String,

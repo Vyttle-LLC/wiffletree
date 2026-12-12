@@ -624,7 +624,7 @@ impl BehaviorsPage {
             let entry = recorded.name.clone();
             let title = match &recorded.entry {
                 Ok(entry) => entry_title(entry),
-                Err(error) => format!("Couldn't be read: {error}"),
+                Err(unreadable) => unreadable.clone(),
             };
             card(p).child(
                 (div().flex().items_center().gap_2())

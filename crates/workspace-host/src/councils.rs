@@ -10,6 +10,9 @@ use workspace_core::skills::{Change, Edits, History, Rewritten};
 /// The councils' folder in the skills folder.
 pub(crate) const FOLDER: &str = "councils";
 
+/// The longest folder name a Mac's disk takes, in bytes.
+const MAX_FOLDER_NAME: usize = 255;
+
 /// The stock councils, by slug.
 const STOCK: [(&str, &str); 2] = [
     (
@@ -45,25 +48,37 @@ fn slug_of(name: &str) -> String {
         false => words.join("-"),
     }
 }
+/// Whether `slug` is a plain folder name: lowercase ASCII letters, digits and dashes, no longer
+/// than a Mac's disk takes.
+fn is_folder_name(slug: &str) -> bool {
+    let allowed = |b: u8| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'-';
+    (1..=MAX_FOLDER_NAME).contains(&slug.len()) && slug.bytes().all(allowed)
+}
 
 impl SkillStore<'_> {
-    fn council_place(&self, slug: &str) -> Place {
-        Place {
+    /// Where the council in folder `slug` is kept: the one check every caller goes through, as
+    /// a command names the slug. Refuses a name that is no plain folder name, and a link
+    /// on the way to the folder or its files.
+    fn council_place(&self, slug: &str) -> Result<Place> {
+        ensure!(is_folder_name(slug), "That is not a council's folder name");
+        self.refuse_links(&format!("{FOLDER}/{slug}"))?;
+        Ok(Place {
             folder: self.root.join(FOLDER).join(slug),
             key: format!("skills/{FOLDER}/{slug}/"),
             stock_version: stock(slug).map(stock_version).unwrap_or_default(),
-        }
+        })
     }
     /// Every council: the stock ones first, then the human's own by folder name. A folder whose
-    /// council was deleted is left out.
+    /// council was deleted, or whose name is not one a council is saved under, is left out.
     pub fn councils(&self) -> Vec<CouncilSkill> {
         let mut slugs: Vec<String> = STOCK.iter().map(|(slug, _)| (*slug).into()).collect();
-        let mut own: Vec<String> = fs::read_dir(self.root.join(FOLDER))
+        let mut own: Vec<String> = (self.refuse_links(FOLDER))
+            .and_then(|()| Ok(fs::read_dir(self.root.join(FOLDER))?))
             .map(|entries| {
                 (entries.flatten())
                     .filter(|entry| entry.path().is_dir())
                     .filter_map(|entry| entry.file_name().into_string().ok())
-                    .filter(|slug| stock(slug).is_none())
+                    .filter(|slug| is_folder_name(slug) && stock(slug).is_none())
                     .collect()
             })
             .unwrap_or_default();
@@ -78,10 +93,16 @@ impl SkillStore<'_> {
     }
     /// The council in folder `slug`, as its files hold it.
     pub fn council(&self, slug: &str) -> CouncilSkill {
-        let place = self.council_place(slug);
-        let (Edits { rules, rewrite }, unreadable) = read_edits(&place.folder);
+        let (edits, unreadable, newest) = match self.council_place(slug) {
+            Ok(place) => {
+                let (edits, unreadable) = read_edits(&place.folder);
+                let newest = history_entries(&place.folder).pop().map(|entry| entry.name);
+                (edits, unreadable, newest)
+            }
+            Err(refused) => (Edits::default(), Some(refused.to_string()), None),
+        };
+        let Edits { rules, rewrite } = edits;
         let stock = stock(slug);
-        let newest = history_entries(&place.folder).pop().map(|entry| entry.name);
         let version = match (stock, newest) {
             (Some(stock), None) => stock_version(stock),
             (_, Some(newest)) => newest,
@@ -123,6 +144,7 @@ impl SkillStore<'_> {
         let mut text = text.to_owned();
         let slug = match slug {
             Some(slug) => {
+                self.council_place(slug)?;
                 let council = self.council(slug);
                 ensure!(
                     council.is_stock() || council.rewrite.is_some(),
@@ -140,9 +162,16 @@ impl SkillStore<'_> {
                 }
                 slug.to_owned()
             }
-            None => self.new_slug(&name),
+            None => {
+                let slug = self.new_slug(&name);
+                ensure!(
+                    slug.len() <= MAX_FOLDER_NAME,
+                    "The council's name is too long for a folder's name; use a shorter one"
+                );
+                slug
+            }
         };
-        let place = self.council_place(&slug);
+        let place = self.council_place(&slug)?;
         let rewrite = Rewritten {
             text,
             base: stock(&slug).unwrap_or_default().into(),
@@ -152,7 +181,7 @@ impl SkillStore<'_> {
             rewrite: Some(rewrite),
         };
         readable_edits(&place.folder)?;
-        self.change_at(&place, Change::SavedRewrite, edits)?;
+        self.change_council_or_method(&place, Change::SavedRewrite, edits)?;
         Ok(slug)
     }
     /// A folder name for a new council called `name` that no folder has, history included.
@@ -176,7 +205,7 @@ impl SkillStore<'_> {
             "Only a stock council takes rules; edit your own council's text instead"
         );
         check_text("Your rules", rules)?;
-        let place = self.council_place(slug);
+        let place = self.council_place(slug)?;
         // A rewrite holds the rules at its end; saving rules here would drop it.
         ensure!(
             readable_edits(&place.folder)?.rewrite.is_none(),
@@ -186,7 +215,7 @@ impl SkillStore<'_> {
             rules: rules.into(),
             rewrite: None,
         };
-        self.change_at(&place, Change::SavedRules, edits)
+        self.change_council_or_method(&place, Change::SavedRules, edits)
     }
     /// Returns a stock council to its stock text with no rules.
     pub fn reset_council(&self, slug: &str) -> Result<()> {
@@ -194,8 +223,8 @@ impl SkillStore<'_> {
             stock(slug).is_some(),
             "Only a stock council can be reset; delete your own instead"
         );
-        let place = self.council_place(slug);
-        self.change_at(&place, Change::ResetToStock, Edits::default())
+        let place = self.council_place(slug)?;
+        self.change_council_or_method(&place, Change::ResetToStock, Edits::default())
     }
     /// Deletes a council of the human's own, keeping its history.
     pub fn delete_council(&self, slug: &str) -> Result<()> {
@@ -203,16 +232,16 @@ impl SkillStore<'_> {
             stock(slug).is_none(),
             "A stock council cannot be deleted; reset it instead"
         );
-        let place = self.council_place(slug);
+        let place = self.council_place(slug)?;
         ensure!(
             readable_edits(&place.folder)?.rewrite.is_some(),
             "There is no council {slug}"
         );
-        self.change_at(&place, Change::Deleted, Edits::default())
+        self.change_council_or_method(&place, Change::Deleted, Edits::default())
     }
     /// Makes the state a history entry holds current, as a new entry.
     pub fn restore_council(&self, slug: &str, entry: &str) -> Result<()> {
-        let place = self.council_place(slug);
+        let place = self.council_place(slug)?;
         let recorded = (history_entries(&place.folder).into_iter())
             .find(|recorded| recorded.name == entry)
             .with_context(|| format!("The council has no history entry {entry}"))?;
@@ -226,16 +255,16 @@ impl SkillStore<'_> {
         let change = Change::Restored {
             entry: entry.into(),
         };
-        self.change_at(&place, change, restored.edits)
+        self.change_council_or_method(&place, change, restored.edits)
     }
     /// Newest first, as the council's page lists them.
-    pub fn council_history(&self, slug: &str) -> History {
-        let mut entries = history_entries(&self.council_place(slug).folder);
+    pub fn council_history(&self, slug: &str) -> Result<History> {
+        let mut entries = history_entries(&self.council_place(slug)?.folder);
         entries.reverse();
-        History {
+        Ok(History {
             entries,
             machine: sync::machine_name(),
-        }
+        })
     }
 }
 
