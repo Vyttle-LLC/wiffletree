@@ -894,6 +894,7 @@ pub struct Requests {
     host_id: String,
     /// How many agents are in a turn, as of the actor's last event.
     working: Arc<AtomicUsize>,
+    council_members: older_clients::CouncilMembers,
 }
 impl Requests {
     pub fn request(
@@ -952,6 +953,14 @@ impl Requests {
     pub fn working(&self) -> usize {
         self.working.load(Ordering::Relaxed)
     }
+    pub(crate) fn council_members(&self) -> &older_clients::CouncilMembers {
+        &self.council_members
+    }
+    /// The event log its subscriptions read, for a test to emit on.
+    #[cfg(test)]
+    pub(crate) fn events(&self) -> &EventLog {
+        &self.events
+    }
     /// Requests that pass on what a remote connection tells the actor.
     #[cfg(test)]
     pub(crate) fn telling(told: Sender<remote::ToActor>) -> Self {
@@ -1000,6 +1009,7 @@ impl Requests {
             events: EventLog::default(),
             host_id: String::new(),
             working: Arc::default(),
+            council_members: Default::default(),
         }
     }
 }
@@ -1155,7 +1165,7 @@ struct Actor {
     remote: remote::Remote,
     terminals: terminal::Terminals,
     /// The count of things that need the human, as last sent.
-    attention: Option<usize>,
+    attention: Option<events::AttentionCount>,
 }
 impl Service {
     /// A host whose remote access cannot be turned on; see `start_with`.
@@ -1216,13 +1226,14 @@ impl Service {
                 })();
                 let (mut host, directory, socket, listener, requests) = match setup {
                     Ok((host, directory, socket, listener, host_id)) => {
-                        let _ = ready.send(Ok(host_id.clone()));
+                        let _ = ready.send(Ok((host_id.clone(), host.council_members())));
                         let requests = Requests {
                             sender: worker.clone(),
                             commands: worker_commands,
                             events: actor_events.clone(),
                             host_id,
                             working: actor_working.clone(),
+                            council_members: host.council_members(),
                         };
                         (host, directory, socket, listener, requests)
                     }
@@ -1412,7 +1423,7 @@ impl Service {
                 let _ = std::os::unix::net::UnixStream::connect(&socket);
                 drop(directory);
             })?;
-        let host_id = readiness.recv()?.map_err(anyhow::Error::msg)?;
+        let (host_id, council_members) = readiness.recv()?.map_err(anyhow::Error::msg)?;
         Ok(Self {
             requests: Requests {
                 sender: sender.clone(),
@@ -1420,6 +1431,7 @@ impl Service {
                 events,
                 host_id,
                 working,
+                council_members,
             },
             handle: Arc::new(Handle {
                 sender,
@@ -4511,7 +4523,7 @@ impl Actor {
         changes.state |= state_changed;
         changes.terminal = self.terminals.take_changed();
         if changes.state || self.attention.is_none() {
-            match (self.host.attention_count(), self.attention) {
+            match (self.host.attention_counts(), self.attention) {
                 // The first count is only known, for subscribers to start from.
                 (Ok(count), None) => {
                     self.attention = Some(count);
@@ -6621,6 +6633,7 @@ echo '{"type":"result","subtype":"success","is_error":false,"result":"SECRET REP
             events: events.clone(),
             host_id: String::new(),
             working: Arc::default(),
+            council_members: Default::default(),
         };
         let actor = Actor {
             host,
@@ -10416,6 +10429,7 @@ echo '{"type":"result","subtype":"success","is_error":false,"result":"SECRET REP
             events: EventLog::default(),
             host_id: String::new(),
             working: Arc::default(),
+            council_members: Default::default(),
         };
         let inbound = Inbound::new(command_receiver, events);
 
@@ -10446,6 +10460,7 @@ echo '{"type":"result","subtype":"success","is_error":false,"result":"SECRET REP
             events: EventLog::default(),
             host_id: String::new(),
             working: Arc::default(),
+            council_members: Default::default(),
         };
         let inbound = Inbound::new(command_receiver, events);
 
@@ -12285,6 +12300,7 @@ echo '{"type":"result","subtype":"success","is_error":false,"result":"SECRET REP
             events: EventLog::default(),
             host_id: String::new(),
             working: Arc::default(),
+            council_members: Default::default(),
         };
         let time = Arc::new(std::sync::atomic::AtomicU64::new(1000));
         let options = terminal::Options {
@@ -12370,6 +12386,7 @@ echo '{"type":"result","subtype":"success","is_error":false,"result":"SECRET REP
             events: EventLog::default(),
             host_id: String::new(),
             working: Arc::default(),
+            council_members: Default::default(),
         };
         let inbound = Inbound::new(command_receiver, events);
 

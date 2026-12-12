@@ -586,6 +586,7 @@ fn save(host: &mut Host, setup: &Setup) -> anyhow::Result<Value> {
     host.execute(Command::SetModelSelection {
         selection: Box::new(setup.selection.clone()),
         verification: Some(setup.verification.clone()),
+        keep_council_row: false,
     })
 }
 

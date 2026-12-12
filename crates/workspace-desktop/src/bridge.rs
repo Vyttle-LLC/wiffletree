@@ -75,7 +75,7 @@ impl Wakes {
             }
             EventKind::Progress => vec![&self.progress],
             EventKind::Usage => vec![&self.usage],
-            EventKind::Attention { count } => {
+            EventKind::Attention { count, .. } => {
                 *self.needs_you.lock().unwrap_or_else(|e| e.into_inner()) = Some(*count);
                 vec![&self.attention]
             }

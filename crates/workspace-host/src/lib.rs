@@ -52,6 +52,7 @@ mod memory;
 mod merge;
 mod merge_word;
 mod methods;
+mod older_clients;
 mod order;
 mod overlaps;
 mod parents;
@@ -262,6 +263,8 @@ pub struct Host {
     pub(crate) compile_tip_reads: Vec<compile::TipRead>,
     /// Ended runs' claims to end on GitHub, off the host thread.
     pub(crate) claim_ends: Vec<compile::ClaimEnd>,
+    /// Every council member's session id, which connections leave out for an older client.
+    pub(crate) council_members: older_clients::CouncilMembers,
 }
 /// A report that set its ticket's state while the reporter's turn ran.
 pub(crate) struct MidTurnReport {
@@ -508,7 +511,9 @@ impl Host {
             run_now_pulls: Default::default(),
             compile_tip_reads: vec![],
             claim_ends: vec![],
+            council_members: Default::default(),
         };
+        host.council_members = older_clients::CouncilMembers::new(host.council_member_ids()?);
         // Before anything reads or writes a shared setting, so the shared folder is in place:
         // clones an earlier release named `<owner>-<name>` first, then one still in `shared/`.
         repos::migrate_clone_folders(&host.db, &host.home)?;
@@ -686,13 +691,23 @@ impl Host {
     /// How many things need the human: unanswered attention items with the human and workspace
     /// notes, as the Inbox counts them.
     pub fn attention_count(&self) -> Result<usize> {
+        Ok(self.attention_counts()?.count)
+    }
+    /// `attention_count`, with how many of it are questions about a method skill.
+    pub(crate) fn attention_counts(&self) -> Result<events::AttentionCount> {
         let waiting: usize = self.db.query_row(
             &format!("SELECT count(*) FROM attention WHERE {WITH_THE_HUMAN}"),
             [],
             |r| r.get(0),
         )?;
         let notes = self.workspace_notes(&self.skill_states()?)?;
-        Ok(waiting + notes.iter().filter(|note| note.needs_you()).count())
+        let method_questions = (notes.iter())
+            .filter(|note| matches!(note, WorkspaceNote::SkillQuestion(q) if q.skill.is_method()))
+            .count();
+        Ok(events::AttentionCount {
+            count: waiting + notes.iter().filter(|note| note.needs_you()).count(),
+            method_questions,
+        })
     }
     /// The live workspace; `archive` has the rest.
     pub fn snapshot(&self) -> Result<Snapshot> {
@@ -714,7 +729,7 @@ impl Host {
         let me_facts = self.me_facts(&projects)?;
         let reads = self.pull_request_reads()?;
         let answers = self.pull_request_answers(&reads)?;
-        Ok(Snapshot { project_tags, me_facts, projects, spaces, space_locals, issue_trackers: self.issue_trackers()?, last_filed_space: self.last_filed_space()?, linear_import: self.linear.status.clone(), repositories: self.repositories()?, open_ticket_repositories: repositories::open_ticket_repositories(&self.db)?, sessions: self.live_sessions()?, attention: self.list_data(&format!("SELECT data FROM attention WHERE {WITH_THE_HUMAN} ORDER BY rowid"), [])?, questions_with_parent: self.questions_with_parents()?, tickets: self.list_data::<Ticket, _>(&format!("SELECT data FROM tickets WHERE {} OR id IN (SELECT json_extract(data,'$.ticket_id') FROM runtimes WHERE session_id IN ({in_turn})) ORDER BY rowid", tickets_listed(true)), [&turning])?.into_iter().map(|t| self.shown_ticket(t)).collect(), runtimes: self.list_data(&format!("SELECT data FROM runtimes WHERE session_id IN (SELECT id FROM sessions WHERE {}) OR session_id IN ({in_turn}) ORDER BY rowid", sessions_where(true)), [&turning])?, archive_stamp: self.archive_stamp()?, message_revisions: self.message_revisions()?, archived_sessions: self.db.query_row(&format!("SELECT count(*) FROM sessions WHERE {ARCHIVED_FLAG}=1"), [], |r| r.get(0))?, tickets_owned: (self.db.prepare("SELECT coordinator_id,count(*) FROM tickets GROUP BY coordinator_id")?).query_map([], |r| Ok((r.get(0)?, r.get(1)?)))?.collect::<rusqlite::Result<_>>()?, live_projects: self.live_projects()?, repository_roots: self.repository_roots()?, missing_repositories: self.missing_repositories()?, schedules: self.active_schedules(None)?, model_selection: self.model_selection()?, guide_saved: self.shared().guide().is_some(), undelivered: self.undelivered()?, branch_warnings: self.open_branch_warnings()?, pull_request_checks: self.pull_request_checks.values().cloned().collect(), pull_requests_watched: Some(reads.watched), pull_request_reads: Some(reads.reads), pull_requests_another_open: Some(reads.another_open), pull_requests_unwatched: Some(reads.unwatched), pull_request_answers: Some(answers), questions_waiting: self.questions_waiting()?, allowed_owners: self.settings().allowed_owners, github_error: self.github_error.clone(), keeper_parts: self.keeper_parts(), keeper: self.settings().keeper, running_processes: self.running_process_counts()?, workspace_notes: self.workspace_notes(&skills)?, skills, councils: self.councils(), core_instructions: provider::core_instructions(), brain_procedures: vec![workspace_core::skills::CoreInstructions::new("brain compiles", compile::PROCEDURE)], installed_skills: self.installed_skills(), still_needs: self.still_needs()?, settings_sync: self.sync_status()?, keeper_held: self.keeper_held(), assistant_name: self.assistant_name(), threads: self.thread_tabs(now())?, jobs: self.job_states()?, conversation: self.conversation_state()?, evaluations: self.listed_evaluations()?, evaluator_permissions: self.evaluator_permissions()? })
+        Ok(Snapshot { project_tags, me_facts, projects, spaces, space_locals, issue_trackers: self.issue_trackers()?, last_filed_space: self.last_filed_space()?, linear_import: self.linear.status.clone(), repositories: self.repositories()?, open_ticket_repositories: repositories::open_ticket_repositories(&self.db)?, sessions: self.live_sessions()?, attention: self.list_data(&format!("SELECT data FROM attention WHERE {WITH_THE_HUMAN} ORDER BY rowid"), [])?, questions_with_parent: self.questions_with_parents()?, tickets: self.list_data::<Ticket, _>(&format!("SELECT data FROM tickets WHERE {} OR id IN (SELECT json_extract(data,'$.ticket_id') FROM runtimes WHERE session_id IN ({in_turn})) ORDER BY rowid", tickets_listed(true)), [&turning])?.into_iter().map(|t| self.shown_ticket(t)).collect(), runtimes: self.list_data(&format!("SELECT data FROM runtimes WHERE session_id IN (SELECT id FROM sessions WHERE {}) OR session_id IN ({in_turn}) ORDER BY rowid", sessions_where(true)), [&turning])?, archive_stamp: self.archive_stamp()?, message_revisions: self.message_revisions()?, archived_sessions: self.db.query_row(&format!("SELECT count(*) FROM sessions WHERE {ARCHIVED_FLAG}=1"), [], |r| r.get(0))?, archived_council_members: self.db.query_row(&format!("SELECT count(*) FROM sessions WHERE {ARCHIVED_FLAG}=1 AND role = ?1"), [tag(&Role::CouncilMember)?], |r| r.get(0))?, tickets_owned: (self.db.prepare("SELECT coordinator_id,count(*) FROM tickets GROUP BY coordinator_id")?).query_map([], |r| Ok((r.get(0)?, r.get(1)?)))?.collect::<rusqlite::Result<_>>()?, live_projects: self.live_projects()?, repository_roots: self.repository_roots()?, missing_repositories: self.missing_repositories()?, schedules: self.active_schedules(None)?, model_selection: self.model_selection()?, guide_saved: self.shared().guide().is_some(), undelivered: self.undelivered()?, branch_warnings: self.open_branch_warnings()?, pull_request_checks: self.pull_request_checks.values().cloned().collect(), pull_requests_watched: Some(reads.watched), pull_request_reads: Some(reads.reads), pull_requests_another_open: Some(reads.another_open), pull_requests_unwatched: Some(reads.unwatched), pull_request_answers: Some(answers), questions_waiting: self.questions_waiting()?, allowed_owners: self.settings().allowed_owners, github_error: self.github_error.clone(), keeper_parts: self.keeper_parts(), keeper: self.settings().keeper, running_processes: self.running_process_counts()?, workspace_notes: self.workspace_notes(&skills)?, skills, councils: self.councils(), core_instructions: provider::core_instructions(), brain_procedures: vec![workspace_core::skills::CoreInstructions::new("brain compiles", compile::PROCEDURE)], installed_skills: self.installed_skills(), still_needs: self.still_needs()?, settings_sync: self.sync_status()?, keeper_held: self.keeper_held(), assistant_name: self.assistant_name(), threads: self.thread_tabs(now())?, jobs: self.job_states()?, conversation: self.conversation_state()?, evaluations: self.listed_evaluations()?, evaluator_permissions: self.evaluator_permissions()? })
     }
     /// The snapshot's sessions: the live ones, then archived ones still in a turn, which show as
     /// working until it ends.
@@ -1073,7 +1088,19 @@ impl Host {
             &session.name,
         )?;
         tx.commit()?;
+        if role == Role::CouncilMember {
+            self.council_members.add(&session.id);
+        }
         Ok(session)
+    }
+    fn council_member_ids(&self) -> Result<std::collections::HashSet<String>> {
+        let mut query = self.db.prepare("SELECT id FROM sessions WHERE role = ?1")?;
+        let ids = query.query_map([tag(&Role::CouncilMember)?], |row| row.get(0))?;
+        Ok(ids.collect::<rusqlite::Result<_>>()?)
+    }
+    /// What connections read to leave council members out for an older client.
+    pub(crate) fn council_members(&self) -> older_clients::CouncilMembers {
+        self.council_members.clone()
     }
     fn insert_session(db: &Connection, session: &Session) -> Result<()> {
         db.execute(
@@ -2202,9 +2229,16 @@ impl Host {
                 limit,
             } => serde_json::to_value(self.messages(&session_id, before, limit)?)?,
             Command::SetModelSelection {
-                selection,
+                mut selection,
                 verification,
-            } => serde_json::to_value(self.set_setup(&selection, verification)?)?,
+                keep_council_row,
+            } => {
+                if keep_council_row {
+                    let saved = self.model_selection()?;
+                    older_clients::keep_council_row(&mut selection.jobs, &saved.jobs);
+                }
+                serde_json::to_value(self.set_setup(&selection, verification)?)?
+            }
             Command::DismissModelNotes => serde_json::to_value(self.dismiss_model_notes()?)?,
             Command::ResolveAttention { id, answer } => {
                 let item = self.answer_attention(&id, &answer)?;
@@ -2682,7 +2716,15 @@ impl Host {
             Command::SpaceModels { space_id } => {
                 serde_json::to_value(self.space_model_settings(&space_id)?)?
             }
-            Command::SetSpaceModels { space_id, settings } => {
+            Command::SetSpaceModels {
+                space_id,
+                mut settings,
+                keep_council_row,
+            } => {
+                if keep_council_row {
+                    let saved = self.space_model_settings(&space_id)?;
+                    older_clients::keep_council_row(&mut settings.rows, &saved.rows);
+                }
                 serde_json::to_value(self.set_space_model_settings(&space_id, settings)?)?
             }
             Command::SetLayerValues { scope, values } => {

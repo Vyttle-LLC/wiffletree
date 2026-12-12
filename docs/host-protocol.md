@@ -91,6 +91,13 @@ A client never sends a command for a capability the host did not list.
 
 This host lists `events`, `files`, `folders`, `restart-when-idle`, `uploads`, `attention`, `resubscribe`, `discard-uncommitted` and `assistant-uploads`, and to a remote device with Control also `terminal`, except in a release, the beta included, which has no terminals for now and refuses what gives access to one ([General](remote-protocol.md#general)). It refuses a command whose capability it does not list.
 
+#### What a client lists in `Hello`
+
+A client lists what it can read that an older one could not. Listing one grants no command, and leaving one out refuses none.
+
+- `terminal`: the `terminal` event and notes, as above. `control-check`: the notes about Face ID for Control.
+- `councils`: councils, council members' sessions, the Council row of Who runs what and the method skills (`standard`, `bake-off`, `hill-climb`). This release's app lists it. To a client that does not, such as v0.27.0's, which could read no snapshot that holds one, the host sends none of them, in any answer or event: no member's session, runtime, message, activity, files, processes, progress or `steps` event, no ticket's `councils` or `method_runs`, no Council row in a `ModelSelection`, `SpaceModelSettings` or `EffectiveSettings`, and no skill, addition or behavior of a method skill. An answer that is itself one of them is refused with an error. Its counts leave them out too: `archived_sessions`, and the `attention` event, which does not count a question about a method skill its snapshot leaves out. A `messages` or `activity` page is filled to its `limit` from further back, so a shorter one still means the history ended. Two things stay as they are: an Inbox item in a member's name, such as the host's note of a process one left running, which a person must be able to answer and v0.27.0 heads "Agent"; and a Space's own `models` record, which v0.27.0 reads as plain JSON and sends back whole with `update_space`. That client's `set_model_selection` and `set_space_models` keep the Council row saved here, since it was never sent it. Standard input has no `Hello` and is sent everything.
+
 ### Ending the host
 
 - `stop_agents_and_quit` and `restart_host` with `when: "now"` run the host's shutdown, which stops every running turn as a quit does and records each as interrupted by the quit with its input held. The reply comes once the shutdown has stopped them; the host then exits successfully, so launchd does not start it again.

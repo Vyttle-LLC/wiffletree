@@ -49,6 +49,10 @@ pub mod capability {
     /// Face ID for Control's check, which no host makes yet, so none lists it. In a client's
     /// `Hello` it asks for Control's Inbox notes.
     pub const CONTROL_CHECK: &str = "control-check";
+    /// Only in a client's `Hello`: it reads councils, their members' sessions, the Council row
+    /// and the method skills. A client that does not list it, such as v0.27.0's, is sent none of
+    /// them, and its saves keep the Council row it was not sent.
+    pub const COUNCILS: &str = "councils";
 }
 
 /// The newest protocol both ranges, each `[oldest, newest]`, include.
@@ -132,7 +136,13 @@ pub enum EventKind {
     Usage,
     /// How many things need the human on this host: its attention items and workspace notes,
     /// as the Inbox counts them. Sent when the count changes.
-    Attention { count: usize },
+    Attention {
+        count: usize,
+        /// Set by the host, never sent: how many of `count` are questions about a method skill,
+        /// which a client that does not list `councils` is sent neither in its list nor here.
+        #[serde(skip)]
+        method_questions: usize,
+    },
     /// Fetch `TerminalAccess`, for the Inbox notes just raised, by kind, or with none for
     /// anything else that changed. Sent only to a connection with the app's credential whose
     /// `Hello` lists the `terminal` capability.

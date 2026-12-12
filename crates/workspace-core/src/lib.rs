@@ -1091,6 +1091,10 @@ pub struct Snapshot {
     /// How many sessions are archived, the archive's included.
     #[serde(default)]
     pub archived_sessions: u32,
+    /// How many of `archived_sessions` are council members, which a client that does not list
+    /// `councils` is not sent: its count leaves them out.
+    #[serde(default)]
+    pub archived_council_members: u32,
     /// By coordinator, how many tickets it owns, open or not.
     #[serde(default)]
     pub tickets_owned: BTreeMap<String, u32>,
@@ -4129,6 +4133,10 @@ pub enum Command {
         /// The verifiers to save with it: the first save of a suggested setup sends them.
         #[serde(default, skip_serializing_if = "Option::is_none")]
         verification: Option<VerificationSettings>,
+        /// Set by the host, never sent: the client was not sent the Council row, so the saved
+        /// one stays.
+        #[serde(skip)]
+        keep_council_row: bool,
     },
     /// Clears the Models page's one-time notes; answered with the `ModelSelection`.
     DismissModelNotes,
@@ -4840,6 +4848,9 @@ pub enum Command {
     SetSpaceModels {
         space_id: SpaceId,
         settings: cascade::SpaceModelSettings,
+        /// As `SetModelSelection`'s: the Space's saved Council row stays.
+        #[serde(skip)]
+        keep_council_row: bool,
     },
     /// Read-only: what a project's agents get, or with `ticket_id` that ticket's agents, and
     /// where each value came from; answered with `EffectiveSettings`.
