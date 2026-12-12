@@ -5,11 +5,16 @@ use crate::*;
 
 const BACKUP: &str = "workspace.sqlite3.pre-flatten";
 
-/// Runs once per store, in one transaction: a failure or crash leaves schema 5 for a full retry.
-/// Earlier migrations reset `user_version` on every open, so `version` is the one read first.
+/// Runs once per store, in one transaction that also adds `messages.quiet`, so that column marks
+/// it done and a failure or crash leaves the store for a full retry. `version` is the store's
+/// version before this start.
 pub(crate) fn migrate(home: &Path, db: &Connection, version: i64) -> Result<()> {
-    if version >= 6 {
-        db.execute_batch("PRAGMA user_version = 6;")?;
+    let done: bool = db.query_row(
+        "SELECT EXISTS(SELECT 1 FROM pragma_table_info('messages') WHERE name='quiet')",
+        [],
+        |r| r.get(0),
+    )?;
+    if done {
         return Ok(());
     }
     if version > 0 {
@@ -17,7 +22,7 @@ pub(crate) fn migrate(home: &Path, db: &Connection, version: i64) -> Result<()> 
     }
     db.execute_batch("BEGIN IMMEDIATE")?;
     match retire_repository_coordinators(db) {
-        Ok(()) => db.execute_batch("PRAGMA user_version = 6; COMMIT;")?,
+        Ok(()) => db.execute_batch("COMMIT")?,
         Err(error) => {
             db.execute_batch("ROLLBACK")?;
             return Err(error.context("Could not move repository teams to their coordinators"));
@@ -40,15 +45,8 @@ fn back_up(home: &Path, db: &Connection) -> Result<()> {
 }
 
 fn retire_repository_coordinators(db: &Connection) -> Result<()> {
-    let present: i64 = db.query_row(
-        "SELECT COUNT(*) FROM pragma_table_info('messages') WHERE name='quiet'",
-        [],
-        |r| r.get(0),
-    )?;
-    if present == 0 {
-        // Quiet messages ride along with the recipient's next turn without starting one.
-        db.execute_batch("ALTER TABLE messages ADD COLUMN quiet INTEGER NOT NULL DEFAULT 0")?;
-    }
+    // Quiet messages ride along with the recipient's next turn without starting one.
+    db.execute_batch("ALTER TABLE messages ADD COLUMN quiet INTEGER NOT NULL DEFAULT 0")?;
     let sessions: Vec<Session> = db
         .prepare("SELECT data FROM sessions ORDER BY rowid")?
         .query_map([], |r| decode(r, 0))?

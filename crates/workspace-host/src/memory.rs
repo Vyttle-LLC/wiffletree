@@ -1829,7 +1829,6 @@ mod tests {
                 .unwrap()
         };
         let before = version(&db);
-        assert!(before <= 10, "an earlier build refuses anything newer");
         drop(db);
         drop(Host::open_set_up(home.path()).unwrap());
         let db = Connection::open(home.path().join(STORE_FILE)).unwrap();

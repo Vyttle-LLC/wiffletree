@@ -264,7 +264,7 @@ fn teams_move_under_their_coordinator_without_losing_anything() {
 
     let mut host = Host::open_set_up(&f.home).unwrap();
 
-    assert_eq!(version(&f.home), 10);
+    assert_eq!(version(&f.home), 11);
     assert!(f.home.join("workspace.sqlite3.pre-flatten").exists());
     // Ticket ids, titles, briefs, states, worktrees, branches, sessions, runtimes, runs and
     // message bodies are as they were; only re-sent copies and the notice are new.
@@ -403,7 +403,7 @@ fn teams_move_under_their_coordinator_without_losing_anything() {
         std::fs::read(f.home.join("workspace.sqlite3.pre-flatten")).unwrap(),
         backup
     );
-    assert_eq!(version(&f.home), 10);
+    assert_eq!(version(&f.home), 11);
     assert_eq!(
         host.activity(&f.main.project_id, None, 100)
             .unwrap()
@@ -415,7 +415,7 @@ fn teams_move_under_their_coordinator_without_losing_anything() {
 }
 
 #[test]
-fn a_failure_mid_migration_leaves_schema_5_for_a_full_retry() {
+fn a_failure_mid_migration_leaves_the_store_marked_for_a_full_retry() {
     let f = fixture();
     let before = kept(&f.home);
     // The second team fails after the first one was already moved.
@@ -429,7 +429,7 @@ fn a_failure_mid_migration_leaves_schema_5_for_a_full_retry() {
 
     assert!(Host::open_set_up(&f.home).is_err());
 
-    assert_eq!(version(&f.home), 5);
+    assert_eq!(version(&f.home), 11);
     assert_eq!(kept(&f.home), before);
     let db = raw(&f.home);
     let owner: String = db
@@ -452,7 +452,7 @@ fn a_failure_mid_migration_leaves_schema_5_for_a_full_retry() {
     db.execute_batch("DROP TRIGGER fail_second").unwrap();
     drop(db);
     let host = Host::open_set_up(&f.home).unwrap();
-    assert_eq!(version(&f.home), 10);
+    assert_eq!(version(&f.home), 11);
     assert_eq!(host.ticket(&f.open.id).unwrap().coordinator_id, f.main.id);
     assert_eq!(host.ticket(&f.closed.id).unwrap().coordinator_id, f.main.id);
 }
@@ -594,7 +594,7 @@ fn model_selection_migrates_a_pre_flatten_store_after_schema_6() {
 
     // The upgrade to the table reads stand-in CLIs, never the machine's own.
     let host = Host::open_detecting(&f.home, &common::signed_in(&PROVIDERS)).unwrap();
-    assert_eq!(version(&f.home), 10);
+    assert_eq!(version(&f.home), 11);
     // Schema 6 ran first: the team is retired and its ticket belongs to the coordinator.
     assert!(host.session(f.team).unwrap().archived);
     assert_eq!(host.ticket(&f.open.id).unwrap().coordinator_id, f.main.id);
@@ -679,7 +679,7 @@ fn an_existing_store_opens_newest_first_and_loses_nothing() {
 
     let mut host = Host::open_set_up(home).unwrap();
 
-    assert_eq!(version(home), 10);
+    assert_eq!(version(home), 11);
     assert_eq!(stored(), before);
     let order = |host: &Host| -> Vec<String> {
         let projects = host.projects().unwrap();
@@ -695,7 +695,7 @@ fn an_existing_store_opens_newest_first_and_loses_nothing() {
 
     // Reopening migrates nothing again.
     let host = Host::open_set_up(home).unwrap();
-    assert_eq!(version(home), 10);
+    assert_eq!(version(home), 11);
     assert_eq!(order(&host), ["Dialer", "Calls", "Alerts", "Billing"]);
     assert_eq!(host.project(&billing.id).unwrap().name, "Billing");
 }
@@ -713,7 +713,7 @@ fn a_schema_7_store_gains_empty_device_and_message_upload_tables_and_loses_nothi
 
     let host = Host::open_set_up(home).unwrap();
 
-    assert_eq!(version(home), 10);
+    assert_eq!(version(home), 11);
     assert!(host.devices().unwrap().is_empty());
     let uploads: i64 = raw(home)
         .query_row("SELECT count(*) FROM message_uploads", [], |r| r.get(0))
@@ -741,10 +741,67 @@ fn a_schema_7_store_gains_empty_device_and_message_upload_tables_and_loses_nothi
 fn a_store_from_a_newer_application_is_refused() {
     let (directory, _projects) = unordered_store();
     raw(directory.path())
-        .execute_batch("PRAGMA user_version = 11;")
+        .execute_batch("PRAGMA user_version = 12;")
         .unwrap();
     assert!(Host::open_set_up(directory.path()).is_err());
-    assert_eq!(version(directory.path()), 11);
+    assert_eq!(version(directory.path()), 12);
+}
+
+/// Release 0.27.0's `Host::open` refuses a store whose `user_version` is above this, before it
+/// touches a table. Frozen: that release is out, and going back to it relies on the refusal.
+const NEWEST_VERSION_0_27_0_OPENS: i64 = 10;
+
+#[test]
+fn release_0_27_0_refuses_every_store_this_release_has_opened() {
+    let directory = tempfile::tempdir().unwrap();
+    let home = directory.path();
+    drop(Host::open_set_up(home).unwrap());
+    assert!(version(home) > NEWEST_VERSION_0_27_0_OPENS, "a new store");
+
+    // A store 0.27.0 left, and the same store opened again.
+    raw(home)
+        .execute_batch(&format!(
+            "PRAGMA user_version = {NEWEST_VERSION_0_27_0_OPENS};"
+        ))
+        .unwrap();
+    for _ in 0..2 {
+        drop(Host::open_set_up(home).unwrap());
+        assert_eq!(version(home), 11);
+    }
+}
+
+/// Each failure the start meets early, midway and after every migration leaves the store at 11,
+/// so 0.27.0 refuses it, and the next start completes it.
+#[test]
+fn a_start_that_fails_at_any_point_leaves_the_store_marked() {
+    let early = "CREATE TRIGGER injected BEFORE UPDATE OF position ON projects
+                 BEGIN SELECT RAISE(ABORT,'injected'); END;";
+    let midway = "UPDATE projects SET data=json_remove(data,'$.added_repositories');
+                  CREATE TRIGGER injected BEFORE UPDATE OF data ON projects
+                  BEGIN SELECT RAISE(ABORT,'injected'); END;";
+    let late = "UPDATE messages SET receipt='delivered';
+                CREATE TRIGGER injected BEFORE UPDATE OF receipt ON messages WHEN NEW.receipt='held'
+                BEGIN SELECT RAISE(ABORT,'injected'); END;";
+    for (point, failure) in [("early", early), ("midway", midway), ("late", late)] {
+        let (directory, _projects) = unordered_store();
+        let home = directory.path();
+        raw(home)
+            .execute_batch(&format!(
+                "{failure} PRAGMA user_version = {NEWEST_VERSION_0_27_0_OPENS};"
+            ))
+            .unwrap();
+
+        let error = Host::open_set_up(home).err().expect(point);
+        assert!(
+            format!("{error:#}").contains("injected"),
+            "{point}: {error:#}"
+        );
+        assert_eq!(version(home), 11, "{point}");
+
+        raw(home).execute_batch("DROP TRIGGER injected").unwrap();
+        drop(Host::open_set_up(home).unwrap());
+        assert_eq!(version(home), 11, "{point}");
+    }
 }
 
 #[test]

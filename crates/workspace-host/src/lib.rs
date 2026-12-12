@@ -301,6 +301,9 @@ fn tag<T: Serialize>(value: &T) -> Result<String> {
 }
 /// The store's database, inside the host's home folder.
 pub(crate) const STORE_FILE: &str = "workspace.sqlite3";
+/// The store's `user_version` once this release has opened it. Release 0.27.0 and older refuse
+/// any store above 10, before touching a table, so this release never lowers it.
+pub(crate) const STORE_VERSION: i64 = 11;
 /// How long a read or write waits for another connection to the store.
 pub(crate) const BUSY_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(2);
 /// Prefix of the inbox items the host raises for a long turn; agents and clients cannot use it.
@@ -416,12 +419,19 @@ impl Host {
             "PRAGMA foreign_keys=ON; PRAGMA journal_mode=WAL; PRAGMA synchronous=FULL;",
         )?;
         let version: i64 = db.query_row("PRAGMA user_version", [], |r| r.get(0))?;
-        ensure!(version <= 10, "Store schema is newer than this application");
+        ensure!(
+            version <= STORE_VERSION,
+            "Store schema is newer than this application"
+        );
+        // Marked before anything else is written, so an earlier release refuses the store even
+        // after a start that fails partway. A new store is marked with its first tables.
         if version == 0 {
             db.execute_batch(&format!(
-                "BEGIN IMMEDIATE; {} COMMIT;",
+                "BEGIN IMMEDIATE; {} PRAGMA user_version = {STORE_VERSION}; COMMIT;",
                 include_str!("schema.sql")
             ))?;
+        } else if version < STORE_VERSION {
+            db.execute_batch(&format!("PRAGMA user_version = {STORE_VERSION};"))?;
         }
         db.execute_batch(include_str!("live.sql"))?;
         db.execute_batch(include_str!("usage.sql"))?;

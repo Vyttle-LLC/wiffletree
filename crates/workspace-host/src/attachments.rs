@@ -153,7 +153,6 @@ pub(crate) fn migrate(db: &Connection) -> Result<()> {
     if present == 0 {
         db.execute_batch("ALTER TABLE messages ADD COLUMN attachments TEXT NOT NULL DEFAULT '[]'")?;
     }
-    db.execute_batch("PRAGMA user_version = 5;")?;
     Ok(())
 }
 
