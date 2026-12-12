@@ -9835,6 +9835,7 @@ dependencies = [
  "futures-lite",
  "libc",
  "png 0.18.1",
+ "proptest",
  "rcgen",
  "rusqlite",
  "rustls",
