@@ -165,7 +165,13 @@ pub fn sandbox() -> &'static Sandbox {
             std::env::set_var("HOME", &home);
             std::env::set_var("PATH", path);
             std::env::set_var("GIT_ALLOW_PROTOCOL", "file");
-            for name in ["XDG_CONFIG_HOME", "CODEX_HOME", "GH_TOKEN", "GITHUB_TOKEN"] {
+            for name in [
+                "XDG_CONFIG_HOME",
+                "CODEX_HOME",
+                "CLAUDE_CONFIG_DIR",
+                "GH_TOKEN",
+                "GITHUB_TOKEN",
+            ] {
                 std::env::remove_var(name);
             }
         }

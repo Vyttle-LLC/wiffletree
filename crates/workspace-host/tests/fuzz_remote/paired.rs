@@ -136,7 +136,7 @@ const NOT_RUN: [&str; 4] = [
 /// the access table in `docs/remote-protocol.md`, less ten reads the host also refuses, such as
 /// those that start a program or name what a scan held. Everything else, a command added later
 /// included, must be refused, so a change the host takes for a read fails the target.
-const VIEW_ONLY: [&str; 56] = [
+const VIEW_ONLY: [&str; 57] = [
     "snapshot",
     "archive",
     "quotas",
@@ -158,6 +158,7 @@ const VIEW_ONLY: [&str; 56] = [
     "check_storage_move",
     "compare_paused_file",
     "skill_history",
+    "council_history",
     "skill_merge_review",
     "behavior_catalog",
     "layer_values",
