@@ -322,6 +322,7 @@ pub(crate) const WORKTREE_KEPT: &str = "worktree-kept:";
 /// and must not count as the session's turn: not for check-ins, not as its latest turn.
 pub(crate) const IS_TURN_RUN: &str =
     "CASE WHEN json_valid(detail) THEN json_extract(detail,'$.kind') END IS NULL";
+const DISMISSED: &str = "Dismissed by the human";
 /// Whether an inbox item is a host check-in or brain item rather than an agent's question.
 pub(crate) fn is_check_in(operation: &str) -> bool {
     [CHECK_IN, TURN_COUNT, LEFTOVER_PROCESS, BRAIN_NOTICE_PREFIX]
@@ -329,8 +330,9 @@ pub(crate) fn is_check_in(operation: &str) -> bool {
         .any(|prefix| operation.starts_with(prefix))
 }
 /// Whether an Inbox item is a coordinator's own question, raised with `ask_user`.
-pub(crate) fn is_question(operation: &str) -> bool {
-    ensure_unreserved(operation).is_ok()
+pub(crate) fn is_question(item: &Attention) -> bool {
+    let hand_checks = item.operation_id.starts_with(HAND_CHECK_PREFIX);
+    ensure_unreserved(&item.operation_id).is_ok() || (hand_checks && !item.is_hand_check())
 }
 /// Refuses an Inbox id only the host may use: its check-ins and notices, and the approvals it
 /// draws with Approve and Deny, which an agent could otherwise raise in its own words.
@@ -349,6 +351,7 @@ fn ensure_unreserved(operation: &str) -> Result<()> {
         REPOSITORY_REQUEST_PREFIX,
         PERMISSION_PREFIX,
         EVALUATION_PREFIX,
+        HAND_CHECK_PREFIX,
     ] {
         ensure!(
             !operation.starts_with(prefix),
@@ -526,6 +529,7 @@ impl Host {
         host.end_interrupted_publishes()?;
         host.end_interrupted_merges()?;
         host.end_interrupted_retargets()?;
+        host.withdraw_orphaned_hand_checks()?;
         host.end_keeper_work()?;
         host.migrate_opus_defaults()?;
         host.migrate_model_selection()?;
@@ -1243,6 +1247,9 @@ impl Host {
             if archived {
                 let sessions = affected.iter().map(|s| s.id.clone()).collect::<Vec<_>>();
                 Self::stop_schedules_in(&tx, &sessions, None, "archived")?;
+                for session in &sessions {
+                    merge_word::hand_check::withdraw(&tx, session, "", None)?;
+                }
             }
             if stops_project {
                 tx.execute(
@@ -1674,6 +1681,7 @@ impl Host {
             options: options.to_vec(),
             answer: None,
             repository_request,
+            hand_check: None,
             route: QuestionRoute::Human,
         };
         // A savepoint, so a note can be raised inside another change, such as an archive.
@@ -1735,6 +1743,9 @@ impl Host {
             &attention.operation_id,
         )?;
         tx.commit()?;
+        if attention.is_hand_check() {
+            self.words.changed();
+        }
         Ok(attention)
     }
     /// Unanswered inbox items across a project's sessions, oldest first.
@@ -1763,7 +1774,10 @@ impl Host {
             attention.answer.is_some() || attention.route.is_with_human(),
             WITH_PARENT
         );
-        self.resolve_attention(id, "Dismissed by the human")
+        if attention.is_hand_check() {
+            return self.dismiss_hand_check(attention);
+        }
+        self.resolve_attention(id, DISMISSED)
     }
     pub fn activity(
         &self,
@@ -2208,7 +2222,7 @@ impl Host {
             Command::DismissModelNotes => serde_json::to_value(self.dismiss_model_notes()?)?,
             Command::ResolveAttention { id, answer } => {
                 let item = self.answer_attention(&id, &answer)?;
-                if is_question(&item.operation_id) {
+                if is_question(&item) {
                     let contact = HumanContact::Answered;
                     self.tell_parent_of_human(&item.session_id, contact, &item.id, &answer);
                 }

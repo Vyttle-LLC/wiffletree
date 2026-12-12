@@ -205,8 +205,8 @@ The coordinator of a ticket says whether the human may merge its pull request, w
 | Lift | Happens when | Refused when |
 | --- | --- | --- |
 | `{merged: "owner/name#number"}` | A ticket on this Mac, of any project, records that pull request as merged | It already merged, was closed, isn't watched, or is the ticket's own. Nothing else about another project's is told |
-| `{recheck: ticket, contains?: commit}` | A later review of that ticket passes, on a head that contains the commit if one is named | It isn't the coordinator's own open ticket, its latest review already passed on such a head, or the commit isn't one this Mac has in that ticket's repository |
-| `{hand_check: text}` | | Always, with "not available yet" |
+| `{recheck: ticket, contains?: commit}` | A later review of that ticket passes, on a head that contains the commit if one is named | It isn't the coordinator's own open ticket, a review of it already passed on a head that contains the named commit, or the commit isn't one this Mac has in that ticket's repository |
+| `{hand_check: text}` | The human answers the question the host puts in their Inbox; see below | It isn't one line of 1 to 200 characters, it has a character a reason can't have, or the hold has another hand check |
 
 **The rule.** `ready` is refused, naming the rule, while one of these fails; rule 3 is the mark itself:
 
@@ -221,14 +221,37 @@ The coordinator of a ticket says whether the human may merge its pull request, w
 
 **Look again.** A mark looks again, for good, when the head or base differs from its own, a review ends, the ticket's pull request is another one, it ends, the ticket moves to another coordinator, or a lift happens or no longer can. The save that records the change records the cause with it, and keeps the stored mark whatever the saved copy says. Lifts are found by a sweep from what is stored, so a restart loses none. A mark keeps the newest cause of each sort. Only `mark_ticket` ends it. A pull request that ended keeps its mark and is swept no more, so nothing of it is lost: what happened to it or its lifts is found and told if it opens again. A hold that waits for it is another pull request's, and is told as before. A lift that happened or no longer can isn't looked at again. Git is asked off the host thread whether a head contains a commit. When it doesn't know one of them, the lift stays and is asked again only once a file was added to the repository's objects; a ticket that is finished makes it impossible. Git that gave no answer is asked again after the next pass. Each lift field is a string and each lift has one kind, or the whole call is refused.
 
+**Hand checks.** The host asks the human when a hold's only lift is its hand check, in the save that sets the mark and whatever rules fail then. With other lifts the hand check is only shown: the coordinator looks again as each happens, and is asked to hold for the hand check alone. The question is an `Attention` with `operation_id` `hand-check:{ticket}:{mark}`, a prefix `ask_user` refuses, and `hand_check` `{ticket_id, number, head, base, text, unanswered?}`. It is a question, not a permission, always with the human, a child project's too, and it counts as any other. Its `text` is the coordinator's own words, as given: data wherever it is shown. The `prompt` is the host's, with the text and the base escaped so that they make no Markdown and no link:
+
+> Try #90 by hand: {text}
+>
+> Held for this: {owner/name} #90 at {short head}, into {base}.
+>
+> Any answer makes its coordinator look again. It merges and approves nothing. Until you answer, it stays held.
+
+The options are "It works" and "A problem", and any other answer may be given. The host reads no meaning into an answer. **No answer approves, merges or marks anything.** Each makes the mark look again, and its wake carries the answer as a JSON string. That wake is never held back by a full queue. There is no `answer:` message, and the answer doesn't count as a message from the human.
+
+| What happens | The question | The mark |
+| --- | --- | --- |
+| The human answers | Answered | Looks again, told with the answer |
+| The human dismisses it | `unanswered` is `dismissed` | Looks again, told that it was "dismissed, not answered" |
+| Anything else makes the mark look again, or the mark is replaced or withdrawn | Withdrawn in the same save: `unanswered` is `withdrawn` | As for that change. Nothing more is told of the question |
+| The ticket is accepted or closed, its pull request open | Stays | Stays |
+| The pull request closes or merges | Withdrawn | Told only if it opens again |
+| The coordinator is archived, as closing the project does | Withdrawn | Looks again once it is restored, as the hand check can no longer happen. A turn of it that still runs can't raise one: `mark_ticket` refuses, and nothing is marked |
+| The ticket moves to another coordinator in a migration | Withdrawn | Looks again, told that it moved |
+
+A withdrawn or settled question refuses an answer as stale. None is asked again by itself: the coordinator holds again, and then a new one is asked, even for the same head and text. Only `resolve_attention` and `dismiss_attention` settle it, which are the human's own and need Control. `close_question`, `answer_question` and `escalate_question` can't reach it, and the parent of a child project hears nothing of it. Its text is in no event, message, notification or log.
+
 **Wakes**, to the ticket's coordinator unless it is archived, for an accepted or closed ticket too:
 
 | When | Message id | How often |
 | --- | --- | --- |
 | A pull request with no mark first meets every other rule | `pr:{ticket}:word:{number}:{head}` | Once per head, and not at a head where a mark was set or withdrawn |
 | A mark looks again | `pr:{ticket}:look:{mark}:{n}` | Once per cause |
+| A pull request whose look was told, or whose mark was withdrawn, while a rule failed meets every other rule | `pr:{ticket}:met:{mark}:{head}` | Once per mark and head |
 
-A ready mark whose only cause not yet told is a new head waits: it looks again at once, and its wake goes out when that head first meets every other rule, or 60 minutes after the host first saw that head. A newer head takes its place, and a mark set before then leaves nothing to tell. The 60 minutes are counted by the clock and by the host's running time, whichever ends first, so a clock set back can't hold the wake while the host runs; a start that finds the clock before the head was seen sends it. Otherwise, after a start with the clock set back, it is at most 60 minutes more. A message that can't be queued is tried again after the next change or pass; what the mark says doesn't wait for it. A wake has the ticket's title and id, numbers, short SHAs, the lift's name as the coordinator gave it, and fixed words.
+A ready mark whose only cause not yet told is a new head waits: it looks again at once, and its wake goes out when that head first meets every other rule, or 60 minutes after the host first saw that head. A newer head takes its place, and a mark set before then leaves nothing to tell. The 60 minutes are counted by the clock and by the host's running time, whichever ends first, so a clock set back can't hold the wake while the host runs; a start that finds the clock before the head was seen sends it. Otherwise, after a start with the clock set back, it is at most 60 minutes more. A look told after those 60 minutes, a review's end told while a head waits, a hold's new head and a lift are told while a rule may fail; a withdrawal may be too. What is then owed is stored with the mark (`wake_when_met`), in the write that queues the wake, or with the withdrawal: one wake, with the text of the first ask, once the head meets every other rule. A wake told while every rule holds owes nothing and ends what was owed, and so does a new mark. Neither a rule that fails and holds again nor a second cause at that head sends another for the same mark. A push in between moves what is owed to the new head: for a ready mark that head waits as above, and its one wake is the look; for a withdrawn one it is the first ask, at the new head. A message that can't be queued is tried again after the next change or pass; what the mark says doesn't wait for it. A wake has the ticket's title and id, numbers, short SHAs, the lift's name as the coordinator gave it, fixed words and, for a hand check, the human's answer.
 
 **`merge_ticket` refuses** while the mark is held or looks again: when called, with the reason, to the ticket's own coordinator; on each re-check; and in the store just before the merge is sent.
 
@@ -241,18 +264,44 @@ A ready mark whose only cause not yet told is a new head waits: it looks again a
 | Over a restart | A merge that may have been sent is only read. One that was being decided again ends |
 | By a parent's merge that moves the child's base | Look again is in the save that moves it |
 
-**`pull_request_answers`** in the snapshot has a row for each open pull request of an unarchived coordinator's tickets, accepted and closed ones included, that opens into a protected base, whose protection isn't known, or that has a mark: `{ticket_id, project_id, title, repository?, number, base, head, url?, answer, reason?, was?, lifts?, said_at?, read_at?, review, waiver?, open_findings?}`. Absent fields have nothing to say.
+**`pull_request_answers`** in the snapshot has a row for each open pull request of an unarchived coordinator's tickets, accepted and closed ones included, that opens into a protected base, whose protection isn't known, or that has a mark: `{ticket_id, project_id, title, repository?, number, base, head, url?, answer, reason?, was?, lifts?, hand_check?, said_at?, read_at?, review, waiver?, open_findings?}`. Absent fields have nothing to say.
 
 - `title` is clipped to 120 characters. `repository` is `owner/name`, and `url` is built from it and the number, never from the address GitHub answered; both are left out until GitHub's name is known.
 - `reason` is the hold's own words, what changed, or the rule that fails. `was` is `{kind, reason?}`, the words of a mark that looks again: show them only as what was said before.
 - `review` is `none`, `running`, `passed`, `waived`, `approved_blocked` or `blocked`; `open_findings` comes with the last three.
 - `read_at` is this pull request's own. It ages without an event, so a client takes a new snapshot while it shows a row.
 
-A row is about 400 bytes ready, 420 not yet, 780 held and 860 looking again with a reason of 200 characters and two lifts. An older host leaves the list out, and an older client ignores it; `me_facts.merges` is unchanged.
+A row is about 400 bytes ready, 420 not yet, 780 held and 860 looking again with a reason of 200 characters and two lifts. A hand check adds up to about 220, more when its text isn't ASCII. A host before v0.27.0 leaves the list out, and a client before it ignores it; `me_facts.merges` is unchanged.
+
+**A mark costs the coordinator a turn**, and so does each wake: for 13 tickets each rebased twice in a day it is 26 wakes with ready marks, and up to 52 when their checks take over an hour or with holds, as a look is then told before the head meets the rules.
 
 The reason is the coordinator's own text. It is on the ticket and in this list, and in no event, message, notification or log. It is data wherever it is shown.
 
-**After a downgrade a hold is gone.** An older host doesn't know `merge_word`, `word_head` and `pushed_cycle`, and drops them when it next saves the ticket: a held pull request then has no mark, `merge_ticket` no longer refuses it, and a later upgrade asks for a word again. Without `pushed_cycle`, `published_cycle` stands in.
+**After a downgrade to v0.26.0 or earlier a hold is gone.** Such a host doesn't know `merge_word`, `word_head` and `pushed_cycle`, and drops them when it next saves the ticket: a held pull request then has no mark, `merge_ticket` no longer refuses it, and a later upgrade asks for a word again. Without `pushed_cycle`, `published_cycle` stands in.
+
+**v0.27.0 reads everything about marks and hand checks.** A store or snapshot with rows that v0.27.0 doesn't know, such as a Council row, is outside this. v0.27.0 is the first release with marks, and reads `Lift` and `Cause` strictly, so a hand check is in fields beside them that it ignores: `hand_check` and `hand_check_ended` (`answered`, `dismissed` or `withdrawn`) on the mark, `hand_check` on the row and on the Inbox item. The cause of its end is `{impossible: n}`, with n the number of `lifts`. A later version reads a lift or cause it doesn't know as it is, keeps it, and counts it as held or as look again, never as lifted; such a lift alone waits until the coordinator marks it again.
+
+| Version | With a hand check |
+| --- | --- |
+| v0.26.0 and earlier | Knows no marks: it ignores and then drops the mark as above, and shows a waiting hand check as a plain question, whose answer it sends on as a message |
+| v0.27.0, host or client | Shows the hold as held, or as look again once the hand check ended, which it words as "a re-check, which it waited for, can no longer happen"; `merge_ticket` refuses it. A waiting question is a plain one: its answer is sent on as a message and tells a parent project, dismissing it wakes nobody, and its coordinator can close it. Beside other lifts, the hold waits for those |
+| Later ones | Reads it |
+
+When v0.27.0 saves the ticket or settles the item, it drops what it doesn't know. What a later host then makes of it:
+
+| On v0.27.0 | Back on a later host |
+| --- | --- |
+| It saved the ticket while the question waited | The question is withdrawn; the mark looks again, and its wake says that the hand check can no longer happen |
+| The human answered | The mark looks again, told with the answer. Only a message of the human's, `answer:{item}`, shows that it is theirs |
+| The human dismissed it | The mark looks again, told as "dismissed, not answered" |
+| Its coordinator closed it | The mark looks again, told that the hand check can no longer happen |
+| The mark was replaced or withdrawn, looked again, or its coordinator was archived | The question is withdrawn at the start, so none is left that nobody can settle |
+| Nothing | The question waits on |
+| It saved a hold with other lifts | The hold waits for those, without the hand check |
+| It saved a ticket that owed a wake (`wake_when_met`), or itself told a look or took a withdrawal | No wake is owed for that head. The next head is told as any other |
+| It told of a hand check's end before the later host did | The mark looks again and that end isn't told again; an answer is in the Inbox's history |
+
+v0.27.0 doesn't reserve `hand-check:`. An item under it without `hand_check` is an agent's own question, and is answered, closed and dismissed as any other.
 
 ## Host files
 
@@ -312,7 +361,7 @@ Every `Command`, by `type`. A read changes nothing in the store, so no event fol
 | `set_model_selection` | `selection: Box<ModelSelection>`, `verification?: Option<VerificationSettings>` | change | Saves the Who runs what table, the switch threshold and the guide together; answered with the saved `ModelSelection` at its next revision. The saved one-time notes are kept. |
 | `dismiss_model_notes` | — | change | Clears the Models page's one-time notes; answered with the `ModelSelection`. |
 | `resolve_attention` | `id: String`, `answer: String` | change, human only |  |
-| `dismiss_attention` | `id: String` | change, human only | Clears a question from the inbox without answering or waking its asker. |
+| `dismiss_attention` | `id: String` | change, human only | Clears a question from the inbox without answering it. It wakes nobody, except for a hand check, whose mark then looks again and wakes its coordinator with "dismissed, not answered". |
 | `append_log` | `input: LogInput` | change | The capture form: one entry logged as the project's coordinator would with the workspace tool `log_work`, in the brain of the project's Space. `LogInput` holds `session_id`, `kind`, `title`, `changed`, `why`, `state` and optionally `milestone`, and `repository` or `ticket_id` (one of the project's tickets, whose folder and `ref` the entry then takes and whose milestone prompts it answers); the host mints the entry's id and date and sets its `ref`, author and folder, and the entry lands straight in. Refused, storing nothing, when gh has no login for a Space on GitHub, or the entry's body is over 2,000 characters. Answers with the `WorkLog`. |
 | `logs` | `project_id: String`, `before: Option<i64>`, `limit: usize` | read | The project's entries, newest first. A first page (no `before`) also ends with every held entry older than it, so none is out of the human's reach. An entry neither `written` nor `in_legacy_file` is unsent: an earlier release left it waiting, and it lands with the next pass. One with `held` names the rule it breaks as it stands and is never sent until fixed; one `released` is kept and never sent. |
 | `fix_held_log` | `log_id: String`, `fix: LogFix` | change, human only | Replaces a held entry's `kind`, `title`, `changed`, `why` and `state`, its folder (`repository`) and its `reference`. Refused, changing nothing, while it still breaks the entry contract or the cap. Once it fits it lands in its Space's folder like a new entry. Clears the project's held-entries Inbox item once none is held. Answers with the `WorkLog`. |

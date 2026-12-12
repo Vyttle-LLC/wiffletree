@@ -142,11 +142,19 @@ fn answer(f: &Fixture) -> (Answer, String) {
     let row = row(f);
     (row.answer, row.reason.unwrap_or_default())
 }
+/// Whether every rule but the word holds.
+fn meets(f: &Fixture) -> bool {
+    let ticket = f.ticket();
+    let reads = f.host.reads_of([&ticket.id], now());
+    let known = f.host.known(reads, now()).unwrap();
+    let pr = ticket.pull_request.as_ref().unwrap();
+    f.host.failing(&ticket, pr, &known).unwrap().is_none()
+}
 /// Every message the sweep sent so far.
 fn wakes(f: &Fixture) -> Vec<String> {
     f.host
         .db
-        .prepare("SELECT body FROM messages WHERE id LIKE 'pr:%:look:%' OR id LIKE 'pr:%:word:%' ORDER BY sequence")
+        .prepare("SELECT body FROM messages WHERE id LIKE 'pr:%:look:%' OR id LIKE 'pr:%:word:%' OR id LIKE 'pr:%:met:%' ORDER BY sequence")
         .unwrap()
         .query_map([], |r| r.get(0))
         .unwrap()
@@ -728,13 +736,14 @@ fn every_other_refusal_says_why() {
         (lifts(json!([])), "Give lifts"),
         (lifts(json!(nine)), "Give lifts"),
         (
-            lifts(json!([{"hand_check": "Try it"}])),
-            "hand_check is not available yet",
+            lifts(json!([{"hand_check": "Try it"}, {"hand_check": "Again"}])),
+            "at most one hand_check",
         ),
         (
-            lifts(json!([{"recheck": ticket.id}, {"hand_check": "Try it"}])),
-            "hand_check is not available yet",
+            lifts(json!([{"hand_check": "Try it", "recheck": ticket.id}])),
+            "Each lift is merged",
         ),
+        (lifts(json!([{"hand_check": 4}])), "Each lift is merged"),
         (lifts(json!([{}])), "Each lift is merged"),
         (lifts(json!(["soon"])), "Each lift is merged"),
         (
@@ -936,11 +945,12 @@ fn each_change_makes_either_word_look_again_for_good_and_wakes_once() {
                     .all(|m| m.contains(words) && !m.contains(REASON))
             );
             // The old facts again make nothing of the old word current.
+            let owed = waits || !meets(&f);
             undo(&mut f);
             assert_eq!(answer(&f).0, Answer::LookAgain, "{words}");
             f.host.words.changed();
             let again = sweep(&mut f);
-            assert_eq!(again.len(), usize::from(waits), "{words}: {again:?}");
+            assert_eq!(again.len(), usize::from(owed), "{words}: {again:?}");
         }
     }
 }
@@ -975,13 +985,6 @@ fn a_running_or_withdrawn_review_is_no_cause() {
 fn a_ready_words_new_head_waits_to_meet_every_rule_and_wakes_once() {
     let mut f = met();
     ready(&mut f);
-    let rebase = |f: &mut Fixture, head: &str| {
-        change(f, |t| {
-            let pr = t.pull_request.as_mut().unwrap();
-            (pr.head, pr.checks) = (head.into(), CheckState::Pending);
-            (t.pushed, t.pushed_cycle) = (Some(head.into()), Some(1));
-        })
-    };
     rebase(&mut f, OTHER);
     assert_eq!(answer(&f).0, Answer::LookAgain, "it shows at once");
     assert!(sweep(&mut f).is_empty());
@@ -1600,8 +1603,9 @@ fn thirteen_rows_stay_small() {
     assert!(largest * 13 <= 11_264, "{largest}");
 }
 
-#[test]
-fn a_day_of_thirteen_tickets_rebased_twice_wakes_twice_a_ticket() {
+/// How many wakes 13 tickets get in a day in which each is rebased twice, its checks then pass,
+/// and its coordinator answers each with `mark`. With `slow`, the checks take over an hour.
+fn wakes_a_day(mark: fn(&mut Fixture, &Ticket), slow: bool) -> usize {
     let mut f = met();
     let tickets: Vec<Ticket> = (0..13)
         .map(|i| another(&mut f, &format!("Work {i}"), 100 + i, "main"))
@@ -1612,12 +1616,12 @@ fn a_day_of_thirteen_tickets_rebased_twice_wakes_twice_a_ticket() {
     }
     assert_eq!(sweep(&mut f).len(), 13, "once, for the first word");
     for ticket in &tickets {
-        call(&mut f, args(ticket, "ready")).unwrap();
+        mark(&mut f, ticket);
     }
     let mut day = 0;
     for round in 1..=2u32 {
         let head = format!("{round:040}");
-        for (checks, expected) in [(CheckState::Pending, 0), (CheckState::Success, 13)] {
+        for checks in [CheckState::Pending, CheckState::Success] {
             for ticket in &tickets {
                 let mut ticket = f.host.ticket(&ticket.id).unwrap();
                 let pr = ticket.pull_request.as_mut().unwrap();
@@ -1626,16 +1630,333 @@ fn a_day_of_thirteen_tickets_rebased_twice_wakes_twice_a_ticket() {
                 f.host.save_ticket(&ticket).unwrap();
                 read(&f, &ticket, 0, true);
             }
-            let sent = sweep(&mut f).len();
-            assert_eq!(sent, expected);
-            day += sent;
+            day += sweep(&mut f).len();
+            for ticket in tickets
+                .iter()
+                .filter(|_| slow && checks == CheckState::Pending)
+            {
+                let mut waited = f.host.ticket(&ticket.id).unwrap();
+                waited.merge_word.as_mut().unwrap().look_again[0].at = now() - 3_600_000;
+                f.host.write_ticket(&waited).unwrap();
+            }
+            day += sweep(&mut f).len();
         }
         for ticket in &tickets {
             let ticket = f.host.ticket(&ticket.id).unwrap();
-            call(&mut f, args(&ticket, "ready")).unwrap();
+            mark(&mut f, &ticket);
         }
     }
-    assert_eq!(day, 26);
+    day
+}
+
+#[test]
+fn a_day_of_thirteen_tickets_rebased_twice_wakes_twice_a_ticket_and_once_more_per_wake_told_early()
+{
+    let ready = |f: &mut Fixture, ticket: &Ticket| {
+        call(f, args(ticket, "ready")).unwrap();
+    };
+    let held = |f: &mut Fixture, ticket: &Ticket| {
+        call(f, held(ticket, own_recheck(ticket))).unwrap();
+    };
+    assert_eq!(wakes_a_day(ready, false), 26, "as before: told once met");
+    assert_eq!(
+        wakes_a_day(ready, true),
+        52,
+        "26 before, told after the hour"
+    );
+    assert_eq!(wakes_a_day(held, false), 52, "26 before, told at once");
+}
+
+/// Moves the PR to a head whose checks run, pushed by the host after its review.
+fn rebase(f: &mut Fixture, head: &str) {
+    change(f, |t| {
+        let pr = t.pull_request.as_mut().unwrap();
+        (pr.head, pr.checks) = (head.into(), CheckState::Pending);
+        (t.pushed, t.pushed_cycle) = (Some(head.into()), Some(1));
+    })
+}
+fn checks(f: &mut Fixture, state: CheckState) {
+    pr(f, |pr| pr.checks = state);
+}
+fn withdraw(f: &mut Fixture) {
+    let args = args(&f.ticket(), "withdraw");
+    assert_eq!(call(f, args).unwrap()["status"], "withdrawn");
+}
+/// The wake for a head that meets every rule, once, whatever its checks do afterwards.
+fn wakes_once_when_met(f: &mut Fixture) {
+    assert!(sweep(f).is_empty(), "nothing is due before it meets them");
+    checks(f, CheckState::Success);
+    let sent = sweep(f);
+    assert_eq!(sent.len(), 1, "{sent:?}");
+    assert!(sent[0].contains("meets every rule"), "{}", sent[0]);
+    never_again(f);
+}
+fn never_again(f: &mut Fixture) {
+    for state in [
+        CheckState::Pending,
+        CheckState::Failure,
+        CheckState::Success,
+    ] {
+        checks(f, state);
+        assert!(sweep(f).is_empty(), "{state:?}");
+    }
+}
+/// The store opened again, and the pull request read again.
+fn restarted(f: Fixture) -> Fixture {
+    let mut f = restart(f);
+    checked(&mut f, None);
+    read(&f, &f.ticket(), 0, true);
+    f
+}
+
+#[test]
+fn a_look_told_at_a_head_that_fails_a_rule_wakes_once_when_it_meets_them() {
+    for word in [ready as fn(&mut Fixture), hold] {
+        let mut f = met();
+        word(&mut f);
+        checks(&mut f, CheckState::Pending);
+        change(&mut f, |t| t.verification.as_mut().unwrap().cycle = 2);
+        assert_eq!(sweep(&mut f).len(), 1, "the review's end is told at once");
+        assert_eq!(answer(&f).0, Answer::LookAgain);
+        wakes_once_when_met(&mut f);
+        assert_eq!(answer(&f).0, Answer::LookAgain, "never ready by itself");
+    }
+}
+
+#[test]
+fn a_look_told_at_a_head_that_meets_every_rule_is_its_one_wake() {
+    for word in [ready as fn(&mut Fixture), hold] {
+        let mut f = met();
+        word(&mut f);
+        change(&mut f, |t| t.verification.as_mut().unwrap().cycle = 2);
+        assert_eq!(sweep(&mut f).len(), 1);
+        never_again(&mut f);
+    }
+    // And so is a later one, after one that was told while a rule failed.
+    let mut f = met();
+    hold(&mut f);
+    rebase(&mut f, OTHER);
+    assert_eq!(sweep(&mut f).len(), 1);
+    checks(&mut f, CheckState::Success);
+    change(&mut f, |t| {
+        t.verification.as_mut().unwrap().cycle = 2;
+        t.pushed_cycle = Some(2);
+    });
+    let sent = sweep(&mut f);
+    assert_eq!(sent.len(), 1);
+    assert!(sent[0].contains("review 2 ended"), "{}", sent[0]);
+    never_again(&mut f);
+}
+
+#[test]
+fn a_mark_taken_back_at_a_head_that_fails_a_rule_wakes_once_when_it_meets_them() {
+    for word in [ready as fn(&mut Fixture), hold] {
+        let mut f = met();
+        word(&mut f);
+        checks(&mut f, CheckState::Pending);
+        withdraw(&mut f);
+        wakes_once_when_met(&mut f);
+        assert_eq!(answer(&f).0, Answer::NotSaid);
+    }
+    // One that was asked about before its mark is woken once more too.
+    let mut f = met();
+    assert_eq!(sweep(&mut f).len(), 1);
+    hold(&mut f);
+    checks(&mut f, CheckState::Pending);
+    withdraw(&mut f);
+    wakes_once_when_met(&mut f);
+    // Taken back while every rule holds, it is not.
+    let mut f = met();
+    ready(&mut f);
+    withdraw(&mut f);
+    never_again(&mut f);
+    // The next head is asked about as any other.
+    rebase(&mut f, OTHER);
+    wakes_once_when_met(&mut f);
+    // Nor while a mark stands.
+    let mut f = met();
+    checks(&mut f, CheckState::Pending);
+    hold(&mut f);
+    never_again(&mut f);
+}
+
+#[test]
+fn a_look_told_and_then_taken_back_wakes_once_for_both() {
+    // Taken back before the head meets the rules.
+    let mut f = met();
+    hold(&mut f);
+    rebase(&mut f, OTHER);
+    assert_eq!(sweep(&mut f).len(), 1);
+    withdraw(&mut f);
+    wakes_once_when_met(&mut f);
+    // After its wake.
+    let mut f = met();
+    hold(&mut f);
+    rebase(&mut f, OTHER);
+    assert_eq!(sweep(&mut f).len(), 1);
+    checks(&mut f, CheckState::Success);
+    assert_eq!(sweep(&mut f).len(), 1);
+    checks(&mut f, CheckState::Pending);
+    withdraw(&mut f);
+    never_again(&mut f);
+    // The next head is asked about as any other.
+    rebase(&mut f, THIRD);
+    wakes_once_when_met(&mut f);
+}
+
+#[test]
+fn each_mark_at_a_head_has_a_wake_of_its_own() {
+    let mut f = met();
+    for cycle in 2..4 {
+        checks(&mut f, CheckState::Pending);
+        hold(&mut f);
+        change(&mut f, |t| t.verification.as_mut().unwrap().cycle = cycle);
+        assert_eq!(sweep(&mut f).len(), 1);
+        wakes_once_when_met(&mut f);
+        // A second cause at that head is told, with no second wake for the head.
+        checks(&mut f, CheckState::Pending);
+        let base = f.ticket().pull_request.unwrap().base;
+        pr(&mut f, |pr| pr.base = "release".into());
+        assert_eq!(sweep(&mut f).len(), 1);
+        pr(&mut f, |pr| pr.base = base);
+        checks(&mut f, CheckState::Success);
+        assert!(!f.host.sweep_words(), "nothing is sent again");
+        never_again(&mut f);
+    }
+}
+
+#[test]
+fn each_head_a_mark_looks_at_has_a_wake_of_its_own() {
+    let mut f = met();
+    hold(&mut f);
+    for head in [OTHER, THIRD] {
+        rebase(&mut f, head);
+        assert_eq!(sweep(&mut f).len(), 1);
+        wakes_once_when_met(&mut f);
+    }
+}
+
+#[test]
+fn a_review_that_ends_while_a_ready_marks_head_waits_is_told_with_it_and_wakes_once_more() {
+    let mut f = met();
+    ready(&mut f);
+    rebase(&mut f, OTHER);
+    assert!(sweep(&mut f).is_empty());
+    change(&mut f, |t| {
+        t.verification.as_mut().unwrap().cycle = 2;
+        t.pushed_cycle = Some(2);
+    });
+    assert_eq!(
+        sweep(&mut f).len(),
+        2,
+        "the head and the review, in one turn"
+    );
+    wakes_once_when_met(&mut f);
+}
+
+#[test]
+fn a_head_told_after_its_hour_wakes_once_more_when_it_meets_every_rule() {
+    let mut f = met();
+    ready(&mut f);
+    rebase(&mut f, OTHER);
+    assert!(sweep(&mut f).is_empty());
+    let mut waited = f.ticket();
+    waited.merge_word.as_mut().unwrap().look_again[0].at = now() - 3_600_000;
+    f.host.write_ticket(&waited).unwrap();
+    assert_eq!(sweep(&mut f).len(), 1);
+    wakes_once_when_met(&mut f);
+}
+
+#[test]
+fn a_push_in_between_moves_the_wake_to_the_new_head() {
+    for taken_back in [false, true] {
+        let mut f = met();
+        ready(&mut f);
+        rebase(&mut f, OTHER);
+        change(&mut f, |t| {
+            t.verification.as_mut().unwrap().cycle = 2;
+            t.pushed_cycle = Some(2);
+        });
+        assert_eq!(sweep(&mut f).len(), 2);
+        if taken_back {
+            withdraw(&mut f);
+        }
+        // The keeper rebases it before it met them.
+        change(&mut f, |t| {
+            t.pull_request.as_mut().unwrap().head = THIRD.into();
+            t.pushed = Some(THIRD.into());
+        });
+        assert!(sweep(&mut f).is_empty(), "a new head waits");
+        checks(&mut f, CheckState::Success);
+        let sent = sweep(&mut f);
+        assert_eq!(sent.len(), 1, "{sent:?}");
+        assert!(sent[0].contains("2222222"), "{}", sent[0]);
+        never_again(&mut f);
+    }
+}
+
+#[test]
+fn the_wake_for_a_met_head_survives_a_restart_and_a_full_queue() {
+    for taken_back in [false, true] {
+        let mut f = met();
+        hold(&mut f);
+        rebase(&mut f, OTHER);
+        assert_eq!(sweep(&mut f).len(), 1);
+        if taken_back {
+            withdraw(&mut f);
+        }
+        let mut f = restarted(f);
+        assert!(sweep(&mut f).is_empty());
+        let coordinator = f.coordinator.id.clone();
+        for i in 0..1024 {
+            let sent = f.host.send(&format!("fill{i}"), None, &coordinator, "x");
+            if sent.is_err() {
+                break;
+            }
+        }
+        checks(&mut f, CheckState::Success);
+        assert!(sweep(&mut f).is_empty(), "the queue is full");
+        let mut f = restarted(f);
+        assert!(sweep(&mut f).is_empty(), "still full");
+        let emptied = "UPDATE messages SET receipt='processed' WHERE id LIKE 'fill%'";
+        f.host.db.execute(emptied, []).unwrap();
+        f.host.words.pass_ended();
+        assert_eq!(sweep(&mut f).len(), 1);
+        let mut f = restarted(f);
+        never_again(&mut f);
+    }
+}
+
+#[test]
+fn a_look_that_a_full_queue_held_back_until_the_head_met_the_rules_is_its_one_wake() {
+    let mut f = met();
+    hold(&mut f);
+    let coordinator = f.coordinator.id.clone();
+    for i in 0..1024 {
+        let sent = f.host.send(&format!("fill{i}"), None, &coordinator, "x");
+        if sent.is_err() {
+            break;
+        }
+    }
+    rebase(&mut f, OTHER);
+    assert!(sweep(&mut f).is_empty());
+    assert!(!word(&f).wake_when_met, "it was not told");
+    checks(&mut f, CheckState::Success);
+    let emptied = "UPDATE messages SET receipt='processed' WHERE id LIKE 'fill%'";
+    f.host.db.execute(emptied, []).unwrap();
+    f.host.words.pass_ended();
+    assert_eq!(sweep(&mut f).len(), 1);
+    never_again(&mut f);
+}
+
+#[test]
+fn a_mark_set_again_owes_nothing_for_the_one_before() {
+    let mut f = met();
+    hold(&mut f);
+    rebase(&mut f, OTHER);
+    assert_eq!(sweep(&mut f).len(), 1);
+    hold(&mut f);
+    never_again(&mut f);
 }
 
 /// A commit of the ticket's repository that its branch does not have.
@@ -1760,6 +2081,48 @@ fn a_commit_this_mac_does_not_have_is_refused_and_so_is_a_call_git_did_not_answe
     }
     assert!(f.ticket().merge_word.is_none());
     call(&mut f, args).unwrap();
+}
+
+#[test]
+fn a_re_check_that_passed_before_the_latest_review_is_refused_too() {
+    let mut f = met();
+    let wanted = f.head();
+    let mut args = held(&f.ticket(), own_recheck(&f.ticket()));
+    args["lifts"][0]["contains"] = json!(wanted);
+    let passed = f.ticket().verification.unwrap();
+    for outcome in [
+        VerificationOutcome::Blocked,
+        VerificationOutcome::Running,
+        VerificationOutcome::Passed,
+    ] {
+        // The latest is of a head without the commit, or did not pass.
+        change(&mut f, |t| {
+            t.previous_cycles = vec![passed.clone()];
+            let latest = t.verification.as_mut().unwrap();
+            (latest.cycle, latest.outcome) = (2, outcome);
+        });
+        let error = refused(&mut f, args.clone());
+        assert!(error.contains("already passed on a head"), "{error}");
+    }
+    // An earlier one that did not pass, or whose head Git no longer has, refuses nothing.
+    for blocked in [true, false] {
+        change(&mut f, |t| {
+            let mut earlier = passed.clone();
+            match blocked {
+                true => earlier.outcome = VerificationOutcome::Blocked,
+                false => gone(&mut earlier),
+            }
+            t.previous_cycles = vec![earlier];
+            t.verification.as_mut().unwrap().outcome = VerificationOutcome::Blocked;
+        });
+        call(&mut f, args.clone()).unwrap();
+    }
+}
+fn gone(review: &mut Verification) {
+    let head = review.verified_commit().unwrap().to_owned();
+    let changed = serde_json::to_string(review).unwrap().replace(&head, OTHER);
+    *review = serde_json::from_str(&changed).unwrap();
+    assert_eq!(review.verified_commit(), Some(OTHER));
 }
 
 #[test]
@@ -1948,3 +2311,7 @@ fn a_sweep_reads_only_open_pull_requests_through_the_index_and_asks_git_nothing(
     assert_eq!(looks[0].cause, Cause::Impossible(0));
     assert_eq!(swept.brief.len(), 30_000);
 }
+
+mod compatibility;
+mod hand_checks;
+mod v0_27_0;

@@ -355,7 +355,7 @@ impl Host {
                 decode(r, 0)
             })?)
     }
-    fn save_attention(&self, item: &Attention) -> Result<()> {
+    pub(crate) fn save_attention(&self, item: &Attention) -> Result<()> {
         self.db.execute(
             "UPDATE attention SET data=?2 WHERE id=?1",
             params![item.id, encode(item)?],
