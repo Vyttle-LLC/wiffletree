@@ -215,6 +215,8 @@ fn per_project_attachments_migrate_to_one_workspace_list() {
     db.execute_batch(include_str!("../src/schema.sql")).unwrap();
     db.execute_batch(include_str!("../src/live.sql")).unwrap();
     db.execute_batch(include_str!("../src/usage.sql")).unwrap();
+    // A schema-3 store, as the release before workspace repositories left it.
+    db.execute_batch("PRAGMA user_version = 3;").unwrap();
     let project = |id: &str| json!({"id":id,"name":id,"brain":null,"turn_limit":4}).to_string();
     for id in ["a", "b", "empty"] {
         db.execute(
