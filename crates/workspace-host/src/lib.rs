@@ -10,6 +10,7 @@ mod boards;
 mod brain_index;
 mod brain_sync;
 mod brains;
+mod branch_publish;
 mod branches;
 pub mod build_gate;
 pub mod build_output;

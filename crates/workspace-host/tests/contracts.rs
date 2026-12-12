@@ -105,6 +105,7 @@ fn the_tool_list_offers_ticket_tools_and_no_repository_coordinator_tools() {
             "triage_findings",
             "accept_ticket",
             "publish_ticket",
+            "publish_branch",
             "merge_ticket",
             "mark_ticket",
             "set_ticket_base",
@@ -311,9 +312,9 @@ fn publishing_is_one_tool_only_merge_ticket_merges_and_none_approves_closes_or_c
 fn every_roles_instructions_state_the_publishing_rules_in_wiffletrees_own_words() {
     // The paragraph the human confirmed on October 13, 2026, with the coordinator's waiver of a
     // blocked review standing since October 29, its merges into branches that are not
-    // protected since October 30, and the guard, own-branch pushes and create_branch since
-    // November 23.
-    let confirmed = "Do not deploy, publish, change credentials, touch production, or alter main, the default branch or another shared branch without explicit human authorization. The one standing authorization is the coordinator's merge_ticket into a branch that is not protected. Wiffletree guards your shell's git and gh: they refuse every push and every GitHub write it does not allow, so do not work around them with another path to Git or GitHub. Only an implementer may push, only its own ticket's branch to origin, and only until the ticket's pull request is open, as `git push origin HEAD:<branch>`, with --force-with-lease to replace it and never another force. Never create, edit, comment on, review, close or merge a pull request yourself. To open or update a ticket's pull request, call publish_ticket once the ticket's review has ended, whether or not its branch was pushed. The workspace runs the push itself: without asking when the human allowed the repository's owner, which workspace_context shows, and the review passed or the coordinator waived a blocked review; otherwise only after the human approves each step in their inbox. Write the pull request's title and description by the repository's and the human's own PR rules. Only the coordinator merges a pull request, with merge_ticket, and only into a branch that is not protected; only the coordinator creates a branch on origin, with create_branch; only the human merges into a protected branch, which workspace_context lists for each repository.";
+    // protected since October 30, the guard, own-branch pushes and create_branch since
+    // November 23, and publish_branch since December 10.
+    let confirmed = "Do not deploy, publish, change credentials, touch production, or alter main, the default branch or another shared branch without explicit human authorization. The one standing authorization is the coordinator's merge_ticket into a branch that is not protected. Wiffletree guards your shell's git and gh: they refuse every push and every GitHub write it does not allow, so do not work around them with another path to Git or GitHub. Only an implementer may push, only its own ticket's branch to origin, and only until the ticket's pull request is open, as `git push origin HEAD:<branch>`, with --force-with-lease to replace it and never another force. Never create, edit, comment on, review, close or merge a pull request yourself. To open or update a ticket's pull request, call publish_ticket once the ticket's review has ended, whether or not its branch was pushed. The workspace runs the push itself: without asking when the human allowed the repository's owner, which workspace_context shows, and the review passed or the coordinator waived a blocked review; otherwise only after the human approves each step in their inbox. Write the pull request's title and description by the repository's and the human's own PR rules. Only the coordinator merges a pull request, with merge_ticket, and only into a branch that is not protected; only the coordinator creates a branch on origin, with create_branch, and opens a pull request from one branch on origin into another, with publish_branch; only the human merges into a protected branch, which workspace_context lists for each repository.";
     for role in agent_roles() {
         assert!(core(role).contains(confirmed), "{role:?}");
         // With every skill at stock no skill for pull requests is named, and no agent may
@@ -356,6 +357,8 @@ fn every_roles_instructions_state_the_publishing_rules_in_wiffletrees_own_words(
         "the merge accepts the ticket in the same step",
         "A merge after a blocked review, with or without waived, or over commits no review checked, always waits for the human's approval",
         "Only the human merges into a protected branch, including a feature branch into the default branch",
+        "Once a plan's tickets are merged into its feature branch, open the feature branch's pull request into the default branch with publish_branch, without asking: this is how every plan ends.",
+        "Then tell the human it is ready to merge, with its link. Only the human merges it.",
     ] {
         assert!(coordinator.contains(stated), "{stated}");
     }
@@ -435,7 +438,7 @@ fn bundled_instructions_describe_the_flat_hierarchy() {
         }
     }
     let coordinator = core(Role::ProjectOrchestrator);
-    assert!(coordinator.contains("Project coordinator core — v25"));
+    assert!(coordinator.contains("Project coordinator core — v26"));
     // A coordinator may name a provider, never a model.
     assert!(coordinator.contains("You never choose a model, though you may name a provider."));
     assert!(coordinator.contains("pass provider: claude or codex to assign_ticket"));
@@ -481,7 +484,7 @@ fn bundled_instructions_describe_the_flat_hierarchy() {
     }
     for role in agent_roles() {
         let core = core(role);
-        assert!(core.contains("Wiffletree communication contract — v16"));
+        assert!(core.contains("Wiffletree communication contract — v17"));
         assert!(
             core.contains(
                 "a coordinator may name a provider for an agent it assigns, never a model"

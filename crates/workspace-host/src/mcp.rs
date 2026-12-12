@@ -161,6 +161,12 @@ pub fn tools() -> Value {
             vec!["ticket_id"]
         ),
         tool(
+            "publish_branch",
+            "Project coordinator only: open a pull request from branch, a branch on origin such as a plan's feature branch, into base, another branch on origin, or the branch the repository's base tracks when base is left out. When a pull request from branch into base is already open, title, body or both replace its title and description instead, and no other is opened. The workspace sends it itself, without asking; it never pushes and never merges, and only the human merges into a protected branch. It refuses, sending nothing, when the project does not use the repository, branch is protected or is base, or no pull request is open and title is missing; GitHub's own refusals, such as a branch not on origin or with no new commits, are returned as GitHub gives them. Publish a ticket's branch with publish_ticket instead. Returns the pull request's number and URL.",
+            json!({"repository_id":string,"branch":string,"base":string,"title":string,"body":string}),
+            vec!["repository_id", "branch"]
+        ),
+        tool(
             "merge_ticket",
             "Project coordinator only: merge the ticket's open pull request on GitHub, which accepts the ticket in the same step. The workspace runs the merge itself, with the first method GitHub allows of squash, merge commit and rebase, pinned to the checked head; you never merge from your shell. It merges into the pull request's base as GitHub has it, which is the ticket's base. It refuses, merging nothing, when the pull request's base is protected, on GitHub or as protected_branches in workspace_context shows (only the human merges there, whoever asks), when the repository does not publish without asking, when acceptance would be refused, when the head is not the commit Wiffletree pushed after the review, or when GitHub reports a conflict, failed checks or cannot be read. While checks run it waits and merges when they pass. After a blocked review, with or without waived, or over commits no review checked, it waits for the human's approval in their inbox. waived is the one-line acceptance waiver, as for accept_ticket. After a blocked review without waived, give reason: one line of at most 300 characters, in your own words, saying why the human should decide; the approval shows it as yours, and the call is refused without it. reason is refused in every other case, including with waived, whose reason the approval already shows. Each open pull request of a ticket stacked on this one is retargeted to the merged pull request's base. Returns merged, waiting_for_checks, waiting_for_human or the refusal; a waiting request's result arrives later as a message from Wiffletree, so finish your turn.",
             json!({"ticket_id":string,"waived":string,"reason":{"type":"string","maxLength":300}}),
@@ -294,6 +300,7 @@ pub fn tools_for(role: Option<Role>) -> Value {
                 tool["name"].as_str(),
                 Some(
                     "mark_ticket"
+                        | "publish_branch"
                         | "convene_council"
                         | "start_method"
                         | "create_attempt"
