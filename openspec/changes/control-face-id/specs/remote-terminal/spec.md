@@ -16,7 +16,7 @@ Turning a device's Terminal off, allowing it another key, View only, Remove, pai
 - **THEN** its Terminal works as before
 
 ### Requirement: Releases have no terminals until they are turned on
-One constant SHALL decide whether a release, the beta included, has terminals and sets Face ID for Control up, and SHALL be off; no other line SHALL turn either on; a local build SHALL have both. It SHALL never decide whether the check is made, or what the switch's row gives. A host without terminals SHALL NOT offer `terminal`, count a key or start a session, and SHALL refuse every command that gives access or uses a terminal before it reads or writes anything. What only reads and what only takes access away SHALL work. A test SHALL fail, in ordinary CI and in the release's own run, when a host offers terminals as a release would and does not refuse an unchecked device's change while the switch is on. This guards against a mistake, not against a program running as the user, who can run a local build.
+One constant SHALL decide whether a release, the beta included, has terminals, and another whether it sets Face ID for Control up; both SHALL be off; no other line SHALL turn either on; a local build SHALL have both. A build whose constants give a release terminals and do not set Face ID for Control up SHALL NOT compile. The one for terminals SHALL be turned on only once a release that carries Face ID for Control exists, and the human was then asked again and said yes. Neither constant SHALL decide whether the check is made, or what the switch's row gives. A host without terminals SHALL NOT offer `terminal`, count a key or start a session, and SHALL refuse every command that gives access or uses a terminal before it reads or writes anything. What only reads and what only takes access away SHALL work. A test SHALL fail, in ordinary CI and in the release's own run, when a host offers terminals as a release would and does not refuse an unchecked device's change while the switch is on. This guards against a mistake, not against a program running as the user, who can run a local build.
 
 #### Scenario: A release asked for a setup code
 - **WHEN** the human at a release asks to set up Terminal for a device
@@ -27,9 +27,13 @@ One constant SHALL decide whether a release, the beta included, has terminals an
 - **THEN** the key is listed and counts for nothing, and can be turned off
 
 #### Scenario: Terminals on without the check
-- **WHEN** the constant is true and the check is not compiled in or not called
+- **WHEN** both constants are true and the check is not compiled in or not called
 - **THEN** the test fails
 
+#### Scenario: Terminals on without Face ID for Control
+- **WHEN** the constant for terminals is true and the one for Face ID for Control is not
+- **THEN** the build does not compile
+
 #### Scenario: A release with the decision not taken
-- **WHEN** a release whose constant is false starts where Require Face ID for Control is on
+- **WHEN** a release whose constants are false starts where Require Face ID for Control is on
 - **THEN** it still checks every change, and check, resume, recovery and switching off work

@@ -27,7 +27,7 @@ use std::{
     net::{IpAddr, Ipv4Addr, TcpStream},
     path::{Path, PathBuf},
     sync::{
-        Arc, Mutex,
+        Arc, Mutex, OnceLock,
         atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering},
     },
     time::{Duration, Instant},
@@ -38,6 +38,8 @@ use workspace_core::{
 };
 
 type Reply = async_channel::Sender<std::result::Result<serde_json::Value, String>>;
+/// The code of a refusal, set before the reply is sent, for the few that have one.
+pub(crate) type RefusalCode = Arc<OnceLock<&'static str>>;
 /// Milliseconds since the epoch, as the host's clock or a test's says.
 pub type Clock = Arc<dyn Fn() -> i64 + Send + Sync>;
 
@@ -209,6 +211,7 @@ pub(crate) enum ToActor {
         reply: Reply,
         /// Closes once the reply has been sent.
         sent: async_channel::Receiver<()>,
+        code: RefusalCode,
     },
     /// The connection of a device closed.
     Closed { connection: u64 },
@@ -245,6 +248,16 @@ pub(crate) enum ToActor {
     /// A minute passed while listening, so the actor deletes uploads unused for an hour even
     /// when nothing else happens.
     Tick,
+}
+
+impl ToActor {
+    /// The device that gave it, if it is a command.
+    pub(crate) fn given_by(&self) -> Option<&str> {
+        match self {
+            Self::Command { connection, .. } => Some(&connection.device),
+            _ => None,
+        }
+    }
 }
 
 /// Pairing mode while it is open. Exchanges run side by side, and their checks one at a time.
@@ -419,9 +432,16 @@ impl Remote {
         }
         self.error = self.listen().err().map(|error| format!("{error:#}"));
     }
+    /// The host does not listen, for want of its key, although remote access is on.
+    pub(crate) fn cannot_listen(&mut self, error: &anyhow::Error) {
+        self.error = Some(format!("{error:#}"));
+    }
+    /// Listens with the key that was read. To read it here would be to listen without having read
+    /// the switch of Face ID for Control with it.
     fn listen(&mut self) -> Result<()> {
+        let key = self.key().context("The host's key could not be read")?;
         let identity = Arc::new(Identity {
-            key: self.read_key()?.clone(),
+            key: key.clone(),
             name: self.name.clone(),
         });
         let listening = listener::listen(self.options.port, identity, self.shared.clone())?;
@@ -736,6 +756,7 @@ mod tests {
             ..Options::default()
         };
         let mut remote = Remote::new(options, Requests::stopped());
+        remote.read_key().unwrap();
         remote.apply(true);
         let port = remote.listening.as_ref().unwrap().port;
 
@@ -750,6 +771,23 @@ mod tests {
         }
     }
 
+    /// Whoever turns it on read the key first, and with it the switch of Face ID for Control.
+    #[test]
+    fn listening_reads_no_key_of_its_own() {
+        let key = KeyPair::generate().unwrap();
+        let options = Options {
+            port: 0,
+            key: Box::new(move || Ok(key.clone())),
+            name: Some("Studio Mac".into()),
+            ..Options::default()
+        };
+        let mut remote = Remote::new(options, Requests::stopped());
+        remote.apply(true);
+        assert!(remote.port().is_none() && remote.key().is_none());
+        let error = remote.error().unwrap();
+        assert_eq!(error, "The host's key could not be read");
+    }
+
     #[test]
     fn the_listener_stops_though_nothing_can_connect_to_it() {
         let key = KeyPair::generate().unwrap();
@@ -760,6 +798,7 @@ mod tests {
             ..Options::default()
         };
         let mut remote = Remote::new(options, Requests::stopped());
+        remote.read_key().unwrap();
         remote.apply(true);
         let listening = remote.listening.as_mut().unwrap();
         let port = std::mem::replace(&mut listening.port, 0);
