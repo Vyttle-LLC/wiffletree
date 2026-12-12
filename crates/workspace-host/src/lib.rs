@@ -52,6 +52,7 @@ mod memory;
 mod merge;
 mod merge_word;
 mod methods;
+mod older_clients;
 mod order;
 mod overlaps;
 mod parents;
@@ -262,6 +263,8 @@ pub struct Host {
     pub(crate) compile_tip_reads: Vec<compile::TipRead>,
     /// Ended runs' claims to end on GitHub, off the host thread.
     pub(crate) claim_ends: Vec<compile::ClaimEnd>,
+    /// Every council member's session id, which connections leave out for an older client.
+    pub(crate) council_members: older_clients::CouncilMembers,
 }
 /// A report that set its ticket's state while the reporter's turn ran.
 pub(crate) struct MidTurnReport {
@@ -508,7 +511,9 @@ impl Host {
             run_now_pulls: Default::default(),
             compile_tip_reads: vec![],
             claim_ends: vec![],
+            council_members: Default::default(),
         };
+        host.council_members = older_clients::CouncilMembers::new(host.council_member_ids()?);
         // Before anything reads or writes a shared setting, so the shared folder is in place:
         // clones an earlier release named `<owner>-<name>` first, then one still in `shared/`.
         repos::migrate_clone_folders(&host.db, &host.home)?;
@@ -1073,7 +1078,19 @@ impl Host {
             &session.name,
         )?;
         tx.commit()?;
+        if role == Role::CouncilMember {
+            self.council_members.add(&session.id);
+        }
         Ok(session)
+    }
+    fn council_member_ids(&self) -> Result<std::collections::HashSet<String>> {
+        let mut query = self.db.prepare("SELECT id FROM sessions WHERE role = ?1")?;
+        let ids = query.query_map([tag(&Role::CouncilMember)?], |row| row.get(0))?;
+        Ok(ids.collect::<rusqlite::Result<_>>()?)
+    }
+    /// What connections read to leave council members out for an older client.
+    pub(crate) fn council_members(&self) -> older_clients::CouncilMembers {
+        self.council_members.clone()
     }
     fn insert_session(db: &Connection, session: &Session) -> Result<()> {
         db.execute(
@@ -2202,9 +2219,16 @@ impl Host {
                 limit,
             } => serde_json::to_value(self.messages(&session_id, before, limit)?)?,
             Command::SetModelSelection {
-                selection,
+                mut selection,
                 verification,
-            } => serde_json::to_value(self.set_setup(&selection, verification)?)?,
+                keep_council_row,
+            } => {
+                if keep_council_row {
+                    let saved = self.model_selection()?;
+                    older_clients::keep_council_row(&mut selection.jobs, &saved.jobs);
+                }
+                serde_json::to_value(self.set_setup(&selection, verification)?)?
+            }
             Command::DismissModelNotes => serde_json::to_value(self.dismiss_model_notes()?)?,
             Command::ResolveAttention { id, answer } => {
                 let item = self.answer_attention(&id, &answer)?;
@@ -2682,7 +2706,15 @@ impl Host {
             Command::SpaceModels { space_id } => {
                 serde_json::to_value(self.space_model_settings(&space_id)?)?
             }
-            Command::SetSpaceModels { space_id, settings } => {
+            Command::SetSpaceModels {
+                space_id,
+                mut settings,
+                keep_council_row,
+            } => {
+                if keep_council_row {
+                    let saved = self.space_model_settings(&space_id)?;
+                    older_clients::keep_council_row(&mut settings.rows, &saved.rows);
+                }
                 serde_json::to_value(self.set_space_model_settings(&space_id, settings)?)?
             }
             Command::SetLayerValues { scope, values } => {

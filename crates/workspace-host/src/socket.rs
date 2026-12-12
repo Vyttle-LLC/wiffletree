@@ -1,6 +1,7 @@
 //! The host's client socket, `<data folder>/host.sock`: JSON lines, a `Hello` first on every
 //! connection, then requests answered in any order and, after `Subscribe`, events. `Session` is
 //! that protocol over any transport; remote devices speak it over a WebSocket.
+use crate::older_clients::{leave_out_councils, steps_to_tell};
 use crate::remote::DeviceConnection;
 use crate::service::{Requests, Service};
 use anyhow::{Context, Result, bail, ensure};
@@ -166,12 +167,31 @@ enum Stage {
     Welcomed {
         protocol: u32,
         human: bool,
-        /// It knows the `terminal` event and note, which an older client could not read.
-        knows_terminal: bool,
-        /// It knows Control's notes, which an older client could not read.
-        knows_control: bool,
+        knows: Knows,
         subscribed: bool,
     },
+}
+
+/// What a client's `Hello` says it can read, which an older client could not: the one place
+/// that reads what a peer lists.
+#[derive(Clone, Copy, Debug, Default)]
+struct Knows {
+    /// The `terminal` event and note.
+    terminal: bool,
+    /// Control's notes.
+    control: bool,
+    /// Councils, their members, the Council row and the method skills.
+    councils: bool,
+}
+impl Knows {
+    fn of(hello: &Hello) -> Self {
+        let lists = |known| hello.capabilities.iter().any(|listed| listed == known);
+        Self {
+            terminal: lists(capability::TERMINAL),
+            control: lists(capability::CONTROL_CHECK),
+            councils: lists(capability::COUNCILS),
+        }
+    }
 }
 
 /// Who is on the other end of a session.
@@ -320,12 +340,10 @@ impl Session {
                         .is_some_and(|given| same_secret(given, credential)),
                     Peer::Device { .. } => false,
                 };
-                let knows = |known| hello.capabilities.iter().any(|listed| listed == known);
                 self.stage = Stage::Welcomed {
                     protocol,
                     human,
-                    knows_terminal: knows(capability::TERMINAL),
-                    knows_control: knows(capability::CONTROL_CHECK),
+                    knows: Knows::of(&hello),
                     subscribed: false,
                 };
                 HelloAnswer::Welcome(Welcome {
@@ -369,15 +387,18 @@ impl Session {
         let Request {
             version,
             id,
-            command,
+            mut command,
         } = request;
         let local = matches!(self.peer, Peer::Local { .. });
-        let (protocol, human) = match self.stage {
+        let (protocol, human, knows) = match self.stage {
             Stage::Welcomed {
-                protocol, human, ..
-            } => (protocol, human),
+                protocol,
+                human,
+                knows,
+                ..
+            } => (protocol, human, knows),
             Stage::Refused if local && matches!(command, Command::RestartHost { .. }) => {
-                (version, false)
+                (version, false, Knows::default())
             }
             Stage::Refused => {
                 return self.reply(version, id, Err(
@@ -439,22 +460,20 @@ impl Session {
         // so are the assistant's threads and conversation, the user's jobs and UI evaluator
         // runs, whose reasons can quote what an evaluator said.
         let hides_space_locals = local && !human && matches!(command, Command::Snapshot);
-        let hides_terminal_notes = matches!(command, Command::Snapshot)
-            && !matches!(
-                self.stage,
-                Stage::Welcomed {
-                    knows_terminal: true,
-                    ..
-                }
-            );
-        let hides_control_notes = matches!(command, Command::Snapshot)
-            && !matches!(
-                self.stage,
-                Stage::Welcomed {
-                    knows_control: true,
-                    ..
-                }
-            );
+        let hides_terminal_notes = matches!(command, Command::Snapshot) && !knows.terminal;
+        let hides_control_notes = matches!(command, Command::Snapshot) && !knows.control;
+        // A client that does not read councils is sent none, and saves what it was sent.
+        let council_members = (!knows.councils).then(|| self.requests.council_members().clone());
+        if !knows.councils
+            && let Command::SetModelSelection {
+                keep_council_row, ..
+            }
+            | Command::SetSpaceModels {
+                keep_council_row, ..
+            } = &mut command
+        {
+            *keep_council_row = true;
+        }
         // Closes once the reply has been sent, when its thread ends.
         let (sending, reply_sent) = async_channel::bounded::<()>(1);
         let attaches = attaches(&command);
@@ -506,6 +525,12 @@ impl Session {
             if hides_control_notes && let Ok(snapshot) = &mut result {
                 leave_out_control_notes(snapshot);
             }
+            if let Some(members) = &council_members
+                && let Ok(answer) = &mut result
+                && let Err(refusal) = leave_out_councils(answer, &members.ids())
+            {
+                result = Err(refusal);
+            }
             // Dropped before it is sent, so only the message is held while the client collects.
             let message = |id, result| {
                 let mut answer = response(version, id, result);
@@ -538,13 +563,14 @@ impl Session {
         let Stage::Welcomed {
             subscribed,
             human,
-            knows_terminal,
+            knows,
             ..
         } = &mut self.stage
         else {
             unreachable!("only a welcomed session subscribes")
         };
-        let terminal_events = *human && *knows_terminal;
+        let terminal_events = *human && knows.terminal;
+        let council_members = (!knows.councils).then(|| self.requests.council_members().clone());
         if std::mem::replace(subscribed, true) {
             return self.subscribe_again(version, id, after, kinds);
         }
@@ -585,9 +611,17 @@ impl Session {
         };
         std::thread::spawn(move || {
             let live = std::iter::from_fn(|| subscription.events.recv_blocking().ok());
-            for event in subscription.missed.into_iter().chain(live) {
+            for mut event in subscription.missed.into_iter().chain(live) {
                 if !wanted(&event) {
                     continue;
+                }
+                if let Some(members) = &council_members
+                    && let EventKind::Steps { sessions } = &mut event.kind
+                {
+                    *sessions = steps_to_tell(sessions, &members.ids());
+                    if sessions.is_empty() {
+                        continue;
+                    }
                 }
                 let Ok(message) = serde_json::to_vec(&EventLine { event }) else {
                     continue;
@@ -814,6 +848,124 @@ mod tests {
         assert_eq!(read_credential(&mut input).unwrap(), "abc");
         assert_eq!(input, b"rest");
         assert!(read_credential(&mut &b""[..]).is_err());
+    }
+
+    /// What a session sends, each message as JSON.
+    struct Sent(async_channel::Sender<serde_json::Value>);
+    impl Outbox for Sent {
+        fn send(&self, message: Vec<u8>) -> Result<()> {
+            Ok(self.0.send_blocking(serde_json::from_slice(&message)?)?)
+        }
+    }
+
+    /// A local session welcomed with `capabilities`, to requests that know member `member-1`, and
+    /// what it sends.
+    fn welcomed(
+        requests: Requests,
+        capabilities: &[&str],
+    ) -> (Session, async_channel::Receiver<serde_json::Value>) {
+        requests.council_members().add("member-1");
+        let (sent, received) = async_channel::unbounded();
+        let peer = Peer::Local {
+            credential: "secret".into(),
+        };
+        let outbox = Arc::new(Sent(sent));
+        let mut session = Session::new(requests, peer, PathBuf::new(), outbox, Arc::default());
+        let hello = serde_json::json!({"hello": {"protocols": [2, 2], "app_version": "t",
+            "client": {"name": "t", "kind": "desktop"}, "capabilities": capabilities}});
+        session
+            .receive(hello.to_string().as_bytes(), Instant::now())
+            .unwrap();
+        received.recv_blocking().unwrap();
+        (session, received)
+    }
+    fn ask(session: &mut Session, command: Command) {
+        let request = Request {
+            version: PROTOCOL_VERSION,
+            id: "r".into(),
+            command,
+        };
+        let line = serde_json::to_vec(&request).unwrap();
+        session.receive(&line, Instant::now()).unwrap();
+    }
+
+    #[test]
+    fn a_client_that_does_not_read_councils_is_sent_none_and_its_save_keeps_the_row() {
+        let answering = || {
+            Requests::scripted(|command, reply| {
+                let answer = match command {
+                    Command::SetModelSelection {
+                        keep_council_row, ..
+                    } => serde_json::json!({"kept": keep_council_row}),
+                    _ => serde_json::json!({"sessions": [{"id": "c", "role": "implementer"},
+                        {"id": "member-1", "role": "council_member"}]}),
+                };
+                let _ = reply.try_send(Ok(answer));
+            })
+        };
+        for (capabilities, members, kept) in [
+            (&["terminal"][..], 1, true),
+            (&["terminal", "councils"][..], 2, false),
+        ] {
+            let (mut session, sent) = welcomed(answering(), capabilities);
+            ask(&mut session, Command::Snapshot);
+            let read = sent.recv_blocking().unwrap();
+            let sessions = read["result"]["sessions"].as_array().unwrap();
+            assert_eq!(sessions.len(), members, "{capabilities:?}");
+            let selection = Box::new(ModelSelection::default());
+            ask(
+                &mut session,
+                Command::SetModelSelection {
+                    selection,
+                    verification: None,
+                    keep_council_row: false,
+                },
+            );
+            let saved = sent.recv_blocking().unwrap();
+            assert_eq!(saved["result"]["kept"], kept, "{capabilities:?}");
+        }
+    }
+
+    #[test]
+    fn a_client_that_does_not_read_councils_is_told_of_no_members_steps() {
+        for (capabilities, told) in [
+            (&[][..], vec![vec!["c"]]),
+            (
+                &["councils"][..],
+                vec![vec!["c", "member-1"], vec!["member-1"]],
+            ),
+        ] {
+            let requests = Requests::scripted(|_, _| {});
+            let events = requests.events().clone();
+            let (mut session, sent) = welcomed(requests, capabilities);
+            let subscribe = Command::Subscribe {
+                after: None,
+                kinds: None,
+            };
+            ask(&mut session, subscribe);
+            sent.recv_blocking().unwrap();
+            for steps in [&["c", "member-1"][..], &["member-1"]] {
+                let steps = steps.iter().map(|id| id.to_string()).collect();
+                events.emit(crate::events::Changes {
+                    steps,
+                    ..Default::default()
+                });
+            }
+            events.emit(crate::events::Changes {
+                state: true,
+                ..Default::default()
+            });
+            let mut sessions = vec![];
+            loop {
+                let event = sent.recv_blocking().unwrap();
+                match event["event"]["kind"].as_str() {
+                    Some("steps") => sessions.push(event["event"]["sessions"].clone()),
+                    _ => break,
+                }
+            }
+            let told = serde_json::json!(told);
+            assert_eq!(serde_json::Value::from(sessions), told, "{capabilities:?}");
+        }
     }
 
     #[test]

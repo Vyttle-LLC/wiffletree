@@ -1,0 +1,205 @@
+//! What a client whose `Hello` does not list `councils` is sent. v0.27.0's types read no council
+//! member's role, no Council row and no method skill, and one of them anywhere in an answer makes
+//! the whole answer unreadable. So each answer and event leaves them out, with everything that
+//! names a member, and the client's saves keep the Council row it was never sent.
+//!
+//! Two things stay as they are. An Inbox item, even in a member's name, such as the host's note
+//! of a process one left running: a person must be able to answer it, and v0.27.0 heads it
+//! "Agent". And a Space's own record of its rows, which v0.27.0 reads and saves back whole.
+use serde_json::Value;
+use std::collections::HashSet;
+use std::sync::{Arc, RwLock, RwLockReadGuard};
+use workspace_core::{Job, JobRow};
+
+/// The skills that name a coordinator's method, which v0.27.0's `Skill` lacks.
+const METHOD_SKILLS: [&str; 3] = ["standard", "bake-off", "hill-climb"];
+/// Fields that are only about councils and methods.
+const COUNCIL_FIELDS: [&str; 2] = ["councils", "method_runs"];
+/// Left whole: the Inbox.
+const INBOX: &str = "attention";
+/// A Space's record keeps its `models` as written: v0.27.0 reads their rows as plain JSON and
+/// sends them back whole with `UpdateSpace`, so leaving the Council row out would delete it.
+const SPACE_MODELS: &str = "models";
+/// The answer when the whole of it is what the client cannot read.
+const NOT_SENT: &str = "This app can't show councils; update it to see them";
+
+/// The ids of every council member's session, archived or not. The host adds each as it seats
+/// it, before any answer can name it, and every connection reads them.
+#[derive(Clone, Debug, Default)]
+pub struct CouncilMembers(Arc<RwLock<HashSet<String>>>);
+impl CouncilMembers {
+    pub(crate) fn new(ids: HashSet<String>) -> Self {
+        Self(Arc::new(RwLock::new(ids)))
+    }
+    pub(crate) fn add(&self, id: &str) {
+        let mut ids = self.0.write().unwrap_or_else(|e| e.into_inner());
+        ids.insert(id.to_owned());
+    }
+    pub fn ids(&self) -> RwLockReadGuard<'_, HashSet<String>> {
+        self.0.read().unwrap_or_else(|e| e.into_inner())
+    }
+}
+
+/// Takes out of an answer what a client that does not list `councils` cannot read, and what
+/// names a member. An answer that is itself such a thing is refused.
+pub fn leave_out_councils(answer: &mut Value, members: &HashSet<String>) -> Result<(), String> {
+    if unreadable(answer) {
+        return Err(NOT_SENT.into());
+    }
+    leave_out_within(answer, members);
+    Ok(())
+}
+
+/// The sessions of a `steps` event the client may be told of; none leaves the event out.
+pub fn steps_to_tell(sessions: &[String], members: &HashSet<String>) -> Vec<String> {
+    (sessions.iter())
+        .filter(|id| !members.contains(*id))
+        .cloned()
+        .collect()
+}
+
+/// Puts `saved`'s Council row into `rows`, which a client that was not sent it saves without it.
+pub(crate) fn keep_council_row(rows: &mut Vec<JobRow>, saved: &[JobRow]) {
+    rows.retain(|row| row.job != Job::Council);
+    rows.extend(saved.iter().filter(|row| row.job == Job::Council).cloned());
+}
+
+fn leave_out_within(value: &mut Value, members: &HashSet<String>) {
+    match value {
+        Value::Array(items) => {
+            items.retain(|item| !unreadable(item) && !names_member(item, members));
+            for item in items {
+                leave_out_within(item, members);
+            }
+        }
+        Value::Object(fields) => {
+            fields
+                .retain(|key, _| !members.contains(key) && !COUNCIL_FIELDS.contains(&key.as_str()));
+            for (key, field) in fields.iter_mut() {
+                let space_models = key == SPACE_MODELS && field.is_object();
+                if key != INBOX && !space_models {
+                    leave_out_within(field, members);
+                }
+            }
+        }
+        _ => {}
+    }
+}
+
+/// A member's session, the Council row or a method skill, in any answer's shape.
+fn unreadable(item: &Value) -> bool {
+    item["role"] == "council_member"
+        || item["job"]["kind"] == "council"
+        || (item["skill"].as_str()).is_some_and(|skill| METHOD_SKILLS.contains(&skill))
+}
+
+/// A text that holds a member's id, or an entry with such a text of its own: a member's session
+/// id, a message to or from one, or the activity of instructing one.
+fn names_member(item: &Value, members: &HashSet<String>) -> bool {
+    let holds_id = |text: &str| members.iter().any(|id| text.contains(id.as_str()));
+    match item {
+        Value::String(text) => holds_id(text),
+        Value::Object(fields) => {
+            (fields.values()).any(|field| field.as_str().is_some_and(holds_id))
+        }
+        _ => false,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use serde_json::json;
+
+    fn members() -> HashSet<String> {
+        HashSet::from(["member-1".to_owned()])
+    }
+
+    #[test]
+    fn what_names_a_member_is_left_out_and_the_inbox_is_kept() {
+        let mut answer = json!({
+            "sessions": [{"id": "c", "role": "project_orchestrator"}, {"id": "member-1", "role": "council_member"}],
+            "runtimes": [{"session_id": "c"}, {"session_id": "member-1"}],
+            "message_revisions": {"c": 1, "member-1": 2},
+            "session_order": ["c", "member-1"],
+            "messages": [{"sender": "member-1", "recipient": "c"}, {"sender": null, "recipient": "member-1"}, {"sender": "c", "recipient": "i"}],
+            "tickets": [{"id": "t", "agents": ["i", "member-1"], "councils": [{"members": [{"session_id": "member-1"}]}], "method_runs": [], "attempts": []}],
+            "attention": [{"session_id": "member-1", "operation_id": "leftover-process:member-1"}],
+            "councils": [],
+            "activity": [{"session_id": "c", "detail": "Instruction council:t:1:1:member-1 queued"}, {"session_id": "c", "detail": "t"}],
+        });
+        leave_out_councils(&mut answer, &members()).unwrap();
+        assert_eq!(
+            answer,
+            json!({
+                "sessions": [{"id": "c", "role": "project_orchestrator"}],
+                "runtimes": [{"session_id": "c"}],
+                "message_revisions": {"c": 1},
+                "session_order": ["c"],
+                "messages": [{"sender": "c", "recipient": "i"}],
+                "tickets": [{"id": "t", "agents": ["i"], "attempts": []}],
+                "attention": [{"session_id": "member-1", "operation_id": "leftover-process:member-1"}],
+                "activity": [{"session_id": "c", "detail": "t"}],
+            })
+        );
+    }
+
+    #[test]
+    fn the_council_row_and_method_skills_are_left_out() {
+        let mut answer = json!({
+            "jobs": [{"job": {"kind": "coordinator"}}, {"job": {"kind": "council"}}],
+            "models": [{"job": {"kind": "council"}, "value": {"job": {"kind": "council"}}}],
+            "skills": [{"skill": "coordinating"}, {"skill": "standard"}, {"skill": "bake-off"}, {"skill": "hill-climb"}],
+            "additions": [{"skill": "hill-climb", "text": "x"}, {"text": "y"}],
+            "spaces": [{"id": "s", "models": {"rows": [{"job": {"kind": "council"}}]}}],
+        });
+        leave_out_councils(&mut answer, &members()).unwrap();
+        assert_eq!(
+            answer,
+            json!({
+                "jobs": [{"job": {"kind": "coordinator"}}],
+                "models": [],
+                "skills": [{"skill": "coordinating"}],
+                "additions": [{"text": "y"}],
+                // Read as plain JSON and saved back whole.
+                "spaces": [{"id": "s", "models": {"rows": [{"job": {"kind": "council"}}]}}],
+            })
+        );
+    }
+
+    #[test]
+    fn a_member_as_the_whole_answer_is_refused() {
+        let mut member = json!({"id": "member-1", "role": "council_member"});
+        assert_eq!(
+            leave_out_councils(&mut member, &members()),
+            Err(NOT_SENT.into())
+        );
+        // An Inbox item in a member's name is answered.
+        let mut item = json!({"id": "a", "session_id": "member-1"});
+        assert!(leave_out_councils(&mut item, &members()).is_ok());
+    }
+
+    #[test]
+    fn a_save_without_the_council_row_keeps_the_saved_one() {
+        let row = |job| JobRow {
+            job,
+            main: workspace_core::Line {
+                first: workspace_core::ModelProfile {
+                    provider: workspace_core::Provider::Claude,
+                    model: "opus".into(),
+                    effort: "high".into(),
+                },
+                then: Default::default(),
+            },
+            small: None,
+        };
+        let (council, coordinator) = (row(Job::Council), row(Job::Coordinator));
+        let mut sent = vec![coordinator.clone()];
+        keep_council_row(&mut sent, &[coordinator.clone(), council.clone()]);
+        assert_eq!(sent, [coordinator.clone(), council]);
+        // Nothing saved, nothing kept.
+        let mut sent = vec![coordinator.clone()];
+        keep_council_row(&mut sent, &[]);
+        assert_eq!(sent, [coordinator]);
+    }
+}

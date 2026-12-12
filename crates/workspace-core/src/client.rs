@@ -175,10 +175,11 @@ impl HostClient {
                 protocols: [PROTOCOL_VERSION, PROTOCOL_VERSION],
                 app_version: build_version().into(),
                 client,
-                // It can read the `terminal` event and note, and Control's notes.
+                // It can read the `terminal` event and note, Control's notes and councils.
                 capabilities: vec![
                     capability::TERMINAL.into(),
                     capability::CONTROL_CHECK.into(),
+                    capability::COUNCILS.into(),
                 ],
                 credential: None,
             },

@@ -148,6 +148,8 @@ The device authenticates inside the WebSocket rather than with a TLS client cert
 
 An accepted connection carries the host protocol of `docs/host-protocol.md`, one message per text frame: `Hello` with no `credential`, then requests, responses and events. The desktop client subscribes to every event for the host the window shows, and only to `attention` for the others. It changes that on the live connection with a second `subscribe` where the host lists `resubscribe`.
 
+What a client lists in its `Hello` decides only what it is sent, never what it may do. An app that does not list `councils`, such as v0.27.0's on another Mac or an iPhone that does not read them yet, is sent no council, council member or method skill, and its saves keep the Council row ([What a client lists in `Hello`](host-protocol.md#what-a-client-lists-in-hello)).
+
 Each reply carries `host_ms`, the time from the host reading the request to writing the reply. A client measures each request's round trip; the network's delay is the round trip less `host_ms`. For example, a 240 ms round trip with `host_ms` 12 is 12 ms on the host and 228 ms of network delay.
 
 ## What a device may do

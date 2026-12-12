@@ -49,6 +49,10 @@ pub mod capability {
     /// Face ID for Control's check, which no host makes yet, so none lists it. In a client's
     /// `Hello` it asks for Control's Inbox notes.
     pub const CONTROL_CHECK: &str = "control-check";
+    /// Only in a client's `Hello`: it reads councils, their members' sessions, the Council row
+    /// and the method skills. A client that does not list it, such as v0.27.0's, is sent none of
+    /// them, and its saves keep the Council row it was not sent.
+    pub const COUNCILS: &str = "councils";
 }
 
 /// The newest protocol both ranges, each `[oldest, newest]`, include.
