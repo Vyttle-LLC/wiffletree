@@ -355,7 +355,7 @@ fn the_upgrade_keeps_what_a_project_named_or_works_in_beyond_its_space() {
     assert_eq!(added(&host, "Archived"), std::slice::from_ref(&api.id));
     assert_eq!(used(&host, &idle.id), ["web"]);
     assert_eq!(host.spaces().unwrap(), spaces, "no Space's list changes");
-    assert_eq!(user_version(&keep_home), 10);
+    assert_eq!(user_version(&keep_home), 11);
     let leftovers: i64 = store(&keep_home)
         .query_row(
             "SELECT count(*) FROM projects WHERE json_type(data,'$.repositories') IS NOT NULL",
@@ -365,7 +365,7 @@ fn the_upgrade_keeps_what_a_project_named_or_works_in_beyond_its_space() {
         .unwrap();
     assert_eq!(leftovers, 0);
 
-    // A second open, even from a version an earlier migration put back, changes nothing.
+    // A second open changes nothing, whatever the version says: the rows mark the upgrade done.
     host.set_added_repositories(&empty.id, vec![tool.id.clone()])
         .unwrap();
     host.set_added_repositories(&overlap.id, vec![]).unwrap();
@@ -376,5 +376,5 @@ fn the_upgrade_keeps_what_a_project_named_or_works_in_beyond_its_space() {
     let host = reopen(&keep_home);
     assert_eq!(added(&host, "Empty"), std::slice::from_ref(&tool.id));
     assert!(added(&host, "Overlap").is_empty());
-    assert_eq!(user_version(&keep_home), 10);
+    assert_eq!(user_version(&keep_home), 11);
 }

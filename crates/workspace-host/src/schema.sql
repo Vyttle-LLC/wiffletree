@@ -11,4 +11,3 @@ CREATE TABLE activity (sequence INTEGER PRIMARY KEY AUTOINCREMENT, project_id TE
 CREATE INDEX activity_project ON activity(project_id,sequence);
 CREATE TABLE work_logs (sequence INTEGER PRIMARY KEY AUTOINCREMENT, id TEXT NOT NULL UNIQUE, project_id TEXT NOT NULL REFERENCES projects(id), session_id TEXT NOT NULL REFERENCES sessions(id), milestone TEXT NOT NULL, repository TEXT NOT NULL, data TEXT NOT NULL, UNIQUE(session_id,milestone));
 CREATE INDEX logs_project ON work_logs(project_id,sequence);
-PRAGMA user_version = 1;

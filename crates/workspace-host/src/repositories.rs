@@ -88,8 +88,7 @@ pub(crate) fn migrate_to_workspace(db: &Connection) -> Result<()> {
     }
     db.execute_batch(
         "CREATE TABLE IF NOT EXISTS repository_roots (path TEXT PRIMARY KEY);
-         CREATE TABLE IF NOT EXISTS dismissed_repositories (path TEXT PRIMARY KEY);
-         PRAGMA user_version = 4;",
+         CREATE TABLE IF NOT EXISTS dismissed_repositories (path TEXT PRIMARY KEY);",
     )?;
     Ok(())
 }
@@ -115,8 +114,7 @@ pub(crate) fn open_ticket_repositories(db: &Connection) -> Result<Vec<OpenTicket
 
 /// Turns each project's selection into its added repositories (schema 10), changing no Space: what
 /// it named and its open tickets' repositories, less what its Space lists on this Mac. A row with
-/// `added_repositories` is done, which makes this run once however often the earlier migrations
-/// put `user_version` back.
+/// `added_repositories` is done, which makes this run once.
 pub(crate) fn migrate_to_added(db: &Connection) -> Result<()> {
     let tx = db.unchecked_transaction()?;
     let projects: Vec<(String, Value)> = tx
@@ -164,7 +162,6 @@ pub(crate) fn migrate_to_added(db: &Connection) -> Result<()> {
             params![id, project.to_string()],
         )?;
     }
-    tx.execute_batch("PRAGMA user_version = 10;")?;
     tx.commit()?;
     Ok(())
 }
