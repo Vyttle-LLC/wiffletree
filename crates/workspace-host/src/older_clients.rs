@@ -14,11 +14,9 @@ use workspace_core::{Command, Job, JobRow, Skill};
 
 /// Fields whose whole value is a session's id.
 const SESSION_FIELDS: [&str; 4] = ["id", "session_id", "sender", "recipient"];
-/// Fields the host writes as an operation naming a session among other parts, such as a
-/// message's id `assignment:<session>` or an activity's `Instruction council:…:<session> queued`.
-const OPERATION_FIELDS: [&str; 2] = ["operation_id", "detail"];
-/// What separates the parts of an operation.
-const ID_ENDS: [char; 4] = [':', ' ', ';', ','];
+/// What separates the parts of an activity's detail, which the host writes naming a session
+/// among them, such as `Instruction council:…:<session> queued for …`.
+const DETAIL_PARTS: [char; 4] = [':', ' ', ';', ','];
 /// Fields that are only about councils and methods.
 const COUNCIL_FIELDS: [&str; 2] = ["councils", "method_runs"];
 /// A snapshot's count of archived sessions, and of the members among them.
@@ -120,7 +118,12 @@ impl Paged {
                 .min();
             leave_out_councils(&mut read, members)?;
             if let Value::Array(entries) = read {
-                kept.extend(entries);
+                // Messages come oldest first; activity is the other read.
+                let activity = !self.oldest_first;
+                kept.extend(
+                    (entries.into_iter())
+                        .filter(|entry| !(activity && activity_names_member(entry, members))),
+                );
             }
             match oldest {
                 Some(oldest) if entries >= self.limit && kept.len() < self.limit => {
@@ -182,20 +185,24 @@ fn unreadable(item: &Value) -> bool {
 }
 
 /// A member's id, or an entry that names one where an entry names a session: a member's session,
-/// runtime or files, a message to or from one, or the activity of instructing one. Free text,
-/// such as a brief or a message's body, never counts.
+/// runtime or files, or a message to or from one. Free text, such as a brief, a message's body
+/// or a note's detail, never counts.
 fn names_member(item: &Value, members: &HashSet<String>) -> bool {
-    let is_member = |text: &str| members.contains(text);
     match item {
-        Value::String(id) => is_member(id),
-        _ => {
-            let names = |field: &&str| item[*field].as_str().is_some_and(is_member);
-            let mentions = |field: &&str| {
-                (item[*field].as_str()).is_some_and(|text| text.split(ID_ENDS).any(is_member))
-            };
-            SESSION_FIELDS.iter().any(names) || OPERATION_FIELDS.iter().any(mentions)
-        }
+        Value::String(id) => members.contains(id),
+        _ => (SESSION_FIELDS.iter())
+            .any(|field| (item[*field].as_str()).is_some_and(|id| members.contains(id))),
     }
+}
+
+/// An activity entry whose detail names a member among its parts, such as the coordinator's
+/// instruction to one.
+fn activity_names_member(entry: &Value, members: &HashSet<String>) -> bool {
+    (entry["detail"].as_str()).is_some_and(|detail| {
+        detail
+            .split(DETAIL_PARTS)
+            .any(|part| members.contains(part))
+    })
 }
 
 #[cfg(test)]
@@ -222,7 +229,8 @@ mod tests {
             "councils": [],
             "archived_sessions": 3,
             "archived_council_members": 2,
-            "activity": [{"session_id": "c", "detail": "Instruction council:t:1:1:member-1 queued"}, {"session_id": "c", "detail": "t"}],
+            // A note's detail is free text: quoting a member's id keeps it, and its count.
+            "workspace_notes": [{"note": "alert", "detail": "Check member-1"}],
         });
         leave_out_councils(&mut answer, &members()).unwrap();
         assert_eq!(
@@ -236,7 +244,7 @@ mod tests {
                 "tickets": [{"id": "t", "agents": ["i"], "attempts": []},
                     {"id": "u", "brief": "Ask member-1 again", "agents": []}],
                 "attention": [{"session_id": "member-1", "operation_id": "leftover-process:member-1"}],
-                "activity": [{"session_id": "c", "detail": "t"}],
+                "workspace_notes": [{"note": "alert", "detail": "Check member-1"}],
                 "archived_sessions": 1,
             })
         );
@@ -302,15 +310,16 @@ mod tests {
 
     #[test]
     fn a_page_without_members_is_filled_to_its_limit_until_the_history_ends() {
-        // Sequences 1 to 10, of which 5 and 7 to 10 are from a member.
+        // Sequences 1 to 10, of which 7 to 10 are from a member, and 5 an instruction to one,
+        // which only activity's detail names.
         let history: Vec<Value> = (1..=10)
-            .map(|sequence| {
-                let sender = if sequence == 5 || sequence >= 7 {
-                    "member-1"
-                } else {
-                    "c"
-                };
-                json!({"sequence": sequence, "sender": sender, "session_id": sender})
+            .map(|sequence| match sequence {
+                5 => json!({"sequence": 5, "session_id": "c",
+                    "detail": "Instruction council:t:1:1:member-1 queued"}),
+                7.. => {
+                    json!({"sequence": sequence, "sender": "member-1", "session_id": "member-1"})
+                }
+                _ => json!({"sequence": sequence, "sender": "c", "session_id": "c"}),
             })
             .collect();
         let sequences = |page: &Value| -> Vec<i64> {
@@ -334,8 +343,8 @@ mod tests {
             (paged.fill(first, &members(), |more| Ok(page(&history, &more)))).unwrap()
         };
         // A full page while there is more, then a short one where the history ends.
-        assert_eq!(sequences(&read(messages(None))), [2, 3, 4, 6]);
-        assert_eq!(sequences(&read(messages(Some(2)))), [1]);
+        assert_eq!(sequences(&read(messages(None))), [3, 4, 5, 6]);
+        assert_eq!(sequences(&read(messages(Some(3)))), [1, 2]);
         assert_eq!(sequences(&read(activity(None))), [6, 4, 3, 2]);
         assert_eq!(sequences(&read(activity(Some(2)))), [1]);
     }

@@ -479,11 +479,23 @@ impl Session {
         let attaches = attaches(&command);
         // Its page, filled past what it is not sent, by reading further back as the host does.
         let paged = council_members.as_ref().and_then(|_| Paged::of(&command));
-        let reading = self.requests.clone();
         let requests = self.requests.clone();
         let connection = match &self.peer {
             Peer::Local { .. } => None,
             Peer::Device { connection, .. } => Some(connection.clone()),
+        };
+        // Each further read goes the way the client's own did: a device's is checked again.
+        let read_further = {
+            let (requests, connection) = (requests.clone(), connection.clone());
+            move |read| {
+                // Closes once it is answered, which is all the further read's reply needs.
+                let (_answered, sent) = async_channel::bounded::<()>(1);
+                let asked = match &connection {
+                    None => requests.request(read),
+                    Some(connection) => requests.request_from(connection, read, sent),
+                };
+                (asked?.recv_blocking()).unwrap_or_else(|_| Err("Workspace stopped".into()))
+            }
         };
         let ask = move || match &connection {
             None => requests.request(command),
@@ -535,10 +547,7 @@ impl Session {
                     Some(paged) => {
                         // A copy: the host seats members, which waits for every reader.
                         let ids = members.ids().clone();
-                        paged.fill(answer, &ids, |read| {
-                            (reading.request(read)?.recv_blocking())
-                                .unwrap_or_else(|_| Err("Workspace stopped".into()))
-                        })
+                        paged.fill(answer, &ids, read_further)
                     }
                     None => {
                         let mut answer = answer;
@@ -887,11 +896,18 @@ mod tests {
         requests: Requests,
         capabilities: &[&str],
     ) -> (Session, async_channel::Receiver<serde_json::Value>) {
-        requests.council_members().add("member-1");
-        let (sent, received) = async_channel::unbounded();
         let peer = Peer::Local {
             credential: "secret".into(),
         };
+        welcomed_as(peer, requests, capabilities)
+    }
+    fn welcomed_as(
+        peer: Peer,
+        requests: Requests,
+        capabilities: &[&str],
+    ) -> (Session, async_channel::Receiver<serde_json::Value>) {
+        requests.council_members().add("member-1");
+        let (sent, received) = async_channel::unbounded();
         let outbox = Arc::new(Sent(sent));
         let mut session = Session::new(requests, peer, PathBuf::new(), outbox, Arc::default());
         let hello = serde_json::json!({"hello": {"protocols": [2, 2], "app_version": "t",
@@ -1019,6 +1035,50 @@ mod tests {
             });
             assert_eq!(counts, told, "{capabilities:?}");
         }
+    }
+
+    #[test]
+    fn a_devices_page_is_filled_by_reads_the_host_checks_as_that_devices() {
+        use crate::remote::{DeviceConnection, ToActor};
+        // Only a device's commands reach this host's actor; one on the local lane is lost.
+        let (told, heard) = async_channel::unbounded();
+        let peer = Peer::Device {
+            connection: DeviceConnection::for_tests(1, "a"),
+            level: AccessLevel::Control,
+            terminals: false,
+        };
+        let (mut session, sent) = welcomed_as(peer, Requests::telling(told), &[]);
+        let activity = |before| Command::Activity {
+            project_id: "p".into(),
+            before,
+            limit: 2,
+        };
+        let entry =
+            |sequence, session| serde_json::json!({"sequence": sequence, "session_id": session});
+        ask(&mut session, activity(None));
+        let pages = [
+            (None, [entry(4, "member-1"), entry(3, "member-1")]),
+            (Some(3), [entry(2, "c"), entry(1, "c")]),
+        ];
+        for (before, page) in pages {
+            let deadline = Instant::now() + std::time::Duration::from_secs(5);
+            let (command, reply) = loop {
+                match heard.try_recv() {
+                    Ok(ToActor::Command { command, reply, .. }) => break (command, reply),
+                    Ok(_) => {}
+                    Err(_) if Instant::now() < deadline => std::thread::yield_now(),
+                    Err(_) => panic!("no device read before {before:?}"),
+                }
+            };
+            let json = |command| serde_json::to_value(command).unwrap();
+            assert_eq!(json(command), json(activity(before)));
+            reply.try_send(Ok(serde_json::json!(page))).unwrap();
+        }
+        let read = sent.recv_blocking().unwrap();
+        assert_eq!(
+            read["result"],
+            serde_json::json!([entry(2, "c"), entry(1, "c")])
+        );
     }
 
     #[test]
