@@ -1091,6 +1091,10 @@ pub struct Snapshot {
     /// How many sessions are archived, the archive's included.
     #[serde(default)]
     pub archived_sessions: u32,
+    /// How many of `archived_sessions` are council members, which a client that does not list
+    /// `councils` is not sent: its count leaves them out.
+    #[serde(default)]
+    pub archived_council_members: u32,
     /// By coordinator, how many tickets it owns, open or not.
     #[serde(default)]
     pub tickets_owned: BTreeMap<String, u32>,

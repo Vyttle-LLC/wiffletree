@@ -15,6 +15,9 @@ use workspace_core::{Job, JobRow};
 const METHOD_SKILLS: [&str; 3] = ["standard", "bake-off", "hill-climb"];
 /// Fields that are only about councils and methods.
 const COUNCIL_FIELDS: [&str; 2] = ["councils", "method_runs"];
+/// A snapshot's count of archived sessions, and of the members among them.
+const ARCHIVED_SESSIONS: &str = "archived_sessions";
+const ARCHIVED_MEMBERS: &str = "archived_council_members";
 /// Left whole: the Inbox.
 const INBOX: &str = "attention";
 /// A Space's record keeps its `models` as written: v0.27.0 reads their rows as plain JSON and
@@ -47,7 +50,21 @@ pub fn leave_out_councils(answer: &mut Value, members: &HashSet<String>) -> Resu
         return Err(NOT_SENT.into());
     }
     leave_out_within(answer, members);
+    leave_members_out_of_the_archived_count(answer);
     Ok(())
+}
+
+/// A snapshot's count of archived sessions, less the members among them.
+fn leave_members_out_of_the_archived_count(answer: &mut Value) {
+    let Some(fields) = answer.as_object_mut() else {
+        return;
+    };
+    let members = fields.remove(ARCHIVED_MEMBERS).and_then(|n| n.as_u64());
+    if let (Some(members), Some(archived)) = (members, fields.get_mut(ARCHIVED_SESSIONS))
+        && let Some(count) = archived.as_u64()
+    {
+        *archived = count.saturating_sub(members).into();
+    }
 }
 
 /// The sessions of a `steps` event the client may be told of; none leaves the event out.
@@ -126,6 +143,8 @@ mod tests {
             "tickets": [{"id": "t", "agents": ["i", "member-1"], "councils": [{"members": [{"session_id": "member-1"}]}], "method_runs": [], "attempts": []}],
             "attention": [{"session_id": "member-1", "operation_id": "leftover-process:member-1"}],
             "councils": [],
+            "archived_sessions": 3,
+            "archived_council_members": 2,
             "activity": [{"session_id": "c", "detail": "Instruction council:t:1:1:member-1 queued"}, {"session_id": "c", "detail": "t"}],
         });
         leave_out_councils(&mut answer, &members()).unwrap();
@@ -140,6 +159,7 @@ mod tests {
                 "tickets": [{"id": "t", "agents": ["i"], "attempts": []}],
                 "attention": [{"session_id": "member-1", "operation_id": "leftover-process:member-1"}],
                 "activity": [{"session_id": "c", "detail": "t"}],
+                "archived_sessions": 1,
             })
         );
     }

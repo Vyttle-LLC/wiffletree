@@ -250,6 +250,15 @@ fn an_app_that_does_not_read_councils_reads_every_answer_and_none_names_a_member
             "{name}: {answer:#}"
         );
     }
+    // The archived count leaves the archived members out, as the archive does.
+    let archived = |line: &mut Connection| {
+        ask(line, json!({"type": "snapshot"}))["archived_sessions"]
+            .as_u64()
+            .unwrap()
+    };
+    let mut newer = council.connect(&["councils"]);
+    let members = council.members.len() as u64;
+    assert_eq!(archived(&mut older), archived(&mut newer) - members);
 }
 
 #[test]
