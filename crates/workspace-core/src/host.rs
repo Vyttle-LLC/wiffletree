@@ -136,7 +136,13 @@ pub enum EventKind {
     Usage,
     /// How many things need the human on this host: its attention items and workspace notes,
     /// as the Inbox counts them. Sent when the count changes.
-    Attention { count: usize },
+    Attention {
+        count: usize,
+        /// Set by the host, never sent: how many of `count` are questions about a method skill,
+        /// which a client that does not list `councils` is sent neither in its list nor here.
+        #[serde(skip)]
+        method_questions: usize,
+    },
     /// Fetch `TerminalAccess`, for the Inbox notes just raised, by kind, or with none for
     /// anything else that changed. Sent only to a connection with the app's credential whose
     /// `Hello` lists the `terminal` capability.

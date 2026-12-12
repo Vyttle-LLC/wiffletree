@@ -1,7 +1,7 @@
 //! The host's client socket, `<data folder>/host.sock`: JSON lines, a `Hello` first on every
 //! connection, then requests answered in any order and, after `Subscribe`, events. `Session` is
 //! that protocol over any transport; remote devices speak it over a WebSocket.
-use crate::older_clients::{leave_out_councils, steps_to_tell};
+use crate::older_clients::{Paged, leave_out_councils, steps_to_tell};
 use crate::remote::DeviceConnection;
 use crate::service::{Requests, Service};
 use anyhow::{Context, Result, bail, ensure};
@@ -477,6 +477,9 @@ impl Session {
         // Closes once the reply has been sent, when its thread ends.
         let (sending, reply_sent) = async_channel::bounded::<()>(1);
         let attaches = attaches(&command);
+        // Its page, filled past what it is not sent, by reading further back as the host does.
+        let paged = council_members.as_ref().and_then(|_| Paged::of(&command));
+        let reading = self.requests.clone();
         let requests = self.requests.clone();
         let connection = match &self.peer {
             Peer::Local { .. } => None,
@@ -526,10 +529,22 @@ impl Session {
                 leave_out_control_notes(snapshot);
             }
             if let Some(members) = &council_members
-                && let Ok(answer) = &mut result
-                && let Err(refusal) = leave_out_councils(answer, &members.ids())
+                && let Ok(answer) = result
             {
-                result = Err(refusal);
+                result = match &paged {
+                    Some(paged) => {
+                        // A copy: the host seats members, which waits for every reader.
+                        let ids = members.ids().clone();
+                        paged.fill(answer, &ids, |read| {
+                            (reading.request(read)?.recv_blocking())
+                                .unwrap_or_else(|_| Err("Workspace stopped".into()))
+                        })
+                    }
+                    None => {
+                        let mut answer = answer;
+                        leave_out_councils(&mut answer, &members.ids()).map(|()| answer)
+                    }
+                };
             }
             // Dropped before it is sent, so only the message is held while the client collects.
             let message = |id, result| {
@@ -587,7 +602,7 @@ impl Session {
         if let Some(count) = subscription.attention.filter(|_| starting) {
             subscription.missed.push(Event {
                 cursor: subscription.cursor.clone(),
-                kind: EventKind::Attention { count },
+                kind: count.kind(),
             });
         }
         let wanted = Kinds::new(Mutex::new(kinds));
@@ -615,12 +630,20 @@ impl Session {
                 if !wanted(&event) {
                     continue;
                 }
-                if let Some(members) = &council_members
-                    && let EventKind::Steps { sessions } = &mut event.kind
-                {
-                    *sessions = steps_to_tell(sessions, &members.ids());
-                    if sessions.is_empty() {
-                        continue;
+                if let Some(members) = &council_members {
+                    match &mut event.kind {
+                        EventKind::Steps { sessions } => {
+                            *sessions = steps_to_tell(sessions, &members.ids());
+                            if sessions.is_empty() {
+                                continue;
+                            }
+                        }
+                        // Its list leaves them out too.
+                        EventKind::Attention {
+                            count,
+                            method_questions,
+                        } => *count -= std::mem::take(method_questions),
+                        _ => {}
                     }
                 }
                 let Ok(message) = serde_json::to_vec(&EventLine { event }) else {
@@ -965,6 +988,36 @@ mod tests {
             }
             let told = serde_json::json!(told);
             assert_eq!(serde_json::Value::from(sessions), told, "{capabilities:?}");
+        }
+    }
+
+    #[test]
+    fn the_count_a_client_that_does_not_read_councils_is_sent_leaves_out_method_questions() {
+        use crate::events::{AttentionCount, Changes};
+        let count = |count, method_questions| AttentionCount {
+            count,
+            method_questions,
+        };
+        for (capabilities, told) in [(&[][..], [1, 2]), (&["councils"][..], [2, 3])] {
+            let requests = Requests::scripted(|_, _| {});
+            let events = requests.events().clone();
+            events.know_attention(count(2, 1));
+            let (mut session, sent) = welcomed(requests, capabilities);
+            let subscribe = Command::Subscribe {
+                after: None,
+                kinds: None,
+            };
+            ask(&mut session, subscribe);
+            sent.recv_blocking().unwrap();
+            events.emit(Changes {
+                attention: Some(count(3, 1)),
+                ..Default::default()
+            });
+            let counts = [(); 2].map(|()| {
+                let event = sent.recv_blocking().unwrap();
+                event["event"]["count"].as_u64().unwrap()
+            });
+            assert_eq!(counts, told, "{capabilities:?}");
         }
     }
 

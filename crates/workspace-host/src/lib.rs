@@ -691,13 +691,23 @@ impl Host {
     /// How many things need the human: unanswered attention items with the human and workspace
     /// notes, as the Inbox counts them.
     pub fn attention_count(&self) -> Result<usize> {
+        Ok(self.attention_counts()?.count)
+    }
+    /// `attention_count`, with how many of it are questions about a method skill.
+    pub(crate) fn attention_counts(&self) -> Result<events::AttentionCount> {
         let waiting: usize = self.db.query_row(
             &format!("SELECT count(*) FROM attention WHERE {WITH_THE_HUMAN}"),
             [],
             |r| r.get(0),
         )?;
         let notes = self.workspace_notes(&self.skill_states()?)?;
-        Ok(waiting + notes.iter().filter(|note| note.needs_you()).count())
+        let method_questions = (notes.iter())
+            .filter(|note| matches!(note, WorkspaceNote::SkillQuestion(q) if q.skill.is_method()))
+            .count();
+        Ok(events::AttentionCount {
+            count: waiting + notes.iter().filter(|note| note.needs_you()).count(),
+            method_questions,
+        })
     }
     /// The live workspace; `archive` has the rest.
     pub fn snapshot(&self) -> Result<Snapshot> {

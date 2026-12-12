@@ -262,6 +262,33 @@ fn an_app_that_does_not_read_councils_reads_every_answer_and_none_names_a_member
 }
 
 #[test]
+fn an_app_that_does_not_read_councils_pages_back_through_the_whole_activity() {
+    let council = Council::new();
+    let project = council.project.clone();
+    let activity = |before: Option<i64>, limit| json!({"type": "activity", "project_id": project, "before": before, "limit": limit});
+    let mut newer = council.connect(&["councils"]);
+    let all = ask(&mut newer, activity(None, 100));
+    let expected: Vec<&Value> = (all.as_array().unwrap().iter())
+        .filter(|entry| !council.names_a_member(&entry.to_string()))
+        .collect();
+    assert!(expected.len() < all.as_array().unwrap().len());
+    // As v0.27.0 does: "Older" while a page is full, from the oldest entry it was sent.
+    let mut older = council.connect(&[]);
+    let (mut read, mut before) = (vec![], None);
+    loop {
+        let page = ask(&mut older, activity(before, 3));
+        let page = page.as_array().unwrap().clone();
+        before = page.last().map(|entry| entry["sequence"].as_i64().unwrap());
+        let full = page.len() == 3;
+        read.extend(page);
+        if !full {
+            break;
+        }
+    }
+    assert_eq!(read.iter().collect::<Vec<_>>(), expected);
+}
+
+#[test]
 fn an_apps_saves_keep_the_council_row_it_was_not_sent() {
     let council = Council::new();
     let mut older = council.connect(&[]);

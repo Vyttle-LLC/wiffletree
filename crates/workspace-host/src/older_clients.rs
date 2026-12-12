@@ -6,13 +6,12 @@
 //! Two things stay as they are. An Inbox item, even in a member's name, such as the host's note
 //! of a process one left running: a person must be able to answer it, and v0.27.0 heads it
 //! "Agent". And a Space's own record of its rows, which v0.27.0 reads and saves back whole.
+use serde::Deserialize;
 use serde_json::Value;
 use std::collections::HashSet;
 use std::sync::{Arc, RwLock, RwLockReadGuard};
-use workspace_core::{Job, JobRow};
+use workspace_core::{Command, Job, JobRow, Skill};
 
-/// The skills that name a coordinator's method, which v0.27.0's `Skill` lacks.
-const METHOD_SKILLS: [&str; 3] = ["standard", "bake-off", "hill-climb"];
 /// Fields that are only about councils and methods.
 const COUNCIL_FIELDS: [&str; 2] = ["councils", "method_runs"];
 /// A snapshot's count of archived sessions, and of the members among them.
@@ -67,6 +66,71 @@ fn leave_members_out_of_the_archived_count(answer: &mut Value) {
     }
 }
 
+/// A `messages` or `activity` read, whose page a client takes as the end of the history when it
+/// is shorter than its limit.
+pub(crate) struct Paged {
+    read: Command,
+    limit: usize,
+    /// Messages come oldest first, activity newest first.
+    oldest_first: bool,
+}
+impl Paged {
+    pub(crate) fn of(command: &Command) -> Option<Self> {
+        let (limit, oldest_first) = match command {
+            Command::Messages { limit, .. } => (*limit, true),
+            Command::Activity { limit, .. } => (*limit, false),
+            _ => return None,
+        };
+        let read = command.clone();
+        Some(Self {
+            read,
+            limit,
+            oldest_first,
+        })
+    }
+    /// The same read, of the entries before `sequence`.
+    fn before(&self, sequence: i64) -> Command {
+        let mut read = self.read.clone();
+        if let Command::Messages { before, .. } | Command::Activity { before, .. } = &mut read {
+            *before = Some(sequence);
+        }
+        read
+    }
+    /// `page` with what names a member left out, filled to the limit from further back with
+    /// `ask`, so that a short page still means the history ended there.
+    pub(crate) fn fill(
+        &self,
+        page: Value,
+        members: &HashSet<String>,
+        mut ask: impl FnMut(Command) -> Result<Value, String>,
+    ) -> Result<Value, String> {
+        let mut read = page;
+        let mut kept = vec![];
+        loop {
+            let entries = read.as_array().map_or(0, Vec::len);
+            let oldest = (read.as_array().into_iter().flatten())
+                .filter_map(|entry| entry["sequence"].as_i64())
+                .min();
+            leave_out_councils(&mut read, members)?;
+            if let Value::Array(entries) = read {
+                kept.extend(entries);
+            }
+            match oldest {
+                Some(oldest) if entries >= self.limit && kept.len() < self.limit => {
+                    read = ask(self.before(oldest))?;
+                }
+                _ => break,
+            }
+        }
+        kept.sort_by_key(|entry| std::cmp::Reverse(entry["sequence"].as_i64()));
+        kept.truncate(self.limit);
+        if self.oldest_first {
+            kept.reverse();
+        }
+        Ok(Value::Array(kept))
+    }
+}
+
 /// The sessions of a `steps` event the client may be told of; none leaves the event out.
 pub fn steps_to_tell(sessions: &[String], members: &HashSet<String>) -> Vec<String> {
     (sessions.iter())
@@ -107,7 +171,7 @@ fn leave_out_within(value: &mut Value, members: &HashSet<String>) {
 fn unreadable(item: &Value) -> bool {
     item["role"] == "council_member"
         || item["job"]["kind"] == "council"
-        || (item["skill"].as_str()).is_some_and(|skill| METHOD_SKILLS.contains(&skill))
+        || Skill::deserialize(&item["skill"]).is_ok_and(Skill::is_method)
 }
 
 /// A text that holds a member's id, or an entry with such a text of its own: a member's session
@@ -171,6 +235,7 @@ mod tests {
             "models": [{"job": {"kind": "council"}, "value": {"job": {"kind": "council"}}}],
             "skills": [{"skill": "coordinating"}, {"skill": "standard"}, {"skill": "bake-off"}, {"skill": "hill-climb"}],
             "additions": [{"skill": "hill-climb", "text": "x"}, {"text": "y"}],
+            "workspace_notes": [{"note": "skill_question", "skill": "bake-off"}, {"note": "skill_question", "skill": "reviewing"}],
             "spaces": [{"id": "s", "models": {"rows": [{"job": {"kind": "council"}}]}}],
         });
         leave_out_councils(&mut answer, &members()).unwrap();
@@ -181,6 +246,8 @@ mod tests {
                 "models": [],
                 "skills": [{"skill": "coordinating"}],
                 "additions": [{"text": "y"}],
+                // Its count leaves it out as well; see the socket's tests.
+                "workspace_notes": [{"note": "skill_question", "skill": "reviewing"}],
                 // Read as plain JSON and saved back whole.
                 "spaces": [{"id": "s", "models": {"rows": [{"job": {"kind": "council"}}]}}],
             })
@@ -197,6 +264,66 @@ mod tests {
         // An Inbox item in a member's name is answered.
         let mut item = json!({"id": "a", "session_id": "member-1"});
         assert!(leave_out_councils(&mut item, &members()).is_ok());
+    }
+
+    /// A page of `history` read as the host reads it: the `limit` entries before `before`,
+    /// oldest first for messages and newest first for activity.
+    fn page(history: &[Value], read: &Command) -> Value {
+        let (Command::Messages { before, limit, .. } | Command::Activity { before, limit, .. }) =
+            read
+        else {
+            unreachable!()
+        };
+        let before = before.unwrap_or(i64::MAX);
+        let mut entries: Vec<Value> = (history.iter().rev())
+            .filter(|entry| entry["sequence"].as_i64().unwrap() < before)
+            .take(*limit)
+            .cloned()
+            .collect();
+        if matches!(read, Command::Messages { .. }) {
+            entries.reverse();
+        }
+        Value::Array(entries)
+    }
+
+    #[test]
+    fn a_page_without_members_is_filled_to_its_limit_until_the_history_ends() {
+        // Sequences 1 to 10, of which 5 and 7 to 10 are from a member.
+        let history: Vec<Value> = (1..=10)
+            .map(|sequence| {
+                let sender = if sequence == 5 || sequence >= 7 {
+                    "member-1"
+                } else {
+                    "c"
+                };
+                json!({"sequence": sequence, "sender": sender, "session_id": sender})
+            })
+            .collect();
+        let sequences = |page: &Value| -> Vec<i64> {
+            (page.as_array().unwrap().iter())
+                .map(|entry| entry["sequence"].as_i64().unwrap())
+                .collect()
+        };
+        let messages = |before| Command::Messages {
+            session_id: "c".into(),
+            before,
+            limit: 4,
+        };
+        let activity = |before| Command::Activity {
+            project_id: "p".into(),
+            before,
+            limit: 4,
+        };
+        let read = |command: Command| {
+            let paged = Paged::of(&command).unwrap();
+            let first = page(&history, &command);
+            (paged.fill(first, &members(), |more| Ok(page(&history, &more)))).unwrap()
+        };
+        // A full page while there is more, then a short one where the history ends.
+        assert_eq!(sequences(&read(messages(None))), [2, 3, 4, 6]);
+        assert_eq!(sequences(&read(messages(Some(2)))), [1]);
+        assert_eq!(sequences(&read(activity(None))), [6, 4, 3, 2]);
+        assert_eq!(sequences(&read(activity(Some(2)))), [1]);
     }
 
     #[test]

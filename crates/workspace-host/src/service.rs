@@ -1165,7 +1165,7 @@ struct Actor {
     remote: remote::Remote,
     terminals: terminal::Terminals,
     /// The count of things that need the human, as last sent.
-    attention: Option<usize>,
+    attention: Option<events::AttentionCount>,
 }
 impl Service {
     /// A host whose remote access cannot be turned on; see `start_with`.
@@ -4523,7 +4523,7 @@ impl Actor {
         changes.state |= state_changed;
         changes.terminal = self.terminals.take_changed();
         if changes.state || self.attention.is_none() {
-            match (self.host.attention_count(), self.attention) {
+            match (self.host.attention_counts(), self.attention) {
                 // The first count is only known, for subscribers to start from.
                 (Ok(count), None) => {
                     self.attention = Some(count);
