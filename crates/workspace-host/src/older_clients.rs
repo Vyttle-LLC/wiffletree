@@ -12,6 +12,13 @@ use std::collections::HashSet;
 use std::sync::{Arc, RwLock, RwLockReadGuard};
 use workspace_core::{Command, Job, JobRow, Skill};
 
+/// Fields whose whole value is a session's id.
+const SESSION_FIELDS: [&str; 4] = ["id", "session_id", "sender", "recipient"];
+/// Fields the host writes as an operation naming a session among other parts, such as a
+/// message's id `assignment:<session>` or an activity's `Instruction council:…:<session> queued`.
+const OPERATION_FIELDS: [&str; 2] = ["operation_id", "detail"];
+/// What separates the parts of an operation.
+const ID_ENDS: [char; 4] = [':', ' ', ';', ','];
 /// Fields that are only about councils and methods.
 const COUNCIL_FIELDS: [&str; 2] = ["councils", "method_runs"];
 /// A snapshot's count of archived sessions, and of the members among them.
@@ -174,16 +181,20 @@ fn unreadable(item: &Value) -> bool {
         || Skill::deserialize(&item["skill"]).is_ok_and(Skill::is_method)
 }
 
-/// A text that holds a member's id, or an entry with such a text of its own: a member's session
-/// id, a message to or from one, or the activity of instructing one.
+/// A member's id, or an entry that names one where an entry names a session: a member's session,
+/// runtime or files, a message to or from one, or the activity of instructing one. Free text,
+/// such as a brief or a message's body, never counts.
 fn names_member(item: &Value, members: &HashSet<String>) -> bool {
-    let holds_id = |text: &str| members.iter().any(|id| text.contains(id.as_str()));
+    let is_member = |text: &str| members.contains(text);
     match item {
-        Value::String(text) => holds_id(text),
-        Value::Object(fields) => {
-            (fields.values()).any(|field| field.as_str().is_some_and(holds_id))
+        Value::String(id) => is_member(id),
+        _ => {
+            let names = |field: &&str| item[*field].as_str().is_some_and(is_member);
+            let mentions = |field: &&str| {
+                (item[*field].as_str()).is_some_and(|text| text.split(ID_ENDS).any(is_member))
+            };
+            SESSION_FIELDS.iter().any(names) || OPERATION_FIELDS.iter().any(mentions)
         }
-        _ => false,
     }
 }
 
@@ -204,7 +215,9 @@ mod tests {
             "message_revisions": {"c": 1, "member-1": 2},
             "session_order": ["c", "member-1"],
             "messages": [{"sender": "member-1", "recipient": "c"}, {"sender": null, "recipient": "member-1"}, {"sender": "c", "recipient": "i"}],
-            "tickets": [{"id": "t", "agents": ["i", "member-1"], "councils": [{"members": [{"session_id": "member-1"}]}], "method_runs": [], "attempts": []}],
+            "tickets": [{"id": "t", "agents": ["i", "member-1"], "councils": [{"members": [{"session_id": "member-1"}]}], "method_runs": [], "attempts": []},
+                // Free text that quotes a member's id names no session.
+                {"id": "u", "brief": "Ask member-1 again", "agents": []}],
             "attention": [{"session_id": "member-1", "operation_id": "leftover-process:member-1"}],
             "councils": [],
             "archived_sessions": 3,
@@ -220,7 +233,8 @@ mod tests {
                 "message_revisions": {"c": 1},
                 "session_order": ["c"],
                 "messages": [{"sender": "c", "recipient": "i"}],
-                "tickets": [{"id": "t", "agents": ["i"], "attempts": []}],
+                "tickets": [{"id": "t", "agents": ["i"], "attempts": []},
+                    {"id": "u", "brief": "Ask member-1 again", "agents": []}],
                 "attention": [{"session_id": "member-1", "operation_id": "leftover-process:member-1"}],
                 "activity": [{"session_id": "c", "detail": "t"}],
                 "archived_sessions": 1,

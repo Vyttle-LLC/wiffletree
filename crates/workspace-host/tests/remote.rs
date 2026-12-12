@@ -143,14 +143,6 @@ fn the_third_wrong_code_closes_pairing_and_an_unoffered_method_counts_no_try() {
 }
 
 /// Starts pairing by a method no host offers and returns the host's refusal.
-/// The `attention` event with `count`, as a client reads it.
-fn attention(count: usize) -> EventKind {
-    EventKind::Attention {
-        count,
-        method_questions: 0,
-    }
-}
-
 fn unoffered_start(address: &str, device: &KeyPair) -> String {
     let mut socket = raw_pair_socket(address);
     let start = PairStart {
@@ -169,6 +161,14 @@ fn unoffered_start(address: &str, device: &KeyPair) -> String {
     match serde_json::from_str::<PairReply>(&reply).unwrap() {
         PairReply::Refused { reason } => reason,
         other => panic!("{other:?}"),
+    }
+}
+
+/// The `attention` event with `count`, as a client reads it.
+fn attention(count: usize) -> EventKind {
+    EventKind::Attention {
+        count,
+        method_questions: 0,
     }
 }
 
