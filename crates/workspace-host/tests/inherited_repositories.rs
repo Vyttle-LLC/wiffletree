@@ -365,7 +365,7 @@ fn the_upgrade_keeps_what_a_project_named_or_works_in_beyond_its_space() {
         .unwrap();
     assert_eq!(leftovers, 0);
 
-    // A second open, even of a store whose version an earlier release put back, changes nothing.
+    // A second open changes nothing, whatever the version says: the rows mark the upgrade done.
     host.set_added_repositories(&empty.id, vec![tool.id.clone()])
         .unwrap();
     host.set_added_repositories(&overlap.id, vec![]).unwrap();
