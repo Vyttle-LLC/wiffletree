@@ -174,7 +174,7 @@ The bundled coordinator instructions SHALL say that it merges a ticket's pull re
 - **THEN** they name `merge_ticket` and say only the human merges into a protected branch
 
 ### Requirement: The coordinator marks a pull request ready or held
-The host SHALL offer one tool, `mark_ticket`, listed for and accepted only from the project coordinator that owns the ticket, with which it marks the ticket's pull request ready or held or withdraws the mark. The call SHALL give the number, head and base the host recorded and SHALL be refused on any other. Ready SHALL be refused, naming the rule, unless the pull request is open, is not a draft, is in no merge queue, opens into a base known to be protected with the repository's protection read from GitHub, has its latest review standing on its head, has successful checks, a known and clean merge state and no unresolved thread, has no unmerged stacked parent and no publish, change of base, merge or keeper try under way, and was itself read and saved less than 10 minutes ago with its repository's last check working. Held SHALL need a one-line reason and 1 to 8 lifts, each a watched pull request's merge or a passed re-check of one of the coordinator's own open tickets, and SHALL be refused for a lift that already happened. A mark SHALL approve and merge nothing. Its reason SHALL be in no event, message, notification or log, and a refusal SHALL tell nothing of another project's ticket but whether the named pull request merged, was closed or is watched.
+The host SHALL offer one tool, `mark_ticket`, listed for and accepted only from the project coordinator that owns the ticket, with which it marks the ticket's pull request ready or held or withdraws the mark. The call SHALL give the number, head and base the host recorded and SHALL be refused on any other. Ready SHALL be refused, naming the rule, unless the pull request is open, is not a draft, is in no merge queue, opens into a base known to be protected with the repository's protection read from GitHub, has its latest review standing on its head, has successful checks, a known and clean merge state and no unresolved thread, has no unmerged stacked parent and no publish, change of base, merge or keeper try under way, and was itself read and saved less than 10 minutes ago with its repository's last check working. Held SHALL need a one-line reason and 1 to 8 lifts, each a watched pull request's merge, a passed re-check of one of the coordinator's own open tickets or at most one hand check, and SHALL be refused for a lift that already happened. A mark SHALL approve and merge nothing. Its reason SHALL be in no event, message, notification or log, and a refusal SHALL tell nothing of another project's ticket but whether the named pull request merged, was closed or is watched.
 
 #### Scenario: An implementer marks its ticket
 - **WHEN** a ticket's implementer calls `mark_ticket`
@@ -189,15 +189,52 @@ The host SHALL offer one tool, `mark_ticket`, listed for and accepted only from 
 - **THEN** it is refused, and told to give a re-check that contains the merge
 
 ### Requirement: A mark looks again
-A mark SHALL become look again when the pull request's head or base changes, a review ends, its number changes, it ends, its ticket moves to another coordinator, or a lift happens or no longer can, and SHALL stay so until the coordinator marks it again or withdraws it. The host SHALL record a change of the ticket's own facts in the save that changes them. It SHALL wake the ticket's coordinator, unless archived, once per cause, over a restart and a full queue. A ready mark's new head that is its only untold cause SHALL instead wake when it first meets every other rule, or after 60 minutes. When a pull request into a protected base first meets every other rule and has no mark, the host SHALL wake the coordinator once per head.
+A mark SHALL become look again when the pull request's head or base changes, a review ends, its number changes, it ends, its ticket moves to another coordinator, or a lift happens or no longer can, and SHALL stay so until the coordinator marks it again or withdraws it. The host SHALL record a change of the ticket's own facts in the save that changes them. It SHALL wake the ticket's coordinator, unless archived, once per cause, over a restart and a full queue. A ready mark's new head that is its only untold cause SHALL instead wake when it first meets every other rule, or after 60 minutes. When a pull request into a protected base first meets every other rule and has no mark, the host SHALL wake the coordinator once per head. When a look was told, or the mark withdrawn, while a rule failed, the host SHALL wake the coordinator once more when the head meets every other rule, at most once per mark and head, over a restart and a full queue; a wake told while every rule holds SHALL owe no other, and a new mark SHALL end what was owed.
 
 #### Scenario: The keeper rebases a ready pull request
 - **WHEN** the PR keeper pushes a rebase of a pull request marked ready, and its checks pass
 - **THEN** it looks again from the rebase on, and its coordinator gets one message once the checks pass
 
+#### Scenario: A lift happens while checks run
+- **WHEN** what a hold waits for happens while its pull request's checks run, and they then pass
+- **THEN** its coordinator gets one message about the lift, and one when every other rule holds
+
+#### Scenario: Withdrawn while checks run
+- **WHEN** the coordinator withdraws a mark while the checks run, and they pass, fail and pass again
+- **THEN** it gets one message, the first time every other rule holds
+
 #### Scenario: The old head returns
 - **WHEN** the head moves and then returns to the marked one
 - **THEN** the mark still looks again
+
+### Requirement: A hold waits for the human's hand check
+A hand check SHALL be one line of 1 to 200 characters with a reason's refused characters. When it is a hold's only lift, the host SHALL ask the human in the Inbox, in the save that sets the mark and past any parent project, in its own words with the text escaped in the prompt and kept raw beside it, offering "It works" and "A problem". With other lifts it SHALL NOT ask. Only the human, at the host or from a device at Control, SHALL answer or dismiss it; no agent SHALL raise, close, answer or escalate it. Any answer SHALL make the mark look again and wake its coordinator once with the answer quoted, and a dismissal SHALL do so saying "dismissed, not answered". Neither SHALL approve, merge or mark anything or count as a message from the human. Whatever else makes the mark look again, a new mark, a withdrawal and archiving the coordinator SHALL withdraw the question, in the same write, after which an answer SHALL be refused. The host SHALL ask again only for a new hold. The text SHALL be in no event, message, notification or log.
+
+A host or client of v0.27.0 SHALL be able to read everything about marks and hand checks in tickets, snapshots and Inbox items, and SHALL see a hold with a hand check as held or look again, never as lifted or ready. After such a host saved or settled any of them, a later host SHALL withdraw each question no mark asks, make a hold that lost its hand check look again and wake its coordinator, and take an answer for the human's only when the host sent it on as the human's message. A lift or cause a host doesn't know SHALL be kept, SHALL count as held or look again, and SHALL make nothing unreadable. An Inbox item without a hand check SHALL be an ordinary question whatever its id.
+
+#### Scenario: A step back to v0.27.0 and forward
+- **WHEN** v0.27.0 saves a ticket whose hand check waits, and a later host starts on that store
+- **THEN** the question is withdrawn, the mark looks again, and its coordinator gets one message
+
+#### Scenario: An agent closed it on v0.27.0
+- **WHEN** a coordinator closes the question on v0.27.0 with "It works"
+- **THEN** a later host tells it that the hand check can no longer happen, and not that the human answered
+
+#### Scenario: The human answers
+- **WHEN** the human answers "It works" to a hold's hand check
+- **THEN** the mark looks again, and its coordinator gets one message quoting the answer; nothing is ready until it says so
+
+#### Scenario: The human dismisses it
+- **WHEN** the human dismisses the question
+- **THEN** the mark looks again, and its coordinator is told once that it was dismissed, not answered
+
+#### Scenario: The head moves first
+- **WHEN** the head moves while the question waits
+- **THEN** it is withdrawn in the same write, and an answer is refused as stale
+
+#### Scenario: It waits for a merge too
+- **WHEN** a hold waits for a merge and a hand check
+- **THEN** nothing is asked until the coordinator holds again for the hand check alone
 
 ### Requirement: The host answers whether a pull request waits for the human
 The snapshot SHALL list each unarchived project's open pull request that opens into a protected base, whose base's protection is not known, or that has a mark, accepted and closed tickets included, with one answer: look again; held; unknown, when its read or the repository's protection is not known; not yet, with the first rule that fails; not said; or ready. No answer SHALL be ready when a fact a rule needs is missing. `merge_ticket` SHALL be refused while the mark is held or look again, at each check up to just before the merge is sent, and a hold SHALL withdraw a merge that waits.

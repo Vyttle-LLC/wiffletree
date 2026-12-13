@@ -834,6 +834,9 @@ pub struct Attention {
     /// What a coordinator's repository request asks for; see `is_repository_request`.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub repository_request: Option<RepositoryRequest>,
+    /// What the human is to try by hand; see `is_hand_check`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub hand_check: Option<HandCheck>,
     /// Where the item waits. An item from a store older than parent projects is the human's.
     #[serde(default, skip_serializing_if = "QuestionRoute::is_direct")]
     pub route: QuestionRoute,
@@ -901,6 +904,19 @@ impl Attention {
     /// A coordinator's `set_ticket_base` retarget waiting for the human's approval.
     pub fn is_retarget(&self) -> bool {
         self.operation_id.starts_with(RETARGET_PREFIX)
+    }
+    /// A hold's question to the human, which any answer lifts and none approves anything with.
+    /// Its id alone makes none: v0.27.0 let an agent's own question have one under that prefix.
+    pub fn is_hand_check(&self) -> bool {
+        self.hand_check.is_some()
+    }
+    /// The prompt's first line, to draw as plain text. A hand check's prompt is escaped for
+    /// Markdown, so its line is made from the text it keeps as given.
+    pub fn first_line(&self) -> String {
+        match &self.hand_check {
+            Some(check) => format!("Try #{} by hand: {}", check.number, check.text),
+            None => self.prompt.lines().next().unwrap_or_default().to_owned(),
+        }
     }
     /// A step of a ticket's publish request waiting for the human's approval.
     pub fn is_publish(&self) -> bool {
@@ -2413,7 +2429,8 @@ pub struct Ticket {
     /// the ticket keeps the stored one and adds what makes it look again.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub merge_word: Option<MergeWord>,
-    /// Where the coordinator last gave or took back its word, so it is not asked there.
+    /// Where the coordinator last gave or took back its word, so it is asked there only when
+    /// `wake_when_met`.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub word_head: Option<WordHead>,
     /// The councils convened on the ticket, oldest first. No council's result accepts,
@@ -3244,6 +3261,9 @@ pub const REPOSITORY_REQUEST_PREFIX: &str = "repository:";
 /// The id prefix of the Inbox item that asks whether a project allows UI evaluators, and of the
 /// messages about evaluator runs. Only the host creates either.
 pub const EVALUATION_PREFIX: &str = "evaluation:";
+/// The id prefix of the Inbox item that asks for a hold's hand check. Only the host creates one, but
+/// for an agent's own question that v0.27.0 let have it; see `Attention::is_hand_check`.
+pub const HAND_CHECK_PREFIX: &str = "hand-check:";
 /// The id prefix of the Inbox item for a parked provider permission.
 pub const PERMISSION_PREFIX: &str = "permission:";
 /// The id prefix of the notices about the processes an agent left running and the ones the
@@ -4136,7 +4156,7 @@ pub enum Command {
         id: String,
         answer: String,
     },
-    /// Clears a question from the inbox without answering or waking its asker.
+    /// Clears a question from the inbox without answering it or, except for a hand check, waking its asker.
     DismissAttention {
         id: String,
     },

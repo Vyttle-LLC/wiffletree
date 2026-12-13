@@ -175,7 +175,7 @@ The level is read from the store for every command, so a change at the host appl
 
 A pull request's read time in the snapshot is by the host's clock, so a device compares it with the host's time or treats one in the future as unknown. A pass that renews it sends no event: a device takes a new snapshot while it shows one. `docs/host-protocol.md` has the fields, under "Pull request reads"; a view-only device reads them too, and an older host leaves them out.
 
-`pull_request_answers` has the host's answer for each, under "Marks and answers" there. A device shows it and works out nothing but whether it is connected: without a connection it shows no `ready`. No command sets a mark, for a control device either, and a reason is never in a notification.
+`pull_request_answers` has the host's answer for each, under "Marks and answers" there. A device shows it and works out nothing but whether it is connected: without a connection it shows no `ready`. No command sets a mark, for a control device either, and a reason is never in a notification. A hold's hand check is an Inbox question with `hand_check`: show its `text` as plain text, never as Markdown or in a notification. A device answers or dismisses it as any question, which needs Control and approves nothing.
 
 Control devices can still stop agents' turns, as the human at the host can.
 

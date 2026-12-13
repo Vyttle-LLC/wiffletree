@@ -600,6 +600,137 @@ fn view_only_reads_but_refuses_a_send_and_stores_nothing() {
 }
 
 #[test]
+fn a_control_device_cannot_call_mark_ticket() {
+    let studio = Studio::start(0);
+    studio.on();
+    let device = KeyPair::generate().unwrap();
+    studio.pair(&device, "iPhone");
+    let mut client = studio.connect(&device).unwrap();
+    let arguments = serde_json::json!({"ticket_id": "t", "word": "ready", "number": 4,
+        "head": "h", "base": "main"});
+    let coordinator = &studio.coordinator;
+    for command in [
+        serde_json::json!({"type": "mark_ticket", "ticket_id": "t", "word": "ready"}),
+        serde_json::json!({"type": "tool", "token": coordinator, "name": "mark_ticket",
+            "args": arguments}),
+        serde_json::json!({"type": "agent_tool", "session_id": coordinator,
+            "name": "mark_ticket", "arguments": arguments}),
+    ] {
+        let call = serde_json::json!({"version": 2, "id": "x", "command": command});
+        client.socket.send(&call).unwrap();
+        let answer: Value = client.socket.receive().unwrap();
+        let error = answer["error"].as_str().unwrap();
+        assert!(
+            error.starts_with("Invalid command: unknown variant"),
+            "{error}"
+        );
+    }
+}
+
+#[test]
+fn only_a_device_at_control_settles_a_hand_check() {
+    let studio = Studio::start(0);
+    let coordinator = studio.coordinator.clone();
+    let Studio { data, service, .. } = studio;
+    drop(service);
+    let mut host = workspace_host::Host::open_set_up(data.path()).unwrap();
+    let project = host.session(&coordinator).unwrap().project_id;
+    let ids: Vec<String> = ["hand-check:t1:w", "hand-check:t2:w"]
+        .map(|operation| {
+            let raised = host.request_attention(&coordinator, "local", operation, "Try it", &[]);
+            raised.unwrap().id
+        })
+        .into();
+    drop(host);
+    // Each is asked by its ticket's mark, or the start would withdraw it.
+    let db = rusqlite::Connection::open(data.path().join("workspace.sqlite3")).unwrap();
+    for (ticket, id) in ["t1", "t2"].iter().zip(&ids) {
+        let pr = serde_json::json!({"number": 4, "url": "", "state": "open", "draft": false,
+            "base": "main", "head": "h", "merge_state": "clean", "checks": "success",
+            "unresolved_threads": 0, "comments": {}});
+        let word = serde_json::json!({"id": "w", "kind": "held", "number": 4, "head": "h",
+            "base": "main", "reason": "It waits", "at": 1, "hand_check": "Try it"});
+        let row = serde_json::json!({"id": ticket, "project_id": project,
+            "coordinator_id": coordinator, "repository_id": "r", "title": "T", "brief": "",
+            "worktree": "", "branch": "", "state": "closed", "pull_request": pr,
+            "merge_word": word});
+        let insert = "INSERT INTO tickets (id,coordinator_id,data) VALUES (?1,?2,?3)";
+        db.execute(insert, [*ticket, &coordinator, &row.to_string()])
+            .unwrap();
+        let check = serde_json::json!({"ticket_id": ticket, "number": 4, "head": "h",
+            "base": "main", "text": "Try it"});
+        let set = "UPDATE attention SET data=json_set(data,'$.hand_check',json(?2)) WHERE id=?1";
+        db.execute(set, [id, &check.to_string()]).unwrap();
+    }
+    drop(db);
+    let studio = Studio::from(data, 0, coordinator.clone());
+    studio.on();
+    let device = KeyPair::generate().unwrap();
+    studio.pair(&device, "iPhone");
+    let settles = || {
+        let answer = Command::ResolveAttention {
+            id: ids[0].clone(),
+            answer: "It works".into(),
+        };
+        let dismiss = Command::DismissAttention { id: ids[1].clone() };
+        [answer, dismiss]
+    };
+    // The hand checks that wait, by their data.
+    let open = |studio: &Studio| {
+        let snapshot = studio.host(Command::Snapshot).unwrap();
+        let items: Vec<Attention> = serde_json::from_value(snapshot["attention"].clone()).unwrap();
+        (items.iter())
+            .filter(|item| ids.contains(&item.id) && item.hand_check.is_some())
+            .count()
+    };
+    let messages = |studio: &Studio| -> Vec<Message> {
+        let read = Command::Messages {
+            session_id: coordinator.clone(),
+            before: None,
+            limit: 50,
+        };
+        serde_json::from_value(studio.host(read).unwrap()).unwrap()
+    };
+    assert_eq!(open(&studio), 2);
+    studio.level(&device, AccessLevel::ViewOnly);
+    let mut client = studio.connect(&device).unwrap();
+    for command in settles() {
+        let refused = client.call(command).unwrap_err();
+        assert!(refused.starts_with("View only"), "{refused}");
+    }
+    // Not paired at all, and no longer paired.
+    let stranger = KeyPair::generate().unwrap();
+    assert!(studio.connect(&stranger).is_err());
+    let removed = KeyPair::generate().unwrap();
+    studio.pair(&removed, "iPad");
+    let mut gone = studio.connect(&removed).unwrap();
+    let device_id = removed.id();
+    (studio.host(Command::RemoveDevice { device_id })).unwrap();
+    for command in settles() {
+        let request = serde_json::json!({"version": 2, "id": "x", "command": command});
+        let _ = gone.socket.send(&request);
+        assert!(gone.socket.receive::<Value>().is_err());
+    }
+    assert_eq!(open(&studio), 2);
+    assert!(messages(&studio).is_empty());
+    studio.level(&device, AccessLevel::Control);
+    let mut client = studio.connect(&device).unwrap();
+    for command in settles() {
+        client.call(command).unwrap();
+    }
+    assert_eq!(open(&studio), 0);
+    // Settled as hand checks: the mark's wake tells of each, and nothing else does.
+    let told = messages(&studio);
+    let by = |ticket: &str| {
+        let id = format!("pr:{ticket}:look:w:1");
+        &told.iter().find(|m| m.id == id).unwrap().body
+    };
+    assert!(by("t1").contains("answered its hand check: \"It works\""));
+    assert!(by("t2").contains("dismissed, not answered"));
+    assert!(told.iter().all(|m| !m.id.starts_with("answer:")));
+}
+
+#[test]
 fn no_remote_device_can_grant_access_or_stop_the_host() {
     let studio = Studio::start(0);
     studio.on();

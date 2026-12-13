@@ -4,11 +4,11 @@ CREATE TABLE IF NOT EXISTS tickets (id TEXT PRIMARY KEY, coordinator_id TEXT NOT
 CREATE TABLE IF NOT EXISTS provider_runs (id TEXT PRIMARY KEY, session_id TEXT NOT NULL REFERENCES sessions(id), messages TEXT NOT NULL, started_at INTEGER NOT NULL, finished_at INTEGER, outcome TEXT, detail TEXT);
 CREATE INDEX IF NOT EXISTS tickets_coordinator ON tickets(coordinator_id);
 -- The snapshot reads open tickets and unarchived sessions, the archive the others.
+CREATE INDEX IF NOT EXISTS tickets_state ON tickets(json_extract(data,'$.state'));
+CREATE INDEX IF NOT EXISTS sessions_archived ON sessions(coalesce(json_extract(data,'$.archived'),0));
 -- What a sweep of the marks reads: the open pull requests, and one that a hold waits for.
 CREATE INDEX IF NOT EXISTS tickets_pull_request ON tickets(json_extract(data,'$.pull_request.state'));
 CREATE INDEX IF NOT EXISTS tickets_pull_request_number ON tickets(json_extract(data,'$.pull_request.number'));
-CREATE INDEX IF NOT EXISTS tickets_state ON tickets(json_extract(data,'$.state'));
-CREATE INDEX IF NOT EXISTS sessions_archived ON sessions(coalesce(json_extract(data,'$.archived'),0));
 -- Each turn start counts the session's runs since its parent's last message.
 CREATE INDEX IF NOT EXISTS provider_runs_session_started ON provider_runs(session_id, started_at);
 -- The id clients know this host by.

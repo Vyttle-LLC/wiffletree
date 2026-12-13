@@ -180,6 +180,9 @@ fn retire(db: &Connection, sessions: &[Session], retired: &Session) -> Result<()
         .collect::<rusqlite::Result<_>>()?;
     for mut attention in open {
         attention.answer = Some("Denied: coordinator migrated".into());
+        if let Some(check) = &mut attention.hand_check {
+            check.unanswered = Some(Unanswered::Withdrawn);
+        }
         db.execute(
             "UPDATE attention SET data=?2 WHERE id=?1",
             params![attention.id, encode(&attention)?],

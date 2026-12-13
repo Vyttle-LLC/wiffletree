@@ -188,6 +188,7 @@ fn card(
         options: options.iter().map(|option| (*option).to_owned()).collect(),
         answer: None,
         repository_request: None,
+        hand_check: None,
         route: QuestionRoute::Human,
     };
     db.execute(

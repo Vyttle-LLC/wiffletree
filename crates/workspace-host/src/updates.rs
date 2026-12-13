@@ -111,7 +111,11 @@ impl Host {
         let questions = (self.open_attention(&coordinator.project_id)?.into_iter())
             .filter(|item| !is_check_in(&item.operation_id))
             .map(|item| {
-                let prompt = item.prompt.lines().next().unwrap_or_default().to_owned();
+                // A hand check's is the coordinator's own text, which only the Inbox shows.
+                let prompt = match &item.hand_check {
+                    Some(check) => format!("Try #{} by hand", check.number),
+                    None => item.prompt.lines().next().unwrap_or_default().to_owned(),
+                };
                 (item.id, prompt)
             })
             .collect();
@@ -497,6 +501,24 @@ mod tests {
         assert_eq!(
             changed(reply(&mut f, &input, false)),
             ["New question for you: Ship it?"]
+        );
+        // A hand check's text is the coordinator's own.
+        let mut item = (f.host)
+            .request_attention(&coordinator, "local", "hand-check:t:w", "Try SECRET", &[])
+            .unwrap();
+        item.hand_check = Some(HandCheck {
+            ticket_id: "t".into(),
+            number: 12,
+            head: "h".into(),
+            base: "main".into(),
+            text: "SECRET".into(),
+            unanswered: None,
+        });
+        f.host.save_attention(&item).unwrap();
+        let input = check_in(&mut f);
+        assert_eq!(
+            changed(reply(&mut f, &input, false)),
+            ["New question for you: Try #12 by hand"]
         );
         // An agent stopped, and one that started.
         let implementer = f.implementer.clone();
