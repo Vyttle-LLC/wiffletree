@@ -1,10 +1,15 @@
 //! Face ID for Control on the host: what this host allowed, sealed under a key only it derives,
-//! and setup. Nothing here checks a device's change yet, and no device is refused anything by it.
+//! setup, which connections are checked, and the switch that asks for it.
+pub(crate) mod checks;
+pub(crate) mod class;
 pub(crate) mod store;
+pub mod switch;
 
 use crate::remote::{devices::Device, setup::Setups};
 use anyhow::Result;
+use checks::Checks;
 use std::collections::HashSet;
+use switch::Switch;
 use workspace_core::{CONTROL_SETUP_LABEL, Command, pairing::KeyPair};
 
 /// What Control's tags are for, and nothing else is.
@@ -13,7 +18,7 @@ const STORE_LABEL: &str = "wiffletree-control-store-v1";
 /// How Face ID for Control runs, which a test replaces.
 #[derive(Clone)]
 pub struct Options {
-    /// Off, nothing is set up or given.
+    /// Off, nothing is set up or given. It decides nothing about the check.
     pub available: bool,
 }
 impl Default for Options {
@@ -27,6 +32,8 @@ impl Default for Options {
 pub(crate) struct Control {
     pub(crate) options: Options,
     pub(crate) setups: Setups,
+    pub(crate) checks: Checks,
+    pub(crate) switch: Switch,
     /// What the store holds that this host did not allow and has said so, by its content.
     pub(crate) not_allowed: HashSet<Vec<u8>>,
     /// How many more than are listed it last found.
@@ -37,24 +44,16 @@ impl Control {
         Self {
             options,
             setups: Setups::new(CONTROL_SETUP_LABEL),
+            checks: Checks::default(),
+            switch: Switch::default(),
             not_allowed: HashSet::new(),
             not_allowed_more: 0,
         }
     }
-    /// Refuses what this build does not do: giving, where releases do not, and the switch and the
-    /// check, which no build has yet.
+    /// Refuses what gives, where releases do not.
     pub(crate) fn refuse_if_unavailable(&self, command: &Command) -> Result<()> {
-        let not_built = matches!(
-            command,
-            Command::ControlSetRequired { .. }
-                | Command::ControlNonce
-                | Command::ControlCheck { .. }
-                | Command::ControlResume { .. }
-                | Command::ControlRecover { .. }
-                | Command::ControlForget
-        );
         anyhow::ensure!(
-            !not_built && (self.options.available || !command.sets_control_up()),
+            self.options.available || !command.sets_control_up(),
             workspace_core::CONTROL_UNAVAILABLE
         );
         Ok(())

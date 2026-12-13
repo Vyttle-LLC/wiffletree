@@ -1,6 +1,6 @@
 ## Context
 
-[contract.md](contract.md) is the wire contract. This is why it is so, what each choice costs, what it does not stop, and where the approved design was wrong about the code. Everything about code that exists is at `6dc0f91c` (#320, #321 and #322) and has an `[E…]` in the [evidence table](#evidence). Of Control, H1 is built.
+[contract.md](contract.md) is the wire contract. This is why it is so, what each choice costs, what it does not stop, and where the approved design was wrong about the code. Everything about code that exists is at `6dc0f91c` (#320, #321 and #322) and has an `[E…]` in the [evidence table](#evidence). Of Control, H1 and H2 are built.
 
 The design it carries out is in the project's folder (`design.md`, `appendix.md`, `pending.md`, 28 and 29 Nov 2026).
 
@@ -17,7 +17,7 @@ Each has its cost and what it does not stop. Michael decided the open ones on 29
   - *What follows for the host's key, as it is today and not because of this:* by what was seen, any program running as the user may overwrite or delete the item that holds it. The host then has an error and no remote access, or, when it is gone, makes a new key at its next start [E20], and every device refuses that: **every pairing is lost**. This feature never writes that item, and neither adds to that nor takes from it.
   - *Why a row:* it can be built and tested with what there is. What it cannot do follows from where it is: after every Control row is deleted, the store is the same as one that never used Control, and after an older one is put back, it is a state the host really had. No rule that reads only the store tells either from the truth. A number in the key rows' tags that refuses an older "off" beside newer keys only moves the problem to putting back, or deleting, both. A file that only an administrator can write would hold, and needs a privileged helper. Michael did not choose that.
   - *Cost:* Allow and an exemption fail if the row cannot be written, and so do the deletes when there is none. A false "on", new lockouts and a new note (contract section 10; lockouts 19, 19a, 19b and what is new in 18). A phone that shows false warnings after a restored backup.
-  - *Does not stop:* the eight ways off of contract section 10, the one list of them. And the phone's warning stops nothing.
+  - *Does not stop:* the ways off of contract section 10 that are still open, the one list of them. And the phone's warning stops nothing.
   - *Off works even if the store refuses it*, in memory and until the restart. Otherwise a damaged page or a program's trigger could lock every device to reading for good, with the human at the Mac clicking. The restart falls back to on, which is the safe side.
   - *H1 writes the row and never acts on it.* It has no check, so it has no switch to act on, and what reads the row comes with the check in H2's one merge. It writes the first `not_required`, so that the update to H2 can't switch it on while the row and the host's key are as they were, and changes no row that is there. *Cost:* H1 on a store whose row says required is open, as any older build is (way 7).
 
@@ -64,7 +64,7 @@ What stops each, and what is left, in plain words. "As the user" means a program
 | A person in the network | Pinned TLS, as today | Nothing new |
 | A row for a key, exemption or code written or copied into the store | Its tag | A row that was valid once, put back: a key needs its face; an exemption and a code, spent or not, need none |
 | The switch's row edited, damaged or deleted by itself | Its tag; and none, beside a tagged key or exemption, is on | A false on. Deleted where none is left: off (way 5) |
-| A program on the Mac, or damage, turns the switch off by one of ways 1 to 6 of contract section 10, the one list of them: an older row or store, or the row gone with nothing left beside it | **Nothing** | Off from the next start: **every Control device has full Control with no face.** No note of the switch at the Mac, and nothing there need look different, since what was taken out can be put back. The phone may say that it is off or older, afterwards and perhaps never |
+| A program on the Mac, or damage, turns the switch off by one of ways 1 to 5 of contract section 10, the one list of them: an older row or store, or the row gone with nothing left beside it | **Nothing** | Off from the next start: **every Control device has full Control with no face.** No note of the switch at the Mac, and nothing there need look different, since what was taken out can be put back. The phone may say that it is off or older, afterwards and perhaps never |
 | An older build, H1 among them, started on that data (way 7) | **Nothing** | Everything open while it runs. The phone, if it saw the switch on, says that the host doesn't offer Face ID now |
 | The Mac's own commands given by a program (way 8) | **Nothing** | Off, with the note `required_off` |
 | Off, something done, and today's row put back before the phone asks | **Nothing** | No trace on the phone |
@@ -72,7 +72,7 @@ What stops each, and what is left, in plain words. "As the user" means a program
 | The phone's warning taken for a lock, or its silence for proof | Its words (contract section 13) | It stops nothing |
 | The level changed in the store | It gives nothing with the switch on (decision 3) | With it off, everything, as today |
 | The pairing key swapped in the store | Refused at sign-in (decision 4) | Nothing; a new row has no key |
-| A delete undone or ignored by a database trigger | **Nothing**, but that the check and token in memory end. The delete reports no error, so nothing is denied and no note is made | The stored row, at once: a key needs its face, an exemption and an unused code need none |
+| A delete of a key or exemption undone or ignored by a database trigger | **Nothing**, but that the check and token in memory end. The delete reports no error, so nothing is denied and no note is made | The stored row, at once: a key needs its face, an exemption and an unused code need none |
 | A store whose reads or writes fail | Memory first, then refused | A key needs its face after a restart; an exemption needs none |
 | As the user: edits messages and tickets, runs agents, drives the app, draws over the card, captures the code, edits the store, reads, overwrites or deletes the host key's Keychain item, reads the host's memory, runs the host at the same folder | **Nothing** | **Everything.** Face ID for Control does not limit programs on the Mac |
 | As the user: plants or damages a code's tag | It recovers nothing | `code_made` says there is a code, and the switch may go on with none that works: a lockout, not a way in |
@@ -127,7 +127,7 @@ The order in which things fail keeps these true: access that is **given** (Allow
 
 | The design or appendix says | It is | Now |
 | --- | --- | --- |
-| 205 commands: 49, 145 and 11 | 228: 49, 145, 22, and 12 of Terminal's own | contract section 12 |
+| 205 commands: 49, 145 and 11 | 235: 50, 151, 22, and 12 of Terminal's own | contract section 12 |
 | "The actor is told the device but not the connection" (S2) | #320 passes the connection [E26] | no new ids are needed |
 | `set_device_level` and `remove_device` write the store first; H2 reverses them (S20) | #320 reversed them [E24] | H2 adds Control's part |
 | After a failed write "the stored key could be checked again on a new connection, until the write succeeds" | Terminal fails closed in memory until saved or restarted [E6, E25] | Control does the same: a level counts as View only, a row as unpaired, and a key or exemption denies Control |
@@ -161,7 +161,7 @@ On 29 Nov 2026. Nothing waits for an answer.
 
 1. **The switch is a row in the store, sealed with the tag, with a warning on the phone** (decision 2). First decided, the same day, was the host key's Keychain item, because anyone who can write the store could put a row back to off; it was to come back if H1's first test failed. It failed: on hosted macOS 15 a program not on the item's list overwrote and deleted an item made as the host key's is. What that run did and did not show is in decision 2. Michael chose the row, knowing and **accepting** ways off 1, 2, 3 and 7 of contract section 10, that a program that edits the store is not stopped, that a false on is possible, and that the phone's warning comes after and may never come. **Told to Michael by the coordinator on 29 Nov 2026**, as found while this was written: ways 4 and 6, and way 5, which needs no program, since damage that loses the one row is enough once the last key and exemption are gone.
 2. **A recovery code is required** before the switch can go on, for at least one device whose key is in force. There is no Skip. A code spent or deleted later never turns the switch off or blocks a check; the Mac and the phone say that there is none and how to make one. Contract sections 8 and 10.
-3. **A release may have terminals once the check is built in.** It is not tied to the switch being on.
+3. **A release may have terminals once the check is built in.** It is not tied to the switch being on. A release that carries Face ID for Control must exist first, and Michael was then asked again, about that change by itself, and said yes (contract section 11).
 4. **The Inbox notes** a key allowed, a device exempted, and the switch turned off, beside the recovery, with the same wire kinds, dismissal at the Mac only, and `Hello` rule.
 5. **A command held back for a checkout runs after the 5 minutes,** with no upper time limit, unless the device was revoked meanwhile.
 6. **Accepted:** an exemption whose deletion was not saved counts again after a restart, with no face. A trigger that undoes the deletion without an error makes it count at once, with no note.
@@ -172,10 +172,9 @@ Some places of the approved screens no longer match this. Tasks 3.4 and 5.4 list
 ## Not verified
 
 - **The Keychain item's test** was not run or repeated for this revision; what it showed is as H1's implementer recorded it, and what it did not show is in decision 2. Nothing here depends on it any more.
-- **The row's rules**, which are not built. That a replaced device's row cascades, that a dropped table takes its triggers, that a rollback brings it back, and that a table cannot be dropped in a view's place were tried on an in-memory SQLite, not in the host. Such a view, or a page that cannot be read, is lockout 19a.
-- **An older build on a newer store**: from its code, which knows no such table, and not from a run. H2 runs it by hand, with a `key` option.
+- **A page of the store that cannot be read**, which is lockout 19a: tried as a view, another table and columns that fail to read, not as a damaged file.
+- **An older build on a newer store** was run by hand, with a `key` option, at `6dc0f91c` and at H1's merge: way 7 as written. The signed app's own update was not.
 - **Anything on an iPhone**: prompts, the key's death at a change of faces or an added appearance, the Enclave, `ContinuousClock` over a suspension. A3's checklist.
-- **The host's code for Control**, which does not exist. The vectors were made and checked outside it.
 - **The iPhone app's code** was not read for this; what it sends is from the appendix, at the app's commits named there.
 - **The 137 `Change` commands** were counted and classified by the table, not each read for what it does. The reads were read in part: those that start a provider, `git` or `gh`.
 - **The desktop's list** of what it sends by itself is from searching its calls, and is not proven complete. H3 checks it against every caller.

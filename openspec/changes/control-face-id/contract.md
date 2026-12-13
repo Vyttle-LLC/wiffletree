@@ -2,7 +2,7 @@
 
 What the host (H1, H2, H3) and the iPhone (K1, A2) both build against. It wins over the approved design where they differ. Revision 2, 29 Nov 2026: the switch is a sealed row in the store, and no longer in the Keychain. Change it only through the coordinator, so that both sides hear.
 
-`[E12]` names a line of the evidence table in `openspec/changes/control-face-id/design.md` of the wiffletree repository, which quotes the host's code at `6dc0f91c`. "The host" is the Mac's `wiffletree-host`. "The device" is a paired device. **H1 is built: the store, setup, the recovery code's storing and the sealed row. The check and the switch are not.** A statement about code that exists has an `[E…]`; every other statement is what must be built.
+`[E12]` names a line of the evidence table in `openspec/changes/control-face-id/design.md` of the wiffletree repository, which quotes the host's code at `6dc0f91c`. "The host" is the Mac's `wiffletree-host`. "The device" is a paired device. **H1 and H2 are built: the store, setup, the recovery code, the sealed row, the check and the switch. The Mac's screens and the iPhone's part are not.** A statement about code that exists has an `[E…]`; every other statement is what must be built.
 
 ## 1. What it is
 
@@ -115,7 +115,7 @@ All need Control, from any network. None needs a check unless it says so. While 
 
 **One checked connection for each device.** A success, by signature or token, moves the mark to this connection: the device's other connections are no longer checked. Two connections of one device are never both checked.
 
-**The resume token** is 32 random bytes, one for each device, in memory only on both sides, compared in constant time. `control_resume` moves the mark and returns the same token; it extends nothing. A new check replaces it. It is dead at its 5 minutes, at the host's stop, and at everything in section 7. A token of another device is as wrong as a made-up one.
+**The resume token** is 32 random bytes, one for each device, in memory only on both sides, compared in constant time. `control_resume` moves the mark and returns the same token; it extends nothing. It needs the device's key in force, as a check does: without it the answer is `face_id_needed`, and the mark and token stay as they are. A new check replaces it. It is dead at its 5 minutes, at the host's stop, and at everything in section 7. A token of another device is as wrong as a made-up one.
 
 **Fixed.** No command, resume or read extends it. The face may be up to 60 s older than the check, the nonce's life, so a change the host runs when it comes is at most 6 minutes after the face, not 5. **A command held back for a checkout has no upper time limit**: it runs when the checkout ends, however long that takes (below).
 
@@ -133,7 +133,7 @@ All need Control, from any network. None needs a check unless it says so. While 
 | Remote access goes off while a command waits, and may be on again by the time it is run | Refused, the checked and the exempt alike: off closed its connection. Remote access being on is not enough to ask. Terminal asks both [E29]; today an ordinary command is asked neither |
 | `face_id_needed` comes for a command the phone thought was covered | One prompt, one resend. It was refused before it did anything, so the resend is the first that can |
 
-**A command that waits for a checkout.** The host today puts a command back when it would touch a ticket whose checkout is being moved, and runs it later **as the host's own, with the device forgotten** [E10]. H2 keeps the device and a number the host raises with every revocation of it, and checks that number again before it runs. Revoked: refused. Only the 5 minutes ended meanwhile, or its connection closed, by the device, by a drop or by the host to make room [E28]: it runs, since the person tapped and was checked. **Nothing limits how long it may have waited.** Turning remote access off raises every device's number, so it is refused then, also once it is on again. (Item 5 of "Decided by Michael" in `openspec/changes/control-face-id/design.md` of the wiffletree repository.)
+**A command that waits for a checkout.** The host today puts a command back when it would touch a ticket whose checkout is being moved, and runs it later **as the host's own, with the device forgotten** [E10]. H2 keeps the device and a number the host raises with every revocation of it, and checks that number again before it runs. Revoked: refused. Only the 5 minutes ended meanwhile, or its connection closed, by the device, by a drop or by the host to make room [E28]: it runs, since the person tapped and was checked. **Nothing limits how long it may have waited.** Turning remote access off raises every device's number, so it is refused then, also once it is on again. The number is compared whatever the switch says. That, and section 7's denied level and denied row, are the only changes of today's answers to a command while the switch is off. (Item 5 of "Decided by Michael" in `openspec/changes/control-face-id/design.md` of the wiffletree repository.)
 
 **After a lost reply.** Which is not a refusal: the command may have run. The phone sends again by itself only what the first two rows name. After any other it reads again, and the person decides.
 
@@ -148,7 +148,7 @@ All need Control, from any network. None needs a check unless it says so. While 
 
 The frame's `id` only matches a reply to its request. The host keeps nothing by it.
 
-**What has already started** stays started: a message stored, an agent woken, a publish begun. A revocation stops the next command, never the last.
+**What has already started** stays started: a message stored, an agent woken, a publish begun. A revocation stops the next command, never the last. **So does what a command has begun and the host finishes by itself:** the second part of creating a ticket, of a publish the human approved, of adopting a settings repository, of moved storage (`StorageStaged`) and of reading the installed skills again is done, though the device was removed or set to View only meanwhile, or the switch went on. One that was held back for a checkout is the same once it has run.
 
 ## 6. Setting up
 
@@ -194,13 +194,13 @@ Every one of these takes access away, and acts **on memory first, then on the st
 
 **A key allowed or recovered in place of one** takes nothing away that a failure must keep away. The device's check, token and nonces end in memory first, and its revocation number rises. Then one write replaces the key and removes the code. **If it fails, nothing is denied and nothing is tried again by itself:** the old key stays in force and its code unspent, the answer says it failed, and the phone checks with the old key or the human begins again.
 
-**When a write of the table fails.** What that write would have removed stays denied **in memory** until the same change is saved or the host restarts. A denied key: no check, resume, recovery, setup or Allow. A denied exemption denies Control as a denied key does, so the device is not exempt and, with a key or without, has no check, resume, recovery, setup or Allow, until the same end of the exemption is saved or the host restarts. A denied level counts as View only for **every** command, and a denied row as unpaired, at sign-in too. The host tries again every 5 s, says in the answer that access is refused only until it restarts, and records and notes it once. This is Terminal's rule [E6] made to cover Control: today Terminal alone is denied, and such a device could reconnect and give every other Control command [E11].
+**When a write of the table fails.** What that write would have removed stays denied **in memory** until the same change is saved or the host restarts. A denied key: no check, resume, recovery, setup or Allow. A denied exemption denies Control as a denied key does, so the device is not exempt and, with a key or without, has no check, resume, recovery, setup or Allow, until the same end of the exemption is saved or the host restarts. A denied level counts as View only for **every** command, and a denied row as unpaired, at sign-in too. So a device whose level is denied cannot give up its own Terminal key either: that is done at the Mac. The host tries again every 5 s, says in the answer that access is refused only until it restarts, and records and notes it once. This is Terminal's rule [E6] made to cover Control: today Terminal alone is denied, and such a device could reconnect and give every other Control command [E11].
 
 **A write that reports success is believed.** A trigger that puts a deleted row back, or ignores the delete, raises no error: nothing is denied, no note is made, and the row counts again **at once, in the same run**, a key with its face and an exemption with none. The check and token in memory have still ended. Terminal has the same limit, and says so. Only the host's memory would know better, and it is not asked to.
 
 **What each denial denies.** A level: what View only is refused, Terminal and Control alike; it still signs in and reads. A row: everything, the sign-in too. A Control key or exemption: Control only. A Terminal key or network: Terminal only, or any Control device could take Control away from another with `terminal_turn_off` while the store fails. Today's `denies` asks only whether the device has any [E11], so it must not be reused as it is.
 
-**What drops a denial.** The same change saved, or the host restarting. Setting the level to Control, once stored, drops a denied level and row and **not** a denied key or exemption, as Terminal's code does with its key [E24]. That is why Remove deletes or denies the key and the exemption by themselves first: were only the row denied, setting Control after a failed Remove would bring the exemption and the code back. Pairing again drops all of them, and only by having deleted them.
+**What drops a denial.** The same change saved, or the host restarting. A device's row that is gone counts as the row's change saved, and as that of its key and exemption only where they are no longer stored: a program can take the row alone and put it back. What could not be taken while the row was gone is denied just the same. **A key or exemption that is also gone from the store counts as saved,** whatever deleted it: a program that deletes it and puts it back, not only a trigger, makes it count again at once. Where the store could not say whether there was one, the denial and its note are made and no `forgotten` or `exemption_ended` is recorded. The delete that the host's later try makes, once the table can be read, is not recorded in the history either. Setting the level to Control, once stored, drops a denied level and row and **not** a denied key or exemption, as Terminal's code does with its key [E24]. That is why Remove deletes or denies the key and the exemption by themselves first: were only the row denied, setting Control after a failed Remove would bring the exemption and the code back. Pairing again drops all of them, and only by having deleted them.
 
 **After a restart the stored row decides.** What was not saved is not known to the next host. A key still stored could then be checked again, with its face. **An exemption still stored needs no face.** The note says so; the person removes the device or repeats the change.
 
@@ -237,7 +237,7 @@ A refused command answers the ordinary response with `"result": null`, `error`, 
 | --- | --- | --- |
 | Needs a check; the device's key is in force; not checked | `Face ID is needed for this on <host>` | `face_id_needed` |
 | Needs a check; the device has no key in force, a denied one among them (section 4) | `<host> needs Face ID for this, and this device isn't set up for it. Set it up on <host>` | `face_id_not_set_up` |
-| The store could not be read to tell which | the read's own error | none |
+| The store could not be read to tell which | the read's own error; `list_folder`, which may then be no exempt device's, is answered as View only is | none |
 | `control_forget`, not checked, with and without a key | as the first two | as the first two |
 | `control_nonce`, no key | as the second | `face_id_not_set_up` |
 | Wrong recovery code | `That recovery code doesn't work` | none |
@@ -287,14 +287,14 @@ On the local socket, with the app's credential, and refused to every device with
 
 The table `control_switch` has one row: `id` 1, `state` (text, `required` or `not_required`), `number` (blob, 8 bytes big-endian, 1 or more), `change` (blob, 16 random bytes) and `tag` (blob, 32 bytes, section 2). A row is *good* when it is the only one, each value has exactly that type and length, and its tag fits; the same bytes as text where a blob is meant are not. The host key's Keychain item is never written for this, or changed at all. Why the switch is here is decision 2 in `openspec/changes/control-face-id/design.md` of the wiffletree repository.
 
-**Read once,** from H2 on, when the host first reads its own key, without which no tag can be checked [E43], and before it listens: at its start if remote access is on, else when that is turned on [E45], or at a `control_*` command, Remove or View only of the Mac while any of `control_keys`, `control_exempt` and `control_switch` has a row or cannot be read, as Terminal does [E44]. Until then no device is connected, and `required` is false. If the key cannot be read there is no remote access, as today [E45]; if one of those tables has a row or cannot be read, `required` is then true and `switch_problem` `unreadable`, until the key is read. What was read is held in memory and nothing that happens to the store changes it, until the host restarts.
+**Read once,** from H2 on, when the host first reads its own key, without which no tag can be checked [E43], and before it listens: at its start if remote access is on, else when that is turned on [E45], or at a `control_*` command, Remove or View only of the Mac while any of `control_keys`, `control_exempt` and `control_switch` has a row or cannot be read, as Terminal does [E44]. Until then no device is connected, and `required` is false. The host listens with the key that was read with the row, and never reads one for that alone. If the key cannot be read there is no remote access until a read succeeds and remote access is turned on again or the host restarts, as today [E45]; if one of those tables has a row or cannot be read, `required` is then true and `switch_problem` `unreadable`, until the key is read. What was read is held in memory and nothing that happens to the store changes it, until the host restarts.
 
 | The row, when it is read | No tagged key or exemption | A tagged key or exemption | `switch_problem` |
 | --- | --- | --- | --- |
 | Good, `required` | on | on | null |
 | Good, `not_required` | off | off | null |
 | There, and not good: no tag or another's, damaged, two rows | **on** | **on** | `not_sealed` |
-| The table cannot be read, or has other columns | **on** | **on** | `unreadable` |
+| The table cannot be read, is not an ordinary table, or has other columns, hidden and generated ones included | **on** | **on** | `unreadable` |
 | None | off | **on** | null, or `missing` |
 
 - *A tagged key or exemption* is one whose tag fits with its device's row, whatever that device's level. It **counts as there** when either table, or `devices`, cannot be read, and when either table has more than the 1,000 rows that are looked at: rows planted first must not hide one [E46, E48].
@@ -304,7 +304,7 @@ The table `control_switch` has one row: `id` 1, `state` (text, `required` or `no
 
 | When | What is written |
 | --- | --- |
-| A transaction that stores, replaces or deletes a key or an exemption (Allow, recovery, `control_exempt` both ways, Forget, and each of the deletes of Remove, View only and pairing again, a cascade of the device's row included) | **Only if there is no row:** one, in that transaction, in the state that memory holds, but **`required` while `switch_problem` is `not_saved`**, with memory's number and change id, or 1 and a new one if memory has none. After the commit memory has that number and change id, its state is as it was, and `missing` becomes null; every other `switch_problem` stays, `not_saved` too. A row that is there, good or not, or that cannot be read, is left |
+| A transaction that stores, replaces or deletes a key or an exemption (Allow, recovery, `control_exempt` both ways, Forget, and each of the deletes of Remove, View only and pairing again, a cascade of the device's row included) | **Only if there is no row:** one, in that transaction, in the state that memory holds, but **`required` while `switch_problem` is `not_saved`**, with memory's number and change id, or 1 and a new one if memory has none. After the commit memory has that number and change id, its state is as it was, and `missing` becomes null; every other `switch_problem` stays, `not_saved` too. A table that is gone, dropped or renamed, is no row, and is made with it. A row that is there, good or not, or that cannot be read, is left |
 | `control_set_required`, when that changes it | In one transaction the table is dropped and made again, and one row written: the new state, a new change id, and a number one above the higher of memory's and that of a good row in the store. Made again, so that neither other columns nor a trigger on it can keep the old one |
 | Anything else: the level, removing what is not allowed, a code made | Nothing |
 
@@ -312,11 +312,12 @@ The table `control_switch` has one row: `id` 1, `state` (text, `required` or `no
 - **Deleting needs it too.** With no row there, the last tagged key's deletion would turn a switch that is on off at the next start. A delete whose row cannot be written, or cannot be sealed for want of the host's key, has not happened: what it would have removed is denied in memory and tried again (section 7).
 - A delete that finds no key or exemption to delete writes no row, so a host that never used Control is not touched.
 - Each is one transaction, begun with `BEGIN IMMEDIATE`, that looks for the row inside it, as Terminal's records are one [E49]. It waits about 0.2 s for another's lock, as today [E50]. Memory changes only after the commit.
-- **Switching off goes off even if the write fails**, for any reason, the host's key included: memory says off, `switch_problem` is `not_saved`, the number and change id stay, and the answer says so (section 9). It is not read or tried again. No other transaction saves it. The restart reads what is stored. Clicking again tries again.
+- **Switching off goes off even if the write fails**, for any reason, the host's key included: memory says off, `switch_problem` is `not_saved`, the number and change id stay, and the answer says so (section 9). It is not read or tried again. That holds also where the row was not read yet because the host's key could not be: the human's off wins until the restart, and the row is not read in that run, though the key is later. No other transaction saves it. The restart reads what is stored. Clicking again tries again.
 - **Switching on that fails** changes nothing.
-- There is no read-back. A write that reports success is believed, as in section 7.
+- **A program can keep the row from being written,** for as long as it leaves what does that in the store: a lock, a view in the table's place, or another table's immediate foreign key on it, which keeps it from being dropped. The human then sees each try refused, with the words of section 9: on stays off, and off is off until the host restarts. It turns nothing off.
+- **Read back.** A transaction that stores, replaces or deletes a key or an exemption looks at the table again at its end, before the commit, whether it wrote the row or not. The row it wrote must be there as written; and where it wrote none, what was found must not be no row. Otherwise the change is undone: what gives is refused and nothing is stored, and what takes away is not saved, denied in memory and tried again (section 7). **The cost:** for as long as something in the store does that, taking away is refused, denied in memory only, and counts again after a restart. A table that cannot be read or has other columns is left, as above, and the change is saved: the next start is on. Only the switch's row is read back: that the key or exemption was stored or deleted is believed, as in section 7.
 
-**A false on.** Damage, or a program, can turn it on where no one did. Every device keeps all 49 reads (`list_folder` as section 12 says for the switch on), its Terminal and its own rules; its changes need a check, or are refused with `face_id_not_set_up`. A device with a key in force can check. The Mac's own app works, says why (`switch_problem`), and can always turn it off.
+**A false on.** Damage, or a program, can turn it on where no one did. Every device keeps all 50 reads (`list_folder` as section 12 says for the switch on), its Terminal and its own rules; its changes need a check, or are refused with `face_id_not_set_up`. A device with a key in force can check. The Mac's own app works, says why (`switch_problem`), and can always turn it off.
 
 **What still turns it off.** A tag shows that this host once wrote a row, and not that it is the latest:
 
@@ -324,12 +325,12 @@ The table `control_switch` has one row: `id` 1, `state` (text, `required` or `no
 2. **The whole store from before** put back.
 3. **The row deleted together with every key and exemption**, and the host started again. They can be put back once it has started, and then nothing looks different but `required`.
 4. **The row deleted, and the tag of every key and exemption damaged or made not to fit**, such as by editing `devices.public_key`, and the host started again. These can be mended afterwards too.
-5. **The row alone deleted or lost, by a program or by damage, once no tagged key or exemption is left:** the last one gone by Forget, Remove, View only, pairing again or an ended exemption. That leaves the switch on, and only the row then says so.
-6. **A trigger that ignores the write of a row** where there was none, and the last key or exemption then gone.
+5. **The row alone deleted or lost, by a program or by damage, once no tagged key or exemption is left:** the last one gone by Forget, Remove, View only, pairing again or an ended exemption. That leaves the switch on, and only the row then says so. A trigger that takes the row in the transaction that deletes the last of them does not: that is not saved ("Read back"). One that takes it later, or with a write that has no key or exemption to take, is this way.
+6. *(Closed.)* A trigger that ignores the write of a row where there was none. That write is read back. The number stays, so that the others keep theirs.
 7. **A build from before H2 started on that data,** H1 among them. It checks nothing, and everything is open while it runs. It leaves the row, so H2 finds it as it was; but where there is no row and it removes the last tagged key and exemption, H2 finds the switch off.
 8. **Whatever can give the Mac's own commands,** such as the genuine host run at the same folder with a credential of its starter's choice [E21].
 
-This is the one list of them, and every other place points to it by number. "Started again" and "the next start" are where the row is read. With remote access off at the start, that may be later in the same run ("Read once"), and an edit made before then needs no restart. In 1 to 6 the switch is off from the next start on, with full Control and no face for every Control device, and **the Mac raises no note of the switch**: nothing in the store tells them from the truth. A key or exemption whose tag no longer fits raises its own `not_allowed`, if it is still so when the host looks. Tests pin 1 to 6 as the limits they are, and H2 shows 7 by hand, so that no one later says one is closed. The phone may say that something changed (section 13), and that stops nothing.
+This is the one list of them, and every other place points to it by number. "Started again" and "the next start" are where the row is read. With remote access off at the start, that may be later in the same run ("Read once"), and an edit made before then needs no restart. In 1 to 5 the switch is off from the next start on, with full Control and no face for every Control device, and **the Mac raises no note of the switch**: nothing in the store tells them from the truth. A key or exemption whose tag no longer fits raises its own `not_allowed`, if it is still so when the host looks. Tests pin 1 to 5 as the limits they are and that 6 is closed, and H2 shows 7 by hand, so that no one later says one is closed. The phone may say that something changed (section 13), and that stops nothing.
 
 **H1 writes it and never acts on it.** H1 has the table and no switch. It reads nothing from the row, at its start or later, and all this section says of reading, of `control_set_required`, of memory and of the notes `required_off` and `switch_lost` begins with H2. Its only write is this: the transaction of an Allow or an exemption adds a sealed `not_required` row with number 1 and a new change id, when there is **no row and no tagged key or exemption**, or does neither. What *counts as there* is as above, so keys it cannot read are keys. It looks only whether there is a row, never at what it holds.
 
@@ -343,7 +344,7 @@ So what H2 left is what H2 finds, but for a missing row whose last tagged key an
 
 ### History and notes
 
-History kinds: `key_allowed`, `declined`, `expired`, `withdrawn`, `forgotten`, `recovered`, `code_made`, `exempted`, `exemption_ended`, `required_on`, `required_off`, `switch_lost`, `not_allowed`, `not_allowed_removed`, `not_saved`, `not_recorded`. A note is an entry of the snapshot's `workspace_notes`, beside the others, told apart by `note` as they are [E38]:
+History kinds: `key_allowed`, `declined`, `expired`, `withdrawn`, `forgotten`, `recovered`, `code_made`, `exempted`, `exemption_ended`, `required_on`, `required_off`, `switch_lost`, `not_allowed`, `not_allowed_removed`, `not_saved`, `not_recorded`. `withdrawn` is recorded when a request that waits ends by its code being closed or replaced, remote access turned off, Forget, View only, Remove, pairing again or an ended exemption, beside that change's own entry. A code with no request leaves nothing. A note is an entry of the snapshot's `workspace_notes`, beside the others, told apart by `note` as they are [E38]:
 
 ```json
 {"note": "control", "id": "recovered:6d23aaa2769b03ede587f79616627e40ba12f88ef0d9033a767195266ce007c2", "kind": "recovered", "device_name": "iPhone", "short_id": "6d23aaa2", "at": 1795980000000, "more": null}
@@ -364,9 +365,9 @@ All seven are always there. A client reads a note that has more fields, and one 
 
 ## 11. The release gate
 
-Today one line decides whether a release has terminals: `pub const TERMINALS_IN_RELEASES: bool = false;`, `crates/workspace-core/src/terminal.rs:19` [E14]. It becomes one decision for both:
+Today one line decides whether a release has terminals: `pub const TERMINALS_IN_RELEASES: bool = false;`, `crates/workspace-core/src/terminal.rs:19` [E14]. Control's is another. They are two decisions, with an assertion between them:
 
-- H1 adds `pub const FACE_ID_IN_RELEASES: bool = false;` to `crates/workspace-core/src/face_id.rs`, and line 19 becomes `pub const TERMINALS_IN_RELEASES: bool = FACE_ID_IN_RELEASES;`. Nothing else may set either.
+- H1 adds `pub const FACE_ID_IN_RELEASES: bool = false;` to `crates/workspace-core/src/face_id.rs`. `TERMINALS_IN_RELEASES` stays a constant of its own, with `const _: () = assert!(!TERMINALS_IN_RELEASES || FACE_ID_IN_RELEASES);` beside it, so a build that would have terminals in releases without Face ID for Control does not compile. Nothing else may set either. (H1 made the one an alias of the other; H2 undid that: Michael decides about Terminal in releases by itself.)
 - The gate covers **giving**: `control_enroll_open`, `control_enroll`, `control_allow`, `control_make_code`, `control_exempt` with `true`, `control_set_required` with `true`.
 - **It never covers the check.** A release with the gate closed, started where the switch is on, still checks. Status, nonce, check, resume, recover, forget, disable, switching off, ending an exemption and reading all work in it, or the gate would itself lock someone out.
 - `available` in status and access says what the gate says.
@@ -383,29 +384,33 @@ The switch's row is read and written as section 10 says with the gate open or cl
 
 **The test** `the_switch_goes_on_only_with_the_check`, in H1, in raw JSON, with the gate open, a key in force and a code made. It sends `control_set_required` with `true`. Refused: the switch's row is as it was, byte for byte, `required` is false, and no `welcome` has `control-check`. Accepted: an unchecked `send` from that device is refused with the code `face_id_needed`, and after a restart too. There is no third way to pass, so the switch cannot come before the check, and the check cannot be taken out from under it.
 
-**Before that line may become `true`:** H1, H2 and H3 merged; H2's adversarial review passed at the merged commit; K1 and A2 in a build of the iPhone app; A3's checklist done on a real iPhone, including a change of faces, the recovery code and a setup over Screen Sharing; Terminal's own iPhone and desktop parts done; and Michael's yes to that change by itself. It is one commit that changes that line, the test that pins it, and nothing else.
+**Before `FACE_ID_IN_RELEASES` may become `true`:** H1, H2 and H3 merged; H2's adversarial review passed at the merged commit; K1 and A2 in a build of the iPhone app; A3's checklist done on a real iPhone, including a change of faces, the recovery code and a setup over Screen Sharing; and Michael's yes to that change by itself.
+
+**Before `TERMINALS_IN_RELEASES` may:** all of that; Terminal's own iPhone and desktop parts done; a release that carries Face ID for Control exists; and Michael was then asked again, about that change by itself, and said yes.
+
+Each is one commit that changes that line, the test that pins it, and nothing else.
 
 **The test** `a_release_with_terminals_checks_control`, in `crates/workspace-host/tests/`, in H1, is written in raw JSON so that it compiles without the check. It starts a host with terminals as `terminals_on(true)` says, which is what a release gets in whatever build the test runs [E14]. If that host offers `terminal`, it requires three things: that `welcome` has `control-check`; that the host, started again with the vectors' host key and their sealed `required` row in its store, accepts the device's connection; and that it refuses an unchecked `send` with the code `face_id_needed` or `face_id_not_set_up`. Every host of these tests has a `key` option, and none reads the Keychain. A host whose check was not compiled in, or is not called, fails one of them, in ordinary CI, at the commit that turns terminals on. `release.yml` also runs it built as a release and as the beta, with the defaults of that build, beside the existing two [E15], where a filter that matches nothing fails. A constant that merely says the check exists would not do: it could be true while nothing calls the check. H2 makes the test run with terminals forced on besides, so that it stops passing for want of anything to look at.
 
 ## 12. Every command
 
-Counted by script at `d08ac1e8`, whose `lib.rs` and `access.rs` `6dc0f91c` has unchanged: 228 commands, 205 before #320 and 23 of Terminal's. By the table in `access.rs`: 137 `Change`, 53 `Read`, 3 `HostPath`, 1 `Scan`, 19 `RemoteAccess`, 12 `Terminal`, 2 `HostProcess`, 1 `HostAttachments` [E16].
+Counted by script at `d08ac1e8`, whose `lib.rs` and `access.rs` `6dc0f91c` has unchanged: 228 commands, 205 before #320 and 23 of Terminal's. By the table in `access.rs`: 137 `Change`, 53 `Read`, 3 `HostPath`, 1 `Scan`, 19 `RemoteAccess`, 12 `Terminal`, 2 `HostProcess`, 1 `HostAttachments` [E16]. The skills page and the councils (#334 and #337) added 7, 6 `Change` and 1 `Read`, which makes 235; they are in the lists below.
 
 | Class | Count | An unchecked Control device |
 | --- | --- | --- |
-| Read | 49 | answered; `list_folder` as View only |
-| Check | 145 | refused (section 9) |
+| Read | 50 | answered; `list_folder` as View only |
+| Check | 151 | refused (section 9) |
 | Own rules: Terminal's | 12 | Terminal's rules, no Control check |
 | Refused to every device | 22 | refused, as today, with existing words and no code |
-| | **228** | |
+| | **235** | |
 
-Control's own 19 (7 of section 4, with their own rules; 12 of section 10, refused to every device) make 247.
+Control's own 19 (7 of section 4, with their own rules; 12 of section 10, refused to every device) make 254.
 
 **Reads are an allow-list and the match has no wildcard.** `control_class(command)` names every command, as `row` does [E16], so a new command does not compile until someone chooses. A test reads the enum's source and requires each name exactly once, as today's does. An unknown command is refused before any of this [E9]. `subscribe` and `ping` are answered by the connection and never reach the actor [E17]; they are listed, and nothing checks them.
 
 **What each device gets, with the switch on:**
 
-| | Read (48) | `list_folder` | Check (145) | Terminal's | Refused (22) |
+| | Read (49) | `list_folder` | Check (151) | Terminal's | Refused (22) |
 | --- | --- | --- | --- | --- | --- |
 | Checked | yes | roots and home | yes | own rules | no |
 | `face_id`, not checked | yes | roots only, as View only | `face_id_needed` | own rules | no |
@@ -432,8 +437,8 @@ View only keeps exactly what it has today, which includes 7 of the 8 reads under
 
 **What the desktop app sends by itself** to a host that is another Mac, seen from here as a device with no key. Each must fail quietly there: `mark_issue_read`, `see_job_runs` on opening a job, `refresh_codex_quota`, `refresh_repositories` [E19], and the reads `issue_people`, `inspect_provider`, `measure_context`, `space_storage`, with `boards` and `board_versions` on their pages. H3 makes these quiet: no toast, no prompt, no endless retry. Everything else it sends is a click, and shows the refusal.
 
-**Read (49).** Reads of what the Mac holds. Some start `git` (`files`, `git_history`, `origin_branches`) or bring the host's own index up to date (`issues`), as View only may today. None starts a provider or asks GitHub:
-`snapshot` `archive` `quotas` `usage` `messages` `steps` `files` `progress` `run_summaries` `logs` `activity` `git_history` `settings` `disk_use` `compare_paused_file` `skill_history` `skill_merge_review` `behavior_catalog` `layer_values` `space_models` `effective_settings` `skill_stock_changes` `leftover_worktrees` `processes` `subscribe` `ping` `core_instructions` `new_project_defaults` `suggest_repository_space` `repository_suggestions` `brains` `brain_logs` `brain_notes` `brain_note` `brain_conflicts` `brain_status` `brain_compile_runs` `search_brain` `origin_branches` `issues` `issue` `issue_project_defaults` `search_threads` `conversation_cards` `proposals` `evaluations` `resolve_paths` `read_file` `list_folder`
+**Read (50).** Reads of what the Mac holds. Some start `git` (`files`, `git_history`, `origin_branches`) or bring the host's own index up to date (`issues`), as View only may today. None starts a provider or asks GitHub:
+`snapshot` `archive` `quotas` `usage` `messages` `steps` `files` `progress` `run_summaries` `logs` `activity` `git_history` `settings` `disk_use` `compare_paused_file` `skill_history` `council_history` `skill_merge_review` `behavior_catalog` `layer_values` `space_models` `effective_settings` `skill_stock_changes` `leftover_worktrees` `processes` `subscribe` `ping` `core_instructions` `new_project_defaults` `suggest_repository_space` `repository_suggestions` `brains` `brain_logs` `brain_notes` `brain_note` `brain_conflicts` `brain_status` `brain_compile_runs` `search_brain` `origin_branches` `issues` `issue` `issue_project_defaults` `search_threads` `conversation_cards` `proposals` `evaluations` `resolve_paths` `read_file` `list_folder`
 
 **Check: reads that reach further (8):**
 `inspect_provider` `measure_context` `check_settings_repository` `check_storage_repository` `check_storage_move` `space_storage` `issue_people` `discover_repositories`
@@ -447,8 +452,8 @@ View only keeps exactly what it has today, which includes 7 of the 8 reads under
 **Check: projects, tickets, agents and threads (25):**
 `create_project` `rename_project` `move_projects` `set_project_parent` `set_project_standing` `move_project_to_space` `create_ticket` `assign_ticket` `create_session` `configure_session` `set_archived` `rename_thread` `set_thread_open` `order_threads` `delete_thread` `open_issue_thread` `append_log` `set_assistant_name` `boards` `board_versions` `board_version_folder` `source_candidates` `probe_source` `remove_leftover_worktrees` `start_project_from_issue`
 
-**Check: repositories, merge and publish authority, and settings (32):**
-`import_repositories` `refresh_repositories` `remove_repository_root` `set_added_repositories` `remove_repository` `attach_repository` `set_repository_checks` `set_repository_base` `set_protected_branches` `set_owner_allowed` `set_keeper` `set_verification` `set_model_selection` `dismiss_model_notes` `refresh_codex_quota` `set_workspaces_dir` `set_builds_at_once` `set_disk_settings` `reclaim_build_output` `retry_delete` `set_check_ins` `set_layer_values` `set_space_models` `save_skill_rules` `reset_skill` `restore_skill` `start_skill_rewrite` `save_skill_rewrite` `mark_skill_up_to_date` `undo_skill_merge` `merge_skill_update` `dismiss_skill_merge`
+**Check: repositories, merge and publish authority, and settings (38):**
+`import_repositories` `refresh_repositories` `remove_repository_root` `set_added_repositories` `remove_repository` `attach_repository` `set_repository_checks` `set_repository_base` `set_protected_branches` `set_owner_allowed` `set_keeper` `set_verification` `set_model_selection` `dismiss_model_notes` `refresh_codex_quota` `set_workspaces_dir` `set_builds_at_once` `set_disk_settings` `reclaim_build_output` `retry_delete` `set_check_ins` `set_layer_values` `set_space_models` `save_skill_rules` `reset_skill` `restore_skill` `start_skill_rewrite` `save_skill_rewrite` `mark_skill_up_to_date` `undo_skill_merge` `merge_skill_update` `dismiss_skill_merge` `save_council` `save_council_rules` `reset_council` `restore_council` `delete_council` `refresh_installed_skills`
 
 **Check: Spaces, storage, sync, the brain and issues (42):**
 `set_up_settings_repository` `join_settings_repository` `sync_now` `stop_settings_sync` `settle_paused_file` `create_space` `update_space` `remove_space` `set_repository_spaces` `set_followed_roots` `confirm_repository_suggestions` `join_spaces` `move_storage` `set_tracker_prefix` `set_up_issues` `move_into_folder` `space_form_defaults` `protect_history` `preview_bring_in` `bring_in` `set_compile_here` `set_compile_time` `fix_held_log` `release_held_log` `held_entry_text` `edit_held_entry` `mark_entry_not_sensitive` `mark_alert_not_sensitive` `discard_held_entry` `sync_issues` `create_issue` `edit_issue` `comment` `move_issue` `mark_issue_read` `link_issue` `unlink_issue` `follow_issue` `linear_teams` `preview_linear_import` `import_from_linear` `cancel_linear_import`

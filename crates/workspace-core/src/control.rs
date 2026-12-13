@@ -9,11 +9,19 @@ pub const CONTROL_SIGNATURE_LABEL: &str = "wiffletree-control-v1";
 pub const CONTROL_SETUP_LABEL: &str = "wiffletree-control-enroll-v1";
 /// The signed action.
 pub const CONTROL_CHECK: &str = "check";
-/// Whether this build sets Face ID for Control up. It decides nothing about the check.
-pub const CONTROL_AVAILABLE: bool = crate::TERMINALS_ON;
+/// Whether a build sets Face ID for Control up. It decides nothing about the check.
+pub const fn control_available(release: bool) -> bool {
+    !release || crate::face_id::FACE_ID_IN_RELEASES
+}
+/// Whether this build does.
+pub const CONTROL_AVAILABLE: bool = control_available(crate::terminal::RELEASE);
 /// What a host that does not set it up answers a command that gives.
 pub const CONTROL_UNAVAILABLE: &str =
     "Face ID for Control is not available in this version of Wiffletree";
+/// The code of a refusal for want of a check, which alone has a device ask for a face.
+pub const FACE_ID_NEEDED: &str = "face_id_needed";
+/// That of one to a device with nothing it could be checked by.
+pub const FACE_ID_NOT_SET_UP: &str = "face_id_not_set_up";
 /// The answer to a device's command that no device's connection gave.
 pub const CONTROL_ONLY_FROM_A_DEVICE: &str =
     "Face ID can only be checked on a paired device's own connection";
@@ -33,6 +41,13 @@ pub enum ControlStanding {
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ControlStatus {
     pub required: bool,
+    /// The number of the switch's row, for the device to compare. It is 0 while the host holds
+    /// none, and from a host from before the switch, which sends neither this nor the next.
+    #[serde(default)]
+    pub switch_number: u64,
+    /// That row's change id, as hex.
+    #[serde(default)]
+    pub switch_change: Option<String>,
     pub available: bool,
     pub standing: ControlStanding,
     /// The key in force, never the pending one.
@@ -52,6 +67,58 @@ pub enum ControlEnrolled {
     Waiting {},
     /// The secret was spent on another key.
     AlreadyUsed {},
+}
+
+/// `ControlNonce`'s reply.
+#[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ControlNonce {
+    /// Base64, for one signature on this connection.
+    pub nonce: String,
+}
+impl std::fmt::Debug for ControlNonce {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("ControlNonce")
+    }
+}
+
+/// `ControlCheck`'s and `ControlResume`'s reply. Every failure is the one.
+#[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ControlChecked {
+    Checked {
+        /// Base64.
+        resume_token: String,
+        ends_in_ms: u64,
+    },
+    FaceIdNeeded {},
+}
+impl std::fmt::Debug for ControlChecked {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(match self {
+            Self::Checked { .. } => "Checked",
+            Self::FaceIdNeeded {} => "FaceIdNeeded",
+        })
+    }
+}
+
+/// `ControlRecover`'s reply.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ControlRecovered {
+    Recovered { key_id: String },
+}
+
+/// Why the switch is on although no one may have turned it on, or off only for now.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ControlSwitchProblem {
+    /// Its row is gone beside a key or an exemption.
+    Missing,
+    /// Its row is not one this host sealed.
+    NotSealed,
+    Unreadable,
+    /// It is off only until the host restarts.
+    NotSaved,
 }
 
 /// What the QR code of Set up Face ID holds, as one JSON value.
@@ -91,6 +158,8 @@ impl std::fmt::Debug for ControlCode {
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ControlAccess {
     pub required: bool,
+    #[serde(default)]
+    pub switch_problem: Option<ControlSwitchProblem>,
     pub available: bool,
     pub devices: Vec<ControlDevice>,
     /// What the store holds that this host did not allow, and treats as absent.
@@ -236,8 +305,8 @@ pub fn read_recovery_code(typed: &str) -> Option<[u8; RECOVERY_CODE_BYTES]> {
 mod tests {
     use super::*;
     use crate::{
-        TERMINAL_OPEN, TERMINAL_SETUP_LABEL, TERMINAL_SIGNATURE_LABEL, TerminalQrPayload,
-        WorkspaceNote, face_id,
+        TERMINAL_ATTACH, TERMINAL_OPEN, TERMINAL_SETUP_LABEL, TERMINAL_SIGNATURE_LABEL,
+        TerminalQrPayload, WorkspaceNote, face_id,
         pairing::{KeyPair, hex, unhex, verify},
     };
     use base64::{Engine as _, engine::general_purpose::STANDARD as BASE64};
@@ -253,6 +322,29 @@ mod tests {
     }
     fn vectors() -> Value {
         serde_json::from_str(VECTORS).unwrap()
+    }
+
+    /// Only who decides that releases set Face ID for Control up changes this.
+    #[test]
+    fn a_release_does_not_set_face_id_up_and_a_local_build_does() {
+        assert!(!control_available(true));
+        assert!(control_available(false));
+    }
+
+    /// What a host from before the switch answers, as 0.27.0 does.
+    #[test]
+    fn a_status_and_an_access_from_before_the_switch_are_read_as_having_none() {
+        let status = r#"{"required":false,"available":false,"standing":"face_id","key_id":"0a",
+                         "pending_key_id":null,"ends_in_ms":null,"code_made":true}"#;
+        let status: ControlStatus = serde_json::from_str(status).unwrap();
+        assert_eq!((status.switch_number, status.switch_change), (0, None));
+        let access = r#"{"required":false,"available":false,"devices":[],"not_allowed":[],
+                         "not_allowed_more":0}"#;
+        let access: ControlAccess = serde_json::from_str(access).unwrap();
+        assert_eq!(access.switch_problem, None);
+        let refused = r#"{"version":2,"id":"r","result":null,"error":"No"}"#;
+        let refused: crate::Response = serde_json::from_str(refused).unwrap();
+        assert_eq!(refused.code, None);
     }
 
     #[test]
@@ -472,6 +564,18 @@ mod tests {
         {
             let signature = unhex(wrong["signature"].as_str().unwrap()).unwrap();
             assert!(!verify(&control.public_key(), &check, &signature), "{name}");
+        }
+        // Nor is a check's signature, or the one with its other `s`, one over a Terminal message.
+        for action in [TERMINAL_OPEN, TERMINAL_ATTACH, CONTROL_CHECK] {
+            let (host, device) = (host.id(), device.id());
+            let label = TERMINAL_SIGNATURE_LABEL;
+            let terminal = face_id::signed_message(label, action, &nonce, &host, &device, "");
+            let terminal = terminal.unwrap();
+            for signature in ["signature", "signature_with_the_other_s"] {
+                let signature = unhex(recorded["check"][signature].as_str().unwrap()).unwrap();
+                let public = control.public_key();
+                assert!(!verify(&public, &terminal, &signature), "{action}");
+            }
         }
         let tags = &recorded["switch"]["tags_that_must_not_count"];
         for (name, wrong) in tags.as_object().unwrap() {

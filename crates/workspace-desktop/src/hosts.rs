@@ -588,7 +588,7 @@ fn addresses() -> std::collections::BTreeSet<String> {
 
 /// A host's projects, as the sidebar counts them, and its things that need the human: every
 /// attention item and workspace note, as the Inbox rail counts them for each project, but not a
-/// note about terminals of a kind this version does not show.
+/// note about terminals or Face ID for Control of a kind this version does not show.
 pub(crate) fn counts(snapshot: &workspace_core::Snapshot) -> (usize, usize) {
     let projects = (snapshot.sessions.iter())
         .filter(|s| s.parent_id.is_none() && !s.archived)

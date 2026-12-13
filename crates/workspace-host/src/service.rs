@@ -646,6 +646,11 @@ enum StorageChoice {
     /// Only answers what moving this Space's storage there would do.
     CheckMove(SpaceId),
 }
+/// The device that gave a command, and how often its access had been taken away by then.
+struct GivenBy {
+    device: String,
+    revocations: crate::control::checks::Revocations,
+}
 enum Event {
     /// Git's answers about the holds that wait for a commit.
     Ancestry(merge_word::ancestry::Answers),
@@ -925,12 +930,14 @@ impl Requests {
         Ok(receive)
     }
     /// A command from a paired device's connection, which the host checks against the device's
-    /// access level first. `sent` closes once its reply has been sent.
+    /// access level first. `sent` closes once its reply has been sent, and `code` is set before
+    /// it is if it is a refusal with one.
     pub(crate) fn request_from(
         &self,
         connection: &Arc<remote::DeviceConnection>,
         command: Command,
         sent: Receiver<()>,
+        code: remote::RefusalCode,
     ) -> std::result::Result<Receiver<std::result::Result<Value, String>>, String> {
         let (reply, receive) = async_channel::bounded(1);
         let request = remote::ToActor::Command {
@@ -938,6 +945,7 @@ impl Requests {
             command,
             reply,
             sent,
+            code,
         };
         self.commands
             .try_send(Event::Remote(request))
@@ -1123,7 +1131,7 @@ struct Actor {
     compacting: HashMap<String, Compacting>,
     creation_replies: HashMap<String, Vec<Reply>>,
     preparing_worktrees: HashSet<String>,
-    checkout_deferred: Vec<Event>,
+    checkout_deferred: Vec<(Event, Option<GivenBy>)>,
     checkout_jobs: usize,
     keeper_polling: HashMap<String, i64>,
     prepared_worktrees: HashMap<String, (checkout::Worktree, Result<()>)>,
@@ -1356,7 +1364,7 @@ impl Service {
                     attention: None,
                 };
                 if actor.host.settings().remote_access {
-                    actor.remote.apply(true);
+                    actor.apply_remote_access(true);
                 }
                 for creation in checkout::pending_creations(&actor.host).unwrap_or_else(|error| {
                     eprintln!("Recover ticket checkouts: {error:#}");
@@ -2042,16 +2050,24 @@ impl Actor {
 
     /// Handles one event, then starts what it made due.
     fn process(&mut self, event: Event) {
+        self.process_given(event, None);
+    }
+
+    /// `process` for a command that a device gave, once it was decided that it may run.
+    fn process_given(&mut self, event: Event, given: Option<GivenBy>) {
         self.host.expire_uploads(self.remote.now());
-        let event = match event {
-            Event::Remote(message) => match self.remote_message(message) {
-                Some(command) => command,
-                None => return self.signal(false),
-            },
-            event => event,
+        let (event, given) = match event {
+            Event::Remote(message) => {
+                let device = message.given_by().map(str::to_owned);
+                let Some(command) = self.remote_message(message) else {
+                    return self.signal(false);
+                };
+                (command, device.map(|device| self.given_by(device)))
+            }
+            event => (event, given),
         };
         if self.checkout_conflict(&event) {
-            self.checkout_deferred.push(event);
+            self.checkout_deferred.push((event, given));
             return;
         }
         self.scheduling.observe(&event);
@@ -2104,7 +2120,7 @@ impl Actor {
             && self
                 .checkout_deferred
                 .iter()
-                .any(|event| !self.checkout_conflict(event))
+                .any(|(event, _)| !self.checkout_conflict(event))
         {
             self.resume_checkout_commands();
         }
@@ -2180,8 +2196,16 @@ impl Actor {
     }
     fn resume_checkout_commands(&mut self) {
         let deferred = std::mem::take(&mut self.checkout_deferred);
-        for event in deferred {
-            self.process(event);
+        for (event, given) in deferred {
+            match event {
+                // It was decided that it may run, and only a revocation since undoes that.
+                Event::Command(_, reply)
+                    if (given.as_ref()).is_some_and(|given| self.is_revoked(given)) =>
+                {
+                    let _ = reply.try_send(Err(control::CLOSED.into()));
+                }
+                event => self.process_given(event, given),
+            }
         }
     }
     /// Starts the model runs of the merges the host found due.
@@ -6621,7 +6645,7 @@ echo '{"type":"result","subtype":"success","is_error":false,"result":"SECRET REP
         )
     }
 
-    fn idle_actor(host: Host) -> (Actor, Receiver<()>, Receiver<()>) {
+    pub(super) fn idle_actor(host: Host) -> (Actor, Receiver<()>, Receiver<()>) {
         let (sender, _) = async_channel::bounded(1);
         let events = EventLog::default();
         let pings = events.pings();
@@ -11057,6 +11081,7 @@ echo '{"type":"result","subtype":"success","is_error":false,"result":"SECRET REP
             command,
             reply,
             sent,
+            code: Default::default(),
         });
         answer.try_recv().ok()
     }
@@ -11077,6 +11102,7 @@ echo '{"type":"result","subtype":"success","is_error":false,"result":"SECRET REP
             ..Default::default()
         };
         actor.remote = remote::Remote::new(options, Requests::stopped());
+        actor.remote.read_key().unwrap();
         actor.remote.apply(true);
         let (device, face) = (
             pairing::KeyPair::generate().unwrap(),
@@ -11150,11 +11176,17 @@ echo '{"type":"result","subtype":"success","is_error":false,"result":"SECRET REP
             let closed = Some(Err("The connection closed".into()));
             assert_eq!(answer, closed, "{command:?}");
         }
-        assert_eq!(
-            terminal_command(&mut actor, &connection, attach),
-            None,
-            "its sender answers"
-        );
+        // Its sender answers, on a thread of its own, which may be before or after this one looks.
+        let (reply, answer) = async_channel::bounded(1);
+        actor.remote_message(remote::ToActor::Command {
+            connection: connection.clone(),
+            command: attach,
+            reply,
+            sent: async_channel::bounded(1).1,
+            code: Default::default(),
+        });
+        let attached = answer.recv_blocking().unwrap().unwrap();
+        assert!(attached.get("attached").is_some(), "{attached}");
         assert!(actor.terminals.open["t"].away_until.is_none());
 
         // Its shell never reports back, so a terminal that starts stays one that is starting.
@@ -11424,6 +11456,10 @@ echo '{"type":"result","subtype":"success","is_error":false,"result":"SECRET REP
                     },
                 ] {
                     let refused = answer(&mut actor, command).unwrap_err();
+                    if name == "Remove" {
+                        assert_eq!(refused, UNPAIRED, "{what}");
+                        continue;
+                    }
                     // With its level or key changed it is refused for that besides.
                     assert!(
                         refused.contains(words) || refused.contains("View only"),
@@ -11443,11 +11479,15 @@ echo '{"type":"result","subtype":"success","is_error":false,"result":"SECRET REP
                         proof: nonce(),
                     };
                     let refused = answer(&mut actor, enrol).unwrap_err();
-                    let lowered = refused.contains("View only");
-                    assert!(
-                        refused.contains("Turn it off again") || lowered,
-                        "{what}: {refused}"
-                    );
+                    if name == "Remove" {
+                        assert_eq!(refused, UNPAIRED, "{what}");
+                    } else {
+                        let lowered = refused.contains("View only");
+                        assert!(
+                            refused.contains("Turn it off again") || lowered,
+                            "{what}: {refused}"
+                        );
+                    }
                     let (device_id, key_id) = (
                         phone.device.clone(),
                         settled_request(&mut actor, &phone.device),
@@ -11608,6 +11648,7 @@ echo '{"type":"result","subtype":"success","is_error":false,"result":"SECRET REP
             ..Default::default()
         };
         actor.remote = remote::Remote::new(options, Requests::stopped());
+        actor.remote.read_key().unwrap();
         actor.remote.apply(true);
         let nonce = terminal_command(&mut actor, &phone, Command::TerminalNonce);
         assert!(nonce.unwrap().is_ok(), "the row is still allowed");
@@ -12619,6 +12660,7 @@ echo '{"type":"result","subtype":"success","is_error":false,"result":"SECRET REP
                 &remote::DeviceConnection::for_tests(1, "phone"),
                 dismiss,
                 async_channel::bounded(1).1,
+                Default::default(),
             )
             .expect("a full queue refuses no command");
         assert!(matches!(

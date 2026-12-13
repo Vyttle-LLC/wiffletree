@@ -2,11 +2,13 @@
 //! the records still to be written. One list for every use of Face ID, whose kinds say whose each
 //! is, so that a level or a row that was not saved is one fact for all of them.
 use crate::control;
+use crate::remote::devices::Device;
 use crate::terminal::{networks::Network, store};
 use std::{
     collections::{HashSet, VecDeque},
     time::{Duration, Instant},
 };
+use workspace_core::AccessLevel;
 
 /// How long until what the store did not take is tried again.
 pub(crate) const RETRY: Duration = Duration::from_secs(5);
@@ -142,6 +144,17 @@ impl Waiting {
         let room = self.waiting_of(whose) < MAX_RECORDS;
         let lost = &mut self.lost[whose as usize];
         (room && *lost > 0).then(|| std::mem::take(lost))
+    }
+    /// Whether its removal was not saved, so that it counts as unpaired.
+    pub(crate) fn denies_row(&self, device: &str) -> bool {
+        self.unsaved.contains(&Unsaved::Row(device.into()))
+    }
+    /// The device's level, which a lowering that was not saved lowers all the same.
+    pub(crate) fn level_of(&self, device: &Device) -> AccessLevel {
+        match self.unsaved.contains(&Unsaved::Level(device.id.clone())) {
+            true => AccessLevel::ViewOnly,
+            false => device.level,
+        }
     }
     /// Whether something taken from the device keeps Control from it: its key or exemption, or
     /// what stands behind every use, its level and its row.

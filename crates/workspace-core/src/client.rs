@@ -764,6 +764,7 @@ mod tests {
                             id: subscribe.id,
                             result: Some(subscribed),
                             error: None,
+                            code: None,
                             host_ms: None,
                         };
                         write_line(&mut stream, &answer).unwrap();
@@ -897,6 +898,7 @@ mod tests {
                                 id: request.id,
                                 result: Some(result),
                                 error: None,
+                                code: None,
                                 host_ms: Some(0),
                             };
                             write_line(&mut stream, &response).unwrap();
@@ -1068,6 +1070,7 @@ mod tests {
                             id: request.id,
                             result: Some(result),
                             error: None,
+                            code: None,
                             host_ms: None,
                         };
                         let _ = write_line(&mut stream, &response);
@@ -1214,6 +1217,7 @@ mod tests {
                             id: request.id,
                             result: Some(serde_json::json!({"cursor": {"epoch": "e", "seq": 0}})),
                             error: None,
+                            code: None,
                             host_ms: None,
                         };
                         let _ = write_line(&mut stream, &response);
