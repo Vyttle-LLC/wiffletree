@@ -7586,6 +7586,7 @@ echo '{"type":"result","subtype":"success","is_error":false,"result":"SECRET REP
                 Some(answer) => Command::ResolveAttention {
                     id,
                     answer: answer.into(),
+                    revision: None,
                 },
                 None => Command::DismissAttention { id },
             };
@@ -7671,6 +7672,7 @@ echo '{"type":"result","subtype":"success","is_error":false,"result":"SECRET REP
         let answer = Command::ResolveAttention {
             id: asked.id.clone(),
             answer: "The first".into(),
+            revision: None,
         };
         actor.process(Event::Command(answer, reply));
         replied.try_recv().unwrap().unwrap();
