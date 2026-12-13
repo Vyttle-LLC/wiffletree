@@ -109,6 +109,10 @@ impl Paged {
         members: &HashSet<String>,
         mut ask: impl FnMut(Command) -> Result<Value, String>,
     ) -> Result<Value, String> {
+        if !page.is_array() {
+            let mut answer = page;
+            return leave_out_councils(&mut answer, members).map(|()| answer);
+        }
         let mut read = page;
         let mut kept = vec![];
         loop {
