@@ -2,7 +2,7 @@
 //! access level, and which devices that paired by QR code the Inbox still notes.
 use crate::*;
 
-/// Adds the device and paired-notice tables and sets schema 8, after `uploads::migrate`.
+/// Adds the device and paired-notice tables, after `uploads::migrate`.
 pub(crate) fn migrate(db: &Connection) -> Result<()> {
     db.execute_batch(
         "CREATE TABLE IF NOT EXISTS devices (
@@ -15,8 +15,7 @@ pub(crate) fn migrate(db: &Connection) -> Result<()> {
          );
          CREATE TABLE IF NOT EXISTS paired_notices (
              device_id TEXT PRIMARY KEY REFERENCES devices(id) ON DELETE CASCADE
-         );
-         PRAGMA user_version = 8;",
+         );",
     )?;
     Ok(())
 }

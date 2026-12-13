@@ -36,7 +36,6 @@ pub(crate) fn migrate(db: &Connection) -> Result<()> {
         insert_space(&tx, &space, &SpaceLocal::default(), Some(&tracker))?;
         tx.commit()?;
     }
-    db.execute_batch("PRAGMA user_version = 9;")?;
     Ok(())
 }
 

@@ -18,7 +18,6 @@ pub(crate) fn migrate(db: &Connection) -> Result<()> {
         )?;
         tx.commit()?;
     }
-    db.execute_batch("PRAGMA user_version = 7;")?;
     Ok(())
 }
 

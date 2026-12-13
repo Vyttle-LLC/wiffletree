@@ -17,7 +17,6 @@ CREATE TABLE IF NOT EXISTS quota_history (
 );
 CREATE INDEX IF NOT EXISTS quota_date ON quota_history(observed_at);
 CREATE TABLE IF NOT EXISTS usage_meta (key TEXT PRIMARY KEY, value INTEGER NOT NULL);
-PRAGMA user_version = 3;
 CREATE TABLE IF NOT EXISTS usage_counters (
     scope TEXT PRIMARY KEY, run_id TEXT NOT NULL REFERENCES provider_runs(id), counts TEXT NOT NULL
 );
