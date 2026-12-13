@@ -232,20 +232,60 @@ const ONLY_THE_HOST: [&str; 34] = [
     "control_dismiss_note",
     "control_remove_not_allowed",
 ];
-const NO_CHECK: &str = "Face ID for Control is not available in this version of Wiffletree";
-/// What a Control device may give and is still refused, with why: no setup code is ever shown
-/// here, and no host makes the check yet.
-const REFUSED_AT_CONTROL: [(&str, &str); 6] = [
+/// What a Control device gets for a command it may give but is never let through here, from
+/// `docs/remote-protocol.md` and the Face ID for Control contract: no setup code is ever shown
+/// here, so no key is in force and no check can pass.
+#[derive(Clone, Copy)]
+enum Expected {
+    /// This error, with this code or none.
+    Error(&'static str, Option<&'static str>),
+    /// Either of these errors, with no code.
+    Either(&'static str, &'static str),
+    /// This result, as JSON.
+    Answered(&'static str),
+}
+use Expected::*;
+const NOT_SET_UP: Expected = Error(
+    "Studio Mac needs Face ID for this, and this device isn't set up for it. Set it up on Studio Mac",
+    Some("face_id_not_set_up"),
+);
+const REFUSED_AT_CONTROL: [(&str, Expected); 6] = [
     (
         "control_enroll",
-        "That code no longer works. Show a new one on Studio Mac",
+        Error(
+            "That code no longer works. Show a new one on Studio Mac",
+            None,
+        ),
     ),
-    ("control_nonce", NO_CHECK),
-    ("control_check", NO_CHECK),
-    ("control_resume", NO_CHECK),
-    ("control_recover", NO_CHECK),
-    ("control_forget", NO_CHECK),
+    ("control_nonce", NOT_SET_UP),
+    ("control_check", Answered(r#"{"face_id_needed": {}}"#)),
+    ("control_resume", Answered(r#"{"face_id_needed": {}}"#)),
+    (
+        "control_recover",
+        Either(
+            "That recovery code doesn't work",
+            "Use a new key for Face ID for Control",
+        ),
+    ),
+    ("control_forget", NOT_SET_UP),
 ];
+impl Expected {
+    fn is(self, answer: &Value) -> bool {
+        let code = || answer["code"].as_str();
+        match self {
+            Error(error, expected) => answer["error"] == error && code() == expected,
+            Either(one, other) => {
+                (answer["error"] == one || answer["error"] == other) && code().is_none()
+            }
+            Answered(result) => {
+                answer["error"].is_null()
+                    && answer["result"] == serde_json::from_str::<Value>(result).unwrap()
+            }
+        }
+    }
+}
+/// The codes of a refusal for want of Face ID for Control.
+const FACE_ID_CODES: [&str; 2] = ["face_id_needed", "face_id_not_set_up"];
 /// The refusals `docs/remote-protocol.md` gives. A command that ran and then failed says
 /// something else.
 const REFUSALS: [&str; 4] = [
@@ -255,9 +295,11 @@ const REFUSALS: [&str; 4] = [
     "Only Studio Mac itself can stop or restart Wiffletree's host",
 ];
 fn refused(answer: &Value) -> bool {
+    let code = answer["code"].as_str();
     answer["error"]
         .as_str()
         .is_some_and(|error| REFUSALS.contains(&error))
+        || code.is_some_and(|code| FACE_ID_CODES.contains(&code))
 }
 /// The refusal of a request whose version is not its connection's, whatever it asks for.
 fn wrong_version() -> String {
@@ -275,7 +317,7 @@ fn refused_as_listed(tag: &str, level: AccessLevel, answer: &Value) -> bool {
     let listed = (REFUSED_AT_CONTROL.iter())
         .find(|(listed, _)| *listed == tag && level == AccessLevel::Control);
     match listed {
-        Some((_, why)) => answer["error"] == *why,
+        Some((_, expected)) => expected.is(answer),
         None => allowed(tag, level) || refused(answer),
     }
 }
@@ -582,13 +624,17 @@ fn every_command_is_allowed_or_refused_as_the_access_table_says() {
             let allowed = allowed(&tag, level);
             // At Control, what is allowed and not always refused runs in the fuzz target.
             let always_refused = refused_at_control.clone().any(|refused| *refused == tag);
-            if allowed && level == AccessLevel::Control && !always_refused {
+            let at_control = level == AccessLevel::Control;
+            if allowed && at_control && !always_refused {
                 continue;
             }
             let sample = samples::sample(&tag, &device.ids).unwrap();
             let answer = reply(&mut device.connection, edited(&sample, &[])).unwrap();
             let answer = answer.expect("the connection stays open");
-            assert_eq!(!refused(&answer), allowed, "{level:?} {tag}: {answer}");
+            // What Control is always refused, the access table allows: only its own answer counts.
+            if !(at_control && always_refused) {
+                assert_eq!(!refused(&answer), allowed, "{level:?} {tag}: {answer}");
+            }
             assert!(
                 refused_as_listed(&tag, level, &answer),
                 "{level:?} {tag}: {answer}"
