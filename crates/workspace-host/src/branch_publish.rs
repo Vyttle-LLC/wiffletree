@@ -46,6 +46,11 @@ impl Host {
             branch != base,
             "branch and base are both {branch}; a pull request needs two branches. Nothing was sent."
         );
+        // Before the protected check, which knows branches by their bare names.
+        ensure!(
+            branches::is_branch_name(Path::new(&repository.path), branch)?,
+            "\"{branch}\" is not a valid branch name. Nothing was sent."
+        );
         if let Some(why) = ProtectedBranches::of(&repository).why(branch) {
             bail!("{branch} is protected: {why}. Nothing was sent.");
         }
@@ -269,6 +274,18 @@ mod tests {
             ),
             "a pull request needs two branches",
         );
+        // Other spellings of a protected branch that `gh` or GitHub could resolve.
+        for branch in ["allowed-org:main", "refs/heads/main"] {
+            refused(
+                publish(
+                    &f,
+                    &r,
+                    coordinator,
+                    with(json!({"branch": branch, "base": "maintenance"})),
+                ),
+                "is not a valid branch name",
+            );
+        }
         refused(
             publish(
                 &f,

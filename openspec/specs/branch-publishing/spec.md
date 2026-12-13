@@ -21,7 +21,7 @@ The workspace SHALL offer the project coordinator, and no other role, a `publish
 - **THEN** the call is refused and nothing is sent
 
 ### Requirement: Branch publishing refuses what it must not send
-The host SHALL refuse `publish_branch`, sending nothing and saying why, when the project does not use the repository, `branch` is protected (see protected-branches), `branch` is `base`, or no pull request is open and `title` is missing. A refusal from GitHub, such as a branch not on origin or with no commits the base lacks, SHALL be returned as GitHub gives it.
+The host SHALL refuse `publish_branch`, sending nothing and saying why, when the project does not use the repository, `branch` is not a bare branch name, such as `owner:branch` or a name starting with `refs/`, `branch` is protected (see protected-branches), `branch` is `base`, or no pull request is open and `title` is missing. A refusal from GitHub, such as a branch not on origin or with no commits the base lacks, SHALL be returned as GitHub gives it.
 
 #### Scenario: Refusals
 - **WHEN** the coordinator names a repository its project does not use, a protected branch, the base itself, or leaves out the title on a first open
