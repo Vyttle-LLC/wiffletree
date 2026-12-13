@@ -258,6 +258,67 @@ fn a_rubric_has_one_to_eight_one_line_criteria() {
 }
 
 #[test]
+fn a_criterion_a_why_and_a_next_hold_nothing_that_breaks_or_hides_a_line() {
+    // Writes `line` in one of an agent's three lines and returns what is then kept of it.
+    type Kept = fn(&str) -> Result<String>;
+    fn replied(mut reply: Reply, why: bool, line: &str) -> Result<String> {
+        match why {
+            true => reply.criteria[1].why = line.into(),
+            false => reply.next = line.into(),
+        }
+        let reply = reply.checked(Mode::Compare, &rubric3(), 2)?;
+        Ok(match why {
+            true => reply.criteria[1].why.clone(),
+            false => reply.next,
+        })
+    }
+    let lines: [(&str, Kept); 3] = [
+        ("Criterion 1", |line| {
+            Ok(rubric(&[line.into()])?[0].text.clone())
+        }),
+        ("R2's why", |line| {
+            replied(compare([Verdict::Same; 3], Verdict::Same, "x"), true, line)
+        }),
+        ("next", |line| {
+            replied(compare([Verdict::Same; 3], Verdict::Same, "x"), false, line)
+        }),
+    ];
+    let broken = [
+        '\n',
+        '\r',
+        '\u{b}',
+        '\u{85}',
+        '\u{2028}',
+        '\u{2029}',
+        '\u{61c}',
+        '\u{200b}',
+        '\u{202e}',
+        '\u{2066}',
+        '\u{e0041}',
+    ];
+    for (what, kept) in lines {
+        for c in broken {
+            let error = format!("{:#}", kept(&format!("one{c}two")).unwrap_err());
+            assert!(
+                error.starts_with(&format!("{what} must be one line")),
+                "{c:?}: {error}"
+            );
+        }
+        // What the check trims away is not kept.
+        assert_eq!(kept("\u{2028}Clean\u{85}").unwrap(), "Clean", "{what}");
+        let emoji = "⚠\u{fe0f} 👩\u{200d}💻 می\u{200c}شود";
+        assert_eq!(kept(emoji).unwrap(), emoji, "{what}");
+    }
+}
+
+/// A council's header is the human's, read from its saved file, so it keeps its rule.
+#[test]
+fn a_header_with_a_hidden_character_still_reads() {
+    let text = UX.replace("UX council", "UX\u{200b} council");
+    assert!(CouncilText::parse(&text).is_ok());
+}
+
+#[test]
 fn the_subject_fits_the_mode() {
     let commits = |n: usize| (0..n).map(|i| format!("c{i}")).collect::<Vec<_>>();
     assert!(check_subject(Mode::Compare, &commits(2)).is_ok());

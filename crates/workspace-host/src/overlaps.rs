@@ -51,7 +51,7 @@ impl Host {
                     ticket_id: t.id.clone(),
                     title: t.title.clone(),
                     project: project_of(&t.coordinator_id)
-                        .map(|p| p.name.clone())
+                        .map(|p| on_one_line(&p.name))
                         .unwrap_or_default(),
                     branch: t.branch.clone(),
                 });

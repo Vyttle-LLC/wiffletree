@@ -243,6 +243,10 @@ impl Creation {
         base: Option<&str>,
     ) -> Result<Prepared> {
         text(title, 128)?;
+        ensure!(
+            !title.chars().any(breaks_or_hides),
+            "A ticket's title is one line, with no invisible or direction characters"
+        );
         text(brief, MAX_TEXT_BYTES)?;
         ensure!(
             stack_on.is_none() || base.is_none(),
@@ -259,7 +263,7 @@ impl Creation {
         ensure!(
             !coordinator.archived,
             "{} is archived; restore it before adding tickets",
-            coordinator.name
+            on_one_line(&coordinator.name)
         );
         let repo = host.repository(repository_id)?;
         let project = host.project(&coordinator.project_id)?;
@@ -630,7 +634,8 @@ impl Publication {
         let ticket = host.ticket(ticket)?;
         let repository = host.ticket_repository(&ticket)?;
         let base = host.ticket_base(&ticket)?;
-        let waived = waived.map(one_line_reason).transpose()?;
+        // A new waiver is checked by `publish_ticket`; a waiting request's was as it came in.
+        let waived = waived.map(str::trim);
         let waived = waived.or(ticket.waiver.as_deref());
         Ok(Self {
             waived: host.unreviewed_waiver(&ticket, waived).map(Into::into),

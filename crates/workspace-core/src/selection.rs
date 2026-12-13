@@ -1172,14 +1172,38 @@ pub enum Chooser {
     Human,
     Default,
 }
-/// A coordinator's reason for a decision: one non-empty line of at most 200 characters, with no
-/// control characters such as a carriage return.
+/// Emoji and some scripts are written with these, which break no line and change no direction.
+pub const EMOJI_AND_JOINERS: [char; 3] = ['\u{200c}', '\u{200d}', '\u{fe0f}'];
+
+/// Whether an agent's one-line text may not hold `c`, which a reader may draw as a line break,
+/// may change the direction or look of the text around it, or may not draw at all: the controls
+/// and Unicode's category Cf, the line and paragraph separators, the fillers and the variation
+/// selectors, but for `EMOJI_AND_JOINERS`. The block of tags is refused whole.
+pub fn breaks_or_hides(c: char) -> bool {
+    let listed = c.is_control()
+        || matches!(c, '\u{ad}' | '\u{600}'..='\u{605}' | '\u{61c}' | '\u{6dd}' | '\u{70f}'
+        | '\u{890}'..='\u{891}' | '\u{8e2}' | '\u{115f}'..='\u{1160}' | '\u{180b}'..='\u{180f}'
+        | '\u{200b}'..='\u{200f}' | '\u{2028}'..='\u{202e}' | '\u{2060}'..='\u{206f}'
+        | '\u{3164}' | '\u{fe00}'..='\u{fe0f}' | '\u{feff}' | '\u{ffa0}'
+        | '\u{fff9}'..='\u{fffb}' | '\u{110bd}' | '\u{110cd}' | '\u{13430}'..='\u{1343f}'
+        | '\u{1bca0}'..='\u{1bca3}' | '\u{1d173}'..='\u{1d17a}' | '\u{e0000}'..='\u{e0fff}');
+    listed && !EMOJI_AND_JOINERS.contains(&c)
+}
+
+/// A stored name, focus or label as a line the host builds draws it: a space for each character
+/// `breaks_or_hides` names, so one stored before an agent's was checked can't break the line.
+pub fn on_one_line(text: &str) -> String {
+    text.replace(breaks_or_hides, " ")
+}
+
+/// A coordinator's reason for a decision as it comes in: one non-empty line of at most 200
+/// characters. A stored reason is not checked again.
 pub fn one_line_reason(reason: &str) -> Result<&str> {
     let reason = reason.trim();
     ensure!(!reason.is_empty(), "Give a one-line reason");
     ensure!(
-        !reason.chars().any(char::is_control) && reason.chars().count() <= MAX_REASON_CHARS,
-        "The reason must be one line of at most {MAX_REASON_CHARS} characters"
+        !reason.chars().any(breaks_or_hides) && reason.chars().count() <= MAX_REASON_CHARS,
+        "The reason must be one line of at most {MAX_REASON_CHARS} characters, with no invisible or direction characters"
     );
     Ok(reason)
 }

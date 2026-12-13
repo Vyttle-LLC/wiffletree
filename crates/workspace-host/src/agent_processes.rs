@@ -159,6 +159,7 @@ fn left_running_notice(agent: &str, groups: &[Group]) -> String {
         1 => "it keeps",
         _ => "they keep",
     };
+    let agent = on_one_line(agent);
     format!(
         "{agent} left {} running. {}\nS{} · {keep} running until {agent} is archived.",
         count(processes.len()),
@@ -180,11 +181,12 @@ fn stopped_notice(agent: &str, groups: &[Group], reason: StopReason) -> String {
         1 => "Process group",
         _ => "Process groups",
     };
+    let agent = on_one_line(agent);
     format!(
         "Stopped {} {agent} had left running. {}\n{label} {ids} · stopped when {}.",
         count(processes.len()),
         programs(&processes, Tense::Past),
-        reason.occasion(agent)
+        reason.occasion(&agent)
     )
 }
 
@@ -482,7 +484,7 @@ impl Host {
         if raised {
             return Ok(());
         }
-        let name = self.session(&recorded.session_id)?.name;
+        let name = on_one_line(&self.session(&recorded.session_id)?.name);
         let group = recorded.group;
         let occasion = reason.occasion(&name);
         let found = match (recorded.provider, signalled) {

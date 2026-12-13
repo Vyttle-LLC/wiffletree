@@ -316,7 +316,7 @@ impl Host {
         let Some(sender) = &message.sender else {
             return Ok("a message from Wiffletree".into());
         };
-        let work = self.project(&self.session(sender)?.project_id)?.name;
+        let work = on_one_line(&self.project(&self.session(sender)?.project_id)?.name);
         Ok(match message.id.starts_with("report:") {
             true => format!("a report from work “{work}”"),
             false => format!("a message from work “{work}”"),
@@ -541,7 +541,7 @@ impl Host {
             "list_work" => self.list_work(session),
             "work_status" => {
                 let (status, work) = self.work_status(session, args)?;
-                guard.note(format!("the status of work “{work}”"));
+                guard.note(format!("the status of work “{}”", on_one_line(&work)));
                 Ok(status)
             }
             "ask_human" => self.raise_decision(session, args, guard),

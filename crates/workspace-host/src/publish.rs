@@ -528,8 +528,8 @@ impl Host {
             ensure!(
                 !title.trim().is_empty()
                     && title.chars().count() <= TITLE_CHARS
-                    && !title.contains('\n'),
-                "Give the pull request a one-line title of at most {TITLE_CHARS} characters"
+                    && !title.chars().any(breaks_or_hides),
+                "Give the pull request a one-line title of at most {TITLE_CHARS} characters, with no invisible or direction characters"
             );
         }
         if let Some(body) = body {

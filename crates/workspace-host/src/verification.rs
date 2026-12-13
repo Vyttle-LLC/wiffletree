@@ -187,10 +187,20 @@ const BLOCKED_ON_CHARS: usize = 200;
 pub(crate) fn one_line<'a>(text: &'a str, limit: usize, name: &str) -> Result<&'a str> {
     let text = text.trim();
     ensure!(
-        !text.is_empty() && !text.chars().any(char::is_control) && text.chars().count() <= limit,
-        "{name} must be one line of at most {limit} characters"
+        !text.is_empty() && !text.chars().any(breaks_or_hides) && text.chars().count() <= limit,
+        "{name} must be one line of at most {limit} characters, with no invisible or direction characters"
     );
     Ok(text)
+}
+
+/// A report's line as a `blocked_on`: it ends at a line break, as Unicode's line breaking
+/// forces one, a tab is a space, and what else a `blocked_on` may not hold is left out.
+fn cut_to_one_line(line: &str) -> String {
+    (line.trim().chars())
+        .take_while(|c| !matches!(c, '\n'..='\r' | '\u{85}' | '\u{2028}' | '\u{2029}'))
+        .map(|c| if c == '\t' { ' ' } else { c })
+        .filter(|&c| !breaks_or_hides(c))
+        .collect()
 }
 
 fn verifier_label(run: &VerifierRun) -> String {
@@ -201,12 +211,16 @@ fn verifier_label(run: &VerifierRun) -> String {
 fn check_findings(findings: &[ReportedFinding]) -> Result<()> {
     for reported in findings {
         let finding = &reported.finding;
-        text(&finding.location, FINDING_LINE_BYTES).context("Finding location")?;
-        text(&finding.summary, FINDING_LINE_BYTES).context("Finding summary")?;
-        ensure!(
-            !finding.summary.contains('\n'),
-            "A finding's summary is one line"
-        );
+        for (name, line) in [
+            ("location", &finding.location),
+            ("summary", &finding.summary),
+        ] {
+            text(line, FINDING_LINE_BYTES).with_context(|| format!("Finding {name}"))?;
+            ensure!(
+                !line.chars().any(breaks_or_hides),
+                "A finding's {name} is one line, with no invisible or direction characters"
+            );
+        }
         ensure!(
             finding.trigger.len() <= FINDING_TEXT_BYTES
                 && finding.evidence.len() <= FINDING_TEXT_BYTES,
@@ -1625,7 +1639,8 @@ impl Host {
                     continue;
                 };
                 // A report's first line is its kind and the verifier's name.
-                let said = report.body.lines().nth(1).map(|line| first_line(line, 200));
+                let said = (report.body.lines().nth(1))
+                    .map(|line| first_line(&cut_to_one_line(line), BLOCKED_ON_CHARS));
                 run.blocked_on = said.filter(|line| !line.trim().is_empty());
                 changed |= run.blocked_on.is_some();
             }

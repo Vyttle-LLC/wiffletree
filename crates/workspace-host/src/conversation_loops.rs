@@ -55,6 +55,11 @@ impl Host {
     ) -> Result<Value> {
         let space = self.named_space(args, guard)?;
         let args = without_space(args);
+        // Only the name the agent gives: an edit that leaves it out keeps the saved one.
+        ensure!(
+            !(args["name"].as_str()).is_some_and(|given| given.trim().chars().any(breaks_or_hides)),
+            "A loop's name is one line, with no invisible or direction characters"
+        );
         let existing = |host: &Self| -> Result<Recipe> {
             let id = args["job_id"].as_str().context("Missing job_id")?;
             host.recipe(&JobKey::recipe(&space.id, id))
@@ -254,6 +259,51 @@ mod tests {
             CardKind::Loop(change) => change.state,
             other => panic!("{other:?}"),
         }
+    }
+
+    #[test]
+    fn a_loops_name_is_one_line_as_the_assistant_gives_it_and_a_saved_one_still_edits() {
+        use crate::test_support::{NOT_IN_ONE_LINE, WITH_EMOJI};
+        let (_home, mut host, _, celadon) = assistant_with_space();
+        let guard = human_turn(&mut host, "m1", "every friday tell me which PRs are open");
+        let create = |name: &str| json!({"space": celadon, "name": name, "prompt": "List open PRs", "cron": "0 16 * * 5", "timezone": "America/New_York", "sources": []});
+        let named = format!("Sweep {WITH_EMOJI}");
+        host.loop_tool("create_loop", &create(&named), &guard)
+            .unwrap();
+        let job = (host.job_states().unwrap().into_iter())
+            .find(|state| state.recipe.name == named)
+            .unwrap()
+            .recipe;
+        let edit = |fields: Value| {
+            let mut args = json!({"space": celadon, "job_id": job.id});
+            for (key, value) in fields.as_object().unwrap() {
+                args[key] = value.clone();
+            }
+            args
+        };
+        for c in NOT_IN_ONE_LINE {
+            let line = format!("one{c}two");
+            let created = host.loop_tool("create_loop", &create(&line), &guard);
+            let edited = host.loop_tool("edit_loop", &edit(json!({"name": line})), &guard);
+            for refused in [created, edited] {
+                let error = format!("{:#}", refused.unwrap_err());
+                assert!(
+                    error.contains("A loop's name is one line"),
+                    "{c:?}: {error}"
+                );
+            }
+        }
+        // A name saved before the rule stays, and its loop still changes.
+        (host.db)
+            .execute(
+                "UPDATE jobs SET data=json_set(data,'$.name',?1)",
+                ["Saved\u{2028}name"],
+            )
+            .unwrap();
+        host.loop_tool("edit_loop", &edit(json!({"cron": "0 9 * * 1"})), &guard)
+            .unwrap();
+        let saved = host.recipe(&JobKey::recipe(&celadon, &job.id)).unwrap();
+        assert_eq!(saved.name, "Saved\u{2028}name");
     }
 
     #[test]

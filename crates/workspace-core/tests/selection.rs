@@ -5,6 +5,42 @@ const NOW: i64 = 1_000_000;
 const MONDAY: i64 = NOW + 3_600_000;
 const THURSDAY: i64 = NOW + 7_200_000;
 
+/// A name, focus or label saved before an agent's were checked, in each line core builds of it.
+#[test]
+fn a_saved_name_breaks_no_line_that_core_builds() {
+    let saved = "a\u{2028}b\u{202e}c\nd";
+    let built = [
+        (Role::Tester.agent_label(Some(saved)), "Tester · a b c d"),
+        (
+            report_body(ReportKind::Passed, saved, ""),
+            "[passed] a b c d\n",
+        ),
+        (timer_body(saved, ""), "[timer] a b c d\n"),
+        (turn_error_body(saved, "e"), "a b c d stopped"),
+        (turn_limit_body(saved, "Codex", "soon"), "a b c d hit"),
+        (turn_finished_body(saved, ""), "a b c d finished"),
+    ];
+    for (line, start) in built {
+        assert!(line.starts_with(start), "{line:?}");
+    }
+    assert_eq!(on_one_line("⚠\u{fe0f}\tdone"), "⚠\u{fe0f} done");
+}
+
+#[test]
+fn a_one_line_text_refuses_all_that_a_shown_device_name_leaves_out() {
+    for c in (0..=0x10FFFF).filter_map(char::from_u32) {
+        if pairing::shown_name(&format!("a{c}b")) == "ab" {
+            assert!(breaks_or_hides(c), "U+{:04X}", c as u32);
+        }
+    }
+    for c in ['\u{85}', '\u{2028}', '\u{2029}'] {
+        assert!(breaks_or_hides(c), "U+{:04X}", c as u32);
+    }
+    let ordinary =
+        "Zoë’s “fix” — 中文, עברית, 📱 ✅\u{a0}done ⚠\u{fe0f} 👩\u{200d}💻 می\u{200c}شود";
+    assert_eq!(one_line_reason(ordinary).unwrap(), ordinary);
+}
+
 fn profile(provider: Provider, model: &str, effort: &str) -> ModelProfile {
     ModelProfile {
         provider,

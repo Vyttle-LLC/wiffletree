@@ -66,7 +66,7 @@ impl Host {
         ensure!(
             !session.archived,
             "{} is archived; restore it before compacting",
-            session.name
+            on_one_line(&session.name)
         );
         // A compaction runs without a thread's restricted launch.
         ensure!(
@@ -81,7 +81,7 @@ impl Host {
         ensure!(
             runtime.compaction.is_none(),
             "{} already has a compaction waiting or running",
-            session.name
+            on_one_line(&session.name)
         );
         let instructions = instructions(note)?;
         // Codex's compact request has no field for a note; dropping one silently would show a
@@ -110,7 +110,8 @@ impl Host {
         let session = self.session(id)?;
         let mut runtime = self.session_runtime(id)?;
         let request = runtime.compaction.take();
-        let request = request.with_context(|| format!("{} has no compaction", session.name))?;
+        let request =
+            request.with_context(|| format!("{} has no compaction", on_one_line(&session.name)))?;
         ensure!(
             request.state == CompactionState::Queued,
             "The compaction has started and cannot be cancelled"

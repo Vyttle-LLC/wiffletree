@@ -431,10 +431,21 @@ fn new_issue(args: &Value) -> Result<NewIssue> {
         .map(|(key, value)| (key.clone(), value.clone()))
         .collect();
     text(args, "description")?;
-    let new: NewIssue = serde_json::from_value(Value::Object(fields))
+    let mut new: NewIssue = serde_json::from_value(Value::Object(fields))
         .context("An issue to file has a title and optionally description, state, priority, assignee, labels and repositories")?;
-    tracker::validate_title(&new.title)?;
+    new.title = agent_title(&new.title)?;
     Ok(new)
+}
+
+/// An agent's title as it is kept, in a proposal too. `validate_title` also checks saved
+/// titles, such as a teammate's, so what only an agent's may not hold is refused here.
+fn agent_title(title: &str) -> Result<String> {
+    let title = tracker::validate_title(title)?;
+    ensure!(
+        !title.chars().any(breaks_or_hides),
+        "A title is one line, with no invisible or direction characters"
+    );
+    Ok(title)
 }
 
 /// The fields a proposal changes.
@@ -452,8 +463,8 @@ fn changes(args: &Value) -> Result<IssueChanges> {
     if args.get("assignee").is_some_and(Value::is_null) {
         changes.assignee = Some(None);
     }
-    if let Some(title) = &changes.title {
-        tracker::validate_title(title)?;
+    if let Some(title) = &mut changes.title {
+        *title = agent_title(title)?;
     }
     Ok(changes)
 }
@@ -499,6 +510,36 @@ mod tests {
         let thread = host.thread(thread).unwrap();
         let pending = thread.proposals.iter().rev().find(|p| p.outcome.is_none());
         pending.unwrap().id.clone()
+    }
+
+    #[test]
+    fn an_agents_issue_title_holds_no_such_character_and_a_saved_one_still_edits() {
+        let (_home, mut host, sage, _) = sage_here();
+        let saved = NewIssue {
+            title: "⚠️ Filed by a teammate".into(),
+            ..NewIssue::default()
+        };
+        let saved = host.create_issue(&sage.id, saved).unwrap();
+        for c in crate::test_support::NOT_IN_ONE_LINE {
+            let title = format!("one{c}two");
+            let filed = host.write_for_assistant(&sage, "file_issue", &json!({"title": title}));
+            let edit = json!({"id": saved.id.to_string(), "title": title});
+            let edited = host.write_for_assistant(&sage, "edit_issue", &edit);
+            for refused in [filed, edited] {
+                let error = format!("{:#}", refused.unwrap_err());
+                assert!(error.contains("A title is one line"), "{c:?}: {error}");
+            }
+        }
+        let edit = json!({"id": saved.id.to_string(), "priority": "high"});
+        host.write_for_assistant(&sage, "edit_issue", &edit)
+            .unwrap();
+        // What the check trims away is not kept, where a proposal's card would draw it.
+        let given = json!({"title": "\u{2028}Clean\n"});
+        assert_eq!(new_issue(&given).unwrap().title, "Clean");
+        assert_eq!(changes(&given).unwrap().title.as_deref(), Some("Clean"));
+        let clean = json!({"title": crate::test_support::WITH_EMOJI});
+        host.write_for_assistant(&sage, "file_issue", &clean)
+            .unwrap();
     }
 
     #[test]
