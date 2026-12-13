@@ -109,6 +109,7 @@ pub fn set_model_selection(
     Ask::new(Command::SetModelSelection {
         selection: Box::new(selection),
         verification,
+        keep_council_row: false,
     })
 }
 pub fn dismiss_model_notes() -> Ask<ModelSelection> {
@@ -256,7 +257,11 @@ pub fn set_space_models(
     space_id: SpaceId,
     settings: cascade::SpaceModelSettings,
 ) -> Ask<cascade::SpaceModelSettings> {
-    Ask::new(Command::SetSpaceModels { space_id, settings })
+    Ask::new(Command::SetSpaceModels {
+        space_id,
+        settings,
+        keep_council_row: false,
+    })
 }
 pub fn effective_settings(
     project_id: String,
