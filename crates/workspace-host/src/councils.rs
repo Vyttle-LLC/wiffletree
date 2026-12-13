@@ -72,7 +72,7 @@ impl SkillStore<'_> {
     /// council was deleted, or whose name is not one a council is saved under, is left out.
     pub fn councils(&self) -> Vec<CouncilSkill> {
         let mut slugs: Vec<String> = STOCK.iter().map(|(slug, _)| (*slug).into()).collect();
-        let mut own: Vec<String> = (self.refuse_links(FOLDER))
+        let mut own: Vec<String> = (self.refuse_link_to(FOLDER))
             .and_then(|()| Ok(fs::read_dir(self.root.join(FOLDER))?))
             .map(|entries| {
                 (entries.flatten())
@@ -181,7 +181,7 @@ impl SkillStore<'_> {
             rewrite: Some(rewrite),
         };
         readable_edits(&place.folder)?;
-        self.change_council_or_method(&place, Change::SavedRewrite, edits)?;
+        self.change_logging_cause(&place, Change::SavedRewrite, edits)?;
         Ok(slug)
     }
     /// A folder name for a new council called `name` that no folder has, history included.
@@ -215,7 +215,7 @@ impl SkillStore<'_> {
             rules: rules.into(),
             rewrite: None,
         };
-        self.change_council_or_method(&place, Change::SavedRules, edits)
+        self.change_logging_cause(&place, Change::SavedRules, edits)
     }
     /// Returns a stock council to its stock text with no rules.
     pub fn reset_council(&self, slug: &str) -> Result<()> {
@@ -224,7 +224,7 @@ impl SkillStore<'_> {
             "Only a stock council can be reset; delete your own instead"
         );
         let place = self.council_place(slug)?;
-        self.change_council_or_method(&place, Change::ResetToStock, Edits::default())
+        self.change_logging_cause(&place, Change::ResetToStock, Edits::default())
     }
     /// Deletes a council of the human's own, keeping its history.
     pub fn delete_council(&self, slug: &str) -> Result<()> {
@@ -237,7 +237,7 @@ impl SkillStore<'_> {
             readable_edits(&place.folder)?.rewrite.is_some(),
             "There is no council {slug}"
         );
-        self.change_council_or_method(&place, Change::Deleted, Edits::default())
+        self.change_logging_cause(&place, Change::Deleted, Edits::default())
     }
     /// Makes the state a history entry holds current, as a new entry.
     pub fn restore_council(&self, slug: &str, entry: &str) -> Result<()> {
@@ -255,7 +255,7 @@ impl SkillStore<'_> {
         let change = Change::Restored {
             entry: entry.into(),
         };
-        self.change_council_or_method(&place, change, restored.edits)
+        self.change_logging_cause(&place, change, restored.edits)
     }
     /// Newest first, as the council's page lists them.
     pub fn council_history(&self, slug: &str) -> Result<History> {
