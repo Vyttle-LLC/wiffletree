@@ -649,6 +649,7 @@ mod tests {
             repository_request: None,
             hand_check: None,
             route: QuestionRoute::Human,
+            card: None,
         };
         let allow = EvaluatorCard::of(&item("evaluation:allow:project-1:run-a")).unwrap();
         assert_eq!(

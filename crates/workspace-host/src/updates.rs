@@ -109,7 +109,7 @@ impl Host {
             });
         }
         let questions = (self.open_attention(&coordinator.project_id)?.into_iter())
-            .filter(|item| !is_check_in(&item.operation_id))
+            .filter(|item| !is_check_in(item))
             .map(|item| {
                 // A hand check's is the coordinator's own text, which only the Inbox shows.
                 let prompt = match &item.hand_check {

@@ -226,15 +226,17 @@ pub fn device_name(name: &str) -> String {
 /// A device's name as a person is shown it: without control and bidirectional characters, which
 /// could make it read as something else. The name kept, and the transcript's, stay as given.
 pub fn shown_name(name: &str) -> String {
-    let hidden = |c: char| {
-        c.is_control()
-            || matches!(c, '\u{061c}' | '\u{200e}' | '\u{200f}' | '\u{2028}'..='\u{202e}' | '\u{2066}'..='\u{2069}')
-    };
-    let shown: String = name.chars().filter(|c| !hidden(*c)).collect();
+    let shown: String = name.chars().filter(|c| !is_hidden(*c)).collect();
     match shown.trim() {
         "" => "A device".into(),
         shown => shown.into(),
     }
+}
+
+/// A control or bidirectional character.
+pub(crate) fn is_hidden(c: char) -> bool {
+    c.is_control()
+        || matches!(c, '\u{061c}' | '\u{200e}' | '\u{200f}' | '\u{2028}'..='\u{202e}' | '\u{2066}'..='\u{2069}')
 }
 
 /// The first 8 characters of a device's id, which tell apart two that give one name.

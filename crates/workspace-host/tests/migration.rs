@@ -197,6 +197,7 @@ fn fixture() -> Fixture {
         repository_request: None,
         hand_check: None,
         route: Default::default(),
+        card: None,
     };
     db.execute(
         "INSERT INTO attention VALUES (?1,?2,?3,?4,?5)",

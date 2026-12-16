@@ -671,6 +671,7 @@ fn only_a_device_at_control_settles_a_hand_check() {
         let answer = Command::ResolveAttention {
             id: ids[0].clone(),
             answer: "It works".into(),
+            revision: None,
         };
         let dismiss = Command::DismissAttention { id: ids[1].clone() };
         [answer, dismiss]

@@ -33,6 +33,7 @@ pub(super) fn answers(f: &mut Fixture, item: &Attention, answer: &str) -> Result
     f.host.execute(Command::ResolveAttention {
         id: item.id.clone(),
         answer: answer.into(),
+        revision: None,
     })
 }
 pub(super) fn dismisses(f: &mut Fixture, item: &Attention) -> Result<Value> {

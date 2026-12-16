@@ -245,6 +245,7 @@ fn reads_are_exactly_the_commands_that_change_nothing() {
         Command::ResolveAttention {
             id: text(),
             answer: text(),
+            revision: Some(text()),
         },
         Command::DismissAttention { id: text() },
         Command::AppendLog {

@@ -415,6 +415,7 @@ impl AssistantPage {
                         let resolve = Command::ResolveAttention {
                             id: id.clone(),
                             answer: answer.clone(),
+                            revision: None,
                         };
                         v.request(resolve, w, c)
                     })),

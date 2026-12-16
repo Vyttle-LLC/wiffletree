@@ -103,6 +103,15 @@ pub fn git_output(path: &Path, args: &[&str]) -> Result<String> {
     Ok(answer.output)
 }
 
+/// `git_output` that fails over `bound` bytes.
+pub(crate) fn git_output_within(path: &Path, args: &[&str], bound: u64) -> Result<String> {
+    let mut command = git_command(path, args);
+    command.env("GIT_OPTIONAL_LOCKS", "0");
+    let (status, output, _) = bounded_output_within(command, GIT_TIMEOUT, None, bound)?;
+    ensure!(status.success(), "Git query failed");
+    Ok(String::from_utf8(output)?)
+}
+
 /// A finished Git query. Its exit status can be part of the answer, as with `merge-tree`.
 pub struct GitAnswer {
     pub status: ExitStatus,
@@ -330,9 +339,23 @@ fn tool_answer(program: &str, path: &Path, args: &[&str]) -> Result<GhAnswer> {
 const GH_TIMEOUT: Duration = Duration::from_secs(30);
 pub(crate) const GIT_TIMEOUT: Duration = Duration::from_secs(15);
 const PUSH_TIMEOUT: Duration = Duration::from_secs(600);
-const OUTPUT_BOUND: u64 = 4 * 1024 * 1024;
+pub(crate) const OUTPUT_BOUND: u64 = 4 * 1024 * 1024;
 const LARGE_TIMEOUT: Duration = Duration::from_secs(120);
 const LARGE_OUTPUT_BOUND: u64 = 512 * 1024 * 1024;
+
+/// The command could not be started, so it did nothing.
+#[derive(Debug)]
+struct NeverStarted(std::io::Error);
+impl std::fmt::Display for NeverStarted {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        self.0.fmt(f)
+    }
+}
+impl std::error::Error for NeverStarted {}
+/// Whether a command that gave no answer never started, rather than being stopped.
+pub(crate) fn never_started(error: &anyhow::Error) -> bool {
+    error.is::<NeverStarted>()
+}
 
 /// Runs the command with one deadline for its output and its exit; a command still running
 /// at the deadline is killed and reaped.
@@ -362,7 +385,8 @@ fn bounded_output_within(
             .stdin(stdin)
             .stdout(Stdio::piped())
             .stderr(Stdio::piped())
-            .spawn()?,
+            .spawn()
+            .map_err(NeverStarted)?,
     );
     if let (Some(input), Some(mut pipe)) = (input, child.0.stdin.take()) {
         // Written beside the readers so a full output pipe cannot stall the input.
