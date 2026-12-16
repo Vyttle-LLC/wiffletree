@@ -7,7 +7,7 @@ use super::{
     glyphs::{Glyphs, Shapes},
     limits,
     screen::{self, Layout, Screen},
-    session::{HangUps, Refused, Session, Shell, Slots, process_name},
+    session::{HangUps, Login, Refused, Session, Shell, Slots, process_name},
 };
 use crate::{
     dialogs::Dialogs as _,
@@ -132,7 +132,7 @@ impl Default for Starts {
             shell: Arc::new(|folder, size| {
                 // A project's folder is made when its coordinator first runs.
                 anyhow::ensure!(folder.is_dir(), "{} is not there yet", folder.display());
-                let shell = LoginShell::of_current_user()?.start(folder, size)?;
+                let shell = Login::start(&LoginShell::of_current_user()?, folder, size)?;
                 Ok(Arc::new(shell))
             }),
             engine: Arc::new(|size| {

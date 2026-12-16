@@ -659,13 +659,16 @@ fn input_a_shell_does_not_read_is_bounded_and_refused_out_loud() {
 
 /// A real shell on Ghostty's engine, running a script in dash.
 fn real(home: &tempfile::TempDir, script: &str) -> (Session, Slots) {
+    real_as("/bin/dash", home, script)
+}
+fn real_as(program: &str, home: &tempfile::TempDir, script: &str) -> (Session, Slots) {
     std::fs::write(home.path().join(".profile"), script).unwrap();
-    let shell = LoginShell::new("/bin/dash", home.path(), "tester");
+    let shell = LoginShell::new(program, home.path(), "tester");
     let size = TerminalSize {
         rows: SIZE.rows,
         columns: SIZE.columns,
     };
-    let shell = Arc::new(shell.start(home.path(), size).unwrap());
+    let shell = Arc::new(Login::start(&shell, home.path(), size).unwrap());
     let slots = Slots::default();
     let slot = slots.take().unwrap();
     let make = || Ghostty::new(SIZE, &theme());
@@ -726,6 +729,27 @@ fn a_program_that_took_the_shells_place_counts_as_running() {
     session.request(key("enter")).unwrap();
     await_that("the program counts", || program().is_some());
     assert_eq!(process_name(program().unwrap()).as_deref(), Some("sleep"));
+}
+
+#[test]
+fn a_login_shell_of_any_name_is_no_program() {
+    let home = tempfile::tempdir().unwrap();
+    let own = home.path().join("myshell");
+    std::fs::copy("/bin/dash", &own).unwrap();
+    // A copy of the system's runs only with a signature of its own.
+    let signed = std::process::Command::new("codesign")
+        .args(["--sign", "-", "--force"])
+        .arg(&own)
+        .output()
+        .unwrap();
+    assert!(signed.status.success(), "{signed:?}");
+    let script = "echo ready; read line; exec /bin/sleep 60";
+    let (session, _slots) = real_as(own.to_str().unwrap(), &home, script);
+    await_that("it is ready", || shows(&session, "ready"));
+    let program = || session.shell().foreground_program().unwrap();
+    assert_eq!(program(), None, "the shell itself is no program");
+    session.request(key("enter")).unwrap();
+    await_that("the program counts", || program().is_some());
 }
 
 #[test]

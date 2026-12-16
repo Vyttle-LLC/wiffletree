@@ -6,6 +6,7 @@ use super::{
     engine::{Engine, Event, Frame, Request},
     limits,
 };
+use anyhow::Result;
 use ghostty_vt::{Error, Size};
 use std::{
     collections::VecDeque,
@@ -17,7 +18,8 @@ use std::{
     thread,
     time::{Duration, Instant},
 };
-use workspace_core::login_shell::{ShellSession, TerminalSize};
+use std::{os::unix::ffi::OsStrExt, path::Path};
+use workspace_core::login_shell::{LoginShell, ShellSession, TerminalSize};
 
 #[cfg(test)]
 pub(in crate::terminal) mod tests;
@@ -35,7 +37,7 @@ pub(crate) trait Shell: Send + Sync {
     fn hang_up(&self);
 }
 
-/// What a login shell's process is called.
+/// What a login shell's process is called, besides the user's own.
 const SHELLS: [&str; 10] = [
     "zsh", "bash", "sh", "fish", "dash", "ksh", "tcsh", "csh", "nu", "elvish",
 ];
@@ -53,28 +55,44 @@ fn shown_name(name: &[u8]) -> Option<String> {
     (!name.is_empty()).then_some(name)
 }
 
-impl Shell for ShellSession {
+/// A login shell running, which knows what its own process is called.
+pub(crate) struct Login {
+    session: ShellSession,
+    name: Option<String>,
+}
+impl Login {
+    pub(crate) fn start(shell: &LoginShell, folder: &Path, size: TerminalSize) -> Result<Self> {
+        let name = shell.program.file_name().map(OsStrExt::as_bytes);
+        Ok(Self {
+            session: shell.start(folder, size)?,
+            name: name.and_then(shown_name),
+        })
+    }
+    fn is_shell(&self, name: &str) -> bool {
+        self.name.as_deref() == Some(name) || SHELLS.contains(&name)
+    }
+}
+
+impl Shell for Login {
     fn read(&self, buffer: &mut [u8]) -> io::Result<usize> {
-        io::Read::read(&mut &*self, buffer)
+        io::Read::read(&mut &self.session, buffer)
     }
     fn write(&self, bytes: &[u8]) -> io::Result<usize> {
-        io::Write::write(&mut &*self, bytes)
+        io::Write::write(&mut &self.session, bytes)
     }
     fn resize(&self, size: TerminalSize) -> io::Result<()> {
-        ShellSession::resize(self, size)
+        self.session.resize(size)
     }
     fn foreground_program(&self) -> io::Result<Option<i32>> {
-        let program = ShellSession::foreground_program(self)?;
+        let program = self.session.foreground_program()?;
         // A program that took the shell's place with `exec` has its process too.
-        let replaced = || {
-            let name = process_name(self.leader())?;
-            (!SHELLS.contains(&name.as_str())).then_some(self.leader())
-        };
+        let leader = self.session.leader();
+        let replaced = || (!self.is_shell(&process_name(leader)?)).then_some(leader);
         Ok(program.or_else(replaced))
     }
     fn hang_up(&self) {
         // The terminal is closed even when a process outlasts the hang-up.
-        let _ = ShellSession::hang_up(self);
+        let _ = self.session.hang_up();
     }
 }
 
