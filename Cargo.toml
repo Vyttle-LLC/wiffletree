@@ -23,3 +23,9 @@ workspace-host = { path = "crates/workspace-host" }
 [profile.release]
 lto = "thin"
 codegen-units = 1
+
+# The remote fuzz targets' longer runs: fast, with the debug build's overflow checks.
+[profile.fuzz]
+inherits = "dev"
+opt-level = 2
+debug = "line-tables-only"
