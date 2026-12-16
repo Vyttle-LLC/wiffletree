@@ -1575,7 +1575,7 @@ impl RepositoriesPage {
     fn open_leftovers(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         let bridge = self.bridge.clone();
         let sheet = cx.new(|cx| leftovers::LeftoverSheet::new(bridge, cx));
-        window.open_alert_dialog(cx, move |dialog, window, _| {
+        window.show_alert_dialog(cx, move |dialog, window, _| {
             dialog
                 .title("Leftover worktrees")
                 .width(px(640.).min(window.viewport_size().width - px(48.)))

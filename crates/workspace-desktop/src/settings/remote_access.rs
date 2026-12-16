@@ -33,7 +33,7 @@ const QR_MODULE: f32 = 4.;
 const QR_QUIET: usize = 4;
 
 /// Dark modules on white whatever the theme, as cameras read best.
-pub(super) fn qr_image(qr: &PhoneQr) -> Div {
+fn qr_image(qr: &PhoneQr) -> Div {
     let side = (qr.width + 2 * QR_QUIET) as f32 * QR_MODULE;
     let (width, dark) = (qr.width, qr.dark.clone());
     let modules = canvas(
@@ -56,10 +56,31 @@ pub(super) fn qr_image(qr: &PhoneQr) -> Div {
         .child(modules)
 }
 
+/// A code that is a secret while it lasts: what drives the window can capture it, and then it is
+/// not drawn.
+pub(super) fn secret_qr(qr: &PhoneQr, p: Palette) -> Div {
+    if !automation::listening() {
+        return qr_image(qr).debug_selector(|| "secret-qr".into());
+    }
+    let hidden = hint(crate::control_words::HIDDEN, p);
+    div()
+        .size(px(180.))
+        .flex_none()
+        .flex()
+        .items_center()
+        .p_3()
+        .rounded_md()
+        .bg(p.surface)
+        .child(hidden.flex_1().min_w_0())
+}
+
 /// How often the page looks again while pairing mode counts down, and otherwise while remote
 /// access is on, so a device that pairs or connects shows up.
 const PAIRING_TICK: Duration = Duration::from_secs(1);
 const WATCH_TICK: Duration = Duration::from_secs(5);
+
+/// The Face ID column's, which has room for each of its buttons in one line.
+const FACE_ID_WIDTH: f32 = 170.;
 
 const EXPLANATION: &str = "Control means the device can start and message agents here. Agents run with permission prompts off, so that is the same as running commands on this Mac. Remove takes effect at once, even if the device is offline.";
 
@@ -188,8 +209,20 @@ fn last_connected(device: &PairedDevice) -> String {
 }
 
 impl Settings {
+    /// Keeps the host's answer to what was asked when the connection had dropped `drops` times,
+    /// unless there is one of a later connection.
+    pub(super) fn keep_remote(&mut self, remote: RemoteAccess, drops: u64) {
+        if self.remote.is_some() && drops < self.remote_of {
+            return;
+        }
+        self.remote = Some(remote);
+        self.remote_of = drops;
+    }
+
     /// Shows the host's answer, or its error, and keeps the page current while it matters.
     pub(super) fn ask_remote(&mut self, ask: Ask<RemoteAccess>, cx: &mut Context<Self>) {
+        let drops = self.bridge.drops();
+        self.remote_asked = drops;
         let answer = match self.bridge.ask(ask) {
             Ok(answer) => answer,
             Err(error) => {
@@ -199,19 +232,33 @@ impl Settings {
                 return;
             }
         };
+        let turn = self.turn;
         cx.spawn(async move |this, cx| {
             let answer = answer.await;
             let _ = this.update(cx, |view, cx| {
+                if view.turn != turn {
+                    return;
+                }
                 view.opening_pairing = false;
                 match answer {
                     Ok(remote) => {
-                        view.remote = Some(remote);
+                        view.keep_remote(remote, drops);
                         view.remote_error = None;
-                        // A level, a removal or the switch itself changes who may use a terminal.
+                        // A level, a removal or the switch itself changes who may use a terminal,
+                        // and who has Face ID.
                         terminal_access::refresh(cx);
                     }
-                    Err(error) => view.remote_error = Some(error),
+                    Err(error) => {
+                        view.remote_error = Some(error);
+                        // What an earlier host said is not this one's.
+                        if view.remote_of < drops {
+                            view.remote = None;
+                        }
+                    }
                 }
+                // Asked by itself: what keeps the devices from being read may be why the switch
+                // of Face ID is on, which is turned off here.
+                view.refresh_control(cx);
                 view.watch_remote(cx);
                 cx.notify();
             });
@@ -221,6 +268,7 @@ impl Settings {
 
     /// Opens pairing mode, a new one when one is open, and shows its QR code.
     fn connect_phone(&mut self, cx: &mut Context<Self>) {
+        let drops = self.bridge.drops();
         let opened = match self.bridge.ask(ask::open_pairing()) {
             Ok(opened) => opened,
             Err(error) => {
@@ -232,6 +280,7 @@ impl Settings {
         // The host takes commands in the order they were sent, so this reads the new mode's code.
         let qr = self.bridge.ask(ask::pairing_qr());
         self.opening_qr = true;
+        let turn = self.turn;
         cx.notify();
         cx.spawn(async move |this, cx| {
             let opened = opened.await;
@@ -240,6 +289,9 @@ impl Settings {
                 Err(error) => Err(error),
             };
             let _ = this.update(cx, |view, cx| {
+                if view.turn != turn {
+                    return;
+                }
                 view.opening_qr = false;
                 let shown = opened.and_then(|remote| {
                     let qr = qr?;
@@ -247,7 +299,7 @@ impl Settings {
                 });
                 match shown {
                     Ok((remote, qr)) => {
-                        view.remote = Some(remote);
+                        view.keep_remote(remote, drops);
                         view.phone_qr = Some(qr);
                         view.remote_error = None;
                     }
@@ -279,15 +331,27 @@ impl Settings {
                 });
                 let Ok(Some(tick)) = tick else { break };
                 cx.background_executor().timer(tick).await;
-                let asked = this.update(cx, |view, _| view.bridge.ask(ask::remote_access()));
-                let Ok(Ok(answer)) = asked else { break };
+                // Settings may have turned to another Mac, which has none of this.
+                let asked = this.update(cx, |view, _| {
+                    view.remote.as_ref()?;
+                    let of = (view.turn, view.bridge.drops());
+                    Some((of, view.bridge.ask(ask::remote_access()).ok()?))
+                });
+                let Ok(Some(((turn, drops), answer))) = asked else {
+                    break;
+                };
                 let answer = answer.await;
                 let updated = this.update(cx, |view, cx| {
-                    if let Ok(remote) = answer {
+                    if let (Ok(remote), true) = (answer, view.turn == turn) {
+                        let key_known = !remote.host_id.is_empty();
+                        view.keep_remote(remote, drops);
                         // Nothing is told of a device that just paired, or of what another
-                        // program writes into the store.
-                        terminal_access::refresh(cx);
-                        view.remote = Some(remote);
+                        // program writes into the store. Without its key the host would try to
+                        // read that each time, which is for a click.
+                        if key_known {
+                            terminal_access::refresh(cx);
+                            view.refresh_control(cx);
+                        }
                     }
                     cx.notify();
                 });
@@ -307,15 +371,25 @@ impl Settings {
             .gap_3()
             .child(section("REMOTE ACCESS", p));
         let Some(remote) = &self.remote else {
-            return section_body.children(
-                (self.remote_error.clone()).map(|error| hint(error, p).text_color(p.red)),
-            );
+            return section_body
+                .children((self.remote_error.clone()).map(|error| hint(error, p).text_color(p.red)))
+                .children(self.control_setup_cards(p, cx));
         };
         let switch = Switch::new("remote-access")
             .checked(remote.enabled)
             .on_click(cx.listener(|view, enabled: &bool, _, cx| {
                 view.ask_remote(ask::set_remote_access(*enabled), cx);
             }));
+        // Nothing can pair or connect. Turned off and on there, it is tried again.
+        if self.key_unread() {
+            let error = self.remote_error.clone();
+            return section_body
+                .child(self.key_unread_card(switch, p))
+                .children(error.map(|error| hint(error, p).text_color(p.red)))
+                .children(self.control_setup_cards(p, cx))
+                .children(self.terminal_error(p))
+                .children(self.terminals_not_saved(p, cx));
+        }
         let mut section_body = section_body.child(
             div()
                 .flex()
@@ -329,7 +403,7 @@ impl Settings {
                         .flex()
                         .flex_col()
                         .gap_1()
-                        .child("Let other devices use this Mac's Wiffletree")
+                        .child(crate::control_words::REMOTE_TITLE)
                         .child(hint(
                             "Off by default. While on, paired devices can see this Mac's projects and, if you allow it, run its agents.",
                             p,
@@ -350,15 +424,33 @@ impl Settings {
         }
         let error = (remote.error.clone()).or_else(|| self.remote_error.clone());
         section_body = section_body.children(error.map(|error| hint(error, p).text_color(p.red)));
-        section_body = section_body
+        section_body
+            .children(self.control_setup_cards(p, cx))
             .children(self.terminal_setup_cards(&remote.host_name, p, cx))
             .children(self.terminal_error(p))
-            .children(self.terminals_not_saved(p, cx));
+            .children(self.terminals_not_saved(p, cx))
+    }
+
+    /// The rest of Remote access, from the switch of Face ID for Control on.
+    pub(super) fn devices_section(&self, p: Palette, cx: &mut Context<Self>) -> Div {
+        let section_body = div().flex().flex_col().gap_3();
+        let section_body = section_body.children(self.control_unsaved_cards(p, cx));
+        let Some(remote) = &self.remote else {
+            return section_body
+                .children(self.control_switch_card(p, cx))
+                .children(self.control_not_allowed_card(p, cx));
+        };
+        let mut section_body = section_body
+            .children(self.control_switch_card(p, cx))
+            .children(self.control_code_cards(p, cx));
         // What something else put in the store is shown whether or not anything can use it.
         let planted = terminal_access::access(cx).is_some_and(|a| !a.not_allowed.is_empty());
         if planted || !remote.devices.is_empty() {
             section_body = section_body.child(self.devices_card(&remote.devices, p, cx));
         }
+        section_body = section_body
+            .children(self.control_exempt_card(p))
+            .children(self.control_not_allowed_card(p, cx));
         let used = planted || remote.enabled || !remote.devices.is_empty();
         if used {
             section_body = section_body.child(hint(EXPLANATION, p));
@@ -482,6 +574,14 @@ impl Settings {
 
     fn devices_card(&self, devices: &[PairedDevice], p: Palette, cx: &mut Context<Self>) -> Div {
         let terminal = terminal_access::shown(cx);
+        let face_id = self.has_control_column();
+        // There is no room for five columns: the last goes below the name.
+        let connected = |device: &PairedDevice| {
+            div()
+                .text_size(px(font::SMALL))
+                .child(last_connected(device))
+        };
+        let in_column = !(terminal && face_id);
         let header = div()
             .flex()
             .gap_3()
@@ -496,7 +596,14 @@ impl Settings {
                     .flex_none()
                     .child("Terminal")
             }))
-            .child(div().w(px(110.)).flex_none().child("Last connected"))
+            .children(face_id.then(|| {
+                div()
+                    .debug_selector(|| "control-column".into())
+                    .w(px(FACE_ID_WIDTH))
+                    .flex_none()
+                    .child("Face ID")
+            }))
+            .children(in_column.then(|| div().w(px(110.)).flex_none().child("Last connected")))
             .child(div().w(px(64.)));
         let rows = devices.iter().map(|device| {
             let name = crate::device_name::ShownName::of(&device.name, &device.id);
@@ -507,9 +614,11 @@ impl Settings {
                     level.label(),
                     device.level == level,
                 )
-                .on_click(cx.listener(move |view, _, _, cx| {
-                    view.ask_remote(ask::set_device_level(id.clone(), level), cx);
-                }))
+                .debug_selector({
+                    let name = format!("level-{}-{level:?}", device.id);
+                    move || name
+                })
+                .on_click(cx.listener(move |view, _, _, cx| view.set_level(&id, level, cx)))
             });
             let id = device.id.clone();
             div()
@@ -523,7 +632,8 @@ impl Settings {
                         .flex()
                         .flex_col()
                         .child(div().truncate().child(name.name.clone()))
-                        .child(name.id_label(p)),
+                        .child(name.id_label(p))
+                        .children((!in_column).then(|| connected(device).text_color(p.subtle))),
                 )
                 .child(
                     div()
@@ -539,22 +649,24 @@ impl Settings {
                         .flex_none()
                         .child(self.terminal_cell(device, p, cx))
                 }))
-                .child(
+                .children(face_id.then(|| {
                     div()
-                        .w(px(110.))
+                        .w(px(FACE_ID_WIDTH))
                         .flex_none()
-                        .text_size(px(font::SMALL))
-                        .child(last_connected(device)),
-                )
+                        .child(self.control_cell(device, p, cx))
+                }))
+                .children(in_column.then(|| connected(device).w(px(110.)).flex_none()))
                 .child(
                     div().w(px(64.)).flex().justify_end().child(
                         button(SharedString::from(format!("remove-{}", device.id)))
                             .danger()
                             .xsmall()
                             .label("Remove")
-                            .on_click(cx.listener(move |view, _, _, cx| {
-                                view.ask_remote(ask::remove_device(id.clone()), cx);
-                            })),
+                            .debug_selector({
+                                let name = format!("remove-{}", device.id);
+                                move || name
+                            })
+                            .on_click(cx.listener(move |view, _, _, cx| view.remove(&id, cx))),
                     ),
                 )
         });

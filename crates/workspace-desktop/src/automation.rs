@@ -654,7 +654,28 @@ static LISTENING: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool:
 
 /// Whether the app was started to be driven, so that its window may be captured.
 pub(crate) fn listening() -> bool {
+    #[cfg(test)]
+    if DRIVEN.get() {
+        return true;
+    }
     LISTENING.load(std::sync::atomic::Ordering::Relaxed)
+}
+
+#[cfg(test)]
+thread_local! {
+    static DRIVEN: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+/// Has this thread's app count as driven, until what it returns is dropped.
+#[cfg(test)]
+pub(crate) fn drive_for_test() -> impl Drop {
+    struct Driven;
+    impl Drop for Driven {
+        fn drop(&mut self) {
+            DRIVEN.set(false);
+        }
+    }
+    DRIVEN.set(true);
+    Driven
 }
 
 /// Accepts connections on `path` and yields each step with a channel for its outcome.

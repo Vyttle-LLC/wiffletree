@@ -38,7 +38,7 @@ pub(super) fn open(
 ) {
     let chooser = cx.new(|cx| RepositoryChooser::new(page, tree, spaces, window, cx));
     let title = format!("Code repositories for {name}");
-    window.open_dialog(cx, move |dialog, window, _| {
+    window.show_dialog(cx, move |dialog, window, _| {
         dialog
             .title(title.clone())
             .width(px(640.).min(window.viewport_size().width - px(48.)))

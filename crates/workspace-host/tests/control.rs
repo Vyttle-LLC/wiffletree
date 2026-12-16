@@ -1869,15 +1869,23 @@ fn every_way_of_taking_away_acts_in_memory_when_a_table_cannot_be_read() {
             let damage = format!("ALTER TABLE {table} RENAME COLUMN device_id TO other");
             store(&studio).execute_batch(&damage).unwrap();
             let taken = take(&studio, &phone.id());
+            let told = access(&studio).devices;
             let mend = format!("ALTER TABLE {table} RENAME COLUMN other TO device_id");
             store(&studio).execute_batch(&mend).unwrap();
             if name == "Remove" {
-                // The device's row went, and everything with it by the cascade.
+                // The device's row went, and everything with it by the cascade. What could not be
+                // looked for is denied, and told, though its device is gone.
                 taken.unwrap();
-                assert_eq!(
-                    (count(&studio, table), access(&studio).devices.len()),
-                    (0, 0)
-                );
+                assert_eq!((count(&studio, table), count(&studio, "devices")), (0, 0));
+                let not_saved = match *table {
+                    "control_keys" => ControlUnsaved::Key,
+                    _ => ControlUnsaved::Exemption,
+                };
+                let [told] = told.as_slice() else {
+                    panic!("{what}: {told:?}");
+                };
+                assert_eq!(told.short_id, phone.id()[..8], "{what}");
+                assert_eq!(told.not_saved, [not_saved], "{what}");
                 continue;
             }
             assert!(taken.unwrap_err().contains(NOT_SAVED), "{what}");

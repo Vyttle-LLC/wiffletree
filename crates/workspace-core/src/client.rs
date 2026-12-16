@@ -32,7 +32,8 @@ const QUIET: Duration = Duration::from_millis(300);
 /// A restart now waits for the host's shutdown, which waits for its turns to stop.
 const RESTART_TIMEOUT: Duration = Duration::from_secs(60);
 const LOST: &str = "The connection to the host closed before it answered";
-const DISCONNECTED: &str = "Not connected to the host";
+/// What a command is refused with that is not kept for the next connection.
+pub const DISCONNECTED: &str = "Not connected to the host";
 
 type Reply = Box<dyn FnOnce(Result<Value, String>) + Send>;
 /// Called on the client's reading thread with each event the host sends, and with `Resync` when
@@ -226,7 +227,7 @@ impl HostClient {
         }
     }
     /// Sends `command`; its reply arrives on the receiver. While disconnected it waits to be
-    /// written once the client connects again.
+    /// written once the client connects again, but one that gives Face ID for Control fails.
     pub fn request(
         &self,
         command: Command,
@@ -607,6 +608,11 @@ impl Shared {
         if self.stopped.load(Ordering::Relaxed) {
             return Err(DISCONNECTED.into());
         }
+        let mut writer = self.writer();
+        // What gives Face ID for Control is for who asked while they look, not for later.
+        if command.sets_control_up() && writer.is_none() {
+            return Err(DISCONNECTED.into());
+        }
         {
             let mut state = self.state();
             if let Some(capability) = command.capability()
@@ -644,7 +650,7 @@ impl Shared {
             };
             state.pending.insert(id, pending);
         }
-        self.flush(&mut self.writer());
+        self.flush(&mut writer);
         Ok(())
     }
     /// Writes each request not yet written on the connection, in the order they were asked. A
@@ -828,6 +834,55 @@ mod tests {
         }
         assert!(host.commands().contains(&"ping".to_string()));
         assert!(snapshot.try_recv().is_err());
+        client.stop();
+    }
+
+    /// What waits for a connection is done once there is one, and these are for who asked then.
+    #[test]
+    fn what_gives_face_id_does_not_wait_for_a_connection() {
+        let host = Silent::start();
+        let (client, _) = host.client();
+        let device = || "d".to_string();
+        let gives = || {
+            [
+                Command::ControlMakeCode {
+                    device_id: device(),
+                },
+                Command::ControlEnrollOpen {
+                    device_id: device(),
+                },
+                Command::ControlAllow {
+                    device_id: device(),
+                    key_id: device(),
+                },
+                Command::ControlExempt {
+                    device_id: device(),
+                    exempt: true,
+                },
+                Command::ControlSetRequired { required: true },
+            ]
+        };
+        let takes = || {
+            [
+                Command::ControlDisable {
+                    device_id: device(),
+                },
+                Command::ControlExempt {
+                    device_id: device(),
+                    exempt: false,
+                },
+                Command::ControlSetRequired { required: false },
+            ]
+        };
+        *client.0.writer() = None;
+        for command in gives() {
+            assert_eq!(client.request(command).unwrap_err(), DISCONNECTED);
+        }
+        assert!(client.0.state().pending.is_empty());
+        for command in takes() {
+            client.request(command).unwrap();
+        }
+        assert_eq!(client.0.state().pending.len(), takes().len());
         client.stop();
     }
 

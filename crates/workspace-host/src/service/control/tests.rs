@@ -62,14 +62,15 @@ impl Rig {
         Self::over(host, home)
     }
     fn over(host: Host, home: tempfile::TempDir) -> Self {
-        Self::start(host, home, pairing::KeyPair::generate().unwrap(), 0)
+        Self::start(host, home, pairing::KeyPair::generate().unwrap(), 0, true)
     }
-    /// A host whose key cannot be read the first `unreadable` times.
+    /// A host whose key cannot be read the first `unreadable` times, with remote access on or off.
     fn start(
         host: Host,
         home: tempfile::TempDir,
         key: pairing::KeyPair,
         unreadable: usize,
+        remote_on: bool,
     ) -> Self {
         let (mut actor, ..) = idle_actor(host);
         let options = remote::Options {
@@ -93,7 +94,7 @@ impl Rig {
             let clock = clock.clone();
             move || Duration::from_millis(clock.load(Ordering::SeqCst))
         });
-        actor.apply_remote_access(true);
+        actor.apply_remote_access(remote_on);
         Self {
             actor,
             key,
@@ -103,12 +104,15 @@ impl Rig {
     }
     /// The same data under another start, whose key cannot be read the first `unreadable` times.
     fn restart(self, unreadable: usize) -> Self {
+        self.restart_with(unreadable, true)
+    }
+    fn restart_with(self, unreadable: usize, remote_on: bool) -> Self {
         let Self {
             actor, key, home, ..
         } = self;
         drop(actor);
         let host = Host::open_set_up(home.path()).unwrap();
-        Self::start(host, home, key, unreadable)
+        Self::start(host, home, key, unreadable, remote_on)
     }
     fn store(&self) -> Connection {
         Connection::open(self.home.path().join(STORE_FILE)).unwrap()

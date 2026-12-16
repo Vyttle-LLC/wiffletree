@@ -38,7 +38,7 @@ pub(super) struct ConnectSheet {
 /// Opens Connect a computer over `window`.
 pub(super) fn open(window: &mut Window, cx: &mut App) {
     let sheet = cx.new(|cx| ConnectSheet::new(window, cx));
-    window.open_dialog(cx, move |dialog, _, cx| {
+    window.show_dialog(cx, move |dialog, _, cx| {
         let title = sheet.read(cx).title();
         dialog.title(title).width(px(480.)).child(sheet.clone())
     });
@@ -224,7 +224,7 @@ fn paired_with(
     if let Some(bridge) = bridge {
         hosts::follow(host.id.clone(), bridge, cx);
     }
-    window.close_dialog(cx);
+    settings::Settings::close_answered_dialog(window, cx);
     toast(format!("Paired with {}", host.name), window, cx);
     // The host's connection is new, so a window that showed it is built again on it.
     show_host(HostChoice::Remote(host.id), true, window, cx);

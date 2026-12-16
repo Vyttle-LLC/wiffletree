@@ -37,7 +37,7 @@ pub(super) fn choose(
     };
     let browser = cx.new(|cx| FolderBrowser::new(bridge.clone(), host, multiple, sender, cx));
     let title = prompt.to_owned();
-    window.open_dialog(cx, move |dialog, _, _| {
+    window.show_dialog(cx, move |dialog, _, _| {
         dialog
             .title(title.clone())
             .width(px(520.))

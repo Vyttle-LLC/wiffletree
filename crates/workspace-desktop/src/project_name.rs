@@ -32,7 +32,7 @@ impl sidebar::Sidebar {
         let form = cx.new(|cx| NewProjectForm::new(bridge, snapshot, name, window, cx));
         let focused = form.clone();
         let weak = cx.weak_entity();
-        window.open_alert_dialog(cx, move |dialog, window, _| {
+        window.show_alert_dialog(cx, move |dialog, window, _| {
             let (weak, form) = (weak.clone(), form.clone());
             dialog
                 .title("New project")
