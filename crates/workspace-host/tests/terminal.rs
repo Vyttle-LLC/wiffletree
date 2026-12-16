@@ -2742,8 +2742,29 @@ fn a_device_has_two_terminals_and_the_host_four() {
     phones[1].open(&studio);
     assert_eq!(phones[2].try_open(&studio), full);
     phones[0].ok(json!({"type": "terminal_close", "terminal_id": first}));
-    phones[2].open(&studio);
+    until("its shell to end", || phones[2].try_open(&studio).is_ok());
     assert_eq!(phones[0].try_open(&studio), full);
+}
+
+#[test]
+fn a_terminal_whose_shell_is_still_ending_counts_toward_the_limits() {
+    let studio = studio();
+    std::fs::create_dir_all(studio.home()).unwrap();
+    std::fs::write(
+        studio.home().join(".profile"),
+        "trap '' HUP; exec /bin/sleep 60\n",
+    )
+    .unwrap();
+    let mut phone = Phone::allowed(&studio, "iPhone");
+    let (first, _) = phone.open(&studio);
+    phone.open(&studio);
+    phone.ok(json!({"type": "terminal_close", "terminal_id": first}));
+    let full = Err("Close another terminal first".to_owned());
+    assert_eq!(phone.try_open(&studio), full, "its shell has not ended");
+    let ended = Duration::from_secs(20);
+    until_within(ended, "its shell to be ended", || {
+        phone.try_open(&studio).is_ok()
+    });
 }
 
 #[test]
