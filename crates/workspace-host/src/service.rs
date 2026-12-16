@@ -12163,7 +12163,11 @@ echo '{"type":"result","subtype":"success","is_error":false,"result":"SECRET REP
         actor.terminals.retry = Instant::now();
         actor.signal(false);
         let history = actor.host.terminal_history(now()).unwrap().changes;
-        assert_eq!(history.len(), 3 + terminal::MAX_RECORDS + 1);
+        let written = 3 + terminal::MAX_RECORDS + 1;
+        assert_eq!(
+            history.len(),
+            written.min(terminal::store::HISTORY_ROWS as usize)
+        );
         let lost: Vec<_> = (history.iter())
             .filter(|change| change.kind == NotRecorded)
             .map(|change| change.more)

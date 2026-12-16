@@ -60,7 +60,11 @@ pub(crate) fn migrate(db: &Connection) -> Result<()> {
 /// How long the history is kept, in milliseconds.
 const HISTORY: i64 = 30 * 24 * 60 * 60 * 1000;
 
-/// Deletes the history past its time. A terminal's is counted from when it closed.
+/// The most terminals, and the most changes, the history keeps.
+pub(crate) const HISTORY_ROWS: i64 = 1000;
+
+/// Deletes the history past its time, and past its newest rows. A terminal's is counted from
+/// when it closed, and one still open stays.
 fn prune(db: &Connection, at: i64) -> Result<()> {
     let oldest = at - HISTORY;
     db.execute(
@@ -68,6 +72,16 @@ fn prune(db: &Connection, at: i64) -> Result<()> {
         [oldest],
     )?;
     db.execute("DELETE FROM terminal_changes WHERE at < ?1", [oldest])?;
+    db.execute(
+        "DELETE FROM terminal_sessions WHERE closed_at IS NOT NULL AND rowid NOT IN
+         (SELECT rowid FROM terminal_sessions ORDER BY opened_at DESC, rowid DESC LIMIT ?1)",
+        [HISTORY_ROWS],
+    )?;
+    db.execute(
+        "DELETE FROM terminal_changes WHERE id NOT IN
+         (SELECT id FROM terminal_changes ORDER BY at DESC, id DESC LIMIT ?1)",
+        [HISTORY_ROWS],
+    )?;
     Ok(())
 }
 
@@ -334,15 +348,18 @@ impl Host {
             .filter(|note| note.kind != TerminalChangeKind::Unknown)
             .collect())
     }
-    /// The history of the last 30 days, with the terminals open longer.
+    /// The history of the last 30 days, the newest `HISTORY_ROWS` of each, with the terminals
+    /// still open.
     pub(crate) fn terminal_history(&self, at: i64) -> Result<TerminalHistory> {
         let oldest = at - HISTORY;
         let mut statement = self.db.prepare(
             "SELECT id, device_id, device_name, opened_at, closed_at, reason, exit_status,
              bytes_in, bytes_out FROM terminal_sessions
-             WHERE closed_at IS NULL OR closed_at >= ?1 ORDER BY opened_at DESC, rowid DESC",
+             WHERE closed_at IS NULL OR rowid IN (SELECT rowid FROM terminal_sessions
+             WHERE closed_at >= ?1 ORDER BY opened_at DESC, rowid DESC LIMIT ?2)
+             ORDER BY opened_at DESC, rowid DESC",
         )?;
-        let sessions = statement.query_map([oldest], |row| {
+        let sessions = statement.query_map([oldest, HISTORY_ROWS], |row| {
             let device_id: String = row.get(1)?;
             Ok(TerminalRecord {
                 terminal_id: row.get(0)?,
@@ -359,9 +376,9 @@ impl Host {
         })?;
         let mut statement = self.db.prepare(
             "SELECT at, kind, device_id, device_name, network, more, by_id, by_name
-             FROM terminal_changes WHERE at >= ?1 ORDER BY at DESC, id DESC",
+             FROM terminal_changes WHERE at >= ?1 ORDER BY at DESC, id DESC LIMIT ?2",
         )?;
-        let changes = statement.query_map([oldest], |row| {
+        let changes = statement.query_map([oldest, HISTORY_ROWS], |row| {
             let kind: String = row.get(1)?;
             Ok(TerminalChange {
                 at: row.get(0)?,
@@ -763,5 +780,44 @@ mod tests {
             })
             .unwrap();
         assert_eq!(stored, 1, "and a start prunes too");
+    }
+
+    #[test]
+    fn the_history_keeps_its_newest_rows_and_what_is_open() {
+        let home = tempfile::tempdir().unwrap();
+        let host = Host::open(home.path()).unwrap();
+        let key = workspace_core::pairing::KeyPair::generate().unwrap();
+        let device = host.add_device(&key.public_key(), "iPhone", 1).unwrap();
+        let phone = PairedName::from(device);
+        let about = About::Device(phone.clone());
+        let at = now();
+        let ended = Ended {
+            reason: TerminalEndReason::Closed,
+            exit_status: None,
+            bytes_in: 0,
+            bytes_out: 0,
+        };
+        host.terminal_opened("open", &phone, at - 1).unwrap();
+        let more = HISTORY_ROWS + 5;
+        for n in 0..more {
+            let id = n.to_string();
+            host.terminal_opened(&id, &phone, at + n).unwrap();
+            host.terminal_closed(&id, &ended, at + n).unwrap();
+            (host.record_terminal_change(TerminalChangeKind::KeyAllowed, &about, None, at + n))
+                .unwrap();
+        }
+        let rows = |table: &str| -> i64 {
+            let count = format!("SELECT count(*) FROM {table}");
+            host.db.query_row(&count, [], |row| row.get(0)).unwrap()
+        };
+        let kept = (rows("terminal_sessions"), rows("terminal_changes"));
+        assert_eq!(kept, (HISTORY_ROWS + 1, HISTORY_ROWS));
+        let shown = host.terminal_history(at + more).unwrap();
+        let told = (shown.sessions.len() as i64, shown.changes.len() as i64);
+        assert_eq!(told, (HISTORY_ROWS + 1, HISTORY_ROWS));
+        let newest = more - 1;
+        assert_eq!(shown.sessions[0].terminal_id, newest.to_string());
+        assert_eq!(shown.sessions.last().unwrap().terminal_id, "open");
+        assert_eq!(shown.changes[0].at, at + newest);
     }
 }
