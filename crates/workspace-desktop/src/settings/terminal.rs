@@ -441,10 +441,11 @@ impl Settings {
                     let listed = |listed: &TerminalAccessDevice| {
                         listed.device_id == device && listed.key_id.as_ref() == Some(&key)
                     };
-                    match (access.devices.iter().any(listed), lost) {
-                        (true, _) => AllowFailed::Allowed,
-                        (false, true) => AllowFailed::NotListed,
-                        (false, false) => AllowFailed::Refused,
+                    // A key listed though the host answered was in force before.
+                    match (lost, access.devices.iter().any(listed)) {
+                        (false, _) => AllowFailed::Refused,
+                        (true, true) => AllowFailed::Allowed,
+                        (true, false) => AllowFailed::NotListed,
                     }
                 }
                 Err(_) => AllowFailed::Unknown,
@@ -1237,6 +1238,22 @@ mod tests {
         let spoiled = "Nothing was allowed. Another key was offered with this code. Decline, and show a new code.";
         assert_eq!(refused(&view, cx).as_deref(), Some(spoiled));
         assert_eq!(column(&mac, AccessLevel::Control), Column::NotSetUp);
+    }
+
+    /// The key it asks for is in force already, from before: this Allow did nothing.
+    #[gpui::test]
+    fn a_refused_allow_of_a_key_in_force_says_nothing_was_allowed(cx: &mut TestAppContext) {
+        let (mac, home) = (Mac::start(), tempfile::tempdir().unwrap());
+        let (phone, view, cx) = waiting_page(&mac, home.path(), cx);
+        settle(&mac, &view, cx);
+        click_allow(&phone, cx);
+        until("it to be allowed", cx, |_| mac.keys_stored() == 1);
+        let mut phone = phone;
+        phone.offer(&mac);
+        let (device, key) = (phone.device.id(), phone.face.id());
+        answer(&view, &device, &key, cx);
+        let early = "Nothing was allowed. This request only just came. Check what the device says, then allow it.";
+        assert_eq!(refused(&view, cx).as_deref(), Some(early));
     }
 
     /// Has the host take Allow, or never get it, and the connection drop before it answers.
