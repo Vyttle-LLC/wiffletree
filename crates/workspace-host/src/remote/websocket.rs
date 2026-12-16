@@ -93,7 +93,10 @@ pub(super) fn serve(
         close(&mut socket, CloseCode::Policy, UNPAIRED);
         return Ok(());
     };
-    tracked.advance(Holder::Device(answer.device_id.clone()))?;
+    let advanced = tracked.advance(Holder::Device(answer.device_id.clone()));
+    // It is shown as connected from now, and when it was.
+    let _ = shared.requests.tell(ToActor::Changed);
+    advanced?;
     send(&mut socket, &ChallengeVerdict::Accepted { level })?;
     let served = pump(socket, tracked, answer.device_id, level);
     let _ = shared.requests.tell(ToActor::Changed);

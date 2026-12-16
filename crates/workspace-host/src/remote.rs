@@ -337,12 +337,12 @@ impl Shared {
             open.close();
         }
     }
-    /// The devices shown as connected, which nothing may be decided by; see `slots::Open`.
+    /// The devices shown as connected: those signed in.
     fn connected(&self) -> HashSet<String> {
         let connections = self.connections();
         connections
             .values()
-            .filter_map(|o| o.device.clone())
+            .filter_map(|open| open.signed_in().map(Into::into))
             .collect()
     }
     /// Pairing mode, closed first if its time is up.
@@ -922,6 +922,24 @@ mod tests {
         );
         remote.apply(false);
         assert!(turned_off.is_closed());
+    }
+
+    #[test]
+    fn a_device_is_connected_once_it_has_signed_in() {
+        let remote = Remote::new(Options::default(), Requests::stopped());
+        let listener = std::net::TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).unwrap();
+        let stream = std::net::TcpStream::connect(listener.local_addr().unwrap()).unwrap();
+        let shared = &remote.shared;
+        let added = (shared.connections()).add(1, Ipv4Addr::LOCALHOST.into(), Arc::new(stream));
+        assert!(added);
+        shared.claim(1, "phone");
+        assert!(remote.connected().is_empty(), "named only");
+        let answering = slots::Holder::Answering(Ipv4Addr::LOCALHOST.into());
+        assert!(shared.connections().advance(1, answering));
+        assert!(remote.connected().is_empty(), "answering");
+        let holder = slots::Holder::Device("phone".into());
+        assert!(shared.connections().advance(1, holder));
+        assert_eq!(remote.connected(), HashSet::from(["phone".to_owned()]));
     }
 
     #[test]

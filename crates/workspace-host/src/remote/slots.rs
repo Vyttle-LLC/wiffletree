@@ -44,8 +44,8 @@ const MAX_ENDING: (usize, usize) = (24, 48);
 /// An open remote connection.
 ///
 /// Nothing may be decided by `device`: it is set before the device's signature is checked, so
-/// any peer can set it. It only shows a device as connected and finds what to close when that
-/// device is changed or removed. `holder` is what tells a device that passed the challenge.
+/// any peer can set it. It only finds what to close when that device is changed or removed.
+/// `holder` is what tells a device that passed the challenge.
 pub(super) struct Open {
     pub(super) device: Option<String>,
     holder: Holder,
@@ -57,6 +57,13 @@ pub(super) struct Open {
     pub(super) closed: Arc<AtomicBool>,
 }
 impl Open {
+    /// The device that passed the challenge on it, if one has.
+    pub(super) fn signed_in(&self) -> Option<&str> {
+        match &self.holder {
+            Holder::Device(device) => Some(device),
+            Holder::Arriving(_) | Holder::Answering(_) => None,
+        }
+    }
     pub(super) fn close(&mut self) {
         self.closing = true;
         self.closed.store(true, Ordering::SeqCst);
