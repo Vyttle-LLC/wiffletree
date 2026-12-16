@@ -180,31 +180,28 @@ impl SkillStore<'_> {
     /// Refuses a symbolic link on the way to a skill's or council's `folder` or its files: a
     /// settings repository could hold one that leads elsewhere.
     pub(crate) fn refuse_links(&self, folder: &str) -> Result<()> {
-        let shared = (self.root.parent()).context("The skills are in the shared folder")?;
-        let skills = (self.root.file_name()).context("The skills are in a folder")?;
         for file in CURRENT.into_iter().chain([HISTORY]) {
-            let path = Path::new(skills).join(folder).join(file);
-            brain_sync::refuse_links(shared, &path.to_string_lossy())
-                .map_err(|_| anyhow::anyhow!("A link is in its folder, which is not followed"))?;
+            self.refuse_link_to(&format!("{folder}/{file}"))?;
         }
         Ok(())
     }
-    /// Refuses a link in a method's folder. A role skill's may be a link the human made.
-    fn refuse_method_links(&self, skill: Skill) -> Result<()> {
-        match skill.is_method() {
-            true => self.refuse_links(skill.folder()),
-            false => Ok(()),
-        }
+    /// Refuses a symbolic link on the way to `path` of the skills folder, that one included.
+    pub(crate) fn refuse_link_to(&self, path: &str) -> Result<()> {
+        let shared = (self.root.parent()).context("The skills are in the shared folder")?;
+        let skills = (self.root.file_name()).context("The skills are in a folder")?;
+        let path = Path::new(skills).join(path);
+        brain_sync::refuse_links(shared, &path.to_string_lossy())
+            .map_err(|_| anyhow::anyhow!("A link is in its folder, which is not followed"))
     }
     fn read(&self, skill: Skill) -> (Edits, Option<String>) {
-        match self.refuse_method_links(skill) {
+        match self.refuse_links(skill.folder()) {
             Ok(()) => read_edits(&self.folder(skill)),
             Err(refused) => (Edits::default(), Some(refused.to_string())),
         }
     }
     /// What the human has written, refused while a file cannot be read, so no change drops it.
     fn readable(&self, skill: Skill) -> Result<Edits> {
-        self.refuse_method_links(skill)?;
+        self.refuse_links(skill.folder())?;
         readable_edits(&self.folder(skill))
     }
     pub fn state(&self, skill: Skill) -> SkillState {
@@ -354,8 +351,11 @@ impl SkillStore<'_> {
                 rules: String::new(),
                 rewrite: Some(from),
             };
+            self.refuse_links(skill.folder())?;
             let _writing = self.writing(skill);
-            let (path, entry) = self.record(skill, change, edits)?;
+            let recorded = self.record(skill, change, edits);
+            let (path, entry) =
+                recorded.map_err(|error| not_saved(&self.place(skill).key, &error))?;
             return self.recorded(&path, Some(&entry));
         };
         let settled = merged.settled(|index, _| (texts[index].clone(), merge::Source::Model));
@@ -572,31 +572,24 @@ impl SkillStore<'_> {
         workspace_core::skills::History { entries, machine }
     }
     fn entries(&self, skill: Skill) -> Vec<Recorded> {
-        match self.refuse_method_links(skill) {
+        match self.refuse_links(skill.folder()) {
             Ok(()) => history_entries(&self.folder(skill)),
             Err(_) => vec![],
         }
     }
     fn change(&self, skill: Skill, change: Change, edits: Edits) -> Result<()> {
-        self.refuse_method_links(skill)?;
-        let place = self.place(skill);
-        match skill.is_method() {
-            true => self.change_council_or_method(&place, change, edits),
-            false => self.change_at(&place, change, edits),
-        }
+        self.refuse_links(skill.folder())?;
+        self.change_logging_cause(&self.place(skill), change, edits)
     }
     /// `change_at`, with a failure's cause, which can name this Mac's folders, in the host's log
     /// and not in the answer.
-    pub(crate) fn change_council_or_method(
+    pub(crate) fn change_logging_cause(
         &self,
         place: &Place,
         change: Change,
         edits: Edits,
     ) -> Result<()> {
-        self.change_at(place, change, edits).map_err(|error| {
-            eprintln!("Changing {}: {error:#}", place.key);
-            anyhow::anyhow!("The change could not be saved. Wiffletree's log on its Mac says why.")
-        })
+        (self.change_at(place, change, edits)).map_err(|error| not_saved(&place.key, &error))
     }
     /// Makes the files hold `edits` and records the change, all or nothing: the new files are
     /// staged first, then each file the change touches is moved aside and its new one renamed
@@ -777,6 +770,12 @@ pub(crate) fn log_once(path: &Path, cause: &str) -> bool {
         eprintln!("{line}");
     }
     new
+}
+/// What a client is answered when a change to the skill or council at `key` could not be
+/// saved; the cause, which can name this Mac's folders, goes to the host's log.
+fn not_saved(key: &str, cause: &anyhow::Error) -> anyhow::Error {
+    eprintln!("Changing {key}: {cause:#}");
+    anyhow::anyhow!("The change could not be saved. Wiffletree's log on its Mac says why.")
 }
 /// A file's content, refusing to follow a link.
 fn read_unlinked(path: &Path) -> std::io::Result<Vec<u8>> {
@@ -1032,9 +1031,9 @@ impl Host {
         self.recall_skill_histories();
     }
     /// Whether the skill's rewrite is due a merge of this release's stock text on its own: one
-    /// whose files can be read and are not paused, by `merge_due`, with no question waiting
-    /// about it, and that this Mac is not merging and has not tried to merge as it is since it
-    /// started.
+    /// whose files and history entries can be read and are not paused, by `merge_due`, with no
+    /// question waiting about it, and that this Mac is not merging and has not tried to merge
+    /// as it is since it started.
     pub fn skill_merge_due(&self, skill: Skill) -> Result<bool> {
         let store = self.skills();
         let (
@@ -1050,7 +1049,13 @@ impl Host {
         let tried = (self.merge_tries[skill as usize].as_ref())
             .is_some_and(|tried| tried.running() || tried.from == rewrite);
         let paths = CURRENT.map(|file| format!("skills/{}/{file}", skill.folder()));
-        let history = store.history(skill);
+        // An entry that cannot be read, a link's included, may be an Undo, so none merges.
+        let Some(history) = (store.entries(skill).into_iter())
+            .map(|Recorded { name, entry }| Some((name, entry.ok()?)))
+            .collect::<Option<Vec<_>>>()
+        else {
+            return Ok(false);
+        };
         Ok(!tried
             && !self.skill_paused(skill)?
             && !self.changed_outside_wiffletree(&paths)?
@@ -2231,6 +2236,26 @@ mod tests {
     }
 
     #[test]
+    fn a_history_entry_that_cannot_be_read_stops_merges() {
+        let (home, host) = host();
+        rewritten_against_v0(&host);
+        assert!(host.skill_merge_due(Skill::Coordinating).unwrap());
+        let elsewhere = home.path().join("elsewhere.json");
+        let undo = Entry {
+            change: Change::UndidMerge {
+                entry: "2026-01-01T00-00-00.000Z".into(),
+                to: stock_version(Skill::Coordinating).into(),
+            },
+            stock_version: stock_version(Skill::Coordinating).into(),
+            edits: Edits::default(),
+        };
+        fs::write(&elsewhere, serde_json::to_vec(&undo).unwrap()).unwrap();
+        let linked = coordinating(&host, "history/2099-01-01T00-00-00.000Z.json");
+        std::os::unix::fs::symlink(&elsewhere, &linked).unwrap();
+        assert!(!host.skill_merge_due(Skill::Coordinating).unwrap());
+    }
+
+    #[test]
     fn an_undo_or_a_restore_from_before_a_merge_stops_merges_until_a_newer_version() {
         let text = |version: u32| format!("# Coordinating — v{version}\nText {version}\n");
         let rewrite = Rewritten {
@@ -3021,6 +3046,30 @@ emit({'type': 'result', 'subtype': 'success', 'is_error': False, 'result': '', '
             panic!("{merge:?}")
         };
         assert_eq!(changes[1].source, merge::Source::Human);
+    }
+
+    #[test]
+    fn a_question_that_cannot_be_recorded_shows_no_path_in_the_merge_standing() {
+        use std::os::unix::fs::PermissionsExt as _;
+        let home = tempfile::tempdir().unwrap();
+        let mut host = Host::open_set_up(home.path()).unwrap();
+        keeper_model(&mut host, Provider::Claude);
+        overlapping(&host);
+        let mut host = started_again(&home, host);
+        let run = the_run(&mut host);
+        let history = coordinating(&host, "history");
+        let lock = |mode| fs::set_permissions(&history, fs::Permissions::from_mode(mode)).unwrap();
+        lock(0o555);
+        let answer = json!({"passages": [{"id": "1", "question": QUESTION}]});
+        host.finish_merge_run(run, Ok(provider::MergeAnswer { answer, tokens: 1 }));
+        lock(0o755);
+        let reason = "The change could not be saved. Wiffletree's log on its Mac says why.";
+        assert_eq!(
+            coordinating_state(&host).merge_standing,
+            Some(MergeStanding::Failed {
+                reason: reason.into()
+            })
+        );
     }
 
     /// The "Asked you about" entry another Mac writes about merging `into` into `before`, with

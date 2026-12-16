@@ -1487,6 +1487,9 @@ impl Host {
         }
         let (key, shared) = self.paused_in(repository);
         let (paused, files) = self.paused_unit(&key, path)?;
+        for (file, ..) in &files {
+            brain_sync::refuse_links(&shared, file)?;
+        }
         // A skill's agents get its rewrite, or else its rules; `base.md` is never theirs to read.
         let text = |version: &dyn Fn(&PausedFile) -> Content| {
             let read = |rewrite: bool| {
@@ -1518,6 +1521,9 @@ impl Host {
         }
         let (key, shared) = self.paused_in(repository);
         let (paused, mut rows) = self.paused_unit(&key, path)?;
+        for (file, ..) in &rows {
+            brain_sync::refuse_links(&shared, file)?;
+        }
         let offered = match paused {
             Paused::TwoMachines { .. } => [Settle::KeepThisMachines, Settle::UseTheOthers],
             Paused::OutsideWiffletree => [Settle::SyncThisVersion, Settle::PutBackSynced],

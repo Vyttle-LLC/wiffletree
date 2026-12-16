@@ -313,11 +313,11 @@ impl SharedStore<'_> {
     }
     /// `None` when no guide was saved; an empty guide is a saved one.
     pub(crate) fn guide(&self) -> Option<String> {
-        fs::read_to_string(self.root.join(GUIDE)).ok()
+        fs::read_to_string(self.unlinked(GUIDE).ok()?).ok()
     }
     /// When the guide was last saved here, in milliseconds.
     pub(crate) fn guide_saved_at(&self) -> Option<i64> {
-        let modified = fs::metadata(self.root.join(GUIDE))
+        let modified = fs::metadata(self.unlinked(GUIDE).ok()?)
             .and_then(|m| m.modified())
             .ok()?;
         Some(chrono::DateTime::<chrono::Utc>::from(modified).timestamp_millis())
@@ -328,8 +328,14 @@ impl SharedStore<'_> {
     fn exists(&self, file: &str) -> bool {
         self.root.join(file).exists()
     }
+    /// Where `file` is, refused when the way to it goes through a symbolic link, which a
+    /// settings repository could hold pointing outside it.
+    fn unlinked(&self, file: &str) -> Result<PathBuf> {
+        brain_sync::refuse_links(&self.root, file)?;
+        Ok(self.root.join(file))
+    }
     fn read_json<T: DeserializeOwned>(&self, file: &str) -> Option<T> {
-        serde_json::from_slice(&fs::read(self.root.join(file)).ok()?).ok()
+        serde_json::from_slice(&fs::read(self.unlinked(file).ok()?).ok()?).ok()
     }
     /// Pretty, with sorted keys, keeping the fields this release does not know. A known field
     /// left out when unset, such as the keeper's review level, does not keep its old value.
@@ -351,13 +357,13 @@ impl SharedStore<'_> {
         self.write(file, &bytes)
     }
     fn write(&self, file: &str, bytes: &[u8]) -> Result<()> {
-        let path = self.root.join(file);
+        let path = self.unlinked(file)?;
         let _writing = self.recorder.as_ref().map(|r| r.writing(file));
         write_atomically(&path, bytes)?;
         self.recorded(&path, Some(bytes))
     }
     fn remove(&self, file: &str) -> Result<()> {
-        let path = self.root.join(file);
+        let path = self.unlinked(file)?;
         let _writing = self.recorder.as_ref().map(|r| r.writing(file));
         fs::remove_file(&path)?;
         self.recorded(&path, None)
