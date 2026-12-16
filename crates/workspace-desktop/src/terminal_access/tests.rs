@@ -329,6 +329,10 @@ impl Mac {
     pub(crate) fn ask<R: serde::de::DeserializeOwned>(&self, ask: Ask<R>) -> R {
         self.bridge.ask_now(ask).unwrap()
     }
+    /// Asks, or says why it could not, such as while the connection is back on its way.
+    pub(crate) fn try_ask<R: serde::de::DeserializeOwned>(&self, ask: Ask<R>) -> Result<R, String> {
+        self.bridge.ask_now(ask)
+    }
     /// A paired device that may use a terminal.
     pub(crate) fn phone(&self, name: &str) -> Phone {
         let mut phone = self.paired(name);

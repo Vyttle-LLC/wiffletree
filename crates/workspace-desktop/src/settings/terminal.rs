@@ -24,6 +24,9 @@ pub(super) const EXPLANATION: &str = "Terminal lets a device type into a shell h
 pub(super) struct TerminalForm {
     /// The code shown and the device it is for. Never logged, copied or kept.
     qr: Option<(String, PhoneQr)>,
+    /// The device whose code this page stopped showing, and when that code ends, until the host
+    /// is asked to close it.
+    unseen: Option<(String, i64)>,
     /// The device whose code is on its way.
     opening: Option<String>,
     /// The key of the request each device's card shows. Allow names this one, whatever has come
@@ -232,6 +235,7 @@ impl Settings {
         if let Some(devices) = &devices {
             keep_shown(&mut self.terminal.shown, devices);
         }
+        let in_reach = devices.is_some();
         let devices = devices.unwrap_or_default();
         let of = |id: &str| {
             let device = devices.iter().find(|device| device.device_id == id)?;
@@ -243,8 +247,18 @@ impl Settings {
                 card_of(setup, Some(qr.expires_at), None, ui::now()) == Some(Card::Code)
             })
         });
-        if !keeps {
-            form.qr = None;
+        if !keeps && let Some((device, qr)) = form.qr.take() {
+            form.unseen = Some((device, qr.expires_at));
+        }
+        // Once the host is in reach again, a code no longer shown, such as for a connection that
+        // was lost, stops working. One that a request was scanned from goes on waiting.
+        if in_reach
+            && let Some((device, expires_at)) = form.unseen.take()
+            && of(&device).is_some_and(|setup| {
+                card_of(setup, Some(expires_at), None, ui::now()) == Some(Card::Code)
+            })
+        {
+            terminal_access::ask_access(ask::terminal_enroll_close(device), cx, |_, _| {});
         }
         self.close_codes_while_off(cx);
         cx.notify();
@@ -1640,6 +1654,23 @@ mod tests {
         });
         until("the card to go", cx, |cx| !shows("terminal-request", cx));
         cx.update(|_, cx| assert_eq!(view.read(cx).terminal.error, None));
+    }
+
+    #[gpui::test]
+    fn a_code_this_page_can_no_longer_show_stops_working(cx: &mut TestAppContext) {
+        let (mac, home) = (Mac::start(), tempfile::tempdir().unwrap());
+        let phone = mac.paired("iPhone");
+        let (_, cx) = settings(&mac, home.path(), cx);
+        click_switch(&phone, cx);
+        click(named("set-up-terminal", &phone), cx);
+        await_card("terminal-code", cx);
+        assert!(mac.ask(ask::terminal_access()).devices[0].setup.is_some());
+        mac.cut();
+        until("the code to be closed", cx, |_| {
+            let access = mac.try_ask(ask::terminal_access());
+            access.is_ok_and(|access| access.devices[0].setup.is_none())
+        });
+        assert!(!shows("terminal-code", cx));
     }
 
     #[gpui::test]
