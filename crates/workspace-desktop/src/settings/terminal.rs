@@ -5,8 +5,12 @@
 use super::remote_access::{PhoneQr, Run, secret_qr, steps, time_left};
 use super::*;
 use crate::device_name::ShownName;
+use crate::standing::Standing;
 use crate::terminal_words::{self, AllowFailed, Asks, Column, HistoryRow};
-use gpui_component::{button::ButtonVariants, switch::Switch};
+use gpui_component::{
+    button::{Button, ButtonVariants},
+    switch::Switch,
+};
 use std::collections::{HashMap, HashSet};
 
 /// How far the host's two readings of one code's end may be apart, in milliseconds.
@@ -27,6 +31,8 @@ pub(super) struct TerminalForm {
     shown: HashMap<String, String>,
     /// The device whose request is being answered.
     answering: Option<String>,
+    /// Where each Allow has stood.
+    pub(super) standing: Standing,
     /// The devices whose code was closed since remote access went off.
     closed_off: HashSet<String>,
     error: Option<String>,
@@ -609,6 +615,7 @@ impl Settings {
         p: Palette,
         cx: &mut Context<Self>,
     ) -> Vec<Div> {
+        self.terminal.standing.next_frame();
         let access = terminal_access::access(cx).filter(|_| !self.remote_is_off());
         let Some(access) = access.cloned() else {
             return vec![];
@@ -720,26 +727,30 @@ impl Settings {
         let name = shown_name(device);
         let asks = terminal_access::asks(request, cx);
         let answering = self.terminal.answering.is_some();
-        let answer =
-            |id: &str, label: String, allow: bool| {
-                let (device, key) = (device.device_id.clone(), request.key_id.clone());
-                device_button(id, &device)
-                    .label(label)
-                    .disabled(answering)
-                    .on_click(cx.listener(move |view, _, _, cx| {
-                        view.answer_request(&device, allow, &key, cx)
-                    }))
-            };
         // Without terminals the request can only be cleared.
         let on = terminal_access::on(cx);
         let allow = asks.allow().filter(|_| on).map(|(label, enabled)| {
-            let allow = answer("allow-terminal", label, true);
-            match enabled {
-                true => allow.primary(),
-                false => allow.disabled(true),
-            }
+            let (device, key) = (device.device_id.clone(), request.key_id.clone());
+            let shown = move |allow: Button| match enabled {
+                true => allow.label(label).disabled(answering).primary(),
+                false => allow.label(label).disabled(true),
+            };
+            self.standing_allow(
+                format!("allow-terminal-{device}"),
+                format!("{device} {key}"),
+                |view| &view.terminal.standing,
+                shown,
+                move |view, cx| view.answer_request(&device, true, &key, cx),
+                cx,
+            )
         });
-        let decline = answer("decline-terminal", "Decline".into(), false);
+        let (device_id, key) = (device.device_id.clone(), request.key_id.clone());
+        let decline = device_button("decline-terminal", &device_id)
+            .label("Decline")
+            .disabled(answering)
+            .on_click(
+                cx.listener(move |view, _, _, cx| view.answer_request(&device_id, false, &key, cx)),
+            );
         let decline = match allow {
             Some(_) => decline,
             None => decline.primary(),
@@ -1292,7 +1303,7 @@ mod tests {
             refused(&view, cx).as_ref() == Some(&said)
         });
         await_card("terminal-request", cx);
-        click(named("allow-terminal", &phone), cx);
+        click_allow(&phone, cx);
         until("it to be allowed", cx, |_| mac.keys_stored() == 1);
     }
 
@@ -1526,7 +1537,7 @@ mod tests {
         cx.update(|_, cx| assert_eq!(view.read(cx).terminal.answering, None));
         assert_eq!(refused(&view, cx), None, "nothing was sent");
         settle(&mac, &view, cx);
-        click(named("allow-terminal", &phone), cx);
+        click_allow(&phone, cx);
         until("the switch", cx, |_| {
             column(&mac, AccessLevel::Control) != Column::NotSetUp
         });
@@ -1564,6 +1575,18 @@ mod tests {
     fn named(start: &str, phone: &Phone) -> &'static str {
         format!("{start}-{}", phone.device.id()).leak()
     }
+    /// Lets Allow stand for as long as it waits before it takes a press.
+    fn let_stand(cx: &mut VisualTestContext) {
+        draw(cx);
+        cx.executor()
+            .advance_clock(std::time::Duration::from_secs(2));
+        cx.run_until_parked();
+        draw(cx);
+    }
+    fn click_allow(phone: &Phone, cx: &mut VisualTestContext) {
+        let_stand(cx);
+        click(named("allow-terminal", phone), cx);
+    }
     /// Clicks the switch, which is at the top left of its cell.
     fn click_switch(phone: &Phone, cx: &mut VisualTestContext) {
         draw(cx);
@@ -1591,7 +1614,7 @@ mod tests {
         await_card("terminal-request", cx);
         assert!(!shows("terminal-code", cx));
         settle(&mac, &view, cx);
-        click(named("allow-terminal", &phone), cx);
+        click_allow(&phone, cx);
         let on = Column::On {
             key: crate::terminal_words::short_key(&phone.face.id()),
         };
@@ -1647,7 +1670,7 @@ mod tests {
         assert!(show.right() < allow.left(), "a click where Allow was");
         click(named("show-replaced", &phone), cx);
         settle(&mac, &view, cx);
-        click(named("allow-terminal", &phone), cx);
+        click_allow(&phone, cx);
         until("the new key", cx, |_| {
             let devices = mac.ask(ask::terminal_access()).devices;
             devices[0].key_id == Some(phone.face.id())
@@ -2030,6 +2053,7 @@ mod tests {
         mac.settle();
         view.update(cx, |view, cx| view.tick_terminal(cx));
         await_card("terminal-question", cx);
+        let_stand(cx);
         // Drawn again between the press and the release, as the countdown does each second.
         let allow = cx
             .debug_bounds(of("allow-terminal", &second))
@@ -2047,6 +2071,80 @@ mod tests {
         assert!(waiting(&first));
         let devices = mac.ask(ask::terminal_access()).devices;
         assert_eq!(devices.iter().filter(|d| d.enabled).count(), 1);
+    }
+
+    /// The lower card's Allow comes to where the upper one's was, and takes no press until it has
+    /// stood there.
+    #[gpui::test]
+    fn presses_meant_for_one_allow_allow_nothing_else(cx: &mut TestAppContext) {
+        use gpui::{MouseButton, MouseDownEvent, MouseUpEvent};
+        let press = |at, click_count, cx: &mut VisualTestContext| {
+            let (button, modifiers) = (MouseButton::Left, gpui::Modifiers::default());
+            cx.simulate_event(MouseDownEvent {
+                button,
+                position: at,
+                modifiers,
+                click_count,
+                first_mouse: false,
+            });
+            cx.simulate_event(MouseUpEvent {
+                button,
+                position: at,
+                modifiers,
+                click_count,
+            });
+            cx.run_until_parked();
+            draw(cx);
+        };
+        let (mac, home) = (Mac::start(), tempfile::tempdir().unwrap());
+        let mut phones = [mac.paired("iPhone"), mac.paired("iPad")];
+        let (view, cx) = settings(&mac, home.path(), cx);
+        for phone in &mut phones {
+            phone.offer(&mac);
+        }
+        for phone in &phones {
+            await_card(named("allow-terminal", phone), cx);
+        }
+        mac.settle();
+        view.update(cx, |view, cx| view.tick_terminal(cx));
+        until("both questions", cx, |cx| {
+            draw(cx);
+            cx.debug_bounds("terminal-question").is_some()
+        });
+        let_stand(cx);
+        let place = |phone, cx: &mut VisualTestContext| {
+            draw(cx);
+            cx.debug_bounds(named("allow-terminal", phone))
+                .map(|bounds| bounds.center())
+        };
+        let [upper, lower] = {
+            let [a, b] = &phones;
+            match place(a, cx).unwrap().y < place(b, cx).unwrap().y {
+                true => [a, b],
+                false => [b, a],
+            }
+        };
+        let at = place(upper, cx).unwrap();
+        press(at, 1, cx);
+        let allowed = || {
+            let devices = mac.ask(ask::terminal_access()).devices;
+            devices.iter().filter(|d| d.enabled).count()
+        };
+        until("the upper to be allowed", cx, |_| allowed() == 1);
+        until("the lower to come up", cx, |cx| {
+            place(lower, cx) == Some(at)
+        });
+        press(at, 2, cx);
+        press(at, 1, cx);
+        cx.executor()
+            .advance_clock(std::time::Duration::from_millis(1900));
+        press(at, 1, cx);
+        assert_eq!(allowed(), 1, "only the upper");
+        let_stand(cx);
+        press(at, 1, cx);
+        until("the lower to be allowed once it has stood", cx, |_| {
+            allowed() == 2
+        });
     }
 
     #[gpui::test]

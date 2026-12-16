@@ -201,39 +201,14 @@ impl Settings {
         let host = self.host_shown();
         let asks = words::what_does_it_say(&named);
         let (id, key) = (named.id.clone(), request.key_id.clone());
-        let standing = format!("{id} {key}");
-        let name = format!("control-allow-{id}");
-        let stood = self.allow_stood(&standing, cx);
-        // Each stand has a button of its own, so that a press belongs to the one it began in.
-        let allow = button(SharedString::from(match stood {
-            Some(stand) => format!("{name}-{stand}"),
-            None => format!("{name}-waits"),
-        }))
-        .debug_selector(move || name)
-        .label(words::allow(&host))
-        .tab_stop(false)
-        .disabled(self.control.busy || stood.is_none());
-        // Only a click allows: no key reaches it, and it is not the default.
-        let allow = match stood {
-            None => allow,
-            Some(_) => {
-                let key_of_stand = standing.clone();
-                allow.on_click(cx.listener(move |view, event, _, cx| {
-                    let stands = view.allow_stood(&key_of_stand, cx) == stood;
-                    let clicked = matches!(event, ClickEvent::Mouse(_)) && Self::is_press(event);
-                    // One that brought the window to the front is meant for that.
-                    if clicked && stands && !event.first_focus() {
-                        view.allow_control(id.clone(), key.clone(), cx);
-                    }
-                }))
-            }
-        };
-        let allow = standing::measured(
-            standing,
-            READ_FIRST,
-            self.dialog.clone(),
-            allow,
-            |view: &Self| &view.control.standing,
+        let (name, label) = (format!("control-allow-{id}"), words::allow(&host));
+        let busy = self.control.busy;
+        let allow = self.standing_allow(
+            name,
+            format!("{id} {key}"),
+            |view| &view.control.standing,
+            move |allow| allow.label(label).disabled(busy),
+            move |view, cx| view.allow_control(id.clone(), key.clone(), cx),
             cx,
         );
         let says = words::phone_says(&host);
@@ -273,10 +248,48 @@ impl Settings {
             )
     }
 
+    /// An Allow that takes a press only once it has stood where it is for `READ_FIRST`, as the
+    /// request `standing` names, and only a click: no key reaches it, and it is not the default.
+    /// `shown` gives it its label and the rest of its look.
+    pub(in crate::settings) fn standing_allow(
+        &self,
+        name: String,
+        standing: String,
+        of: fn(&Self) -> &Standing,
+        shown: impl FnOnce(Button) -> Button,
+        allow: impl Fn(&mut Self, &mut Context<Self>) + 'static,
+        cx: &mut Context<Self>,
+    ) -> Stateful<Div> {
+        let stood = Self::stood(of(self), &standing, cx);
+        // Each stand has a button of its own, so that a press belongs to the one it began in.
+        let button = shown(
+            button(SharedString::from(match stood {
+                Some(stand) => format!("{name}-{stand}"),
+                None => format!("{name}-waits"),
+            }))
+            .debug_selector(move || name)
+            .tab_stop(false),
+        );
+        let button = match stood {
+            None => button.disabled(true),
+            Some(_) => {
+                let key_of_stand = standing.clone();
+                button.on_click(cx.listener(move |view, event, _, cx| {
+                    let stands = Self::stood(of(view), &key_of_stand, cx) == stood;
+                    let clicked = matches!(event, ClickEvent::Mouse(_)) && Self::is_press(event);
+                    // One that brought the window to the front is meant for that.
+                    if clicked && stands && !event.first_focus() {
+                        allow(view, cx);
+                    }
+                }))
+            }
+        };
+        standing::measured(standing, READ_FIRST, self.dialog.clone(), button, of, cx)
+    }
+
     /// Which stand of Allow's it is, once it has stood long enough to take a press.
-    fn allow_stood(&self, key: &str, cx: &App) -> Option<u64> {
-        let now = cx.background_executor().now();
-        self.control.standing.stood(key, READ_FIRST, now)
+    fn stood(standing: &Standing, key: &str, cx: &App) -> Option<u64> {
+        standing.stood(key, READ_FIRST, cx.background_executor().now())
     }
 
     /// A key was allowed here and has no recovery code yet.

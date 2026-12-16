@@ -12455,14 +12455,20 @@ echo '{"type":"result","subtype":"success","is_error":false,"result":"SECRET REP
             store
                 .execute_batch("INSERT INTO devices SELECT * FROM kept_devices")
                 .unwrap();
-            assert!(actor.terminals.denies(&phone.device), "row first: {row_first}");
+            assert!(
+                actor.terminals.denies(&phone.device),
+                "row first: {row_first}"
+            );
             let nonce = terminal_command(&mut actor, &phone, Command::TerminalNonce);
             assert!(nonce.unwrap().is_err(), "row first: {row_first}");
 
             store.execute_batch("DROP TRIGGER no_keys").unwrap();
             actor.terminals.retry = Instant::now();
             actor.save_terminals();
-            assert!(!actor.terminals.denies(&phone.device), "row first: {row_first}");
+            assert!(
+                !actor.terminals.denies(&phone.device),
+                "row first: {row_first}"
+            );
             let left: i64 = store
                 .query_row("SELECT count(*) FROM terminal_keys", [], |row| row.get(0))
                 .unwrap();
