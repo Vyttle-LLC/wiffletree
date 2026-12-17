@@ -763,6 +763,9 @@ pub(super) struct Transcript {
     history: Option<WeakEntity<history_sheet::HistorySheet>>,
     /// Finished runs' durations and step counts, keyed by run.
     run_summaries: Rc<BTreeMap<String, RunSummary>>,
+    /// The human's messages the host has not answered yet, shown as sending after their
+    /// conversation's newest page until a page holds them, however slow the host is.
+    sending: Vec<Message>,
 }
 impl EventEmitter<Intent> for Transcript {}
 impl Transcript {
@@ -809,6 +812,42 @@ impl Transcript {
             activity_clock: false,
             history: None,
             run_summaries: Rc::default(),
+            sending: vec![],
+        }
+    }
+
+    /// Shows a message the human just sent at once, as sending.
+    pub(super) fn sending(
+        &mut self,
+        message: Message,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let session_id = message.recipient.clone();
+        self.sending.push(message);
+        if self.shared.selected.as_ref() == Some(&session_id) && self.page.is_none() {
+            let messages = self.shown.messages.to_vec();
+            self.prepare(session_id, None, messages, window, cx);
+        }
+    }
+
+    /// The host answered a send: a stored message shows as the host has it from the next page,
+    /// and a refused one goes at once.
+    pub(super) fn sent(
+        &mut self,
+        id: &str,
+        stored: bool,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.sending.retain(|message| message.id != id);
+        let shown = self.shown.messages.iter().any(|message| message.id == id);
+        if let Some(session_id) = self.shared.selected.clone().filter(|_| shown && !stored) {
+            let messages = (self.shown.messages.iter())
+                .filter(|message| message.id != id)
+                .cloned()
+                .collect();
+            self.prepare(session_id, self.page, messages, window, cx);
         }
     }
 
@@ -853,10 +892,24 @@ impl Transcript {
         &self.shown.messages
     }
 
+    /// Whether a message the human sent to `session_id` waits for the host's answer.
+    pub(super) fn sending_to(&self, session_id: &str) -> bool {
+        (self.sending.iter()).any(|message| message.recipient == session_id)
+    }
+
+    /// Each shown message's body, with the delivery state its row says.
+    #[cfg(test)]
+    pub(super) fn shown_receipts(&self) -> Vec<(String, String)> {
+        (self.shown.messages.iter().zip(self.shown.rows.iter()))
+            .map(|(message, row)| (message.body.clone(), row.receipt.to_string()))
+            .collect()
+    }
+
     /// Messages from the human that wait for a stopped project.
     pub(super) fn waiting_messages(&self) -> usize {
         (self.shown.messages.iter())
             .filter(|m| m.from_human() && m.receipt == Receipt::Queued)
+            .filter(|m| !self.sending.iter().any(|sending| sending.id == m.id))
             .count()
     }
 
@@ -986,10 +1039,23 @@ impl Transcript {
         &mut self,
         session_id: String,
         page: Option<i64>,
-        messages: Vec<Message>,
+        mut messages: Vec<Message>,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        let sending: Vec<&Message> = (self.sending.iter())
+            .filter(|message| message.recipient == session_id)
+            .collect();
+        if page.is_none() {
+            let unstored = (sending.iter())
+                .filter(|message| messages.iter().all(|stored| stored.id != message.id))
+                .map(|&message| message.clone())
+                .collect::<Vec<_>>();
+            messages.extend(unstored);
+        }
+        let sending: BTreeSet<String> = (sending.into_iter())
+            .map(|message| message.id.clone())
+            .collect();
         self.preparing += 1;
         let ask = PageAsk {
             number: self.preparing,
@@ -999,7 +1065,12 @@ impl Transcript {
         let senders = Arc::new(Senders::of(&self.shared, &ask.session_id, &messages));
         let (prepared_with, bridge) = (senders.clone(), self.bridge.clone());
         let rows = cx.background_spawn(async move {
-            let rows = prepare(&messages, &prepared_with, &bridge);
+            let mut rows = prepare(&messages, &prepared_with, &bridge);
+            for (message, row) in messages.iter().zip(&mut rows) {
+                if sending.contains(&message.id) {
+                    row.receipt = "Sending".into();
+                }
+            }
             (messages, rows)
         });
         cx.spawn_in(window, async move |this, cx| {

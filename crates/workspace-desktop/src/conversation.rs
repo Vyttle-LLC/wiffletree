@@ -38,6 +38,7 @@ pub(super) struct Conversation {
     files: DraftFiles,
     /// Why files in the selected conversation's last drop were not attached.
     refused_files: Vec<String>,
+    /// Sessions with a message on its way whose files are still attached to their draft.
     sending: BTreeSet<String>,
     /// Projects whose decision card is folded to one row. Kept in memory only.
     minimized_decisions: BTreeSet<String>,
@@ -255,16 +256,54 @@ impl Conversation {
         if (body.trim().is_empty() && attachments.is_empty()) || self.sending.contains(&recipient) {
             return;
         }
-        // Another session's saved draft is what was typed after; the reply leaves it.
-        if self.shared.selected.as_ref() == Some(&recipient) {
-            self.drafts.insert(recipient.clone(), body.clone());
+        // The message has its id from now on, so however often it is sent, it is stored once.
+        let id = new_id();
+        let selected = self.shared.selected.as_ref() == Some(&recipient);
+        if selected {
             self.refused_files.clear();
+        }
+        // Words alone show in the transcript at once and leave the composer free for the next
+        // message, however long the host takes to answer.
+        if attachments.is_empty() {
+            if selected {
+                self.drafts.remove(&recipient);
+                self.input
+                    .update(cx, |input, cx| input.set_value("", window, cx));
+            }
+            if let Some(session) = self.shared.session(&recipient) {
+                let message = Message {
+                    sequence: 0,
+                    id: id.clone(),
+                    project_id: session.project_id.clone(),
+                    sender: None,
+                    recipient: recipient.clone(),
+                    body: body.clone(),
+                    receipt: Receipt::Queued,
+                    created_at: ui::now(),
+                    attachments: vec![],
+                    update: None,
+                };
+                self.transcript
+                    .update(cx, |transcript, cx| transcript.sending(message, window, cx));
+            }
+            let send = Command::Send {
+                id,
+                sender: None,
+                recipient,
+                body,
+                attachments,
+                uploads: vec![],
+            };
+            return self.request_keeping(send, (), window, cx);
+        }
+        // Files stay attached to the draft until the host has them, so one send at a time.
+        // Another session's saved draft is what was typed after; the reply leaves it.
+        if selected {
+            self.drafts.insert(recipient.clone(), body.clone());
         }
         self.sending.insert(recipient.clone());
         let holds = self.files.holds(&attachments);
-        // The message has its id from now on, so however often it is sent, it is stored once.
-        let id = new_id();
-        if self.bridge.remote().is_none() || attachments.is_empty() {
+        if self.bridge.remote().is_none() {
             let send = Command::Send {
                 id,
                 sender: None,
@@ -304,6 +343,24 @@ impl Conversation {
             });
         })
         .detach();
+    }
+    /// Puts the words of a message the host refused back where the human types to its
+    /// recipient, unless something else has been typed there since.
+    fn restore_draft(
+        &mut self,
+        recipient: &str,
+        body: &str,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if self.shared.selected.as_deref() == Some(recipient) {
+            if self.input.read(cx).value().is_empty() {
+                self.input
+                    .update(cx, |input, cx| input.set_value(body.to_owned(), window, cx));
+            }
+        } else if self.drafts.get(recipient).is_none_or(String::is_empty) {
+            self.drafts.insert(recipient.to_owned(), body.to_owned());
+        }
     }
     /// Types `words` in place of the draft and sends it, as the Send button does.
     #[cfg(test)]
@@ -776,10 +833,12 @@ impl Conversation {
             }))
     }
     /// While the host does not answer: the composer still works, and says when it sends.
-    fn waiting_line(&self, session: &Session, p: Palette) -> Option<Div> {
+    fn waiting_line(&self, session: &Session, p: Palette, cx: &App) -> Option<Div> {
         let frozen = self.shared.host.frozen(ui::now())?;
         // A message sent meanwhile waits with its id, and goes once the host answers.
-        let kept = match self.sending.contains(&session.id) {
+        let sending = self.sending.contains(&session.id)
+            || (self.transcript.read(cx)).sending_to(&session.id);
+        let kept = match sending {
             true => "Waiting to send",
             false => "Draft kept",
         };
@@ -851,7 +910,7 @@ impl Conversation {
             )
             .children(self.agents_card(session, p, cx))
             .children(self.chosen_by_line(session, p))
-            .children(self.waiting_line(session, p))
+            .children(self.waiting_line(session, p, cx))
             .child(
                 div()
                     .w_full()
@@ -951,8 +1010,22 @@ impl Requests for Conversation {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        if let Command::Send { recipient, .. } = &command {
+        if let Command::Send {
+            id,
+            recipient,
+            body,
+            attachments,
+            uploads,
+            ..
+        } = &command
+        {
             self.sending.remove(recipient);
+            let stored = reply.is_ok();
+            self.transcript
+                .update(cx, |transcript, cx| transcript.sent(id, stored, window, cx));
+            if !stored && attachments.is_empty() && uploads.is_empty() {
+                self.restore_draft(recipient, body, window, cx);
+            }
         }
         if let Err(error) = reply {
             return toast_error(error, window, cx);
@@ -1073,9 +1146,11 @@ mod tests {
     }
 
     /// While a busy host holds every request, Enter in the composer shows the message sending
-    /// in the frame of the key, before any reply; the reply, once the host answers, ends it.
+    /// and empties the composer in the frame of the key, before any reply, and a second
+    /// message goes as well; once the host answers, both show as it stored them. A message the
+    /// host refuses goes back to the composer.
     #[gpui::test]
-    fn a_sent_message_shows_it_is_sending_at_once_while_a_busy_host_holds_the_reply(
+    fn a_sent_message_shows_at_once_while_a_busy_host_holds_it_and_comes_back_if_refused(
         cx: &mut gpui::TestAppContext,
     ) {
         use gpui::{AppContext as _, Focusable as _};
@@ -1134,19 +1209,41 @@ mod tests {
             window.focus(&composer, cx);
             window.draw(cx).clear(cx);
         });
-        let sending = |cx: &mut gpui::VisualTestContext| {
-            cx.update(|_, cx| conversation.read(cx).sending.contains(&coordinator))
+        let typed = |cx: &mut gpui::VisualTestContext| {
+            cx.update(|_, cx| conversation.read(cx).input.read(cx).value().to_string())
         };
+        let shown = |cx: &mut gpui::VisualTestContext| {
+            cx.run_until_parked();
+            cx.update(|_, cx| conversation.read(cx).transcript.read(cx).shown_receipts())
+        };
+        let row = |body: &str, receipt: &str| (body.to_owned(), receipt.to_owned());
 
         cx.simulate_input("Carry on with the next part.");
         cx.simulate_keystrokes("enter");
-        assert!(sending(cx), "sending in the frame of the key");
-        cx.update(|window, cx| window.draw(cx).clear(cx));
-        assert!(sending(cx), "the host holds the reply");
+        assert_eq!(
+            typed(cx),
+            "",
+            "the composer is free in the frame of the key"
+        );
+        assert_eq!(shown(cx), [row("Carry on with the next part.", "Sending")]);
+        // The next message goes too, while the host still holds the first.
+        cx.simulate_input("Then the tests.");
+        cx.simulate_keystrokes("enter");
+        assert_eq!(
+            shown(cx),
+            [
+                row("Carry on with the next part.", "Sending"),
+                row("Then the tests.", "Sending")
+            ]
+        );
 
         held.store(false, Ordering::Relaxed);
         let answered = std::time::Instant::now() + std::time::Duration::from_secs(30);
-        while sending(cx) {
+        let stored = [
+            row("Carry on with the next part.", "Queued"),
+            row("Then the tests.", "Queued"),
+        ];
+        while shown(cx) != stored {
             assert!(
                 std::time::Instant::now() < answered,
                 "the host never answered"
@@ -1162,5 +1259,22 @@ mod tests {
             runtime.is_none_or(|r| r.last_started_at.is_none()),
             "no turn started"
         );
+
+        // A message the host refuses leaves the transcript and is back in the composer.
+        (served.bridge)
+            .ask_now(workspace_core::ask::set_archived(coordinator.clone(), true))
+            .unwrap();
+        cx.simulate_input("One more thing.");
+        cx.simulate_keystrokes("enter");
+        let refused = std::time::Instant::now() + std::time::Duration::from_secs(30);
+        while typed(cx) != "One more thing." {
+            assert!(
+                std::time::Instant::now() < refused,
+                "the host never refused"
+            );
+            std::thread::sleep(std::time::Duration::from_millis(20));
+            cx.run_until_parked();
+        }
+        assert_eq!(shown(cx), stored);
     }
 }
