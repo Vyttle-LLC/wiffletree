@@ -337,7 +337,7 @@ impl Host {
         self.atomically(|host| {
             host.save_card(&card)?;
             let id = format!("{ASSISTANT_NOTICE_PREFIX}dismissed:{}", card.id);
-            host.send(&id, None, &assistant.id, &body)
+            host.send_human_notice(&id, None, &assistant.id, &body)
         })?;
         Ok(card)
     }
@@ -717,6 +717,19 @@ pub(crate) mod tests {
         );
         assert!(!host.heard_from_human(&assistant.id).unwrap());
         assert!(host.answer_decision(&id, "Teal").is_err());
+        // A Dismiss still closes the card when the Assistant's queue is full.
+        let at_cap = ask(&mut host, &assistant, &work);
+        for n in 0.. {
+            if host
+                .send(&format!("fill:{n}"), None, &assistant.id, "x")
+                .is_err()
+            {
+                break;
+            }
+        }
+        host.dismiss_decision(&at_cap).unwrap();
+        let closed = decision(&host, &at_cap).closed;
+        assert_eq!(closed, Some(DecisionClosed::DismissedByHuman));
     }
 
     #[test]

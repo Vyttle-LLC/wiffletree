@@ -2623,13 +2623,13 @@ mod tests {
             tabs,
             [
                 "Contract v17",
-                "Coordinator v26",
+                "Coordinator v27",
                 "Implementer v6",
                 "Verifier v3",
                 "PR keeper v1",
                 "Thread contract v3",
                 "Assistant contract v2",
-                "Assistant v6",
+                "Assistant v7",
                 "Job run v3",
                 "Council member v1"
             ]
