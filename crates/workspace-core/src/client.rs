@@ -99,7 +99,8 @@ struct State {
     drops: u64,
 }
 
-/// Whether the client is connected, and when it last heard from the host.
+/// Whether the client is connected, how many connections have dropped and when it last heard
+/// from the host.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct LinkState {
     pub connected: bool,
