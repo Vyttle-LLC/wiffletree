@@ -4,9 +4,15 @@ mod remote_support;
 
 use remote_support::*;
 use serde_json::{Value, json};
-use std::time::Duration;
+use std::{
+    io::ErrorKind,
+    time::{Duration, Instant},
+};
 use workspace_core::{pairing::KeyPair, *};
 use workspace_host::remote::Limits;
+
+/// The time the host gives a device for its `Hello` in the tests that wait for it.
+const HELLO_TIME: Duration = Duration::from_millis(500);
 
 fn hello(protocols: Value) -> String {
     json!({"hello": {"protocols": protocols, "app_version": "test",
@@ -25,14 +31,22 @@ fn host_state(studio: &Studio) -> Value {
     studio.host(Command::Snapshot).unwrap()
 }
 
-/// The next text the host sends, if it sends one before the connection ends.
+/// The next text the host sends, `None` once it has closed the connection. A connection still
+/// open and silent after ten seconds fails the test.
 fn next_text(client: &mut Connection) -> Option<String> {
-    assert!(client.set_read_timeout(Some(Duration::from_secs(10))));
+    // A connection the host has shut down refuses a timeout, and is closed.
+    if !client.set_read_timeout(Some(Duration::from_secs(10))) {
+        return None;
+    }
     loop {
         match client.socket.socket.read() {
             Ok(tungstenite::Message::Text(text)) => return Some(text.to_string()),
-            Ok(tungstenite::Message::Close(_)) | Err(_) => return None,
+            Ok(tungstenite::Message::Close(_)) => return None,
             Ok(_) => {}
+            Err(tungstenite::Error::Io(error)) if error.kind() == ErrorKind::WouldBlock => {
+                panic!("the connection stayed open")
+            }
+            Err(_) => return None,
         }
     }
 }
@@ -123,7 +137,7 @@ fn a_hello_sent_with_a_request_behind_it_runs_nothing() {
 #[test]
 fn a_hello_with_a_malformed_list_runs_nothing_and_its_connection_ends_with_the_time_for_one() {
     let limits = Limits {
-        hello: Duration::from_millis(500),
+        hello: HELLO_TIME,
         ..LIMITS
     };
     let studio = Studio::start_within(0, limits);
@@ -143,11 +157,44 @@ fn a_hello_with_a_malformed_list_runs_nothing_and_its_connection_ends_with_the_t
         json!(null),
     ];
     for protocols in malformed {
+        let connected = Instant::now();
         let mut client = studio.connect_silently(&device).unwrap();
         let answer = say(&mut client, &hello(protocols.clone())).expect("an answer");
         let answer: Response = serde_json::from_str(&answer).unwrap();
         assert_eq!(answer.error.as_deref(), Some("Send Hello first"));
+        // The connection closes when the time for a Hello is over, and not before.
         assert_eq!(next_text(&mut client), None, "{protocols}");
+        assert!(connected.elapsed() >= HELLO_TIME, "{protocols}");
     }
     assert_eq!(host_state(&studio), before);
+}
+
+/// A device that sends a refused `Hello` and then floods the host without reading anything is
+/// disconnected.
+#[test]
+fn a_refused_device_that_reads_nothing_is_disconnected() {
+    let limits = Limits {
+        hello: Duration::from_millis(500),
+        ..LIMITS
+    };
+    let studio = Studio::start_within(0, limits);
+    studio.on();
+    let device = paired(&studio);
+    let mut client = studio.connect_silently(&device).unwrap();
+    let stream = &client.socket.socket.get_ref().sock;
+    stream
+        .set_write_timeout(Some(Duration::from_secs(10)))
+        .unwrap();
+    let text = tungstenite::Message::text(hello(json!([9, 9])));
+    let junk = tungstenite::Message::text("x".repeat(64 << 10));
+    let _ = client.socket.socket.send(text);
+    // The host closes with this unread, and then the writes fail.
+    let mut sent = 0;
+    let began = Instant::now();
+    while client.socket.socket.send(junk.clone()).is_ok() && sent < 1024 {
+        sent += 1;
+    }
+    assert!(sent < 1024, "the host went on reading");
+    assert!(began.elapsed() < Duration::from_secs(10));
+    assert!(client.closed());
 }
