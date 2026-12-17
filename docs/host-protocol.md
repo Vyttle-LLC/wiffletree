@@ -68,8 +68,8 @@ The host chooses the newest protocol both ranges include. It accepts its own pro
 
 - `host_id` stays the same for a data folder across restarts; `epoch` is new each time the host starts.
 - After `welcome`, every request must use the chosen `protocol`; another version is refused.
-- After `refused`, which says how many agents are in a turn, the connection may send only `restart_host`. Every other command is refused, so an updated app can always restart an older host.
-- Any line before `Hello` is refused with the error `Send Hello first` and runs nothing; the connection can still send `Hello`.
+- After `refused`, which says how many agents are in a turn, the connection may send only `restart_host`. Every other command is refused, so an updated app can always restart an older host. A paired device has no `restart_host` to send, so the host closes its connection after the refusal and reads nothing more from it.
+- Any line before `Hello` is refused with the error `Send Hello first` and runs nothing; the connection can still send `Hello`. So is a `Hello` whose `protocols` is not two numbers, which a paired device has until the 30 seconds for its `Hello` are over.
 
 `Hello`, both answers and `restart_host` keep the same shape in every protocol version.
 
