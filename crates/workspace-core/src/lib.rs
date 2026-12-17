@@ -3346,6 +3346,9 @@ pub const RECLAIM_NOTICE_PREFIX: &str = "reclaim:";
 /// The operation prefix of the Inbox card saying builds wait under the hard floor, followed by
 /// when it began.
 pub const BUILDS_HELD_OPERATION: &str = "builds-held:";
+/// The operation prefix of the Inbox card saying macOS runs the host at Darwin background, so
+/// new builds wait, followed by when it began.
+pub const HOST_BACKGROUND_OPERATION: &str = "host-background:";
 /// The operation prefix of the Inbox card saying a folder could not be deleted, followed by
 /// `<recorded at>:<folder_key of its path>`; see `delete_failed_operation`.
 pub const DELETE_FAILED_OPERATION: &str = "worktree-delete-failed:";

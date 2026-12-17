@@ -78,6 +78,21 @@ mod os {
         info(pid).is_ok_and(|info| info.pbi_status == libc::SSTOP)
     }
 
+    /// Whether macOS runs the process at Darwin background, whoever put it there: its base
+    /// priority is then the throttled one, whatever QoS its threads ask for. The flags
+    /// `proc_bsdinfo` carries name only who asked for it, so they would miss some causes.
+    pub(crate) fn in_darwin_background(pid: i32) -> bool {
+        /// `MAXPRI_THROTTLE` in the kernel's `sched.h`.
+        const THROTTLED: i32 = 4;
+        let mut info: libc::proc_taskinfo = unsafe { std::mem::zeroed() };
+        let size = std::mem::size_of::<libc::proc_taskinfo>() as c_int;
+        // SAFETY: `info` is a writable buffer of `size` bytes.
+        let read = unsafe {
+            libc::proc_pidinfo(pid, libc::PROC_PIDTASKINFO, 0, (&raw mut info).cast(), size)
+        };
+        read == size && info.pti_priority <= THROTTLED
+    }
+
     /// The process, unless it has exited or belongs to another user.
     pub(crate) fn read(pid: i32) -> Option<ProcessInfo> {
         let info = info(pid)
@@ -144,6 +159,9 @@ mod os {
     pub(crate) fn stopped(_pid: i32) -> bool {
         false
     }
+    pub(crate) fn in_darwin_background(_pid: i32) -> bool {
+        false
+    }
     pub(crate) fn all() -> Vec<i32> {
         vec![]
     }
@@ -155,7 +173,7 @@ mod os {
     }
 }
 
-pub(crate) use os::read;
+pub(crate) use os::{in_darwin_background, read};
 
 /// A process's start time in microseconds since the epoch.
 pub(crate) fn process_start(pid: i32) -> Option<i64> {
@@ -769,6 +787,38 @@ pub(crate) mod tests {
         child.wait().unwrap();
         assert!(os::exited(pid));
         assert!(recorded_exited(recorded));
+    }
+
+    /// Darwin background set by the process itself and set on it from outside, as macOS did
+    /// to the installed host, both count; a process at its normal priority does not.
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn darwin_background_is_seen_whoever_set_it() {
+        // A test run macOS itself demotes starts every process in the background.
+        if in_darwin_background(std::process::id() as i32) {
+            return;
+        }
+        let mut own = Command::new("/usr/sbin/taskpolicy")
+            .args(["-b", "sleep", "30"])
+            .spawn()
+            .unwrap();
+        let mut other = Command::new("sleep").arg("30").spawn().unwrap();
+        let (own_pid, other_pid) = (own.id() as i32, other.id() as i32);
+        let _started = Started(vec![own_pid, other_pid]);
+        until("taskpolicy to start sleep in the background", || {
+            in_darwin_background(own_pid)
+        });
+        assert!(!in_darwin_background(other_pid));
+        let demoted = Command::new("/usr/sbin/taskpolicy")
+            .args(["-b", "-p", &other_pid.to_string()])
+            .status()
+            .unwrap();
+        assert!(demoted.success());
+        assert!(in_darwin_background(other_pid));
+        for child in [&mut own, &mut other] {
+            child.kill().unwrap();
+            child.wait().unwrap();
+        }
     }
 
     /// The ids of the processes a stop stopped; anything else fails the test.

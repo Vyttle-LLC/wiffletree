@@ -102,3 +102,5 @@ user-interactive QoS took about 120 ms in an agent's shell, and `taskpolicy -B` 
 At 12:30 the same host ran at 31. Wiffletree sets no Darwin background policy, and a fresh
 Interactive launchd job ran normally meanwhile, so something outside the app demoted the host's
 process tree. While it lasts, every reply the app waits on is served at background priority.
+[Sending while the host is demoted](demoted-host.md) measures it and records what the host now
+does about it.

@@ -2103,6 +2103,7 @@ impl Actor {
         if let Some(due) = self.host.settle_build_output(now()) {
             self.wake(due);
         }
+        self.host.settle_background(now());
         let inbox_changed = self.host.take_inbox_changed();
         self.refresh_overlaps(now());
         self.refresh_branches(now());

@@ -225,6 +225,7 @@ fn install_agent_tools(data: &std::path::Path, binary: &std::path::Path) {
 /// removes the copies no host uses.
 fn serve(args: &[String]) -> Result<()> {
     let mut stops = catch_stop_signals()?;
+    workspace_host::runtime::keep_disk_priority_in_background();
     // A test copy of the app that a UI evaluator drives keeps the PATH and provider stubs it
     // was started with.
     if std::env::var_os(workspace_host::login_env::SKIP).is_none() {

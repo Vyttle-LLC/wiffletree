@@ -5,6 +5,7 @@ pub mod app_driver;
 mod assistant;
 pub mod attachments;
 mod attempts;
+mod background;
 pub mod behaviors;
 mod boards;
 mod brain_index;
@@ -259,6 +260,8 @@ pub struct Host {
     worktree_deletions: worktree_deletions::Running,
     /// Disk use and the build output being reclaimed; see `reclaim`.
     pub(crate) build_output: reclaim::Watch,
+    /// Whether macOS runs the host at Darwin background; see `background`.
+    background: background::Watch,
     /// Compile runs whose pending entries wait to be read and verified, for the service to do
     /// off the host thread.
     pub(crate) compile_preparations: Vec<compile::Prepare>,
@@ -368,6 +371,7 @@ fn ensure_unreserved(operation: &str) -> Result<()> {
         WORKTREE_KEPT,
         DELETE_FAILED_OPERATION,
         BUILDS_HELD_OPERATION,
+        HOST_BACKGROUND_OPERATION,
         PUBLISH_PREFIX,
         MERGE_PREFIX,
         RETARGET_PREFIX,
@@ -546,6 +550,7 @@ impl Host {
             source_checks: vec![],
             worktree_deletions: Default::default(),
             build_output: Default::default(),
+            background: Default::default(),
             compile_preparations: vec![],
             run_now_pulls: Default::default(),
             compile_tip_reads: vec![],
