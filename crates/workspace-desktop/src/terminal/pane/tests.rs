@@ -705,10 +705,10 @@ fn archiving_a_project_asks_about_its_shells_alone_and_then_ends_them(cx: &mut T
         )
     });
     let of = |session: &str, cx: &mut VisualTestContext| {
-        pane.read_with(cx, |pane, _| pane.project_of(session))
+        pane.read_with(cx, |pane, _| pane.projects_of(session))
     };
-    assert_eq!(of(&root, cx).as_deref(), Some(project.as_str()));
-    assert_eq!(of("nobody", cx), None);
+    assert_eq!(of(&root, cx), std::slice::from_ref(&project));
+    assert!(of("nobody", cx).is_empty());
     let mut snapshot = index.snapshot().clone();
     let mut agent = snapshot.sessions[0].clone();
     (agent.id, agent.role) = ("agent".into(), super::Role::Implementer);
@@ -717,10 +717,13 @@ fn archiving_a_project_asks_about_its_shells_alone_and_then_ends_them(cx: &mut T
     pane.update(cx, |pane, _| {
         pane.shown.index = Some(Rc::new(WorkspaceIndex::new(snapshot, Rc::default())));
     });
-    assert_eq!(of("agent", cx), None, "archiving an agent ends no terminal");
+    assert!(
+        of("agent", cx).is_empty(),
+        "archiving an agent ends no terminal"
+    );
     let done = Rc::new(std::cell::Cell::new(0));
     let ask = |project: &str, cx: &mut VisualTestContext| {
-        let (done, ending) = (done.clone(), Ending::Archive(project.into()));
+        let (done, ending) = (done.clone(), Ending::Archive(vec![project.into()]));
         cx.update(|_, cx| {
             terminal::ask_before(ending, cx, |_| {}, move |_| done.set(done.get() + 1));
         });
@@ -736,6 +739,14 @@ fn archiving_a_project_asks_about_its_shells_alone_and_then_ends_them(cx: &mut T
         pane.end_out_of_sight(cx);
         assert_eq!(pane.tabs.len(), 1);
         pane.new_tab("another".into(), place("another's"), window, cx);
+        assert_eq!(pane.projects_of(&root), std::slice::from_ref(&project));
+        // An open child with tabs is archived with its parent, so its tabs are asked about too.
+        let mut filed = index.snapshot().clone();
+        let mut child = filed.projects[0].clone();
+        (child.id, child.parent_id) = (ANOTHER.into(), Some(project.clone()));
+        filed.projects.push(child);
+        pane.shown.index = Some(Rc::new(WorkspaceIndex::new(filed, Rc::default())));
+        assert_eq!(pane.projects_of(&root), [project.clone(), ANOTHER.into()]);
         let mut snapshot = index.snapshot().clone();
         for session in &mut snapshot.sessions {
             session.archived |= session.id == root;
@@ -1295,7 +1306,9 @@ fn the_question_before_quitting_names_what_runs(_: &mut TestAppContext) {
     );
     // Archiving ends one project's shells, and says no more than that.
     assert_eq!(
-        Ending::Archive(ANOTHER.into()).question(&one).as_deref(),
+        Ending::Archive(vec![ANOTHER.into()])
+            .question(&one)
+            .as_deref(),
         Some(
             "cargo-watch is still running in Project folder. Archiving ends it and the shells of \
              its terminals."

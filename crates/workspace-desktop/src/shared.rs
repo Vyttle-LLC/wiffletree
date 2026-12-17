@@ -405,13 +405,15 @@ pub(super) trait Requests: Sized + 'static {
     ) where
         Self: EventEmitter<Intent>,
     {
-        // A project's terminals end with it, so it asks about them first.
-        let project = archived
-            .then(|| crate::terminal::project_of(&session_id, cx))
-            .flatten();
-        let Some(project) = project else {
-            return self.set_archived_now(session_id, archived, window, cx);
+        // A project's terminals end with it, and its open children's with them, so it asks
+        // about them first.
+        let projects = match archived {
+            true => crate::terminal::projects_of(&session_id, cx),
+            false => vec![],
         };
+        if projects.is_empty() {
+            return self.set_archived_now(session_id, archived, window, cx);
+        }
         let (weak, window) = (cx.weak_entity(), window.window_handle());
         let archive = move |cx: &mut App| {
             let _ = window.update(cx, |_, window, cx| {
@@ -420,7 +422,7 @@ pub(super) trait Requests: Sized + 'static {
                 })
             });
         };
-        let ending = crate::terminal::Ending::Archive(project);
+        let ending = crate::terminal::Ending::Archive(projects);
         crate::terminal::ask_before(ending, cx, |_| {}, archive);
     }
     fn set_archived_now(
@@ -553,7 +555,8 @@ pub(super) trait Requests: Sized + 'static {
 }
 
 /// The body of the dialog that asks before archiving discards uncommitted work: what is lost,
-/// what is kept, and each ticket with its repository and changed files.
+/// what is kept, and each ticket, after its child project's name when it has one, with its
+/// repository and changed files.
 fn discard_question(tickets: &[UncommittedWork], p: Palette) -> Div {
     let mut list = div()
         .flex()
@@ -582,7 +585,10 @@ fn discard_question(tickets: &[UncommittedWork], p: Palette) -> Div {
                         .overflow_hidden()
                         .text_ellipsis()
                         .whitespace_nowrap()
-                        .child(ticket.title.clone()),
+                        .child(match &ticket.child_project {
+                            Some(project) => format!("{project}: {}", ticket.title),
+                            None => ticket.title.clone(),
+                        }),
                 )
                 .child(
                     div()

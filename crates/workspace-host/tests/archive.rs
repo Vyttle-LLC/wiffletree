@@ -262,6 +262,7 @@ fn archiving_answers_unsaved_work_with_its_tickets_and_changes_nothing() {
         title: ticket.title.clone(),
         repository: "web".into(),
         changed_files,
+        child_project: None,
     };
     assert_eq!(
         outcome,
@@ -1341,11 +1342,12 @@ fn the_snapshot_leaves_finished_work_to_the_archive_whose_stamp_moves_only_with_
 }
 
 #[test]
-fn a_childs_unsaved_work_keeps_its_parent_open_until_the_human_discards_it() {
+fn unsaved_work_in_a_parent_and_its_child_keeps_both_open_until_the_human_discards_it() {
     let directory = tempfile::tempdir().unwrap();
     let mut host = Host::open_set_up(directory.path().join("home")).unwrap();
     let (root, coordinator) = team(&mut host, directory.path());
     let own = worked_ticket(&mut host, &coordinator, "Parent work");
+    fs::write(Path::new(&own.worktree).join("style.css"), "edited").unwrap();
     let child = host.create_project("Dark palette").unwrap();
     host.set_project_parent(&child.id, Some(&root.project_id))
         .unwrap();
@@ -1358,17 +1360,25 @@ fn a_childs_unsaved_work_keeps_its_parent_open_until_the_human_discards_it() {
     let modified = worked_ticket(&mut host, &child_coordinator, "Child work");
     fs::write(Path::new(&modified.worktree).join("style.css"), "edited").unwrap();
 
-    let refused = host.set_archived(&root.id, true).unwrap_err();
-    let refused = format!("{refused:#}");
+    let refused = format!("{:#}", host.set_archived(&root.id, true).unwrap_err());
+    assert!(refused.contains("ticket \"Parent work\""), "{refused}");
     assert!(
-        refused.starts_with("Child project \"Dark palette\""),
+        refused.contains("child project \"Dark palette\": ticket \"Child work\""),
         "{refused}"
     );
-    assert!(refused.contains("\"Child work\""), "{refused}");
-    let outcome = host.archive_session(&root.id, false).unwrap();
-    assert!(
-        matches!(&outcome, ArchiveOutcome::UncommittedWork { tickets } if tickets[0].ticket_id == modified.id),
-        "{outcome:?}"
+    // The human is asked about every ticket a discard would touch, each child's named.
+    let work = |ticket: &Ticket, child_project: Option<&str>| UncommittedWork {
+        ticket_id: ticket.id.clone(),
+        title: ticket.title.clone(),
+        repository: "web".into(),
+        changed_files: 1,
+        child_project: child_project.map(Into::into),
+    };
+    assert_eq!(
+        host.archive_session(&root.id, false).unwrap(),
+        ArchiveOutcome::UncommittedWork {
+            tickets: vec![work(&own, None), work(&modified, Some("Dark palette"))]
+        }
     );
     assert!(host.sessions().unwrap().iter().all(|s| !s.archived));
     for ticket in [&own, &modified] {
@@ -1379,8 +1389,7 @@ fn a_childs_unsaved_work_keeps_its_parent_open_until_the_human_discards_it() {
     else {
         panic!("not archived");
     };
-    assert_eq!(discarded.len(), 1);
-    assert_eq!(discarded[0].ticket_id, modified.id);
+    assert_eq!(discarded.len(), 2);
     assert!(host.sessions().unwrap().iter().all(|s| s.archived));
     for ticket in [&own, &modified] {
         assert!(!Path::new(&ticket.worktree).exists());

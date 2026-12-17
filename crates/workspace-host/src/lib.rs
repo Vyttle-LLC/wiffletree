@@ -1271,17 +1271,24 @@ impl Host {
         let stopped = match archived {
             // A refused archive stops nothing, and no worktree is removed under a live process.
             true => {
-                self.check_removable(&tickets, discard_uncommitted)?;
-                // Each open child is archived with its parent, or none is, naming the one refused.
+                // Each open child is archived with its parent, or none is. One check covers them
+                // all, so a refusal lists every ticket a discard would touch, naming its child.
+                let mut child_projects = std::collections::BTreeMap::new();
                 for (child, tree) in &children {
                     let owned = self.tickets_owned_by(tree)?;
-                    self.check_removable(&owned, discard_uncommitted)
-                        .with_context(|| {
-                            format!("Child project \"{}\"", on_one_line(&child.name))
-                        })?;
+                    let name = on_one_line(&child.name);
+                    child_projects.extend(owned.iter().map(|t| (t.id.clone(), name.clone())));
                     tickets.extend(owned);
                     affected.extend(tree.iter().cloned());
                 }
+                self.check_removable(&tickets, discard_uncommitted)
+                    .map_err(|mut error| {
+                        if let Some(refusal) = error.downcast_mut::<worktrees::UncommittedRefusal>()
+                        {
+                            refusal.name_child_projects(&child_projects);
+                        }
+                        error
+                    })?;
                 match stop_now {
                     true => self.stop_started_by(affected.iter().map(|s| &s.id))?,
                     false => vec![],

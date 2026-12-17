@@ -3898,6 +3898,9 @@ pub struct UncommittedWork {
     /// The repository's name.
     pub repository: String,
     pub changed_files: usize,
+    /// The child project whose ticket it is, when archiving its parent takes it along.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub child_project: Option<String>,
 }
 /// A worktree left by a ticket finished before worktrees were removed on close and accept, or
 /// a Wiffletree-made worktree no ticket records (`ticket_id` is then `None`).
