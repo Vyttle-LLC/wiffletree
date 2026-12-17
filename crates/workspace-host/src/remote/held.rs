@@ -125,7 +125,8 @@ impl Share {
         self.device.room.notify_all();
     }
     /// Waits for the device's turn to have a request with a large reply answered, or says why
-    /// there is none. A turn passes on after its time, and the request it was for runs on.
+    /// there is none. A turn passes on after its time, and the request it was for runs on. One
+    /// that waits for the device to collect what it holds waits that long at most.
     pub(super) fn begin_large(&self) -> Result<Large, &'static str> {
         let device = &self.device;
         let mut held = device.held();
@@ -133,6 +134,7 @@ impl Share {
             return Err(BUSY);
         }
         held.waiting += 1;
+        let until = Instant::now() + device.turn;
         let begun = loop {
             let Some(own) = held.connections.get(&self.connection) else {
                 break Err(CLOSED);
@@ -144,7 +146,11 @@ impl Share {
             if !full && left.is_zero() {
                 break Ok(());
             }
-            let limit = if full { device.turn } else { left };
+            let full_for = until.saturating_duration_since(Instant::now());
+            if full && full_for.is_zero() {
+                break Err(BUSY);
+            }
+            let limit = if full { full_for } else { left };
             let waited = device.room.wait_timeout(held, limit);
             held = waited.unwrap_or_else(PoisonError::into_inner).0;
         };
@@ -325,6 +331,18 @@ mod tests {
         assert!(turn.try_recv().is_err());
         one.release(1);
         assert!(turn.recv_timeout(DEADLINE).unwrap().is_ok());
+    }
+
+    #[test]
+    fn a_large_reply_waits_for_what_is_held_to_be_collected_for_a_turn_at_most() {
+        let turn = Duration::from_millis(200);
+        let share = opened(&Devices::new(turn), "a", 1);
+        assert!(share.reserve(IDLE_BYTES + 1));
+        let began = Instant::now();
+        let waited = begins(&share).recv_timeout(DEADLINE).unwrap();
+        assert!(matches!(waited, Err(BUSY)));
+        assert!(began.elapsed() >= turn);
+        assert_eq!(share.device.held().waiting, 0);
     }
 
     #[test]
