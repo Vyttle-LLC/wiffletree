@@ -5,10 +5,15 @@ mod remote_support;
 use remote_support::*;
 use serde_json::{Value, json};
 use std::{
-    io::ErrorKind,
+    io::{BufRead, BufReader, ErrorKind, Write},
+    sync::atomic::AtomicBool,
     time::{Duration, Instant},
 };
-use workspace_core::{pairing::KeyPair, *};
+use workspace_core::{
+    pairing::KeyPair,
+    remote_launch::{Discovered, RemoteLaunch},
+    *,
+};
 use workspace_host::remote::Limits;
 
 /// The time the host gives a device for its `Hello` in the tests that wait for it.
@@ -197,4 +202,34 @@ fn a_refused_device_that_reads_nothing_is_disconnected() {
     assert!(sent < 1024, "the host went on reading");
     assert!(began.elapsed() < Duration::from_secs(10));
     assert!(client.closed());
+}
+
+/// The app reaches a paired host through a relay, which gives the client each message the host
+/// sent before the close that follows it, so the client sees the refusal and not only a close.
+#[test]
+fn the_relay_hands_over_a_refusal_before_the_close_that_follows_it() {
+    let studio = Studio::start(0);
+    studio.on();
+    let device = paired(&studio);
+    let mut launch = RemoteLaunch::new(
+        studio.key.public_key(),
+        device,
+        vec![studio.address()],
+        Box::new(Discovered::default),
+    );
+    // The refusal and the close may arrive together or apart, so it is tried repeatedly.
+    for _ in 0..20 {
+        let (mut stream, _) = launch.connect(&AtomicBool::new(false)).unwrap();
+        stream
+            .set_read_timeout(Some(Duration::from_secs(10)))
+            .unwrap();
+        writeln!(stream, "{}", hello(json!([9, 9]))).unwrap();
+        let mut reader = BufReader::new(stream);
+        let mut line = String::new();
+        reader.read_line(&mut line).unwrap();
+        let answer: HelloAnswer = serde_json::from_str(&line).expect(&line);
+        assert!(matches!(answer, HelloAnswer::Refused(_)), "{line}");
+        line.clear();
+        assert_eq!(reader.read_line(&mut line).unwrap(), 0, "then it ends");
+    }
 }

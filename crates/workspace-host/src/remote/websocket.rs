@@ -354,9 +354,7 @@ fn pump(
             let refusal_ends = session
                 .ends_after_refusal()
                 .then(|| *refused_since.get_or_insert(now) + limits.hello);
-            if let Some(ends) = refusal_ends
-                && (!blocked || now >= ends)
-            {
+            if refusal_ends.is_some_and(|ends| refusal_is_done(blocked, now, ends)) {
                 close(
                     &mut socket,
                     CloseCode::Protocol,
@@ -475,6 +473,12 @@ fn text(message: Vec<u8>) -> Message {
     Message::text(String::from_utf8(message).expect("JSON is UTF-8"))
 }
 
+/// Whether a refused device's connection closes now: its refusal is written, or the time it had
+/// to take it is over.
+fn refusal_is_done(blocked: bool, now: Instant, ends: Instant) -> bool {
+    !blocked || now >= ends
+}
+
 /// Waits until the socket can be read when `reading`, or written when `blocked`, or the pipe
 /// wakes it, for `limit` at most.
 pub(super) fn wait(socket: i32, reading: bool, blocked: bool, wake: &File, limit: Duration) {
@@ -549,6 +553,15 @@ mod tests {
         };
         assert!(wait_for(true) < Duration::from_millis(250));
         assert!(wait_for(false) >= Duration::from_millis(300));
+    }
+
+    #[test]
+    fn a_refused_connection_closes_once_the_refusal_is_written_or_its_time_is_over() {
+        let (now, ends) = (Instant::now(), Instant::now() + Duration::from_millis(50));
+        assert!(refusal_is_done(false, now, ends), "written");
+        assert!(!refusal_is_done(true, now, ends), "still waiting for room");
+        assert!(refusal_is_done(true, ends, ends), "time over, unwritten");
+        assert!(refusal_is_done(true, ends + Duration::from_secs(1), ends));
     }
 
     type TestReply = async_channel::Sender<std::result::Result<serde_json::Value, String>>;

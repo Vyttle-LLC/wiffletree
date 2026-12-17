@@ -16,6 +16,9 @@ use std::{
 };
 use tungstenite::Message;
 
+/// How long a client has to take what the host sent last, after the host closed.
+const HAND_OVER: std::time::Duration = std::time::Duration::from_secs(1);
+
 /// The largest message either way: a `read_file` reply carries up to 50 MB as base64.
 const MAX_MESSAGE: usize = 80 << 20;
 
@@ -207,6 +210,7 @@ fn relay(mut socket: remote_client::RemoteWebSocket) -> io::Result<(UnixStream, 
                 sending: false,
             };
             relay.run();
+            relay.hand_over();
             let _ = relay.local.shutdown(Shutdown::Both);
             let _ = relay.socket.close(None);
             let _ = relay.socket.flush();
@@ -232,7 +236,17 @@ impl Relay {
             self.wait();
         }
     }
-    /// Reads every message the host has sent so far.
+    /// Gives the client what the host sent before it closed, such as the refusal that comes
+    /// just before a close, waiting up to a second for the client to take it.
+    fn hand_over(&mut self) {
+        if self.to_local.is_empty() || self.local.set_nonblocking(false).is_err() {
+            return;
+        }
+        let _ = self.local.set_write_timeout(Some(HAND_OVER));
+        let _ = self.local.write_all(&self.to_local);
+    }
+    /// Reads every message the host has sent so far, until it closes: what came before the
+    /// close stays in `to_local`.
     fn read_host(&mut self) -> io::Result<()> {
         loop {
             match self.socket.read() {
