@@ -124,12 +124,15 @@ with tempfile.TemporaryDirectory(prefix='workspace-protocol-test-') as tmp:
         until(lambda s:not s['attention']);settled()
         request({'type':'send','id':'ask-again','sender':None,'recipient':main['id'],'body':'ASK_USER'})
         question=until(lambda s:len(s['attention'])==1)['attention'][0];settled()
-        delivered=len(request({'type':'messages','session_id':main['id'],'before':None,'limit':100}))
+        seen={m['id'] for m in request({'type':'messages','session_id':main['id'],'before':None,'limit':100})}
         request({'type':'dismiss_attention','id':question['id']})
         assert not snapshot()['attention']
-        time.sleep(.3)
-        assert len(request({'type':'messages','session_id':main['id'],'before':None,'limit':100}))==delivered,'Dismissing does not wake the coordinator'
-        print('Coordinator closes settled questions; the human can dismiss one without waking it',flush=True)
+        time.sleep(.3);settled()
+        new=[m for m in request({'type':'messages','session_id':main['id'],'before':None,'limit':100}) if m['id'] not in seen and m['sender'] is None]
+        assert [m['id'] for m in new]==[f"dismissed:{question['id']}"],new
+        assert 'dismissed your question' in new[0]['body'] and 'without answering' in new[0]['body'],new
+        assert not new[0]['body'].startswith('Human answer to'),new
+        print('Coordinator closes settled questions; dismissing one tells it, never as an answer',flush=True)
         request({'type':'send','id':'timer','sender':None,'recipient':main['id'],'body':'SCHEDULE_TIMER'})
         timer=until(lambda s:len(s['schedules'])==1)['schedules'][0]
         until(lambda s:not s['schedules']);settled()
