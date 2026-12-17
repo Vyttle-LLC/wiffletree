@@ -14,7 +14,7 @@ mod restricted;
 mod sources;
 use crate::compaction::CompactionRecord;
 use crate::processes::{self, Sighting, Watch};
-use crate::runtime::LowPriority as _;
+use crate::runtime::low_priority;
 use crate::stream::{ClaudeSteps, CodexSteps, StepUpdate};
 use crate::*;
 pub use act_run::{UrlAct, act_call_refused, act_run};
@@ -435,7 +435,7 @@ pub fn command(turn: &Turn) -> Result<ProcessCommand> {
         true => codex_servers::list(&executable, &turn.cwd)?,
         false => vec![],
     };
-    let mut cmd = ProcessCommand::new(executable);
+    let mut cmd = low_priority(executable);
     configure(&mut cmd, turn, &codex_servers);
     Ok(cmd)
 }
@@ -446,7 +446,6 @@ fn configure(cmd: &mut ProcessCommand, turn: &Turn, codex_servers: &[codex_serve
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())
         .process_group(0)
-        .at_low_priority()
         .own_descriptors_only();
     if let Some(scratch) = &turn.scratch {
         cmd.env("TMPDIR", scratch);
@@ -632,13 +631,12 @@ fn answer_run<T>(
 ) -> Result<T> {
     let who = Provider::Claude.label();
     let folder = tempfile::tempdir()?;
-    let mut cmd = ProcessCommand::new(program);
+    let mut cmd = low_priority(program);
     cmd.current_dir(folder.path())
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())
         .process_group(0)
-        .at_low_priority()
         .own_descriptors_only();
     configure(&mut cmd, folder.path())?;
     let mut child = cmd
@@ -1856,7 +1854,7 @@ mod tests {
         let own_niceness = unsafe { libc::getpriority(libc::PRIO_PROCESS as _, 0) };
         let expected_niceness = own_niceness.max(crate::runtime::AGENT_NICENESS).to_string();
         for provider in [Provider::Claude, Provider::Codex] {
-            let mut cmd = ProcessCommand::new(&script);
+            let mut cmd = low_priority(&script);
             configure(&mut cmd, &turn(provider, None, vec![]), &[]);
             let output = cmd.stdin(Stdio::null()).output().unwrap();
             let output = String::from_utf8(output.stdout).unwrap();
@@ -1879,6 +1877,30 @@ mod tests {
             assert_eq!(*jobs, cap("CARGO_BUILD_JOBS"), "{provider:?}");
             assert_eq!(*test_threads, cap("NEXTEST_TEST_THREADS"), "{provider:?}");
         }
+    }
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn the_processes_a_providers_tool_command_starts_run_at_utility_qos() {
+        use std::os::unix::fs::PermissionsExt;
+        const QOS_CLASS_UTILITY: &str = "17";
+        let dir = tempfile::tempdir().unwrap();
+        let script = dir.path().join("provider");
+        // The provider starts a tool command leading its own process group, as a Bash tool
+        // does, and that command starts a program, as Cargo starts rustc, which prints its QoS.
+        let qos = "import ctypes; print(ctypes.CDLL(None).qos_class_self())";
+        fs::write(
+            &script,
+            format!("#!/bin/bash\nset -m\nsh -c 'python3 -c \"{qos}\"' &\nwait\n"),
+        )
+        .unwrap();
+        fs::set_permissions(&script, fs::Permissions::from_mode(0o755)).unwrap();
+        let mut cmd = low_priority(&script);
+        configure(&mut cmd, &turn(Provider::Claude, None, vec![]), &[]);
+        let output = cmd.stdin(Stdio::null()).output().unwrap();
+        assert!(output.status.success(), "{output:?}");
+        let qos = String::from_utf8(output.stdout).unwrap();
+        assert_eq!(qos.trim(), QOS_CLASS_UTILITY);
     }
 
     /// A stand-in provider that prints the descriptors it holds, one per line. `ls` lists its
@@ -1908,7 +1930,7 @@ mod tests {
                     scope.spawn(|| {
                         let mut outputs = vec![];
                         for _ in 0..ROUNDS {
-                            let mut cmd = ProcessCommand::new(&script);
+                            let mut cmd = low_priority(&script);
                             configure(&mut cmd, &turn, &[]);
                             together.wait();
                             // Waiting for the output reaps the child, which exits on its own.

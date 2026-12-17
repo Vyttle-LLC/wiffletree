@@ -115,6 +115,7 @@ pub fn listen(service: Service, data: &Path, options: Options) -> Result<Listene
                 (service.requests(), options.clone(), connections.clone());
             let replying = all_replies.clone();
             std::thread::spawn(move || {
+                crate::runtime::serve_promptly();
                 if let Err(error) = serve_connection(requests, &options, replying, stream) {
                     eprintln!("Host connection: {error:#}");
                 }
