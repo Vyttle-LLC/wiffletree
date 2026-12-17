@@ -30,7 +30,7 @@ fn core(role: Role) -> String {
 fn the_assistant_is_told_code_changes_land_through_work_and_acts_through_cards() {
     let text = core(Role::Conversation);
     assert!(text.starts_with("# Wiffletree Assistant contract — v2"));
-    assert!(text.contains("# Assistant core — v6"));
+    assert!(text.contains("# Assistant core — v7"));
     for stated in [
         "Code changes to a repository added to Wiffletree land through work, never by your own edits",
         "Edits made from two places collide with the implementer's, and reviewed pull requests are the product's guarantee",
@@ -42,6 +42,7 @@ fn the_assistant_is_told_code_changes_land_through_work_and_acts_through_cards()
         "A loop changes at once only in a turn that is not held",
         "`start_work`",
         "`ask_human`",
+        "`resolve_question`",
         "`create_loop`",
         "`file_issue`",
     ] {
@@ -438,7 +439,7 @@ fn bundled_instructions_describe_the_flat_hierarchy() {
         }
     }
     let coordinator = core(Role::ProjectOrchestrator);
-    assert!(coordinator.contains("Project coordinator core — v26"));
+    assert!(coordinator.contains("Project coordinator core — v27"));
     // A coordinator may name a provider, never a model.
     assert!(coordinator.contains("You never choose a model, though you may name a provider."));
     assert!(coordinator.contains("pass provider: claude or codex to assign_ticket"));
@@ -843,7 +844,7 @@ fn only_the_tester_runs_the_full_suite_and_every_build_reuses_the_cache_one_at_a
 fn a_thread_is_told_its_authority_and_tools_and_nothing_of_coordination() {
     let thread = core(Role::Assistant);
     assert!(thread.starts_with("# Wiffletree thread contract — v3"));
-    assert!(thread.contains("# Assistant core — v6"));
+    assert!(thread.contains("# Assistant core — v7"));
     assert!(thread.contains(
         "When you point the human to a file, write a Markdown link to its absolute path, such as [mockup.html](/Users/me/project/mockup.html), wrapping a path with spaces in angle brackets. Never write a shell command to open it, a code block or a file:// URL."
     ));

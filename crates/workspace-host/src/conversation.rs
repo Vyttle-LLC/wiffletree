@@ -60,7 +60,7 @@ fn add_to_draft(db: &Connection, text: &str) -> Result<()> {
 }
 
 /// The Assistant's workspace tools, as MCP lists them. It has none of the coordination tools.
-pub(crate) const TOOLS: [&str; 26] = [
+pub(crate) const TOOLS: [&str; 27] = [
     "start_work",
     "message_work",
     "pause_work",
@@ -69,6 +69,7 @@ pub(crate) const TOOLS: [&str; 26] = [
     "list_work",
     "work_status",
     "ask_human",
+    "resolve_question",
     "create_loop",
     "edit_loop",
     "pause_loop",
@@ -545,6 +546,7 @@ impl Host {
                 Ok(status)
             }
             "ask_human" => self.raise_decision(session, args, guard),
+            "resolve_question" => self.resolve_question(args),
             "list_loops" => self.list_loops(),
             "create_loop" | "edit_loop" | "pause_loop" | "resume_loop" | "delete_loop"
             | "run_loop" => self.loop_tool(name, args, guard),

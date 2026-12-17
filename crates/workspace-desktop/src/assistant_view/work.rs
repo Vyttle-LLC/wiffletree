@@ -240,7 +240,9 @@ pub(crate) fn long_turn_minutes(conversation: &ConversationState, now: i64) -> O
 #[cfg(test)]
 mod tests {
     use super::*;
-    use workspace_core::assistant::conversation::{ActCall, ActionCard, ActionState, Decision};
+    use workspace_core::assistant::conversation::{
+        ActCall, ActionCard, ActionState, Decision, DecisionClosed,
+    };
     use workspace_core::{SpaceId, Status};
 
     fn ticket(state: TicketState) -> Ticket {
@@ -306,13 +308,14 @@ mod tests {
 
     #[test]
     fn needs_you_lists_open_decisions_waiting_actions_open_approvals_and_failed_loops() {
-        let decision = |answer: Option<&str>| {
+        let decision = |answer: Option<&str>, closed: Option<DecisionClosed>| {
             CardKind::Decision(Decision {
                 project_id: Some("p".into()),
                 question: "Which shade?".into(),
                 recommendation: "The lighter one".into(),
                 options: vec!["Lighter".into(), "Warmer".into()],
                 answer: answer.map(str::to_owned),
+                closed,
             })
         };
         let action = |state| {
@@ -332,8 +335,21 @@ mod tests {
         };
         let mut snapshot = Snapshot {
             conversation: Some(conversation(vec![
-                card("open", decision(None)),
-                card("answered", decision(Some("Lighter"))),
+                card("open", decision(None, None)),
+                card("answered", decision(Some("Lighter"), None)),
+                card(
+                    "resolved",
+                    decision(
+                        None,
+                        Some(DecisionClosed::ResolvedByAssistant {
+                            reason: "chose lighter in the chat".into(),
+                        }),
+                    ),
+                ),
+                card(
+                    "dismissed",
+                    decision(None, Some(DecisionClosed::DismissedByHuman)),
+                ),
                 card("email", action(ActionState::Waiting)),
                 card(
                     "sent",

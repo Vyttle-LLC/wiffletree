@@ -58,7 +58,7 @@ impl ConversationCard {
     /// waiting for Apply or Run. Approvals are counted from the Inbox items they show.
     pub fn needs_human(&self) -> bool {
         match &self.kind {
-            CardKind::Decision(decision) => decision.answer.is_none(),
+            CardKind::Decision(decision) => decision.is_open(),
             CardKind::Loop(change) => change.state == LoopCardState::Waiting,
             CardKind::Action(action) => action.state == ActionState::Waiting,
             _ => false,
@@ -114,6 +114,24 @@ pub struct Decision {
     /// The human's answer, which reached the Assistant as the human's message.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub answer: Option<String>,
+    /// How the question closed without an answer on the card. Never an answer.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub closed: Option<DecisionClosed>,
+}
+impl Decision {
+    /// Neither answered nor closed.
+    pub fn is_open(&self) -> bool {
+        self.answer.is_none() && self.closed.is_none()
+    }
+}
+/// How a decision card closed without the human's answer on it.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "by", rename_all = "snake_case")]
+pub enum DecisionClosed {
+    /// `resolve_question`: the human answered elsewhere, such as in the conversation.
+    ResolvedByAssistant { reason: String },
+    /// The human's Dismiss, without answering.
+    DismissedByHuman,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]

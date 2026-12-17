@@ -590,3 +590,32 @@ fn an_item_stored_without_a_route_is_with_the_human() {
     assert_eq!(f.with_parent(&family.child), 0);
     f.human_answers(&item, "Yes").unwrap();
 }
+
+#[test]
+fn a_question_the_human_dismisses_tells_its_asker_it_went_unanswered() {
+    let mut f = Fixture::new();
+    let project = f.project("Contrast warnings");
+    let coordinator = f.coordinator(&project);
+    let item = f.ask(&coordinator, "warn-comments");
+    let dismiss = |f: &mut Fixture, id: &str| {
+        let id = id.to_owned();
+        f.host.execute(Command::DismissAttention { id }).unwrap();
+    };
+
+    dismiss(&mut f, &item.id);
+    let told = f.received(&coordinator, DISMISSED_QUESTION_PREFIX);
+    assert_eq!(told.len(), 1);
+    assert_eq!(host_notice(&told[0].id), Some("Wiffletree"));
+    assert!(!told[0].from_human());
+    assert_eq!(
+        told[0].body,
+        "The human dismissed your question “Warn on comments with no minimum?” without answering. This is not an answer."
+    );
+    assert!(f.received(&coordinator, "answer:").is_empty());
+    // A check-in the human dismisses is not the agent's question, so it hears nothing.
+    let check_in = (f.host)
+        .request_attention(&coordinator.id, "local", "check-in:t", "Still going?", &[])
+        .unwrap();
+    dismiss(&mut f, &check_in.id);
+    assert_eq!(f.received(&coordinator, DISMISSED_QUESTION_PREFIX).len(), 1);
+}

@@ -3,7 +3,9 @@
 //! approvals only the human gives stay in the Inbox, and the Assistant is told of each.
 use crate::conversation::TurnGuard;
 use crate::*;
-use workspace_core::assistant::conversation::{CardKind, ConversationCard, Decision, Route};
+use workspace_core::assistant::conversation::{
+    CardKind, ConversationCard, Decision, DecisionClosed, Route,
+};
 
 const START_WORK_ARGUMENTS: [&str; 5] = ["space", "title", "brief", "repository_ids", "small"];
 /// What a small work item's brief adds: the fast path, which the host does not enforce.
@@ -297,6 +299,7 @@ impl Host {
             recommendation: field("recommendation")?,
             options,
             answer: None,
+            closed: None,
         };
         let card = self.raise_card(CardKind::Decision(decision), guard)?;
         Ok(
@@ -306,25 +309,71 @@ impl Host {
     /// The human's answer on a decision card, which reaches the Assistant as their message.
     pub fn answer_decision(&mut self, card: &str, answer: &str) -> Result<ConversationCard> {
         let assistant = (self.assistant_session()?).context("The Assistant has not started")?;
-        let mut card = self.conversation_card(card)?;
-        let CardKind::Decision(decision) = &mut card.kind else {
-            bail!("This card asks no question");
-        };
-        ensure!(
-            decision.answer.is_none(),
-            "This question is already answered"
-        );
+        let (mut card, mut decision) = self.open_decision(card)?;
         let answer = answer.trim();
         ensure!(!answer.is_empty(), "Give an answer");
         text(answer, 4096)?;
         decision.answer = Some(answer.into());
         let body = format!("My answer to “{}”: {answer}", decision.question);
+        card.kind = CardKind::Decision(decision);
         self.atomically(|host| {
             host.save_card(&card)?;
             host.send(&format!("decision:{}", card.id), None, &assistant.id, &body)?;
             host.record_human_message(&assistant.id)
         })?;
         Ok(card)
+    }
+    /// The human's Dismiss on a decision card: it closes unanswered, and the Assistant is told
+    /// so in Wiffletree's words, never as the human's message.
+    pub fn dismiss_decision(&mut self, card: &str) -> Result<ConversationCard> {
+        let assistant = (self.assistant_session()?).context("The Assistant has not started")?;
+        let (mut card, mut decision) = self.open_decision(card)?;
+        let body = format!(
+            "The human dismissed your question “{}” without answering. This is not an answer.",
+            decision.question
+        );
+        decision.closed = Some(DecisionClosed::DismissedByHuman);
+        card.kind = CardKind::Decision(decision);
+        self.atomically(|host| {
+            host.save_card(&card)?;
+            let id = format!("{ASSISTANT_NOTICE_PREFIX}dismissed:{}", card.id);
+            host.send(&id, None, &assistant.id, &body)
+        })?;
+        Ok(card)
+    }
+    /// `resolve_question`: closes one of the Assistant's open questions that the human
+    /// answered elsewhere, such as in the conversation. It tells the human nothing.
+    pub(crate) fn resolve_question(&mut self, args: &Value) -> Result<Value> {
+        service::only_arguments("resolve_question", args, &["card", "reason"])?;
+        let card = args["card"].as_str().context("Missing card")?;
+        let reason = args["reason"].as_str().map(str::trim).unwrap_or_default();
+        ensure!(!reason.is_empty(), "Give reason");
+        text(reason, 500)?;
+        ensure!(
+            !reason.chars().any(breaks_or_hides),
+            "A reason is one line, with no invisible or direction characters"
+        );
+        let (mut card, mut decision) = self.open_decision(card)?;
+        decision.closed = Some(DecisionClosed::ResolvedByAssistant {
+            reason: reason.into(),
+        });
+        card.kind = CardKind::Decision(decision);
+        self.save_card(&card)?;
+        Ok(json!({"card": card.id, "resolved": true}))
+    }
+    /// A decision card that is neither answered nor closed. Every other card is refused.
+    fn open_decision(&self, id: &str) -> Result<(ConversationCard, Decision)> {
+        let card = self.conversation_card(id)?;
+        let CardKind::Decision(decision) = &card.kind else {
+            bail!("This card asks no question");
+        };
+        ensure!(
+            decision.answer.is_none(),
+            "This question is already answered"
+        );
+        ensure!(decision.closed.is_none(), "This question is already closed");
+        let decision = decision.clone();
+        Ok((card, decision))
     }
     /// `ask_user` from the coordinator of the Assistant's work: a message to the Assistant,
     /// which wakes it, and no Inbox item.
@@ -570,6 +619,104 @@ pub(crate) mod tests {
             host.raise_decision(&assistant, &elsewhere, &TurnGuard::default())
                 .is_err()
         );
+    }
+
+    /// An open question card about `work`, and its id.
+    fn ask(host: &mut Host, assistant: &Session, work: &Project) -> String {
+        let asked = json!({"question": "Which shade?", "recommendation": "Teal", "options": ["Teal", "Sage"], "work_id": work.id});
+        let raised = host.raise_decision(assistant, &asked, &TurnGuard::default());
+        raised.unwrap()["card"].as_str().unwrap().to_owned()
+    }
+    fn decision(host: &Host, id: &str) -> Decision {
+        match host.conversation_card(id).unwrap().kind {
+            CardKind::Decision(decision) => decision,
+            other => panic!("{other:?}"),
+        }
+    }
+    fn message_count(host: &Host) -> i64 {
+        (host.db)
+            .query_row("SELECT COUNT(*) FROM messages", [], |r| r.get(0))
+            .unwrap()
+    }
+
+    #[test]
+    fn the_assistant_resolves_only_its_open_questions_and_tells_the_human_nothing() {
+        let (_home, mut host, assistant, celadon) = assistant_with_space();
+        let (work, _) = start(&mut host, &assistant, &celadon, "Comment colour");
+        let mut guard = TurnGuard::default();
+        let mut resolve = |host: &mut Host, card: &str| {
+            let args = json!({"card": card, "reason": "they chose teal in the chat"});
+            host.conversation_tool(&assistant, "resolve_question", &args, &mut guard)
+        };
+        let open = ask(&mut host, &assistant, &work);
+        let sent = message_count(&host);
+        resolve(&mut host, &open).unwrap();
+        let resolved = decision(&host, &open);
+        assert_eq!(
+            resolved.closed,
+            Some(DecisionClosed::ResolvedByAssistant {
+                reason: "they chose teal in the chat".into()
+            })
+        );
+        assert_eq!(resolved.answer, None, "a resolve is never an answer");
+        assert!(!host.conversation_card(&open).unwrap().needs_human());
+        assert_eq!(message_count(&host), sent, "nothing is sent");
+        assert_eq!(
+            host.list_work(&assistant).unwrap()["work"][0]["open_decisions"],
+            0
+        );
+        // A closed question takes neither another close nor an answer.
+        let again = resolve(&mut host, &open).unwrap_err();
+        assert!(format!("{again:#}").contains("already closed"));
+        assert!(host.answer_decision(&open, "Teal").is_err());
+        assert!(host.dismiss_decision(&open).is_err());
+        assert_eq!(decision(&host, &open).answer, None);
+        // An answered question is not the Assistant's to close.
+        let answered = ask(&mut host, &assistant, &work);
+        host.answer_decision(&answered, "Teal").unwrap();
+        let refused = resolve(&mut host, &answered).unwrap_err();
+        assert!(format!("{refused:#}").contains("already answered"));
+        assert_eq!(decision(&host, &answered).closed, None);
+        // Nor is any other card, such as an approval only the human gives.
+        let approval = CardKind::Approval {
+            project_id: work.id.clone(),
+            attention_id: "a1".into(),
+        };
+        let approval = host.raise_card(approval, &TurnGuard::default()).unwrap();
+        let refused = resolve(&mut host, &approval.id).unwrap_err();
+        assert!(format!("{refused:#}").contains("asks no question"));
+        assert!(host.dismiss_decision(&approval.id).is_err());
+        let blank = json!({"card": ask(&mut host, &assistant, &work), "reason": " "});
+        let refused = host.conversation_tool(&assistant, "resolve_question", &blank, &mut guard);
+        assert!(refused.is_err(), "a reason is required");
+    }
+
+    #[test]
+    fn the_human_dismisses_a_question_without_answering_and_the_assistant_is_told_so() {
+        let (_home, mut host, assistant, celadon) = assistant_with_space();
+        let (work, _) = start(&mut host, &assistant, &celadon, "Comment colour");
+        let id = ask(&mut host, &assistant, &work);
+
+        host.execute(Command::DismissDecision {
+            card_id: id.clone(),
+        })
+        .unwrap();
+        let dismissed = decision(&host, &id);
+        assert_eq!(dismissed.closed, Some(DecisionClosed::DismissedByHuman));
+        assert_eq!(dismissed.answer, None);
+        assert!(!host.conversation_card(&id).unwrap().needs_human());
+        let told = received(&host, &assistant.id).pop().unwrap();
+        assert_eq!(host_notice(&told.id), Some("Wiffletree"));
+        assert!(!told.from_human());
+        assert_eq!(
+            told.body,
+            "The human dismissed your question “Which shade?” without answering. This is not an answer."
+        );
+        assert!(
+            !(received(&host, &assistant.id).iter()).any(|m| m.body.starts_with("My answer to")),
+        );
+        assert!(!host.heard_from_human(&assistant.id).unwrap());
+        assert!(host.answer_decision(&id, "Teal").is_err());
     }
 
     #[test]
