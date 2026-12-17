@@ -214,7 +214,7 @@ A Control device can use a shell on the host, as the user the host runs as, once
 - Every command gets a reply. `cols` and `rows` are 1 to 1000. Offsets and sequence numbers are below 2^53.
 - Unasked messages are top-level objects beside `event`, `{"terminal_output": {…}}` and `{"terminal_closed": {…}}`, and go only to the attached connection, subscribed or not.
 - Deadlines are on a clock that counts time asleep and that setting the wall clock does not move: `CLOCK_MONOTONIC_RAW` on macOS, `CLOCK_BOOTTIME` on Linux. They are checked when a command comes, and once a second besides.
-- A device is the one that signed the challenge on its connection. Being shown as connected decides nothing: that mark is set before the signature is checked.
+- A device is the one that signed the challenge on its connection. Being shown as connected decides nothing: a device is shown as connected only once it has signed in on a connection, and a lost link is noticed by TCP keepalive within about a minute.
 
 ### Setting up
 

@@ -353,7 +353,7 @@ fn allowed(tag: &str, level: AccessLevel) -> bool {
 }
 /// Whether the answer is the one the command gets at `level`, for one that gets one always, or
 /// else a refusal where the access table has one.
-fn refused_as_listed(tag: &str, level: AccessLevel, answer: &Value) -> bool {
+fn answered_as_listed(tag: &str, level: AccessLevel, answer: &Value) -> bool {
     let listed = (ALWAYS_AT_CONTROL.iter())
         .find(|(listed, _)| *listed == tag && level == AccessLevel::Control);
     match listed {
@@ -601,8 +601,8 @@ fn commands(target: &str, level: AccessLevel) {
                 if versioned {
                     let tag = tag_of(&parsed.command);
                     prop_assert!(
-                        refused_as_listed(&tag, level, &answer),
-                        "{request} was not refused: {answer}"
+                        answered_as_listed(&tag, level, &answer),
+                        "{request} was not answered as listed: {answer}"
                     );
                 }
             }
@@ -689,7 +689,7 @@ fn every_command_is_allowed_or_refused_as_the_access_table_says() {
                 assert_eq!(!refused(&answer), allowed, "{level:?} {tag}: {answer}");
             }
             assert!(
-                refused_as_listed(&tag, level, &answer),
+                answered_as_listed(&tag, level, &answer),
                 "{level:?} {tag}: {answer}"
             );
         }
