@@ -12,7 +12,7 @@
 
 ## 3. Host
 
-- [x] 3.1 `runtime::serve_promptly` raises the service actor and each socket connection's thread to user-initiated QoS.
+- [x] 3.1 `runtime::serve_promptly` raises the service actor, each socket connection's thread and each reply's thread to user-initiated QoS.
 
 ## 4. Record
 

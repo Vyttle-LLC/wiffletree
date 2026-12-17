@@ -33,7 +33,7 @@ Utility protects both classes, so background, which would slow builds further, i
 
 ### The host's serving threads at user-initiated
 
-A thread's class is not inherited by threads it creates (a user-initiated thread's `pthread_create` child reported the default class), so each thread raises itself with `serve_promptly()`: the service actor, which answers every request, the snapshot included, and each socket connection's thread. Processes the actor starts are not raised: exec resets the class, and agents get the clamp. Other host threads, such as Git readers and survey threads, stay at the default class, still above agents.
+A thread's class is not inherited by threads it creates (a user-initiated thread's `pthread_create` child reported the default class), so each thread raises itself with `serve_promptly()`: the service actor, which answers every request, the snapshot included, each socket connection's thread, and the thread that serializes and sends each reply. Processes the actor starts are not raised: exec resets the class, and agents get the clamp. Other host threads, such as Git readers and survey threads, stay at the default class, still above agents.
 
 Run as an Interactive launchd job, as the installed app runs it, a release host had its actor thread at priority 37, user-initiated. A child host that an unsigned app started showed no thread at 37 in the desktop scenario; that path serves development builds only and was not pursued.
 
