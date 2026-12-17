@@ -634,6 +634,14 @@ impl Session {
     pub(crate) fn awaits_hello(&self) -> bool {
         matches!(self.stage, Stage::AwaitingHello)
     }
+    /// Whether the refusal was the last thing this connection is to be sent: a device that was
+    /// refused has no command left to give. The host's own socket stays open for `RestartHost`.
+    pub(crate) fn ends_after_refusal(&self) -> bool {
+        matches!(
+            (&self.stage, &self.peer),
+            (Stage::Refused, Peer::Device { .. })
+        )
+    }
     fn protocol(&self) -> u32 {
         match self.stage {
             Stage::Welcomed { protocol, .. } => protocol,
@@ -809,6 +817,119 @@ mod tests {
         let mut answer = String::new();
         let read = stream.read_to_string(&mut answer);
         assert!(read.is_err() || answer.is_empty(), "answered: {answer}");
+        drop(listener);
+        service.shutdown();
+    }
+
+    /// The host's own socket, owned by this user, and a connection to it with a reader.
+    fn own_socket() -> (
+        tempfile::TempDir,
+        Service,
+        Listener,
+        impl Fn() -> (UnixStream, BufReader<UnixStream>),
+    ) {
+        let data = tempfile::tempdir().unwrap();
+        let disk = crate::DiskRoots::isolated(data.path());
+        let helper = std::env::current_exe().unwrap();
+        let service =
+            Service::start_with_disk(data.path().into(), helper, Default::default(), disk).unwrap();
+        // SAFETY: getuid cannot fail.
+        let owner = unsafe { libc::getuid() };
+        let options = Options {
+            credential: "secret".into(),
+            owner,
+            binary: PathBuf::new(),
+        };
+        let listener = listen(service.clone(), data.path(), options).unwrap();
+        let path = socket_path(data.path()).unwrap();
+        let connect = move || {
+            let stream = UnixStream::connect(&path).unwrap();
+            stream
+                .set_read_timeout(Some(std::time::Duration::from_secs(10)))
+                .unwrap();
+            let reader = BufReader::new(stream.try_clone().unwrap());
+            (stream, reader)
+        };
+        (data, service, listener, connect)
+    }
+
+    fn hello_with(protocols: &str) -> String {
+        format!(
+            r#"{{"hello":{{"protocols":{protocols},"app_version":"t","client":{{"name":"t","kind":"script"}}}}}}"#
+        )
+    }
+
+    fn read_line(reader: &mut BufReader<UnixStream>) -> serde_json::Value {
+        let mut line = String::new();
+        reader.read_line(&mut line).unwrap();
+        serde_json::from_str(&line).unwrap_or_else(|error| panic!("{error}: {line:?}"))
+    }
+
+    /// The host's own socket stays open after a refusal, for the `RestartHost` an app sends to
+    /// replace a host it shares no protocol with; any other command is refused and runs nothing.
+    #[test]
+    fn the_hosts_own_socket_answers_no_shared_protocol_with_a_refusal_and_takes_only_a_restart() {
+        let (_data, service, listener, connect) = own_socket();
+        let before = service.request(Command::Snapshot).unwrap().recv_blocking();
+        let unshared = [
+            "[3,4]",
+            "[0,0]",
+            "[4294967295,4294967295]",
+            "[2,1]",
+            "[9,0]",
+        ];
+        for protocols in unshared {
+            let (mut stream, mut reader) = connect();
+            writeln!(stream, "{}", hello_with(protocols)).unwrap();
+            let answer = read_line(&mut reader);
+            let refusal: Refusal = serde_json::from_value(answer["refused"].clone()).unwrap();
+            assert_eq!(refusal.host_protocols, PROTOCOLS, "{protocols}");
+            assert_eq!(
+                serde_json::to_string(&refusal.client_protocols).unwrap(),
+                protocols
+            );
+            for id in ["first", "second"] {
+                let create = format!(
+                    r#"{{"version":4,"id":"{id}","command":{{"type":"create_project","name":"Late"}}}}"#
+                );
+                writeln!(stream, "{create}").unwrap();
+                let answer = read_line(&mut reader);
+                assert_eq!(answer["id"], id);
+                assert_eq!(
+                    answer["error"],
+                    "This host shares no protocol with the client; only RestartHost is accepted"
+                );
+            }
+        }
+        let after = service.request(Command::Snapshot).unwrap().recv_blocking();
+        assert_eq!(after.unwrap().unwrap(), before.unwrap().unwrap());
+        drop(listener);
+        service.shutdown();
+    }
+
+    /// Lists that are not two numbers are not a `Hello`: the answer says so, nothing runs, and
+    /// the connection may send a `Hello` again.
+    #[test]
+    fn a_hello_with_a_malformed_list_on_the_hosts_own_socket_is_answered_and_may_be_sent_again() {
+        let (_data, service, listener, connect) = own_socket();
+        let too_long = format!("[{}]", vec!["2"; 10_000].join(","));
+        let malformed = [
+            "[]",
+            "[2]",
+            "[2,2,2]",
+            &too_long,
+            "[-1,2]",
+            "[1.5,2]",
+            r#"["1","2"]"#,
+        ];
+        for protocols in malformed {
+            let (mut stream, mut reader) = connect();
+            writeln!(stream, "{}", hello_with(protocols)).unwrap();
+            let answer = read_line(&mut reader);
+            assert_eq!(answer["error"], "Send Hello first");
+            writeln!(stream, "{}", hello_with("[2,2]")).unwrap();
+            assert!(read_line(&mut reader).get("welcome").is_some());
+        }
         drop(listener);
         service.shutdown();
     }

@@ -147,7 +147,7 @@ pub(super) fn listen(port: u16, identity: Arc<Identity>, shared: Arc<Shared>) ->
                     Ok((stream, peer)) => admit(stream, peer.ip(), &config, &identity, &shared),
                     Err(error) if error.kind() == ErrorKind::WouldBlock => {
                         let idle = websocket::IDLE_POLL;
-                        websocket::wait(listener.as_raw_fd(), false, &woken, idle);
+                        websocket::wait(listener.as_raw_fd(), true, false, &woken, idle);
                     }
                     Err(_) => std::thread::sleep(ACCEPT_RETRY),
                 }

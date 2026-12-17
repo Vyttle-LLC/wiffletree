@@ -123,6 +123,69 @@ fn paired_session_messages() {
     });
 }
 
+/// A `Hello` whose protocols share nothing with the host's is answered once and the connection
+/// closed, whatever follows it.
+#[test]
+fn paired_hello_with_no_shared_protocol() {
+    let host = Fuzzed::new();
+    let device = KeyPair::generate().unwrap();
+    let range = prop_oneof![
+        (
+            PROTOCOL_VERSION + 1..=u32::MAX,
+            PROTOCOL_VERSION + 1..=u32::MAX
+        ),
+        (0u32..1, 0u32..1),
+        (PROTOCOL_VERSION..=u32::MAX, 0..PROTOCOL_VERSION - 1),
+    ];
+    let input = (range, prop::collection::vec(message(), 0..4));
+    fuzz(
+        "paired_hello_with_no_shared_protocol",
+        input,
+        move |(protocols, after)| {
+            let protocols = [protocols.0, protocols.1];
+            prop_assume!(
+                workspace_core::choose_protocol(workspace_core::PROTOCOLS, protocols).is_none()
+            );
+            host.case(|studio, _| {
+                if studio.devices().is_empty() {
+                    studio.pair(&device, "iPhone");
+                    studio.level(&device, AccessLevel::ViewOnly);
+                }
+                let key = studio.key.public_key();
+                let mut socket = remote_client::connect(&studio.address(), &key, &device)
+                    .map_err(|error| TestCaseError::fail(error.to_string()))?
+                    .socket;
+                socket.get_mut().sock.set_read_timeout(Some(HANG)).unwrap();
+                let epoch = studio.service.epoch();
+                let mut first = hello();
+                first["hello"]["protocols"] = json!(protocols);
+                socket
+                    .send(tungstenite::Message::text(first.to_string()))
+                    .map_err(|error| TestCaseError::fail(error.to_string()))?;
+                let mut texts = vec![];
+                let mut later = after.iter().map(|message| written(message, &epoch));
+                loop {
+                    match socket.read() {
+                        Ok(tungstenite::Message::Text(text)) => texts.push(text.to_string()),
+                        Ok(_) => {}
+                        Err(tungstenite::Error::Io(error)) if timed_out(&error) => {
+                            return Err(TestCaseError::fail("the connection stayed open"));
+                        }
+                        Err(_) => break,
+                    }
+                    // What a client sends once it has the answer.
+                    for text in later.by_ref() {
+                        let _ = socket.send(tungstenite::Message::text(text));
+                    }
+                }
+                prop_assert_eq!(texts.len(), 1, "{:?}", texts);
+                prop_assert!(texts[0].contains("\"refused\""), "{}", texts[0]);
+                Ok(())
+            })
+        },
+    );
+}
+
 /// Commands a fuzzed Control device never runs, because they use the login Keychain; their
 /// parsing and their refusal at View only are fuzzed as the others' are.
 const NOT_RUN: [&str; 4] = [
