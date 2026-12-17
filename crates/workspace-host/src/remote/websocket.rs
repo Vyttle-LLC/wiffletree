@@ -326,6 +326,11 @@ fn pump(
         loop {
             let mut more = true;
             for _ in 0..READ_AT_ONCE {
+                // Nothing sent after a refusal is read.
+                if session.ends_after_refusal() {
+                    more = false;
+                    break;
+                }
                 match socket.read() {
                     Ok(Message::Text(text)) => session.receive(text.as_bytes(), Instant::now())?,
                     Ok(Message::Close(_)) => return Ok(()),
@@ -342,6 +347,14 @@ fn pump(
                 Ok(blocked) => blocked,
                 Err(error) => return closed_or_failed(error),
             };
+            if session.ends_after_refusal() && !blocked {
+                close(
+                    &mut socket,
+                    CloseCode::Protocol,
+                    "This host shares no protocol with this client",
+                );
+                return Ok(());
+            }
             let now = Instant::now();
             if session.awaits_hello() && now >= hello_ends {
                 return Ok(());
