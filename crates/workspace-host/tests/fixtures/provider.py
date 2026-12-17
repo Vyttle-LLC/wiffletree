@@ -8,6 +8,13 @@ import sys
 import time
 import uuid
 
+def waiting_input():
+    # The bytes already on stdin the moment the provider starts, before any host thread runs.
+    try:
+        import fcntl,struct,termios
+        return struct.unpack('i',fcntl.ioctl(0,termios.FIONREAD,bytes(4)))[0]
+    except OSError:return None
+waiting_at_start=waiting_input()
 args=sys.argv[1:]
 if args[:2]==['auth','status']:
     print(json.dumps({'loggedIn':True,'email':'fixture@example.invalid','orgId':'fixture-org'}))
@@ -186,6 +193,10 @@ try:
     rpc('initialize',{'protocolVersion':'2024-11-05','capabilities':{},'clientInfo':{'name':'test','version':'1'}})
     sid=resumed or str(uuid.uuid4())
     prompt=sys.stdin.read()
+    # Claude waits only 3 s for stdin and then resumes without a prompt, so input that was not
+    # all there at the start fails the turn as Claude does on a host macOS runs late.
+    if 'WHOLE_INPUT_AT_START' in prompt and waiting_at_start!=len(prompt.encode()):
+        print('Warning: no stdin data received in 3s, proceeding without it',file=sys.stderr);sys.exit(1)
     if claude and (prompt=='/compact' or prompt.startswith('/compact ')):
         # Claude's compact command, not a turn: a recorded stream chosen by a word in the note.
         note=prompt[len('/compact '):]
