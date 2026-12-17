@@ -267,7 +267,7 @@ const PUSH_OPTIONS: [&str; 15] = [
     "--no-follow-tags",
     "--atomic",
 ];
-const NO_PUSH: &str = "Wiffletree refused `git push`: this agent may not push now, and once a ticket's pull request is open no agent pushes its branch. publish_ticket pushes a ticket's branch and opens or updates its pull request, the coordinator creates a branch with create_branch, and anything else goes to your coordinator.";
+const NO_PUSH: &str = "Wiffletree refused `git push`: this agent may not push now, and once a ticket's pull request is open no agent pushes its branch. publish_ticket pushes a ticket's branch and opens or updates its pull request, the coordinator creates a branch with create_branch and opens a pull request between two branches with publish_branch, and anything else goes to your coordinator.";
 
 /// Judges a `git` call. `alias` reads `alias.<name>` under the call's global options.
 fn git(
@@ -442,7 +442,7 @@ fn gh(args: &[String]) -> Verdict {
         }
         ("pr", Some("create" | "edit")) => {
             format!(
-                "Wiffletree refused `{call}`: publish_ticket opens and updates the pull request."
+                "Wiffletree refused `{call}`: publish_ticket opens and updates a ticket's pull request, and the coordinator's publish_branch one from a branch on origin into another, such as a feature branch into the default branch."
             )
         }
         _ => format!(
@@ -839,7 +839,8 @@ mod tests {
     #[test]
     fn gh_refusals_name_the_tool() {
         assert!(refused(gh_line("pr merge 1")).contains("merge_ticket"));
-        assert!(refused(gh_line("-R o/r pr create")).contains("publish_ticket"));
+        let create = refused(gh_line("-R o/r pr create"));
+        assert!(create.contains("publish_ticket") && create.contains("publish_branch"));
         assert!(refused(gh_line("pr close 1")).contains("coordinator"));
     }
 

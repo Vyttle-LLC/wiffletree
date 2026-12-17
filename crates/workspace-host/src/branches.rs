@@ -50,12 +50,18 @@ impl Host {
     }
 }
 
+/// Whether `branch` is a branch's bare name: not a full ref, and not `owner:branch`, which `gh`
+/// reads as a branch of that owner's repository.
+pub(crate) fn is_branch_name(clone: &Path, branch: &str) -> Result<bool> {
+    let valid = runtime::git_answer(clone, &["check-ref-format", "--branch", branch])?;
+    Ok(valid.status.success() && !branch.starts_with("refs/"))
+}
+
 impl BranchCreation {
     pub(crate) fn run(&self, git: &publish::GitTool) -> Result<Value> {
         let (branch, start) = (&self.branch, &self.start);
-        let valid = runtime::git_answer(&self.clone, &["check-ref-format", "--branch", branch])?;
         ensure!(
-            valid.status.success() && !branch.starts_with("refs/"),
+            is_branch_name(&self.clone, branch)?,
             "\"{branch}\" is not a valid branch name. Nothing was pushed."
         );
         let push_url = match repositories::read_origin(&self.clone) {

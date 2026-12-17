@@ -214,6 +214,17 @@ fn a_pull_requests_title() {
 }
 
 #[test]
+fn a_branch_pull_requests_title() {
+    let f = fixture();
+    let repository = f.ticket().repository_id;
+    takes_only_clean("Give the pull request a one-line title", |title| {
+        let args = json!({"repository_id": repository, "branch": "feature/plan", "title": title});
+        let prepared = f.host.prepare_branch_publish(&f.coordinator.id, &args);
+        prepared.map(drop)
+    });
+}
+
+#[test]
 fn a_repository_requests_reason() {
     let mut f = fixture();
     takes_only_clean("Give reason as one short line", |reason| {
