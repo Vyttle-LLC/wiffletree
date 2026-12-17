@@ -6,8 +6,11 @@ const NEEDED: &str = "Face ID is needed for this on Studio Mac";
 const NOT_SET_UP: &str = "Studio Mac needs Face ID for this, and this device isn't set up for it. Set it up on Studio Mac";
 const WRONG: &str = "That recovery code doesn't work";
 
+/// What the human has sent. A message that is run wakes its recipient, and with no provider
+/// that turn stores its own failure as a reply, whenever it runs; that reply is not counted.
 fn messages(studio: &Studio) -> i64 {
-    count(studio, "messages")
+    let sql = "SELECT count(*) FROM messages WHERE sender IS NULL AND quiet = 0";
+    store(studio).query_row(sql, [], |row| row.get(0)).unwrap()
 }
 
 #[test]
