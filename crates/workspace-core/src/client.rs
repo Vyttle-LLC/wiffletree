@@ -99,7 +99,8 @@ struct State {
     drops: u64,
 }
 
-/// Whether the client is connected, and when it last heard from the host.
+/// Whether the client is connected, how many connections have dropped and when it last heard
+/// from the host.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct LinkState {
     pub connected: bool,
@@ -265,8 +266,9 @@ impl HostClient {
     pub fn timing(&self) -> Option<Timing> {
         self.0.state().timing
     }
-    /// Whether connected now, and when the host last sent anything. Read under both locks, as a
-    /// drop changes both, so a drop is never counted against a connection still taken as open.
+    /// Whether connected now, how many connections have dropped and when the host last sent
+    /// anything, read under both locks so a drop is never counted against a connection still
+    /// taken as open.
     pub fn link(&self) -> LinkState {
         let writer = self.0.writer();
         let state = self.0.state();
@@ -726,8 +728,7 @@ mod tests {
     use std::{
         os::unix::net::UnixListener,
         path::{Path, PathBuf},
-        sync::atomic::AtomicUsize,
-        time::Instant,
+        sync::{TryLockError, atomic::AtomicUsize},
     };
 
     /// A host that completes the handshake on each connection, then reads every request and
@@ -885,6 +886,66 @@ mod tests {
         }
         assert_eq!(client.0.state().pending.len(), takes().len());
         client.stop();
+    }
+
+    /// A client with no worker, whose connection the test sets and drops itself.
+    fn idle_client() -> HostClient {
+        struct Nowhere;
+        impl Launch for Nowhere {
+            fn endpoint(&mut self, _: &AtomicBool) -> io::Result<Endpoint> {
+                Err(io::ErrorKind::NotFound.into())
+            }
+        }
+        let client = Client {
+            name: "test".into(),
+            kind: "script".into(),
+        };
+        HostClient(HostClient::shared(
+            Box::new(Nowhere),
+            client,
+            Box::new(|_| {}),
+        ))
+    }
+
+    /// `link` reads the connection and the drop count together: while it waits for `state` it
+    /// keeps the connection, so a drop, which clears the connection before it counts, cannot land
+    /// between the two reads and show as open with a drop counted. Read under separate locks,
+    /// `link` lets go of the connection once it has read it, and the test sees that.
+    #[test]
+    fn link_holds_the_connection_while_it_reads_the_drops() {
+        let client = idle_client();
+        *client.0.writer() = Some(UnixStream::pair().unwrap().0);
+        let state = client.0.state();
+        let linking = {
+            let client = client.clone();
+            std::thread::spawn(move || client.link())
+        };
+        let writer_is_held = || matches!(client.0.writer.try_lock(), Err(TryLockError::WouldBlock));
+        let deadline = Instant::now() + Duration::from_secs(10);
+        while !writer_is_held() {
+            assert!(Instant::now() < deadline, "link never took the connection");
+            std::thread::yield_now();
+        }
+        // Held for good, not the moment it takes to read the connection and let it go.
+        for _ in 0..10_000 {
+            assert!(
+                writer_is_held(),
+                "link let go of the connection to wait for the drops"
+            );
+            std::thread::yield_now();
+        }
+        // So a drop that starts now waits until `link` is done, and `link` sees the connection
+        // open with no drop; the drop is counted after.
+        let dropping = {
+            let client = client.clone();
+            std::thread::spawn(move || client.0.disconnected())
+        };
+        drop(state);
+        let link = linking.join().unwrap();
+        dropping.join().unwrap();
+        assert_eq!((link.connected, link.drops), (true, 0));
+        let link = client.link();
+        assert_eq!((link.connected, link.drops), (false, 1));
     }
 
     #[test]
