@@ -734,17 +734,28 @@ fn a_program_that_took_the_shells_place_counts_as_running() {
 #[test]
 fn a_login_shell_of_any_name_is_no_program() {
     let home = tempfile::tempdir().unwrap();
+    // A shell of its own making, as a copy of the system's may not run: one that says it is
+    // ready, waits for a line, and has a program take its place.
     let own = home.path().join("myshell");
-    std::fs::copy("/bin/dash", &own).unwrap();
-    // A copy of the system's runs only with a signature of its own.
-    let signed = std::process::Command::new("codesign")
-        .args(["--sign", "-", "--force"])
-        .arg(&own)
+    let source = home.path().join("myshell.c");
+    let shell = r#"#include <stdio.h>
+#include <unistd.h>
+int main(void) {
+    char line[64];
+    puts("ready");
+    fflush(stdout);
+    fgets(line, sizeof line, stdin);
+    execl("/bin/sleep", "sleep", "60", (char *)0);
+    return 1;
+}"#;
+    std::fs::write(&source, shell).unwrap();
+    let built = std::process::Command::new("cc")
+        .arg("-o")
+        .args([&own, &source])
         .output()
         .unwrap();
-    assert!(signed.status.success(), "{signed:?}");
-    let script = "echo ready; read line; exec /bin/sleep 60";
-    let (session, _slots) = real_as(own.to_str().unwrap(), &home, script);
+    assert!(built.status.success(), "{built:?}");
+    let (session, _slots) = real_as(own.to_str().unwrap(), &home, "");
     await_that("it is ready", || shows(&session, "ready"));
     let program = || session.shell().foreground_program().unwrap();
     assert_eq!(program(), None, "the shell itself is no program");
