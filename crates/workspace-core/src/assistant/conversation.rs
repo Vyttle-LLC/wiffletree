@@ -119,7 +119,6 @@ pub struct Decision {
     pub closed: Option<DecisionClosed>,
 }
 impl Decision {
-    /// Neither answered nor closed.
     pub fn is_open(&self) -> bool {
         self.answer.is_none() && self.closed.is_none()
     }

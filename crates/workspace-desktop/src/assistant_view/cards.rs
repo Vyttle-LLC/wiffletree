@@ -299,7 +299,7 @@ impl AssistantPage {
             .map(|project| format!("{} · needs you", project.name));
         let frame = card_frame(p)
             .border_l_3()
-            .border_color(p.focus)
+            .border_color(if decision.is_open() { p.focus } else { p.edge })
             .max_w(relative(0.88))
             .children(about.map(|about| hint(about, p)))
             .child(title(decision.question.clone()))

@@ -546,7 +546,7 @@ impl Host {
                 Ok(status)
             }
             "ask_human" => self.raise_decision(session, args, guard),
-            "resolve_question" => self.resolve_question(args),
+            "resolve_question" => self.resolve_question(args, guard),
             "list_loops" => self.list_loops(),
             "create_loop" | "edit_loop" | "pause_loop" | "resume_loop" | "delete_loop"
             | "run_loop" => self.loop_tool(name, args, guard),

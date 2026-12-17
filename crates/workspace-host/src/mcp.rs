@@ -495,7 +495,7 @@ pub fn assistant_tools() -> Value {
         ),
         tool(
             "resolve_question",
-            "Close a question card you raised with ask_human once the human has answered it elsewhere, such as in the conversation, with a one-line reason the card shows. It works only on your open question cards, never on approvals, actions or loop changes, and sends the human nothing. A card the human dismissed reached you as Wiffletree's notice, not an answer.",
+            "Close a question card you raised with ask_human once the human has answered it elsewhere, such as in the conversation, with a one-line reason the card shows. It works only on your open question cards, never on approvals, actions or loop changes, and sends the human nothing. It is refused in a turn that read text written by others. A card the human dismissed reached you as Wiffletree's notice, not an answer.",
             json!({"card":string,"reason":string}),
             vec!["card", "reason"]
         ),

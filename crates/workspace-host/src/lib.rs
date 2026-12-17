@@ -1852,7 +1852,6 @@ impl Host {
         }
         self.atomically(|host| {
             let dismissed = host.resolve_attention(id, DISMISSED)?;
-            // An agent's question gets a notice in Wiffletree's words that it went unanswered.
             if is_question(&dismissed) && !host.session(&dismissed.session_id)?.archived {
                 let body = format!(
                     "The human dismissed your question “{}” without answering. This is not an answer.",

@@ -342,9 +342,14 @@ impl Host {
         Ok(card)
     }
     /// `resolve_question`: closes one of the Assistant's open questions that the human
-    /// answered elsewhere, such as in the conversation. It tells the human nothing.
-    pub(crate) fn resolve_question(&mut self, args: &Value) -> Result<Value> {
+    /// answered elsewhere, such as in the conversation. It tells the human nothing. A held turn
+    /// cannot close one.
+    pub(crate) fn resolve_question(&mut self, args: &Value, guard: &TurnGuard) -> Result<Value> {
         service::only_arguments("resolve_question", args, &["card", "reason"])?;
+        ensure!(
+            !guard.held(),
+            "This turn read text written by others, so it cannot close the human's question. Resolve it in a turn the human started, before reading others' text, or ask the human."
+        );
         let card = args["card"].as_str().context("Missing card")?;
         let reason = args["reason"].as_str().map(str::trim).unwrap_or_default();
         ensure!(!reason.is_empty(), "Give reason");
@@ -689,6 +694,14 @@ pub(crate) mod tests {
         let blank = json!({"card": ask(&mut host, &assistant, &work), "reason": " "});
         let refused = host.conversation_tool(&assistant, "resolve_question", &blank, &mut guard);
         assert!(refused.is_err(), "a reason is required");
+        // A turn that read text written by others cannot close the human's question.
+        let held_open = ask(&mut host, &assistant, &work);
+        let mut held = TurnGuard::default();
+        held.note("a report from Comment colour".into());
+        let args = json!({"card": held_open, "reason": "they chose teal"});
+        let refused = host.conversation_tool(&assistant, "resolve_question", &args, &mut held);
+        assert!(format!("{:#}", refused.unwrap_err()).contains("read text written by others"));
+        assert!(host.conversation_card(&held_open).unwrap().needs_human());
     }
 
     #[test]
