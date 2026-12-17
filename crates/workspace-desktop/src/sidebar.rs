@@ -2979,6 +2979,7 @@ mod tests {
                 recommendation: "The lighter one".into(),
                 options: vec!["Lighter".into(), "Warmer".into()],
                 answer: None,
+                closed: None,
             }),
         };
         let snapshot = Snapshot {

@@ -644,6 +644,9 @@ pub fn conversation_cards() -> Ask<assistant::conversation::ConversationRead> {
 pub fn answer_decision(card_id: String, answer: String) -> Ask<ConversationCard> {
     Ask::new(Command::AnswerDecision { card_id, answer })
 }
+pub fn dismiss_decision(card_id: String) -> Ask<ConversationCard> {
+    Ask::new(Command::DismissDecision { card_id })
+}
 pub fn apply_loop_card(card_id: String) -> Ask<ConversationCard> {
     Ask::new(Command::ApplyLoopCard { card_id })
 }

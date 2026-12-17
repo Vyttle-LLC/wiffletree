@@ -77,6 +77,7 @@ send_to_assistant id body
 resolve_attention id answer
 dismiss_attention id
 answer_decision card_id answer
+dismiss_decision card_id
 apply_proposal thread_id proposal_id
 discard_proposal thread_id proposal_id
 apply_loop_card card_id
@@ -336,11 +337,11 @@ fn the_lists_name_every_command_once() {
         CONTROL_ACCESS,
     ]
     .map(|list| listed(list).len());
-    // 49 reads beside `list_folder`, 151 to check, 12 of Terminal's, 22 refused, and 19.
-    assert_eq!(counts, [49, 8, 143, 12, 19, 7, 12]);
+    // 49 reads beside `list_folder`, 152 to check, 12 of Terminal's, 22 refused, and 19.
+    assert_eq!(counts, [49, 8, 144, 12, 19, 7, 12]);
     let all = [others(), listed(CONTROL)].concat();
     let names: BTreeSet<_> = all.iter().map(|it| name(it).to_owned()).collect();
-    assert_eq!((all.len(), names.len()), (235 + 19, 235 + 19));
+    assert_eq!((all.len(), names.len()), (236 + 19, 236 + 19));
     let core = include_str!("../../../../../workspace-core/src/lib.rs");
     let start = core.find("pub enum Command {").unwrap();
     let end = start + core[start..].find("\nimpl Command {").unwrap();
@@ -473,7 +474,7 @@ fn each_command_gets_what_the_contracts_table_says_with_the_switch_on_and_off() 
             }
         }
     }
-    assert_eq!(given, 2 * 5 * (235 + 12));
+    assert_eq!(given, 2 * 5 * (236 + 12));
 }
 
 /// What Terminal's own rules answer, on a host where the switch was never on: no Control check.
@@ -654,6 +655,6 @@ fn the_host_itself_may_give_every_command_but_those_a_device_gives() {
                 assert_eq!(answer["result"]["reached"], true, "{command}: {answer}");
             }
         }
-        assert_eq!(given, 235 + 19);
+        assert_eq!(given, 236 + 19);
     }
 }

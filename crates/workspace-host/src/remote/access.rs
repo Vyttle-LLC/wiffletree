@@ -126,6 +126,7 @@ pub(crate) fn row(command: &Command) -> Row {
         | Command::SetAssistantName { .. }
         | Command::SendToAssistant { .. }
         | Command::AnswerDecision { .. }
+        | Command::DismissDecision { .. }
         | Command::ApplyLoopCard { .. }
         | Command::DeclineLoopCard { .. }
         | Command::UndoLoopChange { .. }

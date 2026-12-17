@@ -6,8 +6,8 @@
 use super::*;
 use work::{Stage, StepMark, WorkItem};
 use workspace_core::assistant::conversation::{
-    ActCall, ActionCard, ActionState, CardKind as Kind, Decision, LoopCard, LoopCardState,
-    LoopChange,
+    ActCall, ActionCard, ActionState, CardKind as Kind, Decision, DecisionClosed, LoopCard,
+    LoopCardState, LoopChange,
 };
 use workspace_core::job::{Cron, Recipe};
 use workspace_core::{IssueId, PrState, WorkState};
@@ -294,11 +294,12 @@ impl AssistantPage {
         cx: &mut Context<Self>,
     ) -> Div {
         let about = (decision.project_id.as_deref())
+            .filter(|_| decision.is_open())
             .and_then(|id| self.work_project(id))
             .map(|project| format!("{} · needs you", project.name));
         let frame = card_frame(p)
             .border_l_3()
-            .border_color(p.focus)
+            .border_color(if decision.is_open() { p.focus } else { p.edge })
             .max_w(relative(0.88))
             .children(about.map(|about| hint(about, p)))
             .child(title(decision.question.clone()))
@@ -307,6 +308,15 @@ impl AssistantPage {
             });
         if let Some(answer) = &decision.answer {
             return frame.child(hint(format!("You answered: {answer}"), p));
+        }
+        match &decision.closed {
+            Some(DecisionClosed::ResolvedByAssistant { reason }) => {
+                return frame.child(hint(format!("Resolved by the Assistant: {reason}"), p));
+            }
+            Some(DecisionClosed::DismissedByHuman) => {
+                return frame.child(hint("You dismissed this without answering.", p));
+            }
+            None => {}
         }
         let mut choices = div().flex().flex_wrap().gap_2();
         for (at, option) in decision.options.iter().enumerate() {
@@ -330,7 +340,20 @@ impl AssistantPage {
                 .label("Answer in my words")
                 .on_click(cx.listener(move |v, _, w, c| v.start_answer(card.clone(), w, c))),
         );
-        frame.child(choices).when(answering, |d| {
+        let card = card_id.to_owned();
+        let dismiss = button(SharedString::from(format!("dismiss-decision-{card_id}")))
+            .ghost()
+            .xsmall()
+            .label("Dismiss")
+            .on_click(cx.listener(move |v, _, w, c| v.dismiss_decision(card.clone(), w, c)));
+        let row = div()
+            .flex()
+            .justify_between()
+            .items_start()
+            .gap_2()
+            .child(choices)
+            .child(dismiss);
+        frame.child(row).when(answering, |d| {
             d.child(
                 div()
                     .flex()
@@ -371,6 +394,18 @@ impl AssistantPage {
     ) {
         self.ask(
             ask::answer_decision(card, answer),
+            window,
+            cx,
+            |_, done, window, cx| {
+                if let Err(error) = done {
+                    toast_error(error, window, cx);
+                }
+            },
+        );
+    }
+    fn dismiss_decision(&mut self, card: String, window: &mut Window, cx: &mut Context<Self>) {
+        self.ask(
+            ask::dismiss_decision(card),
             window,
             cx,
             |_, done, window, cx| {

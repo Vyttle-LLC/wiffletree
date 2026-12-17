@@ -3357,11 +3357,15 @@ pub const CHILD_QUESTION_PREFIX: &str = "child-question:";
 pub const CHILD_HEARD_PREFIX: &str = "child-heard:";
 /// The id prefix of a parent coordinator's `answer_question` reply to its child.
 pub const PARENT_ANSWER_PREFIX: &str = "parent-answer:";
+/// The id prefix of the notice an agent gets when the human dismisses its Inbox question
+/// without answering.
+pub const DISMISSED_QUESTION_PREFIX: &str = "dismissed:";
 /// The id prefixes of the host's other messages without a sender: verification results, kept
 /// worktrees, migration notices, publish, merge, retarget and repository request results, process
 /// notices, project briefs, child project notices and questions, evaluator runs, the
-/// Assistant's notices and reclaim notices. Inbox answers (`answer:`) carry the human's words.
-const HOST_NOTICE_PREFIXES: [&str; 15] = [
+/// Assistant's notices, reclaim notices and dismissed questions. Inbox answers (`answer:`)
+/// carry the human's words.
+const HOST_NOTICE_PREFIXES: [&str; 16] = [
     VERIFICATION_NOTICE_PREFIX,
     WORKTREE_KEPT_PREFIX,
     MIGRATION_PREFIX,
@@ -3377,6 +3381,7 @@ const HOST_NOTICE_PREFIXES: [&str; 15] = [
     EVALUATION_PREFIX,
     ASSISTANT_NOTICE_PREFIX,
     RECLAIM_NOTICE_PREFIX,
+    DISMISSED_QUESTION_PREFIX,
 ];
 /// A ticket's latest verification cycle: rounds of concurrent, commit-pinned verifier turns.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -4347,6 +4352,11 @@ pub enum Command {
     AnswerDecision {
         card_id: String,
         answer: String,
+    },
+    /// The human's Dismiss on a decision card, without answering; the Assistant is told it was
+    /// dismissed. Answered with the card.
+    DismissDecision {
+        card_id: String,
     },
     /// Apply on a loop card a held turn raised. Answered with the card.
     ApplyLoopCard {
@@ -5521,6 +5531,7 @@ impl Command {
             | Self::SetAssistantName { .. }
             | Self::SendToAssistant { .. }
             | Self::AnswerDecision { .. }
+            | Self::DismissDecision { .. }
             | Self::ApplyLoopCard { .. }
             | Self::DeclineLoopCard { .. }
             | Self::UndoLoopChange { .. }
@@ -5703,6 +5714,7 @@ impl Command {
                 | Self::SourceCandidates
                 | Self::ProbeSource { .. }
                 | Self::AnswerDecision { .. }
+                | Self::DismissDecision { .. }
                 | Self::ApplyLoopCard { .. }
                 | Self::DeclineLoopCard { .. }
                 | Self::UndoLoopChange { .. }

@@ -1850,7 +1850,18 @@ impl Host {
         if attention.is_hand_check() {
             return self.dismiss_hand_check(attention);
         }
-        self.resolve_attention(id, DISMISSED)
+        self.atomically(|host| {
+            let dismissed = host.resolve_attention(id, DISMISSED)?;
+            if is_question(&dismissed) && !host.session(&dismissed.session_id)?.archived {
+                let body = format!(
+                    "The human dismissed your question “{}” without answering. This is not an answer.",
+                    dismissed.first_line()
+                );
+                let notice = format!("{DISMISSED_QUESTION_PREFIX}{id}");
+                host.send_human_notice(&notice, None, &dismissed.session_id, &body)?;
+            }
+            Ok(dismissed)
+        })
     }
     pub fn activity(
         &self,
@@ -2085,6 +2096,9 @@ impl Host {
             }),
             Command::AnswerDecision { card_id, answer } => {
                 serde_json::to_value(self.answer_decision(&card_id, &answer)?)?
+            }
+            Command::DismissDecision { card_id } => {
+                serde_json::to_value(self.dismiss_decision(&card_id)?)?
             }
             Command::ApplyLoopCard { card_id } => {
                 serde_json::to_value(self.apply_loop_card(&card_id)?)?
