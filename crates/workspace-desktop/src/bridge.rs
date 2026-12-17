@@ -234,6 +234,12 @@ impl Bridge {
     pub(crate) fn remote(&self) -> Option<&RemoteName> {
         self.remote.as_ref()
     }
+    /// How many connections have dropped, while the app is connected now. Read at once, so a
+    /// drop is never counted against the connection it ended.
+    pub(crate) fn drops_while_connected(&self) -> Option<u64> {
+        let link = self.client.as_ref().ok()?.link();
+        link.connected.then_some(link.drops)
+    }
     /// Whether the app is connected to the host now.
     pub(crate) fn connected(&self) -> bool {
         self.client.as_ref().is_ok_and(|c| c.link().connected)

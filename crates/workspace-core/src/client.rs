@@ -265,12 +265,13 @@ impl HostClient {
     pub fn timing(&self) -> Option<Timing> {
         self.0.state().timing
     }
-    /// Whether connected now, and when the host last sent anything.
+    /// Whether connected now, and when the host last sent anything. Read under both locks, as a
+    /// drop changes both, so a drop is never counted against a connection still taken as open.
     pub fn link(&self) -> LinkState {
-        let connected = self.connected();
+        let writer = self.0.writer();
         let state = self.0.state();
         LinkState {
-            connected,
+            connected: writer.is_some(),
             heard_at: state.heard_at,
             drops: state.drops,
         }

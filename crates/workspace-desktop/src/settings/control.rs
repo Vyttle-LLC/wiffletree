@@ -353,11 +353,11 @@ impl Settings {
         if (self.control.qr.as_ref()).is_some_and(|(_, qr)| qr.expires_at <= now) {
             self.control.qr = None;
         }
-        if !self.bridge.connected() {
+        let Some(drops) = self.bridge.drops_while_connected() else {
             self.control.access = None;
             self.control.lost = true;
             return cx.notify();
-        }
+        };
         // Said of a click, which can be made again now.
         let not_connected = words::sentence(DISCONNECTED);
         if self.control.error.as_ref() == Some(&not_connected) {
@@ -368,7 +368,7 @@ impl Settings {
         // one goes on with its events and sends no resync, and what it said was let go. A
         // connection can be lost and back between two ticks.
         let lost = std::mem::take(&mut self.control.lost);
-        if reconnected || lost || self.remote_asked != self.bridge.drops() {
+        if reconnected || lost || self.remote_asked != drops {
             return self.ask_remote(ask::remote_access(), cx);
         }
         let devices = (self.control.access.as_ref()).map_or(&[][..], |access| &access.devices);
