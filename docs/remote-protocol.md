@@ -310,6 +310,7 @@ It stops a row written or copied into the store. It does not stop a program runn
 
 - drives the app's window;
 - reads the Keychain item, or plants it before the host first makes it;
+- overwrites or deletes the Keychain item, which makes every key and network count as absent;
 - runs the genuine host program at the same folder with a credential of its own;
 - changes a device's level in the store (a pairing key swapped there for a sign-in signs no one in: see [The challenge](#the-challenge));
 - undoes deletions with database triggers;
