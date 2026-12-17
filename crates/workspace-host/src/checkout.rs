@@ -756,7 +756,7 @@ impl Reservations {
                 ticket_ids.iter().any(|id| self.contains(id))
             }
             Command::SetArchived { session_id, .. } => host
-                .session_tree(session_id)
+                .archive_scope(session_id)
                 .is_ok_and(|sessions| sessions.iter().any(|s| self.blocks_session(host, &s.id))),
             Command::SetAddedRepositories { project_id, .. }
             | Command::SetLive { project_id, .. } => self.blocks_project(host, project_id),

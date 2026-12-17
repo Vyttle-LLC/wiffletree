@@ -69,6 +69,17 @@ impl Shared {
     pub(super) fn runtime(&self, session_id: &str) -> Option<&SessionRuntime> {
         self.index.as_ref()?.runtime(session_id)
     }
+    /// What archiving a project's coordinator asks first, naming the open children archived
+    /// with it; none for any other session or a project without open children.
+    pub(super) fn archive_confirmation(&self, session_id: &str) -> Option<(String, String)> {
+        let session = self.session(session_id)?;
+        if session.role != Role::ProjectOrchestrator {
+            return None;
+        }
+        let snapshot = self.snapshot()?;
+        let project = (snapshot.projects.iter()).find(|p| p.id == session.project_id)?;
+        filing::archive_confirmation(snapshot, project)
+    }
     pub(super) fn selected_role(&self) -> Role {
         self.selected_session()
             .map_or(Role::ProjectOrchestrator, |s| s.role)
@@ -352,6 +363,37 @@ pub(super) trait Requests: Sized + 'static {
         _window: &mut Window,
         _cx: &mut Context<Self>,
     ) {
+    }
+    /// Archives or restores a session like `set_archived`, first asking with `confirmation`,
+    /// from `Shared::archive_confirmation`, when archiving takes child projects with it.
+    fn archive_or_restore(
+        &mut self,
+        session_id: String,
+        archived: bool,
+        confirmation: Option<(String, String)>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) where
+        Self: EventEmitter<Intent>,
+    {
+        let Some((title, line)) = confirmation.filter(|_| archived) else {
+            return self.set_archived(session_id, archived, window, cx);
+        };
+        let weak = cx.weak_entity();
+        window.show_alert_dialog(cx, move |dialog, _, _| {
+            let (weak, session_id) = (weak.clone(), session_id.clone());
+            dialog
+                .title(title.clone())
+                .confirm()
+                .ok_text("Archive")
+                .child(line.clone())
+                .on_ok(move |_, window, cx| {
+                    let _ = weak.update(cx, |view, cx| {
+                        view.set_archived(session_id.clone(), true, window, cx)
+                    });
+                    true
+                })
+        });
     }
     /// Archives or restores a session, and says which were.
     fn set_archived(

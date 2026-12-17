@@ -1039,6 +1039,7 @@ impl Inspector {
         }
         let session_id = session.id.clone();
         let archived = session.archived;
+        let confirmation = self.shared.archive_confirmation(&session_id);
         let noun = match session.role {
             Role::ProjectOrchestrator => "project",
             _ => "agent",
@@ -1065,7 +1066,13 @@ impl Inspector {
                             format!("Archive {noun}")
                         })
                         .on_click(cx.listener(move |v, _, w, c| {
-                            v.set_archived(session_id.clone(), !archived, w, c)
+                            v.archive_or_restore(
+                                session_id.clone(),
+                                !archived,
+                                confirmation.clone(),
+                                w,
+                                c,
+                            )
                         })),
                 )
                 .child(

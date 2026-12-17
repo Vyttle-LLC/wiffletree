@@ -1339,3 +1339,51 @@ fn the_snapshot_leaves_finished_work_to_the_archive_whose_stamp_moves_only_with_
     assert_eq!(archive.session_order, [root.id, worker.id, retired.id]);
     assert_eq!(archive.ticket_order, [open.id, finished.id]);
 }
+
+#[test]
+fn a_childs_unsaved_work_keeps_its_parent_open_until_the_human_discards_it() {
+    let directory = tempfile::tempdir().unwrap();
+    let mut host = Host::open_set_up(directory.path().join("home")).unwrap();
+    let (root, coordinator) = team(&mut host, directory.path());
+    let own = worked_ticket(&mut host, &coordinator, "Parent work");
+    let child = host.create_project("Dark palette").unwrap();
+    host.set_project_parent(&child.id, Some(&root.project_id))
+        .unwrap();
+    let web = host.repositories().unwrap().remove(0);
+    host.set_added_repositories(&child.id, vec![web.id])
+        .unwrap();
+    let child_coordinator = (host.sessions().unwrap().into_iter())
+        .find(|s| s.project_id == child.id)
+        .unwrap();
+    let modified = worked_ticket(&mut host, &child_coordinator, "Child work");
+    fs::write(Path::new(&modified.worktree).join("style.css"), "edited").unwrap();
+
+    let refused = host.set_archived(&root.id, true).unwrap_err();
+    let refused = format!("{refused:#}");
+    assert!(
+        refused.starts_with("Child project \"Dark palette\""),
+        "{refused}"
+    );
+    assert!(refused.contains("\"Child work\""), "{refused}");
+    let outcome = host.archive_session(&root.id, false).unwrap();
+    assert!(
+        matches!(&outcome, ArchiveOutcome::UncommittedWork { tickets } if tickets[0].ticket_id == modified.id),
+        "{outcome:?}"
+    );
+    assert!(host.sessions().unwrap().iter().all(|s| !s.archived));
+    for ticket in [&own, &modified] {
+        assert!(Path::new(&ticket.worktree).exists());
+    }
+
+    let ArchiveOutcome::Archived { discarded, .. } = host.archive_session(&root.id, true).unwrap()
+    else {
+        panic!("not archived");
+    };
+    assert_eq!(discarded.len(), 1);
+    assert_eq!(discarded[0].ticket_id, modified.id);
+    assert!(host.sessions().unwrap().iter().all(|s| s.archived));
+    for ticket in [&own, &modified] {
+        assert!(!Path::new(&ticket.worktree).exists());
+        assert!(branch_exists(directory.path(), ticket));
+    }
+}

@@ -1173,7 +1173,7 @@ impl Host {
         id: &str,
         discard_uncommitted: bool,
     ) -> Result<ArchiveOutcome> {
-        let tickets = self.tickets_owned_by(&self.session_tree(id)?)?;
+        let tickets = self.tickets_owned_by(&self.archive_scope(id)?)?;
         let discarded = match discard_uncommitted {
             true => self.uncommitted_work(&tickets)?,
             false => vec![],
@@ -1190,6 +1190,15 @@ impl Host {
                 Err(error) => Err(error),
             },
         }
+    }
+    /// The sessions archiving `id` archives: its tree and, for a project's coordinator, the
+    /// trees of the project's open children.
+    pub(crate) fn archive_scope(&self, id: &str) -> Result<Vec<Session>> {
+        let mut scope = self.session_tree(id)?;
+        for (_, tree) in self.open_children(&scope[0])? {
+            scope.extend(tree);
+        }
+        Ok(scope)
     }
     /// Like set_archived, also recording `milestone` for the session itself in the same
     /// transaction when its flag changes, so the event and the transition are never split.
@@ -1241,22 +1250,38 @@ impl Host {
                 affected.push(session);
             }
         }
-        let closing: Vec<&Session> = (affected.iter())
-            .filter(|s| s.role == Role::ProjectOrchestrator && s.parent_id.is_none())
-            .filter(|s| s.archived != archived)
-            .collect();
-        self.check_close(&closing, archived)?;
-        let tickets: Vec<Ticket> = (self.tickets_owned_by(&affected)?.into_iter())
+        if !archived {
+            let restoring: Vec<&Session> = (affected.iter())
+                .filter(|s| s.role == Role::ProjectOrchestrator && s.parent_id.is_none())
+                .filter(|s| s.archived)
+                .collect();
+            self.check_restore(&restoring)?;
+        }
+        let mut tickets: Vec<Ticket> = (self.tickets_owned_by(&affected)?.into_iter())
             .filter(|t| archived || t.is_open())
             .collect();
         let restored: Vec<String> = match archived {
             true => vec![],
             false => tickets.iter().map(|t| t.id.clone()).collect(),
         };
+        let children = match archived {
+            true => self.open_children(&affected[0])?,
+            false => vec![],
+        };
         let stopped = match archived {
             // A refused archive stops nothing, and no worktree is removed under a live process.
             true => {
                 self.check_removable(&tickets, discard_uncommitted)?;
+                // Each open child is archived with its parent, or none is, naming the one refused.
+                for (child, tree) in &children {
+                    let owned = self.tickets_owned_by(tree)?;
+                    self.check_removable(&owned, discard_uncommitted)
+                        .with_context(|| {
+                            format!("Child project \"{}\"", on_one_line(&child.name))
+                        })?;
+                    tickets.extend(owned);
+                    affected.extend(tree.iter().cloned());
+                }
                 match stop_now {
                     true => self.stop_started_by(affected.iter().map(|s| &s.id))?,
                     false => vec![],
@@ -1267,7 +1292,11 @@ impl Host {
         self.words.changed();
         let save = move |host: &mut Self| -> Result<Vec<Session>> {
             let project = affected[0].project_id.clone();
-            let stops_project = archived && affected[0].role == Role::ProjectOrchestrator;
+            let mut closed = match archived && affected[0].role == Role::ProjectOrchestrator {
+                true => vec![project.clone()],
+                false => vec![],
+            };
+            closed.extend(children.iter().map(|(child, _)| child.id.clone()));
             // A savepoint, so a ticket close or accept can include this in its own change.
             let tx = host.db.savepoint()?;
             for session in &mut affected {
@@ -1285,7 +1314,7 @@ impl Host {
                 let name = on_one_line(&session.name);
                 Self::event(
                     &tx,
-                    &project,
+                    &session.project_id,
                     Some(&session.id),
                     if archived { "archived" } else { "restored" },
                     &name,
@@ -1301,10 +1330,22 @@ impl Host {
                     merge_word::hand_check::withdraw(&tx, session, "", None)?;
                 }
             }
-            if stops_project {
+            if !children.is_empty() {
+                let names: Vec<String> = (children.iter())
+                    .map(|(child, _)| format!("\"{}\"", on_one_line(&child.name)))
+                    .collect();
+                Self::event(
+                    &tx,
+                    &project,
+                    Some(id),
+                    "archived_children",
+                    &names.join(", "),
+                )?;
+            }
+            for project in &closed {
                 tx.execute(
                     "UPDATE live_projects SET enabled=0 WHERE project_id=?1",
-                    [&project],
+                    [project],
                 )?;
             }
             // Restoring cancels the restored tickets' pending worktree removals.
@@ -1315,9 +1356,11 @@ impl Host {
                 )?;
             }
             tx.commit()?;
-            // Closing the project turns its UI evaluators off; the service stops runs in a turn.
-            if stops_project && let Err(error) = host.close_evaluations(&project) {
-                eprintln!("Turning off the project's UI evaluators: {error:#}");
+            // Closing a project turns its UI evaluators off; the service stops runs in a turn.
+            for project in &closed {
+                if let Err(error) = host.close_evaluations(project) {
+                    eprintln!("Turning off the project's UI evaluators: {error:#}");
+                }
             }
             Ok(affected)
         };
