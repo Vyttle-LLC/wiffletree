@@ -23,7 +23,9 @@ was on screen. The first before run's window was covered: it drew 1.7 frames a s
 ## Before and after
 
 These on-screen runs measured an earlier 250 ms refresh pace; the shipped 50 ms pace is measured
-under "Without the screen".
+under "Without the screen". An on-screen pair at 50 ms was inconclusive: the window was covered
+in both runs, so the app drew its own frames, at a load average of 15–16. Before and after
+stalled alike, longest 697 ms and 477 ms, on 13–17 ms frames that drew about 7 times a second.
 
 | Run | Load | Main thread | Sidebar renders/s | Workspace renders/s | Stalls over 16 ms | Over 50 ms | Longest |
 | --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
