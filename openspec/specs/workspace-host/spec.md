@@ -1140,7 +1140,7 @@ The host SHALL write a provider run's whole input before it starts the provider,
 - **THEN** the provider finds every byte of it waiting on stdin when it starts
 
 ### Requirement: The host stays served while macOS runs it in the background
-On macOS the host SHALL keep its disk I/O unthrottled while macOS runs it at Darwin background. While its base priority is the throttled one, the build gate SHALL admit no new agent build or test, saying once why, and builds already running SHALL go on. The host SHALL raise one Inbox card each time it finds itself in Darwin background, saying that macOS runs Wiffletree in the background and new builds wait, and SHALL answer it when the demotion ends.
+On macOS, while the host's base priority is the throttled one, the build gate SHALL admit no new agent build or test, saying once why, and builds already running SHALL go on. The host SHALL raise one Inbox card each time it finds itself in Darwin background, saying that macOS runs Wiffletree in the background and new builds wait, and SHALL answer it when the demotion ends.
 
 #### Scenario: macOS demotes the host
 - **WHEN** macOS runs the host and its agents at Darwin background

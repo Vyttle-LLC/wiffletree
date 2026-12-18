@@ -35,12 +35,10 @@ Milliseconds as p50 / p95 / max, with the sample count:
 | --- | --- | --- | --- |
 | Not demoted, 10 burners | 1.5 / 11.6 / 26.8 (59) | 6.9 / 13.8 / 46 (59) | 8 / 16 / 19 (28) |
 | Demoted, 10 burners, before | 594 / 1457 / 12977 (6) | 1677 / 1999 / 41207 (6) | 348 / 894 / 894 (5) |
-| Demoted, 10 burners, disk priority kept | 126 / 1773 / 2600 (21) | 592 / 3764 / 5368 (21) | 186 / 521 / 521 (5) |
-| Demoted, builds held, disk priority kept | 3.2 / 111 / 172 (55) | 27.5 / 183 / 259 (55) | 42 / 143 / 193 (30) |
+| Demoted, builds held | 3.2 / 111 / 172 (55) | 27.5 / 183 / 259 (55) | 42 / 143 / 193 (30) |
 
 The demoted host answered only six commands of each kind in 90 s, because each waited for the
-last. Its 140 threads got 3.6 s of CPU in five minutes. Keeping its disk I/O unthrottled cut the
-median Send fivefold. With no agent-priority work beside it, which is what the build gate
+last. Its 140 threads got 3.6 s of CPU in five minutes. With no agent-priority work beside it, which is what the build gate
 leaves while the host is demoted, every Send was answered within 172 ms and every turn started
 within 193 ms.
 

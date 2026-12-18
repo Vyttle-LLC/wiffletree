@@ -766,6 +766,8 @@ pub(super) struct Transcript {
     /// The human's messages the host has not answered yet, shown as sending after their
     /// conversation's newest page until a page holds them, however slow the host is.
     sending: Vec<Message>,
+    /// Messages the host refused, which no page shows, even one prepared before the refusal.
+    refused: BTreeSet<String>,
 }
 impl EventEmitter<Intent> for Transcript {}
 impl Transcript {
@@ -813,10 +815,12 @@ impl Transcript {
             history: None,
             run_summaries: Rc::default(),
             sending: vec![],
+            refused: BTreeSet::new(),
         }
     }
 
-    /// Shows a message the human just sent at once, as sending.
+    /// Shows a message the human just sent at once, as sending. A reader of an older page goes
+    /// back to the newest, where it shows.
     pub(super) fn sending(
         &mut self,
         message: Message,
@@ -825,10 +829,19 @@ impl Transcript {
     ) {
         let session_id = message.recipient.clone();
         self.sending.push(message);
-        if self.shared.selected.as_ref() == Some(&session_id) && self.page.is_none() {
-            let messages = self.shown.messages.to_vec();
-            self.prepare(session_id, None, messages, window, cx);
+        if self.shared.selected.as_ref() != Some(&session_id) {
+            return;
         }
+        let messages = match self.page {
+            None => self.shown.messages.to_vec(),
+            Some(_) => {
+                self.back_to_latest(window, cx);
+                (self.cached_pages.get(&session_id))
+                    .map(|newest| newest.messages.to_vec())
+                    .unwrap_or_default()
+            }
+        };
+        self.prepare(session_id, None, messages, window, cx);
     }
 
     /// The host answered a send: a stored message shows as the host has it from the next page,
@@ -841,6 +854,9 @@ impl Transcript {
         cx: &mut Context<Self>,
     ) {
         self.sending.retain(|message| message.id != id);
+        if !stored {
+            self.refused.insert(id.to_owned());
+        }
         let shown = self.shown.messages.iter().any(|message| message.id == id);
         if let Some(session_id) = self.shared.selected.clone().filter(|_| shown && !stored) {
             let messages = (self.shown.messages.iter())
@@ -895,6 +911,12 @@ impl Transcript {
     /// Whether a message the human sent to `session_id` waits for the host's answer.
     pub(super) fn sending_to(&self, session_id: &str) -> bool {
         (self.sending.iter()).any(|message| message.recipient == session_id)
+    }
+
+    /// Reads the page before the first message, as a reader scrolled back to the start does.
+    #[cfg(test)]
+    pub(super) fn read_older_page(&mut self) {
+        self.page = Some(1);
     }
 
     /// Each shown message's body, with the delivery state its row says.
@@ -1080,6 +1102,9 @@ impl Transcript {
                 if !ask.wanted(view.preparing, view.shared.selected.as_deref(), view.page) {
                     return;
                 }
+                let (messages, rows): (Vec<_>, Vec<_>) = (messages.into_iter().zip(rows))
+                    .filter(|(message, _)| !view.refused.contains(&message.id))
+                    .unzip();
                 let shown = Loaded {
                     messages: Rc::new(messages),
                     rows: Rc::new(rows),

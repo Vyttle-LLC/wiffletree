@@ -10,10 +10,9 @@
 
 ## 3. Host
 
-- [x] 3.1 `runtime::keep_disk_priority_in_background` at serve start.
-- [x] 3.2 `processes::in_darwin_background` from the base priority; test with Darwin background set by the process and from outside.
-- [x] 3.3 The build gate waits while the host is in Darwin background, saying once why; test.
-- [x] 3.4 `background.rs`: the Inbox card, once each time, answered when it ends; test.
+- [x] 3.1 `processes::in_darwin_background` from the base priority; test with Darwin background set by the process and from outside.
+- [x] 3.2 The build gate waits while the host is in Darwin background, saying once why; test.
+- [x] 3.3 `background.rs`: the Inbox card, once each time, answered when it ends; test.
 
 ## 4. App
 

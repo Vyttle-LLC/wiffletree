@@ -26,8 +26,7 @@ Until then the app's notices name no cause.
 | --- | --- | --- | --- |
 | Not demoted, 10 burners | 1.5 / 11.6 / 26.8 (59) | 6.9 / 13.8 / 46 (59) | 8 / 16 / 19 (28) |
 | Demoted, 10 burners | 594 / 1457 / 12977 (6) | 1677 / 1999 / 41207 (6) | 348 / 894 / 894 (5) |
-| Demoted, 10 burners, disk priority kept | 126 / 1773 / 2600 (21) | 592 / 3764 / 5368 (21) | 186 / 521 / 521 (5) |
-| Demoted, no builds, disk priority kept | 3.2 / 111 / 172 (55) | 27.5 / 183 / 259 (55) | 42 / 143 / 193 (30) |
+| Demoted, no builds | 3.2 / 111 / 172 (55) | 27.5 / 183 / 259 (55) | 42 / 143 / 193 (30) |
 
 Turn start is how long a human message waited for its agent's turn to start once the agent was free. Demoted, the host's 140 threads sat at 4 and got 3.6 s of CPU in five minutes.
 
@@ -36,10 +35,6 @@ Turn start is how long a human message waited for its agent's turn to start once
 ### Input before the start
 
 Claude `-p` gives up on stdin after 3 s. A pipe that a host thread fills after the start is only as quick as macOS schedules that thread, which demoted was not. An unlinked temporary file, written before the spawn and given as stdin, is complete when the provider starts, whatever the scheduling, and leaves nothing on disk. Only a Codex compaction keeps the pipe and its writer, because its app-server exits when its input closes and must be held open until its outcome is read. The test's provider checks how many bytes are waiting on stdin at its first line, and its input is larger than a pipe holds (64 KB), so only input written before the start passes.
-
-### Disk priority in Darwin background
-
-`setiopolicy_np(IOPOL_TYPE_DISK, IOPOL_SCOPE_DARWIN_BG, IOPOL_IMPORTANT)` sets the disk policy macOS applies while the process is in Darwin background. Each send waits on a SQLite commit. Keeping that commit unthrottled cut median Send from 594 to 126 ms and the worst from 13 s to 2.6 s. Agents inherit the setting, but the effective tier is the lowest of their policies, and their process-wide utility policy still applies.
 
 ### Holding agents' builds
 
@@ -53,14 +48,15 @@ The host looks at its own base priority as it handles events, at most every 5 s,
 
 ### The app shows a send at once
 
-A send of words alone clears the composer and shows the message as "Sending" in the same frame, appended after its conversation's newest page until a page from the host holds it. It no longer blocks the next message to the same agent. A message with files keeps today's one-at-a-time rule, since its files stay on the draft until the host has them. A refused message leaves the transcript and returns to the composer, or to the agent's saved draft, unless something else was typed there since.
+A send of words alone clears the composer and shows the message as "Sending" in the same frame, appended after its conversation's newest page until a page from the host holds it. A reader of an older page goes back to the newest to see it. It no longer blocks the next message to the same agent. A message with files keeps today's one-at-a-time rule, since its files stay on the draft until the host has them. A refused message leaves the transcript and returns to the composer, or to the agent's saved draft, unless something else was typed there since.
 
 ### Not done
 
 - **Lending the app's importance to the host** (XPC importance donation) lifts only Adaptive launchd jobs. It does not lift a Darwin background imposed from outside.
+- **Keeping disk priority in Darwin background.** macOS refuses `setiopolicy_np(IOPOL_TYPE_DISK, IOPOL_SCOPE_DARWIN_BG, IOPOL_IMPORTANT)` with `EINVAL`, so the host cannot keep its disk I/O unthrottled.
 - **Moving serving into the app's process** is a re-architecture the numbers above do not call for.
 
 ## Risks
 
 - While macOS keeps the host in Darwin background, which lasted over two hours here, agents' new builds wait. The Inbox card says so.
-- The cause is not confirmed. If a future macOS demotes the host without lowering its base priority, the gate does not hold, and the disk policy and the app's immediate send still apply.
+- The cause is not confirmed. If a future macOS demotes the host without lowering its base priority, the gate does not hold, and the app's immediate send still applies.

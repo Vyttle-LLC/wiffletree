@@ -1019,11 +1019,13 @@ impl Requests for Conversation {
             ..
         } = &command
         {
-            self.sending.remove(recipient);
             let stored = reply.is_ok();
             self.transcript
                 .update(cx, |transcript, cx| transcript.sent(id, stored, window, cx));
-            if !stored && attachments.is_empty() && uploads.is_empty() {
+            let words_alone = attachments.is_empty() && uploads.is_empty();
+            if !words_alone {
+                self.sending.remove(recipient);
+            } else if !stored {
                 self.restore_draft(recipient, body, window, cx);
             }
         }
@@ -1040,17 +1042,20 @@ impl Requests for Conversation {
         else {
             return;
         };
-        // A remote host's message carries uploads of the files attached, in their place.
-        if !uploads.is_empty() || self.files.paths(&recipient) == attachments {
-            self.files.clear(&recipient);
-        }
         let selected = self.shared.selected.as_deref() == Some(&recipient);
-        if selected && self.input.read(cx).value().as_str() == body {
-            self.input
-                .update(cx, |input, cx| input.set_value("", window, cx));
-        }
-        if self.drafts.get(&recipient) == Some(&body) {
-            self.drafts.remove(&recipient);
+        // Words alone left the composer as they were sent, so what is there now was typed after.
+        if !attachments.is_empty() || !uploads.is_empty() {
+            // A remote host's message carries uploads of the files attached, in their place.
+            if !uploads.is_empty() || self.files.paths(&recipient) == attachments {
+                self.files.clear(&recipient);
+            }
+            if selected && self.input.read(cx).value().as_str() == body {
+                self.input
+                    .update(cx, |input, cx| input.set_value("", window, cx));
+            }
+            if self.drafts.get(&recipient) == Some(&body) {
+                self.drafts.remove(&recipient);
+            }
         }
         if selected {
             self.transcript
@@ -1147,8 +1152,9 @@ mod tests {
 
     /// While a busy host holds every request, Enter in the composer shows the message sending
     /// and empties the composer in the frame of the key, before any reply, and a second
-    /// message goes as well; once the host answers, both show as it stored them. A message the
-    /// host refuses goes back to the composer.
+    /// message goes as well; once the host answers, both show as it stored them, and words
+    /// typed since stay. A send from an older page shows on the newest. A message the host
+    /// refuses goes back to the composer and leaves no row, however soon the refusal lands.
     #[gpui::test]
     fn a_sent_message_shows_at_once_while_a_busy_host_holds_it_and_comes_back_if_refused(
         cx: &mut gpui::TestAppContext,
@@ -1236,13 +1242,42 @@ mod tests {
                 row("Then the tests.", "Sending")
             ]
         );
+        // The same words typed again stay when the host answers the first send.
+        cx.simulate_input("Carry on with the next part.");
 
         held.store(false, Ordering::Relaxed);
         let answered = std::time::Instant::now() + std::time::Duration::from_secs(30);
-        let stored = [
+        let mut stored = vec![
             row("Carry on with the next part.", "Queued"),
             row("Then the tests.", "Queued"),
         ];
+        while shown(cx) != stored {
+            assert!(
+                std::time::Instant::now() < answered,
+                "the host never answered"
+            );
+            std::thread::sleep(std::time::Duration::from_millis(20));
+            cx.run_until_parked();
+        }
+        assert_eq!(typed(cx), "Carry on with the next part.");
+        cx.update(|window, cx| {
+            let input = conversation.read(cx).input.clone();
+            input.update(cx, |input, cx| input.set_value("", window, cx));
+        });
+
+        // A message sent from an older page shows at once on the newest.
+        held.store(true, Ordering::Relaxed);
+        cx.update(|_, cx| {
+            let transcript = conversation.read(cx).transcript.clone();
+            transcript.update(cx, |transcript, _| transcript.read_older_page());
+        });
+        cx.simulate_input("From an older page.");
+        cx.simulate_keystrokes("enter");
+        let mut sending = stored.clone();
+        sending.push(row("From an older page.", "Sending"));
+        assert_eq!(shown(cx), sending);
+        held.store(false, Ordering::Relaxed);
+        stored.push(row("From an older page.", "Queued"));
         while shown(cx) != stored {
             assert!(
                 std::time::Instant::now() < answered,
@@ -1275,6 +1310,28 @@ mod tests {
             std::thread::sleep(std::time::Duration::from_millis(20));
             cx.run_until_parked();
         }
+        assert_eq!(shown(cx), stored);
+
+        // A refusal that lands before the message's row is prepared leaves no row behind.
+        let message = workspace_core::Message {
+            sequence: 0,
+            id: "refused-at-once".into(),
+            project_id: snapshot.sessions[0].project_id.clone(),
+            sender: None,
+            recipient: coordinator.clone(),
+            body: "Refused at once.".into(),
+            receipt: workspace_core::Receipt::Queued,
+            created_at: 0,
+            attachments: vec![],
+            update: None,
+        };
+        cx.update(|window, cx| {
+            let transcript = conversation.read(cx).transcript.clone();
+            transcript.update(cx, |transcript, cx| {
+                transcript.sending(message, window, cx);
+                transcript.sent("refused-at-once", false, window, cx);
+            });
+        });
         assert_eq!(shown(cx), stored);
     }
 }

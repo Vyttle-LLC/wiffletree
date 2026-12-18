@@ -81,7 +81,7 @@ mod os {
     /// Whether macOS runs the process at Darwin background, whoever put it there: its base
     /// priority is then the throttled one, whatever QoS its threads ask for. The flags
     /// `proc_bsdinfo` carries name only who asked for it, so they would miss some causes.
-    pub(crate) fn in_darwin_background(pid: i32) -> bool {
+    pub fn in_darwin_background(pid: i32) -> bool {
         /// `MAXPRI_THROTTLE` in the kernel's `sched.h`.
         const THROTTLED: i32 = 4;
         let mut info: libc::proc_taskinfo = unsafe { std::mem::zeroed() };
@@ -159,7 +159,7 @@ mod os {
     pub(crate) fn stopped(_pid: i32) -> bool {
         false
     }
-    pub(crate) fn in_darwin_background(_pid: i32) -> bool {
+    pub fn in_darwin_background(_pid: i32) -> bool {
         false
     }
     pub(crate) fn all() -> Vec<i32> {
@@ -173,7 +173,8 @@ mod os {
     }
 }
 
-pub(crate) use os::{in_darwin_background, read};
+pub use os::in_darwin_background;
+pub(crate) use os::read;
 
 /// A process's start time in microseconds since the epoch.
 pub(crate) fn process_start(pid: i32) -> Option<i64> {

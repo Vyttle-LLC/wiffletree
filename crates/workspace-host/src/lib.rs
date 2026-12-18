@@ -69,6 +69,7 @@ mod processes;
 mod progress;
 mod proposals;
 pub mod provider;
+pub use processes::in_darwin_background;
 mod publish;
 mod reclaim;
 pub use reclaim::DiskRoots;

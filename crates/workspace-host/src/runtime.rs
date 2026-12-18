@@ -102,26 +102,11 @@ pub(crate) fn serve_promptly() {
     }
 }
 
-/// Keeps the host's disk I/O unthrottled while macOS runs it at Darwin background, which
-/// otherwise throttles every SQLite commit a send waits on. The host's agents inherit the
-/// setting, but their own utility I/O policy is the lower and still applies to them.
-pub fn keep_disk_priority_in_background() {
-    // SAFETY: a single system call on the calling process. A failure leaves the default.
-    #[cfg(target_os = "macos")]
-    unsafe {
-        setiopolicy_np(IOPOL_TYPE_DISK, IOPOL_SCOPE_DARWIN_BG, IOPOL_IMPORTANT);
-    }
-}
-
 // From <sys/resource.h>, which the libc crate does not bind.
 #[cfg(target_os = "macos")]
 const IOPOL_TYPE_DISK: libc::c_int = 0;
 #[cfg(target_os = "macos")]
 const IOPOL_SCOPE_PROCESS: libc::c_int = 0;
-#[cfg(target_os = "macos")]
-const IOPOL_SCOPE_DARWIN_BG: libc::c_int = 2;
-#[cfg(target_os = "macos")]
-const IOPOL_IMPORTANT: libc::c_int = 1;
 #[cfg(target_os = "macos")]
 const IOPOL_UTILITY: libc::c_int = 4;
 #[cfg(target_os = "macos")]
