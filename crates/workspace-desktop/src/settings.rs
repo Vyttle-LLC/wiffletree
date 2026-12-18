@@ -336,6 +336,7 @@ impl Settings {
         // What brings the window to the front is meant for that.
         cx.observe_window_activation(window, |view, _, cx| {
             view.control.standing.begin_anew();
+            view.terminal.standing.begin_anew();
             cx.notify();
         })
         .detach();

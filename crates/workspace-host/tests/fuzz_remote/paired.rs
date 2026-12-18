@@ -295,9 +295,9 @@ const ONLY_THE_HOST: [&str; 34] = [
     "control_dismiss_note",
     "control_remove_not_allowed",
 ];
-/// What a Control device gets for a command it may give but is never let through here, from
-/// `docs/remote-protocol.md` and the Face ID for Control contract: no setup code is ever shown
-/// here, so no key is in force and no check can pass.
+/// What a Control device always gets here for a command it may give, from
+/// `docs/remote-protocol.md`, the terminal contract and the Face ID for Control contract: no setup
+/// code is ever shown here, so no key is in force and no check can pass.
 #[derive(Clone, Copy)]
 enum Expected {
     /// This error, with this code or none.
@@ -306,20 +306,58 @@ enum Expected {
     Either(&'static str, &'static str),
     /// This result, as JSON.
     Answered(&'static str),
+    /// A result this says is the one.
+    AnsweredSo(fn(&Value) -> bool),
 }
 use Expected::*;
 const NOT_SET_UP: Expected = Error(
     "Studio Mac needs Face ID for this, and this device isn't set up for it. Set it up on Studio Mac",
     Some("face_id_not_set_up"),
 );
-const REFUSED_AT_CONTROL: [(&str, Expected); 6] = [
+const NO_CODE: Expected = Error(
+    "That code no longer works. Show a new one on Studio Mac",
+    None,
+);
+const TERMINAL_IS_OFF: &str = "Terminal is off for this device. Allow it on Studio Mac";
+const TERMINAL_OFF: Expected = Error(TERMINAL_IS_OFF, None);
+/// The device alone, with Terminal off and no session.
+fn only_this_device_with_terminal_off(result: &Value) -> bool {
+    let devices = result["devices"].as_array();
+    devices.is_some_and(|devices| {
+        devices.len() == 1 && devices[0]["enabled"] == false && devices[0]["sessions"] == json!([])
+    })
+}
+const ALWAYS_AT_CONTROL: [(&str, Expected); 18] = [
     (
-        "control_enroll",
-        Error(
-            "That code no longer works. Show a new one on Studio Mac",
-            None,
+        "terminal_status",
+        Answered(
+            r#"{"enabled": false, "key_id": null, "network_allowed": false, "pending_key_id": null, "sessions": []}"#,
         ),
     ),
+    ("terminal_enroll", NO_CODE),
+    ("terminal_forget", Answered("{}")),
+    ("terminal_nonce", TERMINAL_OFF),
+    ("terminal_open", TERMINAL_OFF),
+    (
+        "terminal_attach",
+        Either(
+            "Attach with a signed nonce or a resume token",
+            TERMINAL_IS_OFF,
+        ),
+    ),
+    ("terminal_input", TERMINAL_OFF),
+    ("terminal_resize", TERMINAL_OFF),
+    ("terminal_ack", TERMINAL_OFF),
+    ("terminal_close", TERMINAL_OFF),
+    (
+        "terminal_devices",
+        AnsweredSo(only_this_device_with_terminal_off),
+    ),
+    (
+        "terminal_turn_off",
+        Error("No paired device has that id", None),
+    ),
+    ("control_enroll", NO_CODE),
     ("control_nonce", NOT_SET_UP),
     ("control_check", Answered(r#"{"face_id_needed": {}}"#)),
     ("control_resume", Answered(r#"{"face_id_needed": {}}"#)),
@@ -344,6 +382,7 @@ impl Expected {
                 answer["error"].is_null()
                     && answer["result"] == serde_json::from_str::<Value>(result).unwrap()
             }
+            AnsweredSo(is_the_one) => answer["error"].is_null() && is_the_one(&answer["result"]),
         }
     }
 }
@@ -375,9 +414,10 @@ fn allowed(tag: &str, level: AccessLevel) -> bool {
         AccessLevel::Control => !ONLY_THE_HOST.contains(&tag),
     }
 }
-/// Whether the answer is the refusal the command gets at `level`, for one that gets one always.
-fn refused_as_listed(tag: &str, level: AccessLevel, answer: &Value) -> bool {
-    let listed = (REFUSED_AT_CONTROL.iter())
+/// Whether the answer is the one the command gets at `level`, for one that gets one always, or
+/// else a refusal where the access table has one.
+fn answered_as_listed(tag: &str, level: AccessLevel, answer: &Value) -> bool {
+    let listed = (ALWAYS_AT_CONTROL.iter())
         .find(|(listed, _)| *listed == tag && level == AccessLevel::Control);
     match listed {
         Some((_, expected)) => expected.is(answer),
@@ -411,7 +451,20 @@ fn edit() -> impl Strategy<Value = Edit> {
         2 => (any::<Index>(), prop::sample::select(paths())).prop_map(|(at, path)| Edit::Path(at, path)),
         1 => any::<Index>().prop_map(Edit::Remove),
         1 => ("[a-z_]{1,12}", json_value()).prop_map(|(name, value)| Edit::Add(name, value)),
+        2 => (prop::sample::select(&OPTIONAL[..]), optional_value())
+            .prop_map(|(name, value)| Edit::Add(name.into(), value)),
         1 => changes().prop_map(Edit::Text),
+    ]
+}
+/// Fields a command may leave out, which no sample has: an attach's ways to show who it is.
+const OPTIONAL: [&str; 3] = ["nonce", "signature", "resume_token"];
+/// What such a field may hold: bytes as the host reads them, of the sizes it expects or not.
+fn optional_value() -> impl Strategy<Value = Value> {
+    prop_oneof![
+        3 => prop::sample::select(vec![16usize, 32, 64, 0, 1, 200])
+            .prop_flat_map(|size| prop::collection::vec(any::<u8>(), size))
+            .prop_map(|bytes| json!(BASE64.encode(bytes))),
+        1 => json_value(),
     ]
 }
 /// Every place in `value` but its `type`, outermost first.
@@ -611,8 +664,8 @@ fn commands(target: &str, level: AccessLevel) {
                 if versioned {
                     let tag = tag_of(&parsed.command);
                     prop_assert!(
-                        refused_as_listed(&tag, level, &answer),
-                        "{request} was not refused: {answer}"
+                        answered_as_listed(&tag, level, &answer),
+                        "{request} was not answered as listed: {answer}"
                     );
                 }
             }
@@ -669,11 +722,11 @@ fn every_command_is_allowed_or_refused_as_the_access_table_says() {
     sandbox();
     let studio = Studio::start(0);
     studio.on();
-    let refused_at_control = REFUSED_AT_CONTROL.iter().map(|(tag, _)| tag);
+    let always_at_control = ALWAYS_AT_CONTROL.iter().map(|(tag, _)| tag);
     for tag in VIEW_ONLY
         .iter()
         .chain(&ONLY_THE_HOST)
-        .chain(refused_at_control.clone())
+        .chain(always_at_control.clone())
     {
         assert!(
             samples::tags().iter().any(|t| t == tag),
@@ -685,21 +738,21 @@ fn every_command_is_allowed_or_refused_as_the_access_table_says() {
         let mut device = paired(&studio, &key, level);
         for tag in samples::tags() {
             let allowed = allowed(&tag, level);
-            // At Control, what is allowed and not always refused runs in the fuzz target.
-            let always_refused = refused_at_control.clone().any(|refused| *refused == tag);
+            // At Control, what is allowed and not always answered alike runs in the fuzz target.
+            let always_answered = always_at_control.clone().any(|listed| *listed == tag);
             let at_control = level == AccessLevel::Control;
-            if allowed && at_control && !always_refused {
+            if allowed && at_control && !always_answered {
                 continue;
             }
             let sample = samples::sample(&tag, &device.ids).unwrap();
             let answer = reply(&mut device.connection, edited(&sample, &[])).unwrap();
             let answer = answer.expect("the connection stays open");
-            // What Control is always refused, the access table allows: only its own answer counts.
-            if !(at_control && always_refused) {
+            // What Control is always answered alike, the access table allows: only that answer counts.
+            if !(at_control && always_answered) {
                 assert_eq!(!refused(&answer), allowed, "{level:?} {tag}: {answer}");
             }
             assert!(
-                refused_as_listed(&tag, level, &answer),
+                answered_as_listed(&tag, level, &answer),
                 "{level:?} {tag}: {answer}"
             );
         }

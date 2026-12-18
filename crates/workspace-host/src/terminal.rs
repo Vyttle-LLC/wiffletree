@@ -109,8 +109,8 @@ pub(crate) struct Terminals {
     pub(crate) starting: HashMap<String, Starting>,
     pub(crate) open: HashMap<String, Open>,
     pub(crate) endings: HashMap<String, Ending>,
-    /// Sessions that exited or were closed, with their device, while what they printed may still
-    /// be going out to it.
+    /// Sessions that exited or were closed, with their device, while their shell still runs or
+    /// what they printed may still be going out to it.
     going_out: Vec<(String, Session)>,
     /// By terminal id. One outlives its terminal, to learn how that ended.
     tokens: HashMap<String, Token>,
@@ -259,13 +259,13 @@ impl Terminals {
         self.work.retain(|work| !work.is_finished());
         self.work.push(work);
     }
-    /// How many terminals the device and the host have, with those starting and those whose
-    /// output is still going out.
+    /// How many terminals the device and the host have, with those starting and those that ended
+    /// whose shell still runs or whose output is still going out.
     pub(crate) fn count(&self, device: &str) -> (usize, usize) {
         let open = self.open.values().map(|open| open.device.as_str());
         let starting = self.starting.values().map(|s| s.connection.device.as_str());
         let going_out = (self.going_out.iter())
-            .filter(|(_, session)| session.has_output_left())
+            .filter(|(_, session)| session.shell_runs() || session.has_output_left())
             .map(|(device, _)| device.as_str());
         open.chain(starting)
             .chain(going_out)
@@ -307,7 +307,7 @@ impl Terminals {
     pub(crate) fn expire(&mut self, now: Duration) {
         self.tokens.retain(|_, token| now < token.until);
         self.endings.retain(|_, ending| now < ending.until);
-        self.going_out.retain(|(_, session)| session.is_going_out());
+        (self.going_out).retain(|(_, session)| session.shell_runs() || session.is_going_out());
     }
     /// The connections that had their time to pass on what they hold, and hold it still.
     pub(crate) fn still_holding(&self) -> Vec<u64> {

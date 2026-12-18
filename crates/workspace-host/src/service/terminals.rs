@@ -908,7 +908,8 @@ impl Actor {
     }
 
     /// A removed device's keys, exemption and level went with it, whatever became of them before.
-    /// What is of Control's is looked for: the row may be gone without it, and come back to it.
+    /// The keys and the exemption are looked for: the row may be gone without them, and come back
+    /// to them.
     pub(super) fn saved_with_row(&mut self, device: &str) {
         for (table, change) in [
             (
@@ -924,7 +925,9 @@ impl Actor {
                 self.saved(change, true);
             }
         }
-        self.saved(Unsaved::Key(device.into()), true);
+        if matches!(self.host.terminal_key_row(device), Ok(None)) {
+            self.saved(Unsaved::Key(device.into()), true);
+        }
         self.saved(Unsaved::Level(device.into()), true);
     }
 
@@ -1063,9 +1066,12 @@ impl Actor {
         ended: bool,
     ) -> (bool, Result<()>) {
         let forgotten = self.host.forget_terminal_key(device);
-        // Text that names no device the store has would only be one more thing to refuse. One
-        // whose key could not be forgotten is off all the same.
-        let unsaved = forgotten.is_err() && !matches!(self.host.device(device), Ok(None));
+        // Text that names nothing the store has would only be one more thing to refuse. A key
+        // without its device's row counts again once the row is back. One whose key could not
+        // be forgotten is off all the same.
+        let named = !matches!(self.host.device(device), Ok(None))
+            || !matches!(self.host.terminal_key_row(device), Ok(None));
+        let unsaved = forgotten.is_err() && named;
         if forgotten.is_ok() || unsaved {
             self.saved(Unsaved::Key(device.into()), forgotten.is_ok());
         }

@@ -95,6 +95,8 @@ struct Shared {
     shell: ShellSession,
     state: Mutex<State>,
     changed: Condvar,
+    /// The shell has exited and was reaped.
+    exited: AtomicBool,
 }
 impl Shared {
     fn state(&self) -> MutexGuard<'_, State> {
@@ -178,6 +180,7 @@ impl Session {
                 ended: None,
             }),
             changed: Condvar::new(),
+            exited: AtomicBool::new(false),
         });
         for work in [read, write, resize] {
             let shared = shared.clone();
@@ -366,6 +369,11 @@ impl Session {
         self.senders.iter().any(Sender::is_going_out)
     }
 
+    /// Whether its shell still runs, as one being ended may for a while.
+    pub(crate) fn shell_runs(&self) -> bool {
+        !self.shared.exited.load(Ordering::SeqCst)
+    }
+
     /// Whether output of it, ended or not, has still to leave the host.
     pub(crate) fn has_output_left(&self) -> bool {
         let state = self.shared.state();
@@ -458,6 +466,7 @@ fn resize(shared: &Shared) {
 fn wait_for_exit(shared: &Shared) -> Option<i32> {
     use std::os::unix::process::ExitStatusExt as _;
     let status = shared.shell.wait().ok();
+    shared.exited.store(true, Ordering::SeqCst);
     let state = shared.state();
     let _ = (shared.changed).wait_timeout_while(state, LAST_OUTPUT, |state| {
         !state.read_all && state.ended.is_none()

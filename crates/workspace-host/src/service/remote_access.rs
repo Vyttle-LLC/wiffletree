@@ -225,9 +225,9 @@ impl Actor {
                     let signed = pairing::verify(&stored.public_key, &signed, &signature);
                     signed.then(|| self.terminals.level_of(&stored))
                 });
+                // Clients are told once the connection has signed in.
                 if level.is_some() {
                     let _ = self.host.device_connected(&device, now());
-                    self.state_changed();
                 }
                 let _ = reply.try_send(level);
                 None

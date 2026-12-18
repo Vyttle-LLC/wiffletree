@@ -12181,7 +12181,11 @@ echo '{"type":"result","subtype":"success","is_error":false,"result":"SECRET REP
         actor.terminals.retry = Instant::now();
         actor.signal(false);
         let history = actor.host.terminal_history(now()).unwrap().changes;
-        assert_eq!(history.len(), 3 + terminal::MAX_RECORDS + 1);
+        let written = 3 + terminal::MAX_RECORDS + 1;
+        assert_eq!(
+            history.len(),
+            written.min(terminal::store::HISTORY_ROWS as usize)
+        );
         let lost: Vec<_> = (history.iter())
             .filter(|change| change.kind == NotRecorded)
             .map(|change| change.more)
@@ -12424,7 +12428,7 @@ echo '{"type":"result","subtype":"success","is_error":false,"result":"SECRET REP
     }
 
     #[test]
-    fn a_device_removed_leaves_nothing_unsaved_though_its_key_was_not_forgotten() {
+    fn a_removed_devices_key_stays_denied_until_its_deletion_is_saved() {
         let home = tempfile::tempdir().unwrap();
         let (mut actor, phone, _) = allowed_phone(home.path());
         let level = terminal::Unsaved::Level(phone.device.clone());
@@ -12437,7 +12441,61 @@ echo '{"type":"result","subtype":"success","is_error":false,"result":"SECRET REP
         let device_id = phone.device.clone();
         let removed = actor.remote_access(&Command::RemoveDevice { device_id });
         assert!(removed.is_ok(), "{removed:?}");
-        assert!(actor.terminals.unsaved.is_empty());
+        let key = terminal::Unsaved::Key(phone.device.clone());
+        assert!(actor.terminals.unsaved.iter().eq([&key]));
+    }
+
+    /// Whichever of the device's row and its key goes first, and whoever takes the row, the key
+    /// counts again only once its own deletion is saved.
+    #[test]
+    fn a_device_removed_beside_its_row_keeps_its_key_denied() {
+        for row_first in [false, true] {
+            let home = tempfile::tempdir().unwrap();
+            let (mut actor, phone, _) = allowed_phone(home.path());
+            let store = Connection::open(home.path().join(STORE_FILE)).unwrap();
+            let refuse = "CREATE TRIGGER no_keys BEFORE DELETE ON terminal_keys
+                          BEGIN SELECT RAISE(ABORT, 'no'); END;
+                          CREATE TRIGGER no_devices BEFORE DELETE ON devices
+                          BEGIN SELECT RAISE(ABORT, 'no'); END;";
+            store.execute_batch(refuse).unwrap();
+            // Past the trigger and the cascade, so the key stays.
+            let take_row = "PRAGMA foreign_keys = OFF; DROP TRIGGER no_devices;
+                            CREATE TABLE kept_devices AS
+                            SELECT * FROM devices WHERE name = 'iPhone';
+                            DELETE FROM devices WHERE name = 'iPhone';";
+            if row_first {
+                store.execute_batch(take_row).unwrap();
+            }
+            let device_id = phone.device.clone();
+            let removed = actor.remote_access(&Command::RemoveDevice { device_id });
+            assert!(removed.is_err());
+            if !row_first {
+                store.execute_batch(take_row).unwrap();
+            }
+            actor.terminals.retry = Instant::now();
+            actor.save_terminals();
+            store
+                .execute_batch("INSERT INTO devices SELECT * FROM kept_devices")
+                .unwrap();
+            assert!(
+                actor.terminals.denies(&phone.device),
+                "row first: {row_first}"
+            );
+            let nonce = terminal_command(&mut actor, &phone, Command::TerminalNonce);
+            assert!(nonce.unwrap().is_err(), "row first: {row_first}");
+
+            store.execute_batch("DROP TRIGGER no_keys").unwrap();
+            actor.terminals.retry = Instant::now();
+            actor.save_terminals();
+            assert!(
+                !actor.terminals.denies(&phone.device),
+                "row first: {row_first}"
+            );
+            let left: i64 = store
+                .query_row("SELECT count(*) FROM terminal_keys", [], |row| row.get(0))
+                .unwrap();
+            assert_eq!(left, 0, "row first: {row_first}");
+        }
     }
 
     #[test]

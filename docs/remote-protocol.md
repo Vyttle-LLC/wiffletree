@@ -29,7 +29,7 @@ Binary values are standard base64 with padding in JSON, unless this page says he
 - Each message is one JSON value in one text frame. Binary frames are ignored.
 - A message from the device is at most 256 KiB, as a line on the host's socket is. A longer one closes the connection. Messages from the host have no such bound: a `read_file` reply carries up to 50 MB as base64, so accept at least 70 MiB.
 - Each step before `Hello` must end within 30 seconds, and so must `Hello` after the challenge.
-- The host bounds what one peer holds. A connection over its peer's share takes the place of that peer's oldest, and one that finds every place taken takes that of the oldest of the peer holding most; a peer is an address before the challenge and a device after it. Age counts from when a connection was accepted, so one that has just passed the challenge may itself be the oldest. A new connection is refused only while too many are ending. A connection refused, or closed to make room, may be tried again. Before the challenge this protection is only partial for devices that share an address: one may be turned away, and trying again may not be enough. A request whose answer does not fit beside the replies the device has not collected answers "Too much is waiting to be read on this connection for this answer. Read it, then ask again." `read_file`, `resolve_paths` and `list_folder` are answered one at a time across a device's connections, each once the replies before it are mostly collected. One that takes longer than 30 seconds goes on, and the next no longer waits for it. A bounded number wait, and more answer "Many file requests from this device are waiting. Ask again in a moment." Other requests are answered meanwhile. A device that stops collecting a large reply is disconnected.
+- The host bounds what one peer holds. A connection over its peer's share takes the place of that peer's oldest, and one that finds every place taken takes that of the oldest of the peer holding most; a peer is an address before the challenge and a device after it. Age counts from when a connection was accepted, so one that has just passed the challenge may itself be the oldest. A new connection is refused only while too many are ending. A connection refused, or closed to make room, may be tried again. Before the challenge this protection is only partial for devices that share an address: one may be turned away, and trying again may not be enough. A request whose answer does not fit beside the replies the device has not collected answers "Too much is waiting to be read on this connection for this answer. Read it, then ask again." `read_file`, `resolve_paths` and `list_folder` are answered one at a time across a device's connections, each once the replies before it are mostly collected. One that takes longer than 30 seconds goes on, and the next no longer waits for it. A bounded number wait, and more answer "Many file requests from this device are waiting. Ask again in a moment.", as does one whose replies before it are still not collected after 30 seconds. Other requests are answered meanwhile. A device that stops collecting a large reply is disconnected.
 - The host answers WebSocket pings. To tell a quiet host from one that is gone, send the `ping` command, which the connection answers without waiting for the host's work.
 
 ## Pairing
@@ -214,7 +214,7 @@ A Control device can use a shell on the host, as the user the host runs as, once
 - Every command gets a reply. `cols` and `rows` are 1 to 1000. Offsets and sequence numbers are below 2^53.
 - Unasked messages are top-level objects beside `event`, `{"terminal_output": {…}}` and `{"terminal_closed": {…}}`, and go only to the attached connection, subscribed or not.
 - Deadlines are on a clock that counts time asleep and that setting the wall clock does not move: `CLOCK_MONOTONIC_RAW` on macOS, `CLOCK_BOOTTIME` on Linux. They are checked when a command comes, and once a second besides.
-- A device is the one that signed the challenge on its connection. Being shown as connected decides nothing: that mark is set before the signature is checked.
+- A device is the one that signed the challenge on its connection. Being shown as connected decides nothing: a device is shown as connected only once it has signed in on a connection, and a lost link is noticed by TCP keepalive within about a minute.
 
 ### Setting up
 
@@ -294,7 +294,7 @@ Terminals work only from the IPv4 networks listed at the host, in CIDR form; wit
 
 ### What the host keeps
 
-Each device's public key, the networks, and for each session its device, when it opened and closed, how it ended and how many bytes went each way. Also each change to who may use a terminal and from where, and each stop, with the id and name of its device or the network, and of the device that did it, and the Inbox notes until they are dismissed, with those devices' names. The history and the notes stay when a device is removed, the history for 30 days, a session's counted from when it closed. Names in them, in terminal replies and in refusals are without control and bidirectional characters, with the first 8 characters of the device's id as `short_id` beside them at the host; the name kept, and pairing's transcript, stay as given. Never what was typed or shown, and never a nonce, token, secret or signature: these are in no event, snapshot, log or error.
+Each device's public key, the networks, and for each session its device, when it opened and closed, how it ended and how many bytes went each way. Also each change to who may use a terminal and from where, and each stop, with the id and name of its device or the network, and of the device that did it, and the Inbox notes until they are dismissed, with those devices' names. The history and the notes stay when a device is removed, the history for 30 days, a session's counted from when it closed, and at most the newest 1,000 sessions and 1,000 changes, besides the sessions still open. Names in them, in terminal replies and in refusals are without control and bidirectional characters, with the first 8 characters of the device's id as `short_id` beside them at the host; the name kept, and pairing's transcript, stay as given. Never what was typed or shown, and never a nonce, token, secret or signature: these are in no event, snapshot, log or error.
 
 ### What counts as allowed
 
@@ -310,6 +310,7 @@ It stops a row written or copied into the store. It does not stop a program runn
 
 - drives the app's window;
 - reads the Keychain item, or plants it before the host first makes it;
+- overwrites or deletes the Keychain item, which makes every key and network count as absent;
 - runs the genuine host program at the same folder with a credential of its own;
 - changes a device's level in the store (a pairing key swapped there for a sign-in signs no one in: see [The challenge](#the-challenge));
 - undoes deletions with database triggers;

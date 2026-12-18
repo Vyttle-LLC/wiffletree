@@ -5,8 +5,12 @@
 use super::remote_access::{PhoneQr, Run, secret_qr, steps, time_left};
 use super::*;
 use crate::device_name::ShownName;
+use crate::standing::Standing;
 use crate::terminal_words::{self, AllowFailed, Asks, Column, HistoryRow};
-use gpui_component::{button::ButtonVariants, switch::Switch};
+use gpui_component::{
+    button::{Button, ButtonVariants},
+    switch::Switch,
+};
 use std::collections::{HashMap, HashSet};
 
 /// How far the host's two readings of one code's end may be apart, in milliseconds.
@@ -20,6 +24,9 @@ pub(super) const EXPLANATION: &str = "Terminal lets a device type into a shell h
 pub(super) struct TerminalForm {
     /// The code shown and the device it is for. Never logged, copied or kept.
     qr: Option<(String, PhoneQr)>,
+    /// The device whose code this page stopped showing, and when that code ends, until the host
+    /// is asked to close it.
+    unseen: Option<(String, i64)>,
     /// The device whose code is on its way.
     opening: Option<String>,
     /// The key of the request each device's card shows. Allow names this one, whatever has come
@@ -27,6 +34,8 @@ pub(super) struct TerminalForm {
     shown: HashMap<String, String>,
     /// The device whose request is being answered.
     answering: Option<String>,
+    /// Where each Allow has stood.
+    pub(super) standing: Standing,
     /// The devices whose code was closed since remote access went off.
     closed_off: HashSet<String>,
     error: Option<String>,
@@ -226,6 +235,7 @@ impl Settings {
         if let Some(devices) = &devices {
             keep_shown(&mut self.terminal.shown, devices);
         }
+        let in_reach = devices.is_some();
         let devices = devices.unwrap_or_default();
         let of = |id: &str| {
             let device = devices.iter().find(|device| device.device_id == id)?;
@@ -237,8 +247,18 @@ impl Settings {
                 card_of(setup, Some(qr.expires_at), None, ui::now()) == Some(Card::Code)
             })
         });
-        if !keeps {
-            form.qr = None;
+        if !keeps && let Some((device, qr)) = form.qr.take() {
+            form.unseen = Some((device, qr.expires_at));
+        }
+        // Once the host is in reach again, a code no longer shown, such as for a connection that
+        // was lost, stops working. One that a request was scanned from goes on waiting.
+        if in_reach
+            && let Some((device, expires_at)) = form.unseen.take()
+            && of(&device).is_some_and(|setup| {
+                card_of(setup, Some(expires_at), None, ui::now()) == Some(Card::Code)
+            })
+        {
+            terminal_access::ask_access(ask::terminal_enroll_close(device), cx, |_, _| {});
         }
         self.close_codes_while_off(cx);
         cx.notify();
@@ -435,10 +455,11 @@ impl Settings {
                     let listed = |listed: &TerminalAccessDevice| {
                         listed.device_id == device && listed.key_id.as_ref() == Some(&key)
                     };
-                    match (access.devices.iter().any(listed), lost) {
-                        (true, _) => AllowFailed::Allowed,
-                        (false, true) => AllowFailed::NotListed,
-                        (false, false) => AllowFailed::Refused,
+                    // A key listed though the host answered was in force before.
+                    match (lost, access.devices.iter().any(listed)) {
+                        (false, _) => AllowFailed::Refused,
+                        (true, true) => AllowFailed::Allowed,
+                        (true, false) => AllowFailed::NotListed,
                     }
                 }
                 Err(_) => AllowFailed::Unknown,
@@ -609,6 +630,7 @@ impl Settings {
         p: Palette,
         cx: &mut Context<Self>,
     ) -> Vec<Div> {
+        self.terminal.standing.next_frame();
         let access = terminal_access::access(cx).filter(|_| !self.remote_is_off());
         let Some(access) = access.cloned() else {
             return vec![];
@@ -720,26 +742,30 @@ impl Settings {
         let name = shown_name(device);
         let asks = terminal_access::asks(request, cx);
         let answering = self.terminal.answering.is_some();
-        let answer =
-            |id: &str, label: String, allow: bool| {
-                let (device, key) = (device.device_id.clone(), request.key_id.clone());
-                device_button(id, &device)
-                    .label(label)
-                    .disabled(answering)
-                    .on_click(cx.listener(move |view, _, _, cx| {
-                        view.answer_request(&device, allow, &key, cx)
-                    }))
-            };
         // Without terminals the request can only be cleared.
         let on = terminal_access::on(cx);
         let allow = asks.allow().filter(|_| on).map(|(label, enabled)| {
-            let allow = answer("allow-terminal", label, true);
-            match enabled {
-                true => allow.primary(),
-                false => allow.disabled(true),
-            }
+            let (device, key) = (device.device_id.clone(), request.key_id.clone());
+            let shown = move |allow: Button| match enabled {
+                true => allow.label(label).disabled(answering).primary(),
+                false => allow.label(label).disabled(true),
+            };
+            self.standing_allow(
+                format!("allow-terminal-{device}"),
+                format!("{device} {key}"),
+                |view| &view.terminal.standing,
+                shown,
+                move |view, cx| view.answer_request(&device, true, &key, cx),
+                cx,
+            )
         });
-        let decline = answer("decline-terminal", "Decline".into(), false);
+        let (device_id, key) = (device.device_id.clone(), request.key_id.clone());
+        let decline = device_button("decline-terminal", &device_id)
+            .label("Decline")
+            .disabled(answering)
+            .on_click(
+                cx.listener(move |view, _, _, cx| view.answer_request(&device_id, false, &key, cx)),
+            );
         let decline = match allow {
             Some(_) => decline,
             None => decline.primary(),
@@ -1228,6 +1254,22 @@ mod tests {
         assert_eq!(column(&mac, AccessLevel::Control), Column::NotSetUp);
     }
 
+    /// The key it asks for is in force already, from before: this Allow did nothing.
+    #[gpui::test]
+    fn a_refused_allow_of_a_key_in_force_says_nothing_was_allowed(cx: &mut TestAppContext) {
+        let (mac, home) = (Mac::start(), tempfile::tempdir().unwrap());
+        let (phone, view, cx) = waiting_page(&mac, home.path(), cx);
+        settle(&mac, &view, cx);
+        click_allow(&phone, cx);
+        until("it to be allowed", cx, |_| mac.keys_stored() == 1);
+        let mut phone = phone;
+        phone.offer(&mac);
+        let (device, key) = (phone.device.id(), phone.face.id());
+        answer(&view, &device, &key, cx);
+        let early = "Nothing was allowed. This request only just came. Check what the device says, then allow it.";
+        assert_eq!(refused(&view, cx).as_deref(), Some(early));
+    }
+
     /// Has the host take Allow, or never get it, and the connection drop before it answers.
     fn lose_allow(
         mac: &Mac,
@@ -1292,7 +1334,7 @@ mod tests {
             refused(&view, cx).as_ref() == Some(&said)
         });
         await_card("terminal-request", cx);
-        click(named("allow-terminal", &phone), cx);
+        click_allow(&phone, cx);
         until("it to be allowed", cx, |_| mac.keys_stored() == 1);
     }
 
@@ -1526,7 +1568,7 @@ mod tests {
         cx.update(|_, cx| assert_eq!(view.read(cx).terminal.answering, None));
         assert_eq!(refused(&view, cx), None, "nothing was sent");
         settle(&mac, &view, cx);
-        click(named("allow-terminal", &phone), cx);
+        click_allow(&phone, cx);
         until("the switch", cx, |_| {
             column(&mac, AccessLevel::Control) != Column::NotSetUp
         });
@@ -1564,6 +1606,18 @@ mod tests {
     fn named(start: &str, phone: &Phone) -> &'static str {
         format!("{start}-{}", phone.device.id()).leak()
     }
+    /// Lets Allow stand for as long as it waits before it takes a press.
+    fn let_stand(cx: &mut VisualTestContext) {
+        draw(cx);
+        cx.executor()
+            .advance_clock(std::time::Duration::from_secs(2));
+        cx.run_until_parked();
+        draw(cx);
+    }
+    fn click_allow(phone: &Phone, cx: &mut VisualTestContext) {
+        let_stand(cx);
+        click(named("allow-terminal", phone), cx);
+    }
     /// Clicks the switch, which is at the top left of its cell.
     fn click_switch(phone: &Phone, cx: &mut VisualTestContext) {
         draw(cx);
@@ -1591,7 +1645,7 @@ mod tests {
         await_card("terminal-request", cx);
         assert!(!shows("terminal-code", cx));
         settle(&mac, &view, cx);
-        click(named("allow-terminal", &phone), cx);
+        click_allow(&phone, cx);
         let on = Column::On {
             key: crate::terminal_words::short_key(&phone.face.id()),
         };
@@ -1600,6 +1654,23 @@ mod tests {
         });
         until("the card to go", cx, |cx| !shows("terminal-request", cx));
         cx.update(|_, cx| assert_eq!(view.read(cx).terminal.error, None));
+    }
+
+    #[gpui::test]
+    fn a_code_this_page_can_no_longer_show_stops_working(cx: &mut TestAppContext) {
+        let (mac, home) = (Mac::start(), tempfile::tempdir().unwrap());
+        let phone = mac.paired("iPhone");
+        let (_, cx) = settings(&mac, home.path(), cx);
+        click_switch(&phone, cx);
+        click(named("set-up-terminal", &phone), cx);
+        await_card("terminal-code", cx);
+        assert!(mac.ask(ask::terminal_access()).devices[0].setup.is_some());
+        mac.cut();
+        until("the code to be closed", cx, |_| {
+            let access = mac.try_ask(ask::terminal_access());
+            access.is_ok_and(|access| access.devices[0].setup.is_none())
+        });
+        assert!(!shows("terminal-code", cx));
     }
 
     #[gpui::test]
@@ -1647,7 +1718,7 @@ mod tests {
         assert!(show.right() < allow.left(), "a click where Allow was");
         click(named("show-replaced", &phone), cx);
         settle(&mac, &view, cx);
-        click(named("allow-terminal", &phone), cx);
+        click_allow(&phone, cx);
         until("the new key", cx, |_| {
             let devices = mac.ask(ask::terminal_access()).devices;
             devices[0].key_id == Some(phone.face.id())
@@ -2030,6 +2101,7 @@ mod tests {
         mac.settle();
         view.update(cx, |view, cx| view.tick_terminal(cx));
         await_card("terminal-question", cx);
+        let_stand(cx);
         // Drawn again between the press and the release, as the countdown does each second.
         let allow = cx
             .debug_bounds(of("allow-terminal", &second))
@@ -2047,6 +2119,80 @@ mod tests {
         assert!(waiting(&first));
         let devices = mac.ask(ask::terminal_access()).devices;
         assert_eq!(devices.iter().filter(|d| d.enabled).count(), 1);
+    }
+
+    /// The lower card's Allow comes to where the upper one's was, and takes no press until it has
+    /// stood there.
+    #[gpui::test]
+    fn presses_meant_for_one_allow_allow_nothing_else(cx: &mut TestAppContext) {
+        use gpui::{MouseButton, MouseDownEvent, MouseUpEvent};
+        let press = |at, click_count, cx: &mut VisualTestContext| {
+            let (button, modifiers) = (MouseButton::Left, gpui::Modifiers::default());
+            cx.simulate_event(MouseDownEvent {
+                button,
+                position: at,
+                modifiers,
+                click_count,
+                first_mouse: false,
+            });
+            cx.simulate_event(MouseUpEvent {
+                button,
+                position: at,
+                modifiers,
+                click_count,
+            });
+            cx.run_until_parked();
+            draw(cx);
+        };
+        let (mac, home) = (Mac::start(), tempfile::tempdir().unwrap());
+        let mut phones = [mac.paired("iPhone"), mac.paired("iPad")];
+        let (view, cx) = settings(&mac, home.path(), cx);
+        for phone in &mut phones {
+            phone.offer(&mac);
+        }
+        for phone in &phones {
+            await_card(named("allow-terminal", phone), cx);
+        }
+        mac.settle();
+        view.update(cx, |view, cx| view.tick_terminal(cx));
+        until("both questions", cx, |cx| {
+            draw(cx);
+            cx.debug_bounds("terminal-question").is_some()
+        });
+        let_stand(cx);
+        let place = |phone, cx: &mut VisualTestContext| {
+            draw(cx);
+            cx.debug_bounds(named("allow-terminal", phone))
+                .map(|bounds| bounds.center())
+        };
+        let [upper, lower] = {
+            let [a, b] = &phones;
+            match place(a, cx).unwrap().y < place(b, cx).unwrap().y {
+                true => [a, b],
+                false => [b, a],
+            }
+        };
+        let at = place(upper, cx).unwrap();
+        press(at, 1, cx);
+        let allowed = || {
+            let devices = mac.ask(ask::terminal_access()).devices;
+            devices.iter().filter(|d| d.enabled).count()
+        };
+        until("the upper to be allowed", cx, |_| allowed() == 1);
+        until("the lower to come up", cx, |cx| {
+            place(lower, cx) == Some(at)
+        });
+        press(at, 2, cx);
+        press(at, 1, cx);
+        cx.executor()
+            .advance_clock(std::time::Duration::from_millis(1900));
+        press(at, 1, cx);
+        assert_eq!(allowed(), 1, "only the upper");
+        let_stand(cx);
+        press(at, 1, cx);
+        until("the lower to be allowed once it has stood", cx, |_| {
+            allowed() == 2
+        });
     }
 
     #[gpui::test]
