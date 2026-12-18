@@ -69,6 +69,17 @@ impl Shared {
     pub(super) fn runtime(&self, session_id: &str) -> Option<&SessionRuntime> {
         self.index.as_ref()?.runtime(session_id)
     }
+    /// What archiving a project's coordinator asks first, naming the open children archived
+    /// with it; none for any other session or a project without open children.
+    pub(super) fn archive_confirmation(&self, session_id: &str) -> Option<(String, String)> {
+        let session = self.session(session_id)?;
+        if session.role != Role::ProjectOrchestrator {
+            return None;
+        }
+        let snapshot = self.snapshot()?;
+        let project = (snapshot.projects.iter()).find(|p| p.id == session.project_id)?;
+        filing::archive_confirmation(snapshot, project)
+    }
     pub(super) fn selected_role(&self) -> Role {
         self.selected_session()
             .map_or(Role::ProjectOrchestrator, |s| s.role)
@@ -353,6 +364,37 @@ pub(super) trait Requests: Sized + 'static {
         _cx: &mut Context<Self>,
     ) {
     }
+    /// Archives or restores a session like `set_archived`, first asking with `confirmation`,
+    /// from `Shared::archive_confirmation`, when archiving takes child projects with it.
+    fn archive_or_restore(
+        &mut self,
+        session_id: String,
+        archived: bool,
+        confirmation: Option<(String, String)>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) where
+        Self: EventEmitter<Intent>,
+    {
+        let Some((title, line)) = confirmation.filter(|_| archived) else {
+            return self.set_archived(session_id, archived, window, cx);
+        };
+        let weak = cx.weak_entity();
+        window.show_alert_dialog(cx, move |dialog, _, _| {
+            let (weak, session_id) = (weak.clone(), session_id.clone());
+            dialog
+                .title(title.clone())
+                .confirm()
+                .ok_text("Archive")
+                .child(line.clone())
+                .on_ok(move |_, window, cx| {
+                    let _ = weak.update(cx, |view, cx| {
+                        view.set_archived(session_id.clone(), true, window, cx)
+                    });
+                    true
+                })
+        });
+    }
     /// Archives or restores a session, and says which were.
     fn set_archived(
         &mut self,
@@ -363,13 +405,15 @@ pub(super) trait Requests: Sized + 'static {
     ) where
         Self: EventEmitter<Intent>,
     {
-        // A project's terminals end with it, so it asks about them first.
-        let project = archived
-            .then(|| crate::terminal::project_of(&session_id, cx))
-            .flatten();
-        let Some(project) = project else {
-            return self.set_archived_now(session_id, archived, window, cx);
+        // A project's terminals end with it, and its open children's with them, so it asks
+        // about them first.
+        let projects = match archived {
+            true => crate::terminal::projects_of(&session_id, cx),
+            false => vec![],
         };
+        if projects.is_empty() {
+            return self.set_archived_now(session_id, archived, window, cx);
+        }
         let (weak, window) = (cx.weak_entity(), window.window_handle());
         let archive = move |cx: &mut App| {
             let _ = window.update(cx, |_, window, cx| {
@@ -378,7 +422,7 @@ pub(super) trait Requests: Sized + 'static {
                 })
             });
         };
-        let ending = crate::terminal::Ending::Archive(project);
+        let ending = crate::terminal::Ending::Archive(projects);
         crate::terminal::ask_before(ending, cx, |_| {}, archive);
     }
     fn set_archived_now(
@@ -511,7 +555,8 @@ pub(super) trait Requests: Sized + 'static {
 }
 
 /// The body of the dialog that asks before archiving discards uncommitted work: what is lost,
-/// what is kept, and each ticket with its repository and changed files.
+/// what is kept, and each ticket, after its child project's name when it has one, with its
+/// repository and changed files.
 fn discard_question(tickets: &[UncommittedWork], p: Palette) -> Div {
     let mut list = div()
         .flex()
@@ -540,7 +585,10 @@ fn discard_question(tickets: &[UncommittedWork], p: Palette) -> Div {
                         .overflow_hidden()
                         .text_ellipsis()
                         .whitespace_nowrap()
-                        .child(ticket.title.clone()),
+                        .child(match &ticket.child_project {
+                            Some(project) => format!("{project}: {}", ticket.title),
+                            None => ticket.title.clone(),
+                        }),
                 )
                 .child(
                     div()

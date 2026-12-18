@@ -2056,6 +2056,7 @@ impl Sidebar {
                 let weak = cx.weak_entity();
                 // Only the selected row has a menu, so Move under… is worked out once a render.
                 let filing = self.filing(&project_id);
+                let confirmation = self.shared.archive_confirmation(&archive_id);
                 d.child(
                     button(SharedString::from(format!("project-actions-{project_id}")))
                         .ghost()
@@ -2069,6 +2070,7 @@ impl Sidebar {
                             let add_ticket = weak.clone();
                             let archive = weak.clone();
                             let archive_id = archive_id.clone();
+                            let confirmation = confirmation.clone();
                             let filed = weak.clone();
                             let filing = filing.clone();
                             let (evaluators, evaluators_project) =
@@ -2133,7 +2135,13 @@ impl Sidebar {
                                 .icon(icon("archive"))
                                 .on_click(move |_, window, cx| {
                                     let _ = archive.update(cx, |view, cx| {
-                                        view.set_archived(archive_id.clone(), !archived, window, cx)
+                                        view.archive_or_restore(
+                                            archive_id.clone(),
+                                            !archived,
+                                            confirmation.clone(),
+                                            window,
+                                            cx,
+                                        )
                                     });
                                 }),
                             )

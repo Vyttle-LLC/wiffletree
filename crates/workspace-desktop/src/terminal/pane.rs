@@ -378,15 +378,31 @@ impl Pane {
         }
     }
 
-    /// The project of a session that leads one with tabs.
-    pub(super) fn project_of(&self, session: &str) -> Option<String> {
-        let session = self.shown.index.as_ref()?.session(session)?;
-        let leads = session.role == Role::ProjectOrchestrator;
-        let has_tabs = self
-            .tabs
-            .iter()
-            .any(|tab| tab.project == session.project_id);
-        (leads && has_tabs).then(|| session.project_id.clone())
+    /// The projects with tabs that archiving a session takes out of sight: the project it leads
+    /// and, for a parent, its open children, which are archived with it.
+    pub(super) fn projects_of(&self, session: &str) -> Vec<String> {
+        let Some(index) = self.shown.index.as_ref() else {
+            return vec![];
+        };
+        let Some(session) = index.session(session) else {
+            return vec![];
+        };
+        if session.role != Role::ProjectOrchestrator {
+            return vec![];
+        }
+        let snapshot = index.snapshot();
+        let open = |project: &str| {
+            (snapshot.sessions.iter()).any(|s| {
+                s.project_id == project && s.role == Role::ProjectOrchestrator && !s.archived
+            })
+        };
+        let children = (snapshot.child_projects(&session.project_id))
+            .filter(|child| open(&child.id))
+            .map(|child| child.id.clone());
+        std::iter::once(session.project_id.clone())
+            .chain(children)
+            .filter(|project| self.tabs.iter().any(|tab| tab.project == *project))
+            .collect()
     }
 
     pub(crate) fn is_open(&self) -> bool {
@@ -888,11 +904,11 @@ impl Pane {
         .detach();
     }
 
-    /// The shells of a project's tabs, or of all of them, with the names of their tabs.
-    pub(super) fn shells_of(&self, project: Option<&str>) -> Vec<(Arc<dyn Shell>, String)> {
+    /// The shells of these projects' tabs, or of all of them, with the names of their tabs.
+    pub(super) fn shells_of(&self, projects: Option<&[String]>) -> Vec<(Arc<dyn Shell>, String)> {
         let shell = |tab: &Tab| Some((tab.session()?.shell(), tab.place.name.clone()));
         (self.tabs.iter())
-            .filter(|tab| project.is_none_or(|project| tab.project == project))
+            .filter(|tab| projects.is_none_or(|projects| projects.contains(&tab.project)))
             .filter_map(shell)
             .collect()
     }

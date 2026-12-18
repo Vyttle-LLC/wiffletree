@@ -227,6 +227,7 @@ impl Host {
                     title: ticket.title.clone(),
                     repository: self.ticket_repository(ticket)?.name,
                     changed_files,
+                    child_project: None,
                 });
             }
         }
@@ -677,6 +678,18 @@ impl UncommittedRefusal {
         Self {
             tickets: work,
             reasons,
+        }
+    }
+    /// Names the child project of each ticket `child_projects` lists by id, in its line too.
+    pub(crate) fn name_child_projects(
+        &mut self,
+        child_projects: &std::collections::BTreeMap<String, String>,
+    ) {
+        for (work, reason) in self.tickets.iter_mut().zip(&mut self.reasons) {
+            if let Some(name) = child_projects.get(&work.ticket_id) {
+                *reason = format!("child project \"{name}\": {reason}");
+                work.child_project = Some(name.clone());
+            }
         }
     }
 }

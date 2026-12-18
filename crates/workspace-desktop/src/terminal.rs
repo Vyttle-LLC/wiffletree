@@ -148,9 +148,9 @@ pub(crate) fn view(pane: Entity<Pane>) -> impl IntoElement {
     pane.cached(crate::ui::full())
 }
 
-/// The project that archiving a session takes out of sight, when terminals are open in it.
-pub(crate) fn project_of(session: &str, cx: &App) -> Option<String> {
-    pane(cx)?.read(cx).project_of(session)
+/// The projects that archiving a session takes out of sight and that have terminals open.
+pub(crate) fn projects_of(session: &str, cx: &App) -> Vec<String> {
+    pane(cx).map_or_else(Vec::new, |pane| pane.read(cx).projects_of(session))
 }
 
 /// Whether the window shows This Mac, the only one whose folders are here.
@@ -234,8 +234,9 @@ pub(crate) enum Ending {
     Quit,
     Update,
     CloseWindow,
-    /// Archiving this project, which ends its shells alone.
-    Archive(String),
+    /// Archiving these projects, a parent with the open children archived with it, which ends
+    /// their shells alone.
+    Archive(Vec<String>),
 }
 
 impl Ending {
@@ -300,11 +301,11 @@ pub(crate) fn ask_before(
     cancelled: impl FnOnce(&mut App) + 'static,
     then: impl FnOnce(&mut App) + 'static,
 ) {
-    let project = match &ending {
-        Ending::Archive(project) => Some(project.clone()),
+    let projects = match &ending {
+        Ending::Archive(projects) => Some(projects.clone()),
         _ => None,
     };
-    let shells = pane(cx).map(|pane| pane.read(cx).shells_of(project.as_deref()));
+    let shells = pane(cx).map(|pane| pane.read(cx).shells_of(projects.as_deref()));
     let shells = shells.unwrap_or_default();
     if shells.is_empty() {
         return cx.defer(then);

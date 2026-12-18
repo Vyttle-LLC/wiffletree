@@ -1,5 +1,6 @@
 //! Parent projects: the link and its rules, children made by `create_project`, messages and
-//! reports between parent and child coordinators, the close guard and Space moves.
+//! reports between parent and child coordinators, archiving a parent with its children and Space
+//! moves.
 use serde_json::{Value, json};
 use workspace_core::*;
 use workspace_host::Host;
@@ -371,38 +372,71 @@ fn workspace_context_names_the_parent_and_lists_the_children() {
 }
 
 #[test]
-fn a_parent_stays_open_while_a_child_is_open() {
+fn archiving_a_parent_archives_its_open_children_and_restoring_it_does_not() {
     let mut f = Fixture::new();
     let parent = f.project("Light themes");
-    let child = f.project("Generated palette check");
-    f.file(&child, &parent);
-    let (parent_coordinator, child_coordinator) =
-        (f.coordinator(&parent.id), f.coordinator(&child.id));
+    let daylight = f.project("Daylight variant");
+    let palette = f.project("Generated palette check");
+    let closed = f.project("Old contrast pass");
+    for child in [&daylight, &palette, &closed] {
+        f.file(child, &parent);
+    }
+    let closed_coordinator = f.coordinator(&closed.id);
+    f.host.set_archived(&closed_coordinator.id, true).unwrap();
+    let worker = f
+        .host
+        .create_session(
+            &palette.id,
+            &f.coordinator(&palette.id).id,
+            None,
+            "Implementer",
+            Role::Implementer,
+            Provider::Claude,
+        )
+        .unwrap();
+
+    let affected = f
+        .host
+        .set_archived(&f.coordinator(&parent.id).id, true)
+        .unwrap();
+
+    // Each project records its own sessions' archived activity.
+    for project in [&parent, &daylight, &palette] {
+        let coordinator = f.coordinator(&project.id);
+        assert!(coordinator.archived, "{}", project.name);
+        assert!(f.activity(project, "archived").contains(&coordinator.name));
+    }
+    assert!(f.activity(&palette, "archived").contains(&worker.name));
+    assert!(f.host.session(&worker.id).unwrap().archived);
+    assert!(affected.iter().any(|s| s.id == worker.id));
+    assert_eq!(
+        f.activity(&parent, "archived_children"),
+        ["\"Generated palette check\", \"Daylight variant\""]
+    );
+    // The child archived before is left as it was.
+    assert_eq!(f.activity(&closed, "archived").len(), 1);
 
     let refused = f
         .host
-        .set_archived(&parent_coordinator.id, true)
-        .unwrap_err()
-        .to_string();
-    assert!(refused.contains("\"Generated palette check\""), "{refused}");
-    assert!(!f.coordinator(&parent.id).archived);
-
-    f.host.set_archived(&child_coordinator.id, true).unwrap();
-    f.host.set_archived(&parent_coordinator.id, true).unwrap();
-
-    let refused = f
-        .host
-        .set_archived(&child_coordinator.id, false)
+        .set_archived(&f.coordinator(&palette.id).id, false)
         .unwrap_err()
         .to_string();
     assert!(
         refused.contains("restore \"Light themes\" first"),
         "{refused}"
     );
-    assert!(f.coordinator(&child.id).archived);
 
-    f.host.set_archived(&parent_coordinator.id, false).unwrap();
-    f.host.set_archived(&child_coordinator.id, false).unwrap();
+    f.host
+        .set_archived(&f.coordinator(&parent.id).id, false)
+        .unwrap();
+    assert!(!f.coordinator(&parent.id).archived);
+    for child in [&daylight, &palette, &closed] {
+        assert!(f.coordinator(&child.id).archived, "{}", child.name);
+    }
+    f.host
+        .set_archived(&f.coordinator(&palette.id).id, false)
+        .unwrap();
+    assert!(!f.coordinator(&palette.id).archived);
 }
 
 #[test]

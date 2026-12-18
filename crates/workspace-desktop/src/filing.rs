@@ -75,6 +75,31 @@ pub(super) fn space_move_line(
     ))
 }
 
+/// The confirmation's title and line for archiving `project` with the open children the host
+/// archives along with it; none when it has none.
+pub(super) fn archive_confirmation(
+    snapshot: &Snapshot,
+    project: &Project,
+) -> Option<(String, String)> {
+    let children: Vec<String> = (snapshot.child_projects(&project.id))
+        .filter(|child| is_open(snapshot, &child.id))
+        .map(|child| format!("“{}”", child.name))
+        .collect();
+    let (these, are) = match children.len() {
+        0 => return None,
+        1 => ("child project", "is"),
+        _ => ("child projects", "are"),
+    };
+    let name = &project.name;
+    Some((
+        format!("Archive “{name}” and its {these}?"),
+        format!(
+            "Its {these} {} {are} archived too. Restoring “{name}” restores it alone.",
+            names_label(&children)
+        ),
+    ))
+}
+
 /// A project is open while its coordinator is unarchived; the snapshot leaves archived ones out.
 fn is_open(snapshot: &Snapshot, project: &str) -> bool {
     (snapshot.sessions.iter()).any(|s| {
@@ -205,5 +230,32 @@ mod tests {
         assert!(line.contains("child of “Sponsorships”"));
         let (title, _) = confirmation("Contrast warnings", None);
         assert_eq!(title, "Make “Contrast warnings” loose?");
+    }
+
+    #[test]
+    fn archiving_a_parent_names_its_open_children() {
+        let snapshot = snapshot(
+            vec![
+                project("Light themes", "celadon", None),
+                project("Daylight", "celadon", Some("Light themes")),
+                project("Palette check", "celadon", Some("Light themes")),
+                project("Old check", "celadon", Some("Light themes")),
+                project("Loose", "celadon", None),
+            ],
+            &["Old check"],
+        );
+        let asked = |id: &str| {
+            let project = snapshot.projects.iter().find(|p| p.id == id).unwrap();
+            archive_confirmation(&snapshot, project)
+        };
+        assert_eq!(
+            asked("Light themes"),
+            Some((
+                "Archive “Light themes” and its child projects?".into(),
+                "Its child projects “Daylight”, “Palette check” are archived too. Restoring “Light themes” restores it alone.".into()
+            ))
+        );
+        assert_eq!(asked("Loose"), None);
+        assert_eq!(asked("Daylight"), None);
     }
 }

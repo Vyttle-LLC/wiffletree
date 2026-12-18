@@ -3321,23 +3321,23 @@ impl Actor {
                     }
                     // Stop turns only once the archive succeeded; a refusal leaves them running,
                     // as does an answer that uncommitted work kept the archive from being made.
-                    if let Command::SetArchived {
-                        session_id,
-                        archived: true,
-                        ..
-                    } = &command
+                    if let Command::SetArchived { archived: true, .. } = &command
                         && response["outcome"] != "uncommitted_work"
                     {
-                        for session in self.host.session_tree(session_id)? {
+                        // The archived sessions, with any open child projects' a parent took along.
+                        let affected = response.get("affected").unwrap_or(&response);
+                        let affected: Vec<Session> = serde_json::from_value(affected.clone())?;
+                        for session in &affected {
                             if let Some(active) = self.active.get(&session.id) {
                                 active.cancel.store(true, Ordering::Relaxed);
                             }
                         }
-                        // Archiving the coordinator closes the project, which stops its runs.
-                        let archived = self.host.session(session_id)?;
-                        if archived.role == Role::ProjectOrchestrator {
-                            let project = archived.project_id;
-                            for (session, _) in self.host.disallowed_in_turn(&project)? {
+                        // Archiving a coordinator closes its project, which stops its runs.
+                        let closed = (affected.iter())
+                            .filter(|s| s.role == Role::ProjectOrchestrator)
+                            .map(|s| &s.project_id);
+                        for project in closed {
+                            for (session, _) in self.host.disallowed_in_turn(project)? {
                                 let reason = crate::evaluations::PROJECT_CLOSED;
                                 self.cancel_evaluation(&session, reason);
                             }

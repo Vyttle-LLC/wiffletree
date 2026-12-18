@@ -366,26 +366,12 @@ impl Host {
         )?;
         Ok(())
     }
-    /// Refuses to archive a project with an unarchived child, or to restore a child whose
-    /// parent is archived, naming the projects to handle first. `coordinators` are the project
-    /// coordinators the change archives or restores.
-    pub(crate) fn check_close(&self, coordinators: &[&Session], archived: bool) -> Result<()> {
+    /// Refuses to restore a child whose parent is archived, naming the parent to restore first.
+    /// `coordinators` are the project coordinators the change restores.
+    pub(crate) fn check_restore(&self, coordinators: &[&Session]) -> Result<()> {
         for coordinator in coordinators {
             let project = self.project(&coordinator.project_id)?;
-            if archived {
-                let mut open = vec![];
-                for child in self.child_projects(&project.id)? {
-                    if !self.project_archived(&child.id)? {
-                        open.push(format!("\"{}\"", on_one_line(&child.name)));
-                    }
-                }
-                ensure!(
-                    open.is_empty(),
-                    "\"{}\" has open child projects; archive {} first",
-                    on_one_line(&project.name),
-                    open.join(", ")
-                );
-            } else if let Some(parent) = &project.parent_id {
+            if let Some(parent) = &project.parent_id {
                 let parent = self.project(parent)?;
                 let name = on_one_line(&parent.name);
                 ensure!(
@@ -395,6 +381,22 @@ impl Host {
             }
         }
         Ok(())
+    }
+    /// The unarchived children archiving `session` takes with it, each with its coordinator's
+    /// session tree: none unless `session` is an unarchived project's coordinator.
+    pub(crate) fn open_children(&self, session: &Session) -> Result<Vec<(Project, Vec<Session>)>> {
+        if !is_project_coordinator(session) || session.archived {
+            return Ok(vec![]);
+        }
+        let mut open = vec![];
+        for child in self.child_projects(&session.project_id)? {
+            if let Some(coordinator) = self.coordinator_of(&child.id)?
+                && !self.project_archived(&child.id)?
+            {
+                open.push((child, self.session_tree(&coordinator)?));
+            }
+        }
+        Ok(open)
     }
     /// A project's `workspace_context` entries for its parent and its children.
     pub(crate) fn family_context(&self, session: &Session, context: &mut Value) -> Result<()> {
