@@ -16,7 +16,8 @@
 //! holds it until that command ends, so its later test binaries and doctests run inside it; a
 //! `cargo doc` that only runs rustdoc takes none. `cargo run` replaces Cargo with the app, so the app holds no slot; `go run`
 //! keeps Go running beside its app, so it holds its slot only while its compiles and link run.
-//! Waiting builds take free slots oldest first.
+//! Waiting builds take free slots oldest first. A new build also waits while macOS runs the
+//! host at Darwin background, so that the host's own agents do not outcompete it.
 use std::{
     ffi::OsString,
     fs::{self, File},
@@ -44,6 +45,8 @@ const POLL: Duration = Duration::from_millis(200);
 const GRACE: Duration = Duration::from_secs(2);
 /// How often a build held for disk space looks again.
 const SPACE_POLL: Duration = Duration::from_secs(5);
+/// How often a build held while the host runs in the background looks again.
+const FOREGROUND_POLL: Duration = Duration::from_secs(2);
 /// The Cargo subcommands that only start other Cargo commands, so are no build themselves;
 /// every other one, an alias included, counts as a build.
 const CARGO_WRAPPERS: [&str; 2] = ["watch", "make"];
@@ -270,6 +273,29 @@ fn wait_for_space(
     }
 }
 
+/// Whether macOS runs the host at Darwin background. Its agents are then demoted with it, so
+/// their builds compete with the host on equal terms and every reply the app waits on slows.
+fn host_demoted() -> bool {
+    let root: Option<i32> = std::env::var(ROOT).ok().and_then(|r| r.parse().ok());
+    root.is_some_and(crate::processes::in_darwin_background)
+}
+
+/// Waits while `demoted` says macOS runs the host at Darwin background, saying once on `say`
+/// why. `pause` waits between looks.
+fn wait_for_foreground(demoted: impl Fn() -> bool, say: &mut impl Write, mut pause: impl FnMut()) {
+    let mut told = false;
+    while demoted() {
+        if !told {
+            let _ = writeln!(
+                say,
+                "Waiting: macOS is running Wiffletree's host in the background, so agents' builds wait until it ends."
+            );
+            told = true;
+        }
+        pause();
+    }
+}
+
 /// The slot state, with its folders made, locked against other calls while it lives.
 struct State {
     folder: PathBuf,
@@ -401,6 +427,14 @@ fn claim(data: &Path, say: &mut impl Write) -> io::Result<Option<File>> {
             drop(state);
             wait_for_space(data, crate::disk::free, say, || {
                 std::thread::sleep(SPACE_POLL);
+                check_parent();
+            });
+            continue;
+        }
+        if !holds && host_demoted() {
+            drop(state);
+            wait_for_foreground(host_demoted, say, || {
+                std::thread::sleep(FOREGROUND_POLL);
                 check_parent();
             });
             continue;
@@ -755,6 +789,30 @@ mod tests {
         // The floor comes from the settings file.
         settings(r#","disk":{"hard_floor_gb":2}"#);
         assert_eq!(run(vec![3 * gb]), (1, String::new()));
+    }
+
+    #[test]
+    fn a_new_build_waits_while_the_host_runs_in_the_background_and_says_why_once() {
+        // The host as a waiting build would see it on each look.
+        let run = |readings: Vec<bool>| {
+            let readings = std::cell::RefCell::new(readings.into_iter());
+            let looked = std::cell::Cell::new(0);
+            let mut said = vec![];
+            wait_for_foreground(
+                || {
+                    looked.set(looked.get() + 1);
+                    readings.borrow_mut().next().unwrap_or(false)
+                },
+                &mut said,
+                || {},
+            );
+            (looked.get(), String::from_utf8(said).unwrap())
+        };
+        let (looks, said) = run(vec![true, true, false]);
+        assert_eq!(looks, 3);
+        assert_eq!(said.lines().count(), 1);
+        assert!(said.starts_with("Waiting: macOS is running Wiffletree's host in the background"));
+        assert_eq!(run(vec![false]), (1, String::new()));
     }
 
     #[test]

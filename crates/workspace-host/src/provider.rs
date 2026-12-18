@@ -33,7 +33,7 @@ use sources::tool_calls;
 pub use sources::{SourceLaunch, SourceTools, is_claude_ai, source_call_refused};
 use std::os::unix::process::CommandExt;
 use std::{
-    io::{Read, Write},
+    io::{Read, Seek, Write},
     process::{Child, Command as ProcessCommand, ExitStatus, Stdio},
     sync::{
         Arc,
@@ -420,6 +420,15 @@ fn input(turn: &Turn) -> Result<Vec<u8>> {
     line.push(b'\n');
     Ok(line)
 }
+/// Stdin that holds all of `input` before the provider starts: an unlinked temporary file.
+/// Claude gives up on stdin that stays empty for 3 seconds, so input a host thread writes
+/// after the start is lost whenever macOS runs the host too late, as at Darwin background.
+fn written_input(input: &[u8]) -> Result<Stdio> {
+    let mut file = tempfile::tempfile().context("Could not store the provider's input")?;
+    file.write_all(input)?;
+    file.rewind()?;
+    Ok(file.into())
+}
 pub fn command(turn: &Turn) -> Result<ProcessCommand> {
     ensure!(
         !matches!(turn.kind, TurnKind::Sort) || turn.session.provider == Provider::Claude,
@@ -633,7 +642,7 @@ fn answer_run<T>(
     let folder = tempfile::tempdir()?;
     let mut cmd = low_priority(program);
     cmd.current_dir(folder.path())
-        .stdin(Stdio::piped())
+        .stdin(written_input(&input)?)
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())
         .process_group(0)
@@ -642,10 +651,6 @@ fn answer_run<T>(
     let mut child = cmd
         .spawn()
         .with_context(|| format!("{who} could not be started"))?;
-    let mut stdin = child
-        .stdin
-        .take()
-        .with_context(|| format!("No {who} stdin"))?;
     let output = Output::spawn(
         child
             .stdout
@@ -662,7 +667,6 @@ fn answer_run<T>(
         child,
         status: None,
     };
-    std::thread::spawn(move || stdin.write_all(&input));
     let deadline = Instant::now() + limit;
     let in_time = || match Instant::now() < deadline {
         true => Ok(()),
@@ -838,10 +842,16 @@ fn run_turn(
         Some(launch) => Some(desktop_helper::RunningHelper::start(launch, &cancel)?),
         None => None,
     };
+    let mut codex_compaction = match turn.kind {
+        TurnKind::CodexCompaction { before } => Some(codex_compaction::Messages::new(before)),
+        _ => None,
+    };
+    let mut cmd = command(&turn)?;
+    if codex_compaction.is_none() {
+        cmd.stdin(written_input(&input)?);
+    }
     let mut process = Process {
-        child: command(&turn)?
-            .spawn()
-            .context("Could not start provider")?,
+        child: cmd.spawn().context("Could not start provider")?,
         status: None,
     };
     emit(ProviderEvent::Spawned {
@@ -849,27 +859,22 @@ fn run_turn(
         started: processes::process_start(process.child.id() as i32),
     });
     let watching = watch.insert(Watch::start(process.child.id() as i32, &turn.run_id));
-    let mut codex_compaction = match turn.kind {
-        TurnKind::CodexCompaction { before } => Some(codex_compaction::Messages::new(before)),
-        _ => None,
-    };
     // When a Codex compaction is out of time, counted from its process's start. It holds for
     // as long as the server runs, also once the server has closed its output.
     let deadline = codex_compaction
         .as_ref()
         .map(|_| Instant::now() + codex_compaction::limit());
     let out_of_time = || deadline.is_some_and(|deadline| Instant::now() >= deadline);
-    let mut stdin = process.child.stdin.take().context("No provider stdin")?;
-    // Images can make the input large; writing it alongside reading output cannot deadlock.
-    // A provider that exits before reading it all is reported by its exit status. The writer
-    // hands the input back when it is done, and dropping its handle closes it.
-    let writer = std::thread::spawn(move || {
-        let _ = stdin.write_all(&input);
-        stdin
-    });
     // Codex's app-server exits when its input closes, so a compaction holds it open until its
-    // outcome is read. Any other run closes it as soon as it is written.
-    let mut open_input = codex_compaction.is_some().then_some(writer);
+    // outcome is read, writing it alongside reading output. The writer hands the input back
+    // when it is done, and dropping its handle closes it. Any other run's input was written
+    // before it started.
+    let mut open_input = process.child.stdin.take().map(|mut stdin| {
+        std::thread::spawn(move || {
+            let _ = stdin.write_all(&input);
+            stdin
+        })
+    });
     // When a Codex server that has not exited by itself is stopped: a margin after its outcome
     // is read and its input closed, and at once when its time is up.
     let mut stop_at: Option<Instant> = None;

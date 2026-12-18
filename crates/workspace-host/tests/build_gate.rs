@@ -12,7 +12,13 @@ struct Gate {
     home: tempfile::TempDir,
 }
 impl Gate {
-    fn new(builds_at_once: usize) -> Self {
+    /// None while macOS runs this test at Darwin background, where the gate holds every build
+    /// until it ends.
+    fn new(builds_at_once: usize) -> Option<Self> {
+        if workspace_host::in_darwin_background(std::process::id() as i32) {
+            eprintln!("this test runs at Darwin background, where the gate holds builds; skipped");
+            return None;
+        }
         let home = tempfile::tempdir().unwrap();
         fs::write(
             home.path().join("settings.json"),
@@ -36,7 +42,7 @@ impl Gate {
         )
         .unwrap();
         fs::set_permissions(&rustc, fs::Permissions::from_mode(0o755)).unwrap();
-        Gate { home }
+        Some(Gate { home })
     }
     fn path(&self, name: &str) -> PathBuf {
         self.home.path().join(name)
@@ -97,7 +103,7 @@ fn finish(child: Child) -> Output {
 
 #[test]
 fn with_one_build_at_once_a_second_build_waits_for_the_first_and_says_so() {
-    let gate = Gate::new(1);
+    let Some(gate) = Gate::new(1) else { return };
     let first = gate.compile("a");
     gate.wait_for_log("start a");
     let second = gate.compile("b");
@@ -118,7 +124,7 @@ fn with_one_build_at_once_a_second_build_waits_for_the_first_and_says_so() {
 
 #[test]
 fn with_two_builds_at_once_two_builds_overlap() {
-    let gate = Gate::new(2);
+    let Some(gate) = Gate::new(2) else { return };
     let first = gate.compile("a");
     gate.wait_for_log("start a");
     let second = gate.compile("b");
@@ -132,7 +138,7 @@ fn with_two_builds_at_once_two_builds_overlap() {
 
 #[test]
 fn the_gate_becomes_the_program_so_killing_it_kills_the_program() {
-    let gate = Gate::new(1);
+    let Some(gate) = Gate::new(1) else { return };
     let mut compile = gate
         .command(gate.path("wiffletree-build-gate"))
         .arg(gate.path("rustc"))
@@ -149,7 +155,7 @@ fn the_gate_becomes_the_program_so_killing_it_kills_the_program() {
 
 #[test]
 fn a_slot_frees_when_its_build_is_killed() {
-    let gate = Gate::new(1);
+    let Some(gate) = Gate::new(1) else { return };
     let mut first = gate.compile("a");
     gate.wait_for_log("start a");
     let second = gate.compile("b");
@@ -164,7 +170,7 @@ fn a_slot_frees_when_its_build_is_killed() {
 
 #[test]
 fn a_build_that_ended_frees_its_slot_before_its_parent_collects_it() {
-    let gate = Gate::new(1);
+    let Some(gate) = Gate::new(1) else { return };
     let first = gate.compile("a");
     gate.wait_for_log("start a");
     let second = gate.compile("b");
@@ -192,7 +198,7 @@ fn fresh_crate(home: &Path) -> PathBuf {
 
 #[test]
 fn cargo_commands_that_build_nothing_run_while_a_build_holds_the_only_slot() {
-    let gate = Gate::new(1);
+    let Some(gate) = Gate::new(1) else { return };
     let holder = gate.compile("a");
     gate.wait_for_log("start a");
     let folder = fresh_crate(gate.home.path());
@@ -242,7 +248,7 @@ fn runner_variable() -> String {
 
 #[test]
 fn a_cached_cargo_test_rerun_that_compiles_nothing_still_waits_for_a_slot() {
-    let gate = Gate::new(1);
+    let Some(gate) = Gate::new(1) else { return };
     let folder = fresh_crate(gate.home.path());
     fs::write(folder.join("src/lib.rs"), "#[test]\nfn passes() {}\n").unwrap();
     let cargo = std::env::var_os("CARGO").unwrap_or("cargo".into());
@@ -313,7 +319,7 @@ fn scripts(gate: &Gate, name: &str, body: String) {
 
 #[test]
 fn a_cargo_watch_style_parent_holds_no_slot_between_the_builds_it_starts() {
-    let gate = Gate::new(1);
+    let Some(gate) = Gate::new(1) else { return };
     // As `cargo watch`, it starts two `cargo build`s, waiting between them.
     let cargo = launcher(&gate, "cargo");
     let home = gate.home.path().display();
@@ -342,7 +348,7 @@ fn a_cargo_watch_style_parent_holds_no_slot_between_the_builds_it_starts() {
 
 #[test]
 fn a_build_nested_in_a_test_under_an_external_cargo_subcommand_shares_its_slot() {
-    let gate = Gate::new(1);
+    let Some(gate) = Gate::new(1) else { return };
     // `cargo fakenext run` as Cargo runs it, replaced by `cargo-fakenext fakenext run`, which
     // runs a test binary through the gate; the test runs `cargo build`.
     let nextest = launcher(&gate, "cargo-fakenext");
@@ -408,7 +414,7 @@ fn go(gate: &Gate, module: &Path, args: &[&str]) -> Child {
 
 #[test]
 fn a_go_test_holds_its_slot_until_its_tests_end() {
-    let gate = Gate::new(1);
+    let Some(gate) = Gate::new(1) else { return };
     let test = "package gated\n\nimport (\n\t\"os\"\n\t\"testing\"\n\t\"time\"\n)\n\nfunc TestRunsUntilReleased(t *testing.T) {\nWAIT}\n";
     let Some(module) = go_module(&gate, "gated_test.go", test) else {
         return;
@@ -427,7 +433,7 @@ fn a_go_test_holds_its_slot_until_its_tests_end() {
 
 #[test]
 fn a_go_run_frees_its_slot_once_its_program_runs() {
-    let gate = Gate::new(1);
+    let Some(gate) = Gate::new(1) else { return };
     let program = "package main\n\nimport (\n\t\"os\"\n\t\"time\"\n)\n\nfunc main() {\nWAIT}\n";
     let Some(module) = go_module(&gate, "main.go", program) else {
         return;

@@ -38,6 +38,7 @@ pub(super) struct Conversation {
     files: DraftFiles,
     /// Why files in the selected conversation's last drop were not attached.
     refused_files: Vec<String>,
+    /// Sessions with a message on its way whose files are still attached to their draft.
     sending: BTreeSet<String>,
     /// Projects whose decision card is folded to one row. Kept in memory only.
     minimized_decisions: BTreeSet<String>,
@@ -255,16 +256,58 @@ impl Conversation {
         if (body.trim().is_empty() && attachments.is_empty()) || self.sending.contains(&recipient) {
             return;
         }
-        // Another session's saved draft is what was typed after; the reply leaves it.
-        if self.shared.selected.as_ref() == Some(&recipient) {
-            self.drafts.insert(recipient.clone(), body.clone());
+        // The message has its id from now on, so however often it is sent, it is stored once.
+        let id = new_id();
+        let selected = self.shared.selected.as_ref() == Some(&recipient);
+        if selected {
             self.refused_files.clear();
+        }
+        // Words alone show in the transcript at once and leave the composer free for the next
+        // message, however long the host takes to answer.
+        // A send held for its files' check leaves what was typed since, here or in the
+        // recipient's saved draft if the human moved to another conversation meanwhile.
+        if attachments.is_empty() {
+            if selected && self.input.read(cx).value().as_str() == body {
+                self.drafts.remove(&recipient);
+                self.input
+                    .update(cx, |input, cx| input.set_value("", window, cx));
+            } else if !selected && self.drafts.get(&recipient) == Some(&body) {
+                self.drafts.remove(&recipient);
+            }
+            if let Some(session) = self.shared.session(&recipient) {
+                let message = Message {
+                    sequence: 0,
+                    id: id.clone(),
+                    project_id: session.project_id.clone(),
+                    sender: None,
+                    recipient: recipient.clone(),
+                    body: body.clone(),
+                    receipt: Receipt::Queued,
+                    created_at: ui::now(),
+                    attachments: vec![],
+                    update: None,
+                };
+                self.transcript
+                    .update(cx, |transcript, cx| transcript.sending(message, window, cx));
+            }
+            let send = Command::Send {
+                id,
+                sender: None,
+                recipient,
+                body,
+                attachments,
+                uploads: vec![],
+            };
+            return self.request_keeping(send, (), window, cx);
+        }
+        // Files stay attached to the draft until the host has them, so one send at a time.
+        // Another session's saved draft is what was typed after; the reply leaves it.
+        if selected {
+            self.drafts.insert(recipient.clone(), body.clone());
         }
         self.sending.insert(recipient.clone());
         let holds = self.files.holds(&attachments);
-        // The message has its id from now on, so however often it is sent, it is stored once.
-        let id = new_id();
-        if self.bridge.remote().is_none() || attachments.is_empty() {
+        if self.bridge.remote().is_none() {
             let send = Command::Send {
                 id,
                 sender: None,
@@ -304,6 +347,24 @@ impl Conversation {
             });
         })
         .detach();
+    }
+    /// Puts the words of a message the host refused back where the human types to its
+    /// recipient, unless something else has been typed there since.
+    fn restore_draft(
+        &mut self,
+        recipient: &str,
+        body: &str,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if self.shared.selected.as_deref() == Some(recipient) {
+            if self.input.read(cx).value().is_empty() {
+                self.input
+                    .update(cx, |input, cx| input.set_value(body.to_owned(), window, cx));
+            }
+        } else if self.drafts.get(recipient).is_none_or(String::is_empty) {
+            self.drafts.insert(recipient.to_owned(), body.to_owned());
+        }
     }
     /// Types `words` in place of the draft and sends it, as the Send button does.
     #[cfg(test)]
@@ -776,10 +837,12 @@ impl Conversation {
             }))
     }
     /// While the host does not answer: the composer still works, and says when it sends.
-    fn waiting_line(&self, session: &Session, p: Palette) -> Option<Div> {
+    fn waiting_line(&self, session: &Session, p: Palette, cx: &App) -> Option<Div> {
         let frozen = self.shared.host.frozen(ui::now())?;
         // A message sent meanwhile waits with its id, and goes once the host answers.
-        let kept = match self.sending.contains(&session.id) {
+        let sending = self.sending.contains(&session.id)
+            || (self.transcript.read(cx)).sending_to(&session.id);
+        let kept = match sending {
             true => "Waiting to send",
             false => "Draft kept",
         };
@@ -851,7 +914,7 @@ impl Conversation {
             )
             .children(self.agents_card(session, p, cx))
             .children(self.chosen_by_line(session, p))
-            .children(self.waiting_line(session, p))
+            .children(self.waiting_line(session, p, cx))
             .child(
                 div()
                     .w_full()
@@ -951,8 +1014,24 @@ impl Requests for Conversation {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        if let Command::Send { recipient, .. } = &command {
-            self.sending.remove(recipient);
+        if let Command::Send {
+            id,
+            recipient,
+            body,
+            attachments,
+            uploads,
+            ..
+        } = &command
+        {
+            let stored = reply.is_ok();
+            self.transcript
+                .update(cx, |transcript, cx| transcript.sent(id, stored, window, cx));
+            let words_alone = attachments.is_empty() && uploads.is_empty();
+            if !words_alone {
+                self.sending.remove(recipient);
+            } else if !stored {
+                self.restore_draft(recipient, body, window, cx);
+            }
         }
         if let Err(error) = reply {
             return toast_error(error, window, cx);
@@ -967,17 +1046,20 @@ impl Requests for Conversation {
         else {
             return;
         };
-        // A remote host's message carries uploads of the files attached, in their place.
-        if !uploads.is_empty() || self.files.paths(&recipient) == attachments {
-            self.files.clear(&recipient);
-        }
         let selected = self.shared.selected.as_deref() == Some(&recipient);
-        if selected && self.input.read(cx).value().as_str() == body {
-            self.input
-                .update(cx, |input, cx| input.set_value("", window, cx));
-        }
-        if self.drafts.get(&recipient) == Some(&body) {
-            self.drafts.remove(&recipient);
+        // Words alone left the composer as they were sent, so what is there now was typed after.
+        if !attachments.is_empty() || !uploads.is_empty() {
+            // A remote host's message carries uploads of the files attached, in their place.
+            if !uploads.is_empty() || self.files.paths(&recipient) == attachments {
+                self.files.clear(&recipient);
+            }
+            if selected && self.input.read(cx).value().as_str() == body {
+                self.input
+                    .update(cx, |input, cx| input.set_value("", window, cx));
+            }
+            if self.drafts.get(&recipient) == Some(&body) {
+                self.drafts.remove(&recipient);
+            }
         }
         if selected {
             self.transcript
@@ -1072,29 +1154,17 @@ mod tests {
         assert_eq!(minimized, BTreeSet::from(["p2".to_owned()]));
     }
 
-    /// While a busy host holds every request, Enter in the composer shows the message sending
-    /// in the frame of the key, before any reply; the reply, once the host answers, ends it.
-    #[gpui::test]
-    fn a_sent_message_shows_it_is_sending_at_once_while_a_busy_host_holds_the_reply(
-        cx: &mut gpui::TestAppContext,
+    /// A window showing `selected`'s conversation through `bridge`, its composer focused.
+    fn conversation_window<'a>(
+        cx: &'a mut gpui::TestAppContext,
+        bridge: crate::bridge::Bridge,
+        index: std::rc::Rc<crate::WorkspaceIndex>,
+        selected: &str,
+    ) -> (
+        gpui::Entity<super::Conversation>,
+        &'a mut gpui::VisualTestContext,
     ) {
         use gpui::{AppContext as _, Focusable as _};
-        use std::sync::atomic::Ordering;
-        // Paused, the coordinator keeps the message without starting a turn, so the test never
-        // runs a real provider.
-        let served = crate::bridge::tests::serve(|host| {
-            let project = host.create_project("Busy project").unwrap();
-            let coordinator = (host.sessions().unwrap().into_iter())
-                .find(|s| s.project_id == project.id)
-                .unwrap();
-            (host.set_status(&coordinator.id, workspace_core::Status::Paused)).unwrap();
-        });
-        let snapshot = (served.bridge)
-            .ask_now(workspace_core::ask::snapshot())
-            .unwrap();
-        let coordinator = snapshot.sessions[0].id.clone();
-        let (bridge, held) = served.busy();
-        held.store(true, Ordering::Relaxed);
         // The host's replies wake the app from its client's thread.
         cx.executor().allow_parking();
         let home = tempfile::tempdir().unwrap();
@@ -1115,11 +1185,8 @@ mod tests {
                 let mut conversation =
                     super::Conversation::new(bridge, inbox, contexts, window, cx);
                 let shared = crate::Shared {
-                    index: Some(std::rc::Rc::new(crate::WorkspaceIndex::new(
-                        snapshot,
-                        Default::default(),
-                    ))),
-                    selected: Some(coordinator.clone()),
+                    index: Some(index),
+                    selected: Some(selected.to_owned()),
                     ..Default::default()
                 };
                 conversation.share(shared, window, cx);
@@ -1134,19 +1201,242 @@ mod tests {
             window.focus(&composer, cx);
             window.draw(cx).clear(cx);
         });
-        let sending = |cx: &mut gpui::VisualTestContext| {
-            cx.update(|_, cx| conversation.read(cx).sending.contains(&coordinator))
+        (conversation, cx)
+    }
+
+    /// Two paused projects' coordinators, the first selected, on a host that holds every reply.
+    /// Paused, a coordinator keeps a message without starting a turn.
+    struct TwoHeld<'a> {
+        _served: crate::bridge::tests::Served,
+        conversation: gpui::Entity<super::Conversation>,
+        cx: &'a mut gpui::VisualTestContext,
+        index: std::rc::Rc<crate::WorkspaceIndex>,
+        first: String,
+        second: String,
+    }
+    impl<'a> TwoHeld<'a> {
+        fn open(cx: &'a mut gpui::TestAppContext) -> Self {
+            let served = crate::bridge::tests::serve(|host| {
+                for name in ["First project", "Second project"] {
+                    let project = host.create_project(name).unwrap();
+                    let coordinator = (host.sessions().unwrap().into_iter())
+                        .find(|s| s.project_id == project.id)
+                        .unwrap();
+                    (host.set_status(&coordinator.id, workspace_core::Status::Paused)).unwrap();
+                }
+            });
+            let snapshot = (served.bridge)
+                .ask_now(workspace_core::ask::snapshot())
+                .unwrap();
+            let (first, second) = (
+                snapshot.sessions[0].id.clone(),
+                snapshot.sessions[1].id.clone(),
+            );
+            let (bridge, held) = served.busy();
+            held.store(true, std::sync::atomic::Ordering::Relaxed);
+            let index = std::rc::Rc::new(crate::WorkspaceIndex::new(snapshot, Default::default()));
+            let (conversation, cx) = conversation_window(cx, bridge, index.clone(), &first);
+            TwoHeld {
+                _served: served,
+                conversation,
+                cx,
+                index,
+                first,
+                second,
+            }
+        }
+        fn select(&mut self, session: &str) {
+            let shared = crate::Shared {
+                index: Some(self.index.clone()),
+                selected: Some(session.to_owned()),
+                ..Default::default()
+            };
+            let conversation = &self.conversation;
+            self.cx.update(|window, cx| {
+                conversation.update(cx, |conversation, cx| {
+                    conversation.share(shared, window, cx)
+                })
+            });
+        }
+    }
+
+    /// A message the host refuses while its conversation is out of view does not come back with
+    /// that conversation's cached page when the human returns, however slow the host is.
+    #[gpui::test]
+    fn a_message_refused_out_of_view_stays_gone_on_return(cx: &mut gpui::TestAppContext) {
+        let mut held = TwoHeld::open(cx);
+        let transcript = held
+            .cx
+            .update(|_, cx| held.conversation.read(cx).transcript.clone());
+        let shown = |cx: &mut gpui::VisualTestContext| {
+            cx.run_until_parked();
+            cx.update(|_, cx| transcript.read(cx).shown_receipts())
         };
+        let message = workspace_core::Message {
+            sequence: 0,
+            id: "refused-out-of-view".into(),
+            project_id: String::new(),
+            sender: None,
+            recipient: held.first.clone(),
+            body: "Refused out of view.".into(),
+            receipt: workspace_core::Receipt::Queued,
+            created_at: 0,
+            attachments: vec![],
+            update: None,
+        };
+        held.cx.update(|window, cx| {
+            transcript.update(cx, |transcript, cx| transcript.sending(message, window, cx))
+        });
+        let sending = [("Refused out of view.".to_owned(), "Sending".to_owned())];
+        assert_eq!(shown(held.cx), sending);
+
+        let (first, second) = (held.first.clone(), held.second.clone());
+        held.select(&second);
+        held.cx.update(|window, cx| {
+            transcript.update(cx, |transcript, cx| {
+                transcript.sent("refused-out-of-view", false, window, cx)
+            })
+        });
+        held.select(&first);
+        assert_eq!(shown(held.cx), Vec::<(String, String)>::new());
+    }
+
+    /// A send that waited for its dropped files' check goes as words alone once every file is
+    /// refused. Words typed while the files were checked stay in the composer, and if the human
+    /// moved to another conversation meanwhile, the send takes its own words out of the saved
+    /// draft, so Enter there does not send them again.
+    #[gpui::test]
+    fn a_send_held_for_its_files_takes_only_its_own_words(cx: &mut gpui::TestAppContext) {
+        use super::AttachesFiles as _;
+        let mut held = TwoHeld::open(cx);
+        let (first, second) = (held.first.clone(), held.second.clone());
+        let conversation = held.conversation.clone();
+        let typed = |cx: &mut gpui::VisualTestContext| {
+            cx.update(|_, cx| conversation.read(cx).input.read(cx).value().to_string())
+        };
+        let every_file_refused = |cx: &mut gpui::VisualTestContext| {
+            cx.update(|window, cx| {
+                conversation.update(cx, |conversation, cx| {
+                    let refused = vec!["logs.txt could not be read".to_owned()];
+                    let send = Some("Here are the logs.".to_owned());
+                    conversation.files_checked(first.clone(), refused, send, window, cx);
+                })
+            })
+        };
+
+        held.cx
+            .simulate_input("Here are the logs. And one more line.");
+        every_file_refused(held.cx);
+        assert_eq!(typed(held.cx), "Here are the logs. And one more line.");
+
+        held.cx.update(|window, cx| {
+            let input = conversation.read(cx).input.clone();
+            input.update(cx, |input, cx| {
+                input.set_value("Here are the logs.", window, cx)
+            });
+        });
+        held.select(&second);
+        every_file_refused(held.cx);
+        let draft = held
+            .cx
+            .update(|_, cx| conversation.read(cx).drafts.get(&first).cloned());
+        assert_eq!(
+            draft, None,
+            "the first conversation's draft was the send's own words"
+        );
+    }
+
+    /// While a busy host holds every request, Enter in the composer shows the message sending
+    /// and empties the composer in the frame of the key, before any reply, and a second
+    /// message goes as well; once the host answers, both show as it stored them, and words
+    /// typed since stay. A send from an older page shows on the newest. A message the host
+    /// refuses goes back to the composer and leaves no row, however soon the refusal lands.
+    #[gpui::test]
+    fn a_sent_message_shows_at_once_while_a_busy_host_holds_it_and_comes_back_if_refused(
+        cx: &mut gpui::TestAppContext,
+    ) {
+        use std::sync::atomic::Ordering;
+        // Paused, the coordinator keeps the message without starting a turn, so the test never
+        // runs a real provider.
+        let served = crate::bridge::tests::serve(|host| {
+            let project = host.create_project("Busy project").unwrap();
+            let coordinator = (host.sessions().unwrap().into_iter())
+                .find(|s| s.project_id == project.id)
+                .unwrap();
+            (host.set_status(&coordinator.id, workspace_core::Status::Paused)).unwrap();
+        });
+        let snapshot = (served.bridge)
+            .ask_now(workspace_core::ask::snapshot())
+            .unwrap();
+        let coordinator = snapshot.sessions[0].id.clone();
+        let (bridge, held) = served.busy();
+        held.store(true, Ordering::Relaxed);
+        let index = std::rc::Rc::new(crate::WorkspaceIndex::new(snapshot, Default::default()));
+        let (conversation, cx) = conversation_window(cx, bridge, index, &coordinator);
+        let typed = |cx: &mut gpui::VisualTestContext| {
+            cx.update(|_, cx| conversation.read(cx).input.read(cx).value().to_string())
+        };
+        let shown = |cx: &mut gpui::VisualTestContext| {
+            cx.run_until_parked();
+            cx.update(|_, cx| conversation.read(cx).transcript.read(cx).shown_receipts())
+        };
+        let row = |body: &str, receipt: &str| (body.to_owned(), receipt.to_owned());
 
         cx.simulate_input("Carry on with the next part.");
         cx.simulate_keystrokes("enter");
-        assert!(sending(cx), "sending in the frame of the key");
-        cx.update(|window, cx| window.draw(cx).clear(cx));
-        assert!(sending(cx), "the host holds the reply");
+        assert_eq!(
+            typed(cx),
+            "",
+            "the composer is free in the frame of the key"
+        );
+        assert_eq!(shown(cx), [row("Carry on with the next part.", "Sending")]);
+        // The next message goes too, while the host still holds the first.
+        cx.simulate_input("Then the tests.");
+        cx.simulate_keystrokes("enter");
+        assert_eq!(
+            shown(cx),
+            [
+                row("Carry on with the next part.", "Sending"),
+                row("Then the tests.", "Sending")
+            ]
+        );
+        // The same words typed again stay when the host answers the first send.
+        cx.simulate_input("Carry on with the next part.");
 
         held.store(false, Ordering::Relaxed);
         let answered = std::time::Instant::now() + std::time::Duration::from_secs(30);
-        while sending(cx) {
+        let mut stored = vec![
+            row("Carry on with the next part.", "Queued"),
+            row("Then the tests.", "Queued"),
+        ];
+        while shown(cx) != stored {
+            assert!(
+                std::time::Instant::now() < answered,
+                "the host never answered"
+            );
+            std::thread::sleep(std::time::Duration::from_millis(20));
+            cx.run_until_parked();
+        }
+        assert_eq!(typed(cx), "Carry on with the next part.");
+        cx.update(|window, cx| {
+            let input = conversation.read(cx).input.clone();
+            input.update(cx, |input, cx| input.set_value("", window, cx));
+        });
+
+        // A message sent from an older page shows at once on the newest.
+        held.store(true, Ordering::Relaxed);
+        cx.update(|_, cx| {
+            let transcript = conversation.read(cx).transcript.clone();
+            transcript.update(cx, |transcript, _| transcript.read_older_page());
+        });
+        cx.simulate_input("From an older page.");
+        cx.simulate_keystrokes("enter");
+        let mut sending = stored.clone();
+        sending.push(row("From an older page.", "Sending"));
+        assert_eq!(shown(cx), sending);
+        held.store(false, Ordering::Relaxed);
+        stored.push(row("From an older page.", "Queued"));
+        while shown(cx) != stored {
             assert!(
                 std::time::Instant::now() < answered,
                 "the host never answered"
@@ -1162,5 +1452,44 @@ mod tests {
             runtime.is_none_or(|r| r.last_started_at.is_none()),
             "no turn started"
         );
+
+        // A message the host refuses leaves the transcript and is back in the composer.
+        (served.bridge)
+            .ask_now(workspace_core::ask::set_archived(coordinator.clone(), true))
+            .unwrap();
+        cx.simulate_input("One more thing.");
+        cx.simulate_keystrokes("enter");
+        let refused = std::time::Instant::now() + std::time::Duration::from_secs(30);
+        while typed(cx) != "One more thing." {
+            assert!(
+                std::time::Instant::now() < refused,
+                "the host never refused"
+            );
+            std::thread::sleep(std::time::Duration::from_millis(20));
+            cx.run_until_parked();
+        }
+        assert_eq!(shown(cx), stored);
+
+        // A refusal that lands before the message's row is prepared leaves no row behind.
+        let message = workspace_core::Message {
+            sequence: 0,
+            id: "refused-at-once".into(),
+            project_id: snapshot.sessions[0].project_id.clone(),
+            sender: None,
+            recipient: coordinator.clone(),
+            body: "Refused at once.".into(),
+            receipt: workspace_core::Receipt::Queued,
+            created_at: 0,
+            attachments: vec![],
+            update: None,
+        };
+        cx.update(|window, cx| {
+            let transcript = conversation.read(cx).transcript.clone();
+            transcript.update(cx, |transcript, cx| {
+                transcript.sending(message, window, cx);
+                transcript.sent("refused-at-once", false, window, cx);
+            });
+        });
+        assert_eq!(shown(cx), stored);
     }
 }
