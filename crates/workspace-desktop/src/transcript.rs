@@ -856,6 +856,8 @@ impl Transcript {
         self.sending.retain(|message| message.id != id);
         if !stored {
             self.refused.insert(id.to_owned());
+            // A conversation shown again from its cached page would bring the message back.
+            (self.cached_pages).retain(|_, page| page.messages.iter().all(|m| m.id != id));
         }
         let shown = self.shown.messages.iter().any(|message| message.id == id);
         if let Some(session_id) = self.shared.selected.clone().filter(|_| shown && !stored) {

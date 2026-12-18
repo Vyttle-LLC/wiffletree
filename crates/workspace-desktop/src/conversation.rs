@@ -1204,6 +1204,103 @@ mod tests {
         (conversation, cx)
     }
 
+    /// Two paused projects' coordinators, the first selected, on a host that holds every reply.
+    /// Paused, a coordinator keeps a message without starting a turn.
+    struct TwoHeld<'a> {
+        _served: crate::bridge::tests::Served,
+        conversation: gpui::Entity<super::Conversation>,
+        cx: &'a mut gpui::VisualTestContext,
+        index: std::rc::Rc<crate::WorkspaceIndex>,
+        first: String,
+        second: String,
+    }
+    impl<'a> TwoHeld<'a> {
+        fn open(cx: &'a mut gpui::TestAppContext) -> Self {
+            let served = crate::bridge::tests::serve(|host| {
+                for name in ["First project", "Second project"] {
+                    let project = host.create_project(name).unwrap();
+                    let coordinator = (host.sessions().unwrap().into_iter())
+                        .find(|s| s.project_id == project.id)
+                        .unwrap();
+                    (host.set_status(&coordinator.id, workspace_core::Status::Paused)).unwrap();
+                }
+            });
+            let snapshot = (served.bridge)
+                .ask_now(workspace_core::ask::snapshot())
+                .unwrap();
+            let (first, second) = (
+                snapshot.sessions[0].id.clone(),
+                snapshot.sessions[1].id.clone(),
+            );
+            let (bridge, held) = served.busy();
+            held.store(true, std::sync::atomic::Ordering::Relaxed);
+            let index = std::rc::Rc::new(crate::WorkspaceIndex::new(snapshot, Default::default()));
+            let (conversation, cx) = conversation_window(cx, bridge, index.clone(), &first);
+            TwoHeld {
+                _served: served,
+                conversation,
+                cx,
+                index,
+                first,
+                second,
+            }
+        }
+        fn select(&mut self, session: &str) {
+            let shared = crate::Shared {
+                index: Some(self.index.clone()),
+                selected: Some(session.to_owned()),
+                ..Default::default()
+            };
+            let conversation = &self.conversation;
+            self.cx.update(|window, cx| {
+                conversation.update(cx, |conversation, cx| {
+                    conversation.share(shared, window, cx)
+                })
+            });
+        }
+    }
+
+    /// A message the host refuses while its conversation is out of view does not come back with
+    /// that conversation's cached page when the human returns, however slow the host is.
+    #[gpui::test]
+    fn a_message_refused_out_of_view_stays_gone_on_return(cx: &mut gpui::TestAppContext) {
+        let mut held = TwoHeld::open(cx);
+        let transcript = held
+            .cx
+            .update(|_, cx| held.conversation.read(cx).transcript.clone());
+        let shown = |cx: &mut gpui::VisualTestContext| {
+            cx.run_until_parked();
+            cx.update(|_, cx| transcript.read(cx).shown_receipts())
+        };
+        let message = workspace_core::Message {
+            sequence: 0,
+            id: "refused-out-of-view".into(),
+            project_id: String::new(),
+            sender: None,
+            recipient: held.first.clone(),
+            body: "Refused out of view.".into(),
+            receipt: workspace_core::Receipt::Queued,
+            created_at: 0,
+            attachments: vec![],
+            update: None,
+        };
+        held.cx.update(|window, cx| {
+            transcript.update(cx, |transcript, cx| transcript.sending(message, window, cx))
+        });
+        let sending = [("Refused out of view.".to_owned(), "Sending".to_owned())];
+        assert_eq!(shown(held.cx), sending);
+
+        let (first, second) = (held.first.clone(), held.second.clone());
+        held.select(&second);
+        held.cx.update(|window, cx| {
+            transcript.update(cx, |transcript, cx| {
+                transcript.sent("refused-out-of-view", false, window, cx)
+            })
+        });
+        held.select(&first);
+        assert_eq!(shown(held.cx), Vec::<(String, String)>::new());
+    }
+
     /// A send that waited for its dropped files' check goes as words alone once every file is
     /// refused. Words typed while the files were checked stay in the composer, and if the human
     /// moved to another conversation meanwhile, the send takes its own words out of the saved
@@ -1211,27 +1308,9 @@ mod tests {
     #[gpui::test]
     fn a_send_held_for_its_files_takes_only_its_own_words(cx: &mut gpui::TestAppContext) {
         use super::AttachesFiles as _;
-        use std::sync::atomic::Ordering;
-        let served = crate::bridge::tests::serve(|host| {
-            for name in ["First project", "Second project"] {
-                let project = host.create_project(name).unwrap();
-                let coordinator = (host.sessions().unwrap().into_iter())
-                    .find(|s| s.project_id == project.id)
-                    .unwrap();
-                (host.set_status(&coordinator.id, workspace_core::Status::Paused)).unwrap();
-            }
-        });
-        let snapshot = (served.bridge)
-            .ask_now(workspace_core::ask::snapshot())
-            .unwrap();
-        let (first, second) = (
-            snapshot.sessions[0].id.clone(),
-            snapshot.sessions[1].id.clone(),
-        );
-        let (bridge, held) = served.busy();
-        held.store(true, Ordering::Relaxed);
-        let index = std::rc::Rc::new(crate::WorkspaceIndex::new(snapshot, Default::default()));
-        let (conversation, cx) = conversation_window(cx, bridge, index.clone(), &first);
+        let mut held = TwoHeld::open(cx);
+        let (first, second) = (held.first.clone(), held.second.clone());
+        let conversation = held.conversation.clone();
         let typed = |cx: &mut gpui::VisualTestContext| {
             cx.update(|_, cx| conversation.read(cx).input.read(cx).value().to_string())
         };
@@ -1245,26 +1324,22 @@ mod tests {
             })
         };
 
-        cx.simulate_input("Here are the logs. And one more line.");
-        every_file_refused(cx);
-        assert_eq!(typed(cx), "Here are the logs. And one more line.");
+        held.cx
+            .simulate_input("Here are the logs. And one more line.");
+        every_file_refused(held.cx);
+        assert_eq!(typed(held.cx), "Here are the logs. And one more line.");
 
-        cx.update(|window, cx| {
+        held.cx.update(|window, cx| {
             let input = conversation.read(cx).input.clone();
             input.update(cx, |input, cx| {
                 input.set_value("Here are the logs.", window, cx)
             });
-            conversation.update(cx, |conversation, cx| {
-                let shared = crate::Shared {
-                    index: Some(index.clone()),
-                    selected: Some(second.clone()),
-                    ..Default::default()
-                };
-                conversation.share(shared, window, cx);
-            });
         });
-        every_file_refused(cx);
-        let draft = cx.update(|_, cx| conversation.read(cx).drafts.get(&first).cloned());
+        held.select(&second);
+        every_file_refused(held.cx);
+        let draft = held
+            .cx
+            .update(|_, cx| conversation.read(cx).drafts.get(&first).cloned());
         assert_eq!(
             draft, None,
             "the first conversation's draft was the send's own words"
