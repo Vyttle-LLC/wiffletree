@@ -1,6 +1,6 @@
 # A hung test fails as TIMEOUT under its own name instead of holding the job until CI cancels it.
-# The slowest tests take under 40 seconds in CI, so three periods leave them plenty of room. The
-# `mac` profile inherits this.
+# The slowest tests take about 70 seconds in CI, so three 60-second periods (180 seconds) leave
+# them about 2.5 times their time. The `mac` profile inherits this.
 [profile.default]
 slow-timeout = { period = "60s", terminate-after = 3 }
 
