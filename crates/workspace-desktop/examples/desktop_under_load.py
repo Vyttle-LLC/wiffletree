@@ -3,7 +3,7 @@
 with the window driven through each path a person uses. Prints each path's main-thread stalls.
 
     cargo build --locked --release -p workspace-desktop -p workspace-host --bins \\
-      --example many_agents --example inbox_questions
+      --example many_agents --example inbox_questions --example quiet_projects
     python3 crates/workspace-desktop/examples/desktop_under_load.py <new folder>
 
 It seeds the many-agents fixture in the folder, gives its coordinators 30 questions for the
@@ -30,11 +30,15 @@ import time
 ROOT = os.path.abspath(os.path.join(os.path.dirname(__file__), '..', '..', '..'))
 RELEASE = os.path.join(ROOT, 'target', 'release')
 STALL = re.compile(r'^stall ([\d.]+)ms \(cpu ([\d.]+)ms\) ran: (.*)$')
+MAIN_CPU = re.compile(r'main cpu=(\d+)ms/s')
+NOTIFIES = re.compile(r'notifies/s (.*)$')
+VIEW_RATE = re.compile(r'(\w+)=([\d.]+)')
 
 # Window points in the 1280x800 layout.
 COMPOSER = (700, 718)
-INBOX_DISMISS = (1053, 593)
 INBOX_PANEL = (1248, 225)
+# The first card's Dismiss in the open Inbox panel, which no strip above it moves.
+INBOX_DISMISS = (1062, 294)
 PROJECTS = [(100, 268), (100, 335), (100, 402)]
 
 # Questions each coordinator asks, and the messages and dismissals the scenario makes.
@@ -56,6 +60,15 @@ class Window:
 
     def click(self, at):
         self.step(do='click', x=at[0], y=at[1])
+
+
+def accepts(path):
+    with socket.socket(socket.AF_UNIX) as connection:
+        try:
+            connection.connect(path)
+            return True
+        except OSError:
+            return False
 
 
 def run(*command):
@@ -93,9 +106,13 @@ def phases(window):
             time.sleep(1.5)
 
     def inbox():
+        window.click(INBOX_PANEL)
+        time.sleep(1)
         for _ in range(DISMISSES):
             window.click(INBOX_DISMISS)
             time.sleep(1.2)
+        window.click(INBOX_PANEL)
+        time.sleep(1)
         for _ in range(3):
             window.click(INBOX_PANEL)
             time.sleep(1)
@@ -128,6 +145,30 @@ def summary(name, found, seconds):
     for wall, cpu, ran in sorted(found, reverse=True)[:8]:
         print(f'  {wall:6.1f} ms (cpu {cpu:5.1f} ms): {ran}')
     return longest
+
+
+def rates(lines):
+    """Prints the main thread's CPU a second, as a share of the thread, and each watched view's
+    renders and notifies a second, each the median over the run's seconds. Renders far below
+    notifies mean macOS stopped drawing the window because it was covered."""
+    def median(values):
+        values = sorted(values)
+        return values[len(values) // 2] if values else 0
+
+    cpu, renders, notifies = [], {}, {}
+    for line in lines:
+        if (match := MAIN_CPU.search(line)):
+            cpu.append(float(match[1]))
+        if line.startswith('renders/s'):
+            for view, rate in VIEW_RATE.findall(line.split(':', 1)[1]):
+                renders.setdefault(view, []).append(float(rate))
+        if (match := NOTIFIES.search(line)):
+            for view, rate in VIEW_RATE.findall(match[1]):
+                notifies.setdefault(view, []).append(float(rate))
+    print(f'\nmain thread: {median(cpu):.0f} ms of CPU a second, {median(cpu) / 10:.0f}% busy')
+    for view in sorted(set(renders) | set(notifies)):
+        print(f'  {view}: {median(renders.get(view, [])):.1f} renders/s, '
+              f'{median(notifies.get(view, [])):.1f} notifies/s')
 
 
 def app_bundle(folder, binaries):
@@ -170,11 +211,16 @@ def main():
                         help="start the app as this script's child, with its niceness, as a terminal or agent would")
     parser.add_argument('--binaries', default=RELEASE, help='where workspace-desktop and wiffletree-host are')
     parser.add_argument('--warm-up', type=float, default=20)
+    parser.add_argument('--open-projects', type=int, default=42,
+                        help='quiet open projects beside the five busy ones; with the archived ones, a person-sized workspace')
+    parser.add_argument('--archived-projects', type=int, default=137)
     parser.add_argument('--budget-ms', type=float, default=50, help='the longest stall allowed')
     args = parser.parse_args()
     folder = os.path.abspath(args.folder)
     run(os.path.join(RELEASE, 'examples', 'many_agents'), 'seed', folder)
     run(os.path.join(RELEASE, 'examples', 'inbox_questions'), 'ask', folder, str(QUESTIONS))
+    run(os.path.join(RELEASE, 'examples', 'quiet_projects'), 'add', folder, str(args.open_projects),
+        str(args.archived_projects))
     app = app_bundle(folder, args.binaries)
 
     automation = os.path.join(folder, 'ui.sock')
@@ -193,9 +239,10 @@ def main():
             envs = [part for name, value in env.items() for part in ('--env', f'{name}={value}')]
             run('open', '-n', *envs, '--stderr', log_path, app, '--args', *app_args)
         opened = time.monotonic()
-        while not os.path.exists(automation):
-            if time.monotonic() - opened > 60:
-                sys.exit('The app opened no automation socket within 60 s')
+        # A loaded Mac can take a while between the socket's file appearing and its first accept.
+        while not accepts(automation):
+            if time.monotonic() - opened > 120:
+                sys.exit('The app opened no automation socket within 120 s')
             time.sleep(0.2)
         window = Window(automation)
         window.step(do='resize', width=1280, height=800)
@@ -218,8 +265,10 @@ def main():
         if busy is not None:
             busy.stop()
     with open(log_path) as log:
-        if not any(line.startswith('main thread over') for line in log):
-            sys.exit('The stall watch printed nothing: was WIFFLETREE_RENDER_COUNTS passed to the app?')
+        lines = log.readlines()
+    if not any(line.startswith('main thread over') for line in lines):
+        sys.exit('The stall watch printed nothing: was WIFFLETREE_RENDER_COUNTS passed to the app?')
+    rates(lines)
     print(f'\nlongest stall {longest:.1f} ms; budget {args.budget_ms:g} ms')
     took_effect = clicks_took_effect(folder)
     if longest > args.budget_ms or not took_effect:
@@ -227,10 +276,11 @@ def main():
 
 
 def stop_app(app):
-    """Quits the app, whose child host stops with it, and waits until it is gone."""
-    binary = os.path.join(app, 'Contents', 'MacOS', 'workspace-desktop')
-    subprocess.run(['pkill', '-f', binary])
-    while subprocess.run(['pgrep', '-f', binary], stdout=subprocess.DEVNULL).returncode == 0:
+    """Quits the app, whose child host stops with it, and waits until both are gone, since the
+    read-back opens the store the host holds. A host busy with many projects can take a while."""
+    binaries = os.path.join(app, 'Contents', 'MacOS')
+    subprocess.run(['pkill', '-f', os.path.join(binaries, 'workspace-desktop')])
+    while subprocess.run(['pgrep', '-f', binaries], stdout=subprocess.DEVNULL).returncode == 0:
         time.sleep(0.2)
 
 

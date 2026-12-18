@@ -31,7 +31,7 @@ are not comparable with these.
 
 ```sh
 cargo build --locked --release -p workspace-desktop -p workspace-host --bins \
-  --example many_agents --example inbox_questions
+  --example many_agents --example inbox_questions --example quiet_projects
 python3 crates/workspace-desktop/examples/desktop_under_load.py /tmp/desktop-load
 ```
 
@@ -39,7 +39,9 @@ The script:
 
 1. Seeds the many-agents fixture (`docs/performance/refresh-cost.md`): 40 sessions in five live
    projects, kept working by `busy_provider.py`. `inbox_questions` gives the five coordinators
-   six questions each for the Inbox.
+   six questions each for the Inbox. `quiet_projects` adds 42 idle open projects and 137
+   archived ones, so the workspace is the size of a person's (`--open-projects`,
+   `--archived-projects`).
 2. Busies every core with one `yes` per core. They run as a launchd job at niceness 0, because
    children of an agent's shell inherit its niceness of 10.
 3. Wraps the release binaries in a bundle and opens it with `open`, so Launch Services starts the
@@ -48,16 +50,18 @@ The script:
    - streaming: 10 s idle while the agents stream;
    - typing: 114 keys, one every 40 ms;
    - Send: three messages, typed and sent with Enter;
-   - Inbox: five Dismiss clicks on the conversation's decision card, then the Inbox panel
-     opened and closed three times;
+   - Inbox: the Inbox panel opened, five Dismiss clicks on its first card, then the panel
+     closed, and opened and closed three times;
    - switching sessions: twelve clicks across three projects in the sidebar.
-5. Prints each path's stalls over 16 ms with their causes.
+5. Prints each path's stalls over 16 ms with their causes, then the main thread's CPU a second
+   and each watched view's renders and notifies a second.
 6. Stops the app and reads the store back. The first project's coordinator must have the three
    messages exactly as typed, and five of its six questions must be dismissed.
 7. Exits with status 1 when any stall is longer than `--budget-ms`, 50 by default, when the
    stall watch printed nothing, or when the read-back finds a click that did not land.
 
-Leave the window uncovered while it runs; macOS throttles a hidden one. `--from-shell` starts
+Leave the window uncovered while it runs; macOS draws nothing for a covered one, which shows as
+renders far below notifies. `--from-shell` starts
 the app as the script's child instead of through Launch Services, and `--binaries` points it at
 another build.
 

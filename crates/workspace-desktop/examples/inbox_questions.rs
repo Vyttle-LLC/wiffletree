@@ -58,11 +58,16 @@ fn check(dir: &str) -> Result<()> {
             let page = host.messages(&coordinator.id, before, workspace_core::MAX_PAGE)?;
             let Some(first) = page.first() else { break };
             before = Some(first.sequence);
-            // Pages come newest first, each in order.
-            let human = page.into_iter().filter(|m| m.sender.is_none());
+            // Pages come newest first, each in order. A dismissal's notice is the host's.
+            let human = (page.into_iter()).filter(|m| {
+                m.sender.is_none() && !m.id.starts_with(workspace_core::DISMISSED_QUESTION_PREFIX)
+            });
             sent.splice(0..0, human.map(|m| m.body));
         }
-        let open = host.open_attention(&coordinator.project_id)?.len();
+        // Only the questions `ask` put; `busy_provider.py` asks its own.
+        let open = (host.open_attention(&coordinator.project_id)?.iter())
+            .filter(|a| a.prompt.starts_with("Question "))
+            .count();
         projects.insert(
             coordinator.name,
             json!({"open_questions": open, "human_sent": sent}),
