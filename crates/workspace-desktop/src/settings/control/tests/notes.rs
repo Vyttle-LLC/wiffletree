@@ -50,6 +50,8 @@ fn note(start: &str, kind: &str) -> &'static str {
 fn refresh(shell: &Entity<HostWindow>, cx: &mut VisualTestContext) {
     let workspace = cx.update(|_, cx| shell.read(cx).workspace.clone());
     cx.update(|window, cx| workspace.update(cx, |view, cx| view.refresh(window, cx)));
+    // A refresh close behind another waits out the pace.
+    cx.executor().advance_clock(crate::activity::REFRESH_PACE);
     cx.run_until_parked();
 }
 const KINDS: [&str; 7] = [

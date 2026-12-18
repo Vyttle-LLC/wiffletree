@@ -2,7 +2,7 @@
 //! and the client asks only for the entries changed since its cursor, never for a snapshot.
 use super::*;
 use activity::paced_reply;
-use std::{collections::HashMap, time::Duration};
+use std::collections::HashMap;
 
 #[derive(Clone, Default)]
 pub(super) struct ProgressBoard {
@@ -64,8 +64,7 @@ impl Workspace {
 
     /// Asks for the entries changed since the last page; one request at a time.
     fn fetch_progress(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        // Plans change a few times a turn, so progress needs no pacing.
-        let Some(wait) = self.progress_fetch.begin(Duration::ZERO) else {
+        let Some(wait) = self.progress_fetch.begin(activity::REFRESH_PACE) else {
             return;
         };
         // After a resync the host may have restarted with revisions from zero, so the board is

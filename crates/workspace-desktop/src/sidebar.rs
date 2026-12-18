@@ -1,6 +1,9 @@
 //! Project tree, account quota and client appearance.
 use super::*;
-use crate::background::PendingUpdate;
+use crate::{
+    background::PendingUpdate,
+    out_of_sight::{LaidOut, Rows},
+};
 use gpui_component::{
     Disableable,
     button::ButtonVariants,
@@ -233,6 +236,7 @@ pub(super) struct Sidebar {
     /// The tree is scrolling under a row dragged to its edge.
     drag_scrolling: bool,
     tree_scroll: ScrollHandle,
+    laid_out: LaidOut<Lens>,
     checking_update: bool,
     /// The host's version as last drawn, to redraw the restart line when it changes.
     host_version: Option<String>,
@@ -274,6 +278,7 @@ impl Sidebar {
             press_on_chevron: false,
             drag_scrolling: false,
             tree_scroll: ScrollHandle::new(),
+            laid_out: LaidOut::default(),
             checking_update: false,
             host_version: None,
             update_card_dismissed: false,
@@ -712,7 +717,7 @@ impl Sidebar {
                                 })
                             })
                             .map(|list| match lens {
-                                Lens::Outcome => list.child(self.tree(p, cx)),
+                                Lens::Outcome => list.child(self.outcome_tree(p, cx)),
                                 Lens::Me if self.shared.index.is_some() => {
                                     list.children(self.lens_rows(lens, &self.me, p, cx))
                                 }
@@ -1154,8 +1159,23 @@ impl Sidebar {
             })
     }
 
-    fn tree(&self, p: Palette, cx: &mut Context<Self>) -> Div {
-        let mut tree = div().flex().flex_col().gap(px(1.));
+    /// The Outcome lens's rows, with those far out of sight drawn as blanks.
+    fn outcome_tree(&self, p: Palette, cx: &mut Context<Self>) -> Div {
+        let rows = self.tree(p, cx).0;
+        let sidebar = cx.weak_entity();
+        let redraw = move |cx: &mut App| {
+            let _ = sidebar.update(cx, |_, cx| cx.notify());
+        };
+        div()
+            .flex()
+            .flex_col()
+            .gap(px(1.))
+            .children(self.laid_out.draw(Lens::Outcome, rows, &self.tree_scroll))
+            .on_children_prepainted(self.laid_out.record(&self.tree_scroll, redraw))
+    }
+
+    fn tree(&self, p: Palette, cx: &mut Context<Self>) -> Rows {
+        let mut tree = Rows::default();
         let Some(index) = &self.shared.index else {
             return tree;
         };
@@ -1756,13 +1776,13 @@ impl Sidebar {
     /// Offers a first ticket under a selected coordinator that has none, then spaces projects.
     fn close_project(
         &self,
-        mut tree: Div,
+        mut tree: Rows,
         root: &Session,
         depth: usize,
         under: Option<Option<tree::Aims>>,
         has_tickets: &BTreeMap<String, u32>,
         cx: &mut Context<Self>,
-    ) -> Div {
+    ) -> Rows {
         if !has_tickets.contains_key(&root.id) && self.shared.selected.as_ref() == Some(&root.id) {
             let add = button(SharedString::from(format!("add-ticket-{}", root.id)))
                 .ghost()
@@ -3501,6 +3521,38 @@ mod row_tests {
             }
         }
         assert!(!tree.selects.get(), "the chevron selects nothing");
+    }
+
+    #[gpui::test]
+    fn rows_far_out_of_sight_are_blank_until_scrolled_into_sight(cx: &mut TestAppContext) {
+        let mut tree = Tree::draw_named("Parent", cx);
+        let mut host = workspace_host::Host::open_set_up(tree._home.path().join("home")).unwrap();
+        let projects: Vec<String> = (0..60)
+            .map(|n| host.create_project(&format!("Project {n}")).unwrap().id)
+            .collect();
+        tree.share(Shared {
+            index: Some(Rc::new(WorkspaceIndex::new(
+                host.snapshot().unwrap(),
+                Rc::default(),
+            ))),
+            ..Default::default()
+        });
+        tree.draw();
+        // The host lists the newest project first.
+        let (first, last) = (&projects[59], &projects[0]);
+        assert!(tree.find("row", first).is_some());
+        assert!(tree.find("row", last).is_none(), "far below the column");
+
+        let column = tree.at("row", first);
+        tree.cx.simulate_event(gpui::ScrollWheelEvent {
+            position: column.center(),
+            delta: gpui::ScrollDelta::Pixels(point(px(0.), px(-20_000.))),
+            ..Default::default()
+        });
+        // No forced draw: the window draws again only if the sidebar asked to once the blanks
+        // came into sight.
+        assert!(tree.find("row", last).is_some(), "scrolled into sight");
+        assert!(tree.find("row", first).is_none(), "now far above");
     }
 
     #[gpui::test]

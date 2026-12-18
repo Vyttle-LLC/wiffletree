@@ -13,6 +13,11 @@ use wording::{clock, counted, duration};
 
 /// Step fetches start no closer together than this, about 30 a second.
 pub(super) const STEP_PACE: Duration = Duration::from_millis(33);
+/// Snapshot and progress fetches, which redraw the sidebar and the conversation, start no closer
+/// together than this, 20 a second: with many agents working the host announces changes many times
+/// a second, and the PRD batches display updates at about 20 to 30 a second and shows an agent's
+/// event within 100 ms.
+pub(super) const REFRESH_PACE: Duration = Duration::from_millis(50);
 /// The status line keeps a fixed height, so streaming never moves the transcript.
 const STATUS_HEIGHT: f32 = 36.;
 const STEP_ROW: f32 = 22.;
@@ -466,8 +471,21 @@ pub(super) fn status_line(
 
 #[cfg(test)]
 mod tests {
-    use super::{RunActivity, edit_counts};
+    use super::{REFRESH_PACE, RunActivity, StepFetch, edit_counts};
+    use std::time::Duration;
     use workspace_core::{FileDiff, Step, StepKind, StepPage, StepState};
+
+    #[test]
+    fn a_burst_of_refreshes_asks_once_now_and_once_more_after_the_pace() {
+        let mut fetch = StepFetch::default();
+        assert_eq!(fetch.begin(REFRESH_PACE), Some(Duration::ZERO));
+        assert_eq!(fetch.begin(REFRESH_PACE), None);
+        assert_eq!(fetch.begin(REFRESH_PACE), None);
+        assert!(fetch.finish(), "the burst owes one more");
+        let wait = fetch.begin(REFRESH_PACE).unwrap();
+        assert!(wait > Duration::ZERO && wait <= REFRESH_PACE, "{wait:?}");
+        assert!(!fetch.finish());
+    }
 
     fn step(id: &str, seq: u32, kind: StepKind, revision: u64) -> Step {
         Step {

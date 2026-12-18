@@ -54,6 +54,7 @@ mod models_view;
 mod native_quit;
 mod new_issue;
 mod new_project;
+mod out_of_sight;
 mod palette;
 mod preferences;
 mod processes_view;
@@ -275,8 +276,8 @@ struct Workspace {
     bridge: Bridge,
     shared: Shared,
     /// The snapshot request sent and not yet answered, so that a burst of changes asks for one
-    /// more, not one per change.
-    snapshot_request: Coalesced,
+    /// more, not one per change, and at most one each `activity::REFRESH_PACE`.
+    snapshot_fetch: activity::StepFetch,
     quota_request: Coalesced,
     /// An archive request is on its way.
     archive_pending: bool,
@@ -376,7 +377,7 @@ impl Workspace {
                 host,
                 ..Shared::default()
             },
-            snapshot_request: Coalesced::default(),
+            snapshot_fetch: Default::default(),
             quota_request: Coalesced::default(),
             archive_pending: false,
             load_error: None,
@@ -442,6 +443,7 @@ impl Workspace {
         view.watch_progress(window, cx);
         view.watch_usage(window, cx);
         render_counts::watch_stalls(cx);
+        render_counts::drive_frames(window, cx);
         view.count_notifies(cx);
         view.refresh(window, cx);
         view.refresh_quota(false, window, cx);
@@ -1044,19 +1046,33 @@ impl Workspace {
                 })
         });
     }
-    /// Asks for the latest snapshot, or, while one is on its way, for one more after it.
+    /// Asks for the latest snapshot, or, while one is on its way, for one more after it. Asks
+    /// start at least `REFRESH_PACE` apart, so a burst of host events redraws the window a few
+    /// times a second rather than once per event.
     fn refresh(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        if self.snapshot_request.send() {
-            self.ask(ask::snapshot(), window, cx, |view, snapshot, window, cx| {
-                if view.snapshot_request.answered() {
-                    view.refresh(window, cx);
-                }
-                match snapshot {
-                    Ok(snapshot) => view.accept_snapshot(snapshot, window, cx),
-                    Err(error) => view.fail(&Command::Snapshot, error, window, cx),
-                }
-            });
+        let Some(wait) = self.snapshot_fetch.begin(activity::REFRESH_PACE) else {
+            return;
+        };
+        if wait.is_zero() {
+            return self.ask_snapshot(window, cx);
         }
+        cx.spawn_in(window, async move |this, cx| {
+            cx.background_executor().timer(wait).await;
+            let _ =
+                cx.update(|window, cx| this.update(cx, |view, cx| view.ask_snapshot(window, cx)));
+        })
+        .detach();
+    }
+    fn ask_snapshot(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.ask(ask::snapshot(), window, cx, |view, snapshot, window, cx| {
+            if view.snapshot_fetch.finish() {
+                view.refresh(window, cx);
+            }
+            match snapshot {
+                Ok(snapshot) => view.accept_snapshot(snapshot, window, cx),
+                Err(error) => view.fail(&Command::Snapshot, error, window, cx),
+            }
+        });
     }
     /// Reads the archive again when what is shown needs it and the one held is out of date.
     fn sync_archive(&mut self, window: &mut Window, cx: &mut Context<Self>) {

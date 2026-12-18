@@ -4,6 +4,12 @@
 //! longest main-thread stall. Each stall that misses a frame gets a line of its own, with the
 //! renders and timed stages that ran during it: its likely cause. Notifies do not
 //! depend on whether the window is drawn.
+//!
+//! Each wake that drew the window counts as a frame, with the main thread's CPU during it, and
+//! each frame interval in which a watched view was notified counts as a frame requested. macOS
+//! draws nothing for a covered window, so with `WIFFLETREE_DRAW_HIDDEN` also set, `drive_frames`
+//! draws a covered window once in each interval that requested a frame, as the display link
+//! would for a visible one; it lays out and paints the frame but does not present it.
 use std::{
     cell::RefCell,
     collections::BTreeMap,
@@ -13,6 +19,8 @@ use std::{
 
 static ENABLED: LazyLock<bool> =
     LazyLock::new(|| std::env::var_os("WIFFLETREE_RENDER_COUNTS").is_some());
+static DRAW_HIDDEN: LazyLock<bool> =
+    LazyLock::new(|| std::env::var_os("WIFFLETREE_DRAW_HIDDEN").is_some());
 
 /// A stall longer than this misses a 60 Hz frame.
 const FRAME: Duration = Duration::from_micros(16_667);
@@ -24,6 +32,8 @@ thread_local! {
     static NOTIFIES: RefCell<BTreeMap<&'static str, u32>> = RefCell::default();
     /// The renders and timed stages since the main run loop last woke, by name.
     static SINCE_TICK: RefCell<BTreeMap<&'static str, (u32, Duration)>> = RefCell::default();
+    /// A watched view was notified since the last frame interval began.
+    static FRAME_WANTED: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
 }
 
 #[derive(Default)]
@@ -84,7 +94,15 @@ pub(super) fn took(stage: &'static str, took: Duration) {
 }
 
 fn record(stage: &'static str, took: Duration) {
-    if !matches!(stage, "stall" | "missed frame") {
+    if !matches!(
+        stage,
+        "stall"
+            | "missed frame"
+            | "frame"
+            | "frame requested"
+            | "frame drawn covered"
+            | "wake drew twice"
+    ) {
         note_since_tick(stage, took);
     }
     STAGES.with_borrow_mut(|stages| {
@@ -111,7 +129,8 @@ pub(super) fn count_notifies<T: 'static, V: 'static>(
 ) {
     if *ENABLED {
         cx.observe(view, move |_, _, _| {
-            NOTIFIES.with_borrow_mut(|notifies| *notifies.entry(name).or_default() += 1)
+            NOTIFIES.with_borrow_mut(|notifies| *notifies.entry(name).or_default() += 1);
+            FRAME_WANTED.set(true);
         })
         .detach();
     }
@@ -157,12 +176,47 @@ fn on_run_loop(activity: run_loop::Activity) {
             };
             let stall = woke.elapsed();
             record("stall", stall);
+            // The workspace renders in every frame of the main window.
+            let frames = SINCE_TICK.with_borrow(|since| since.get("Workspace").map(|(n, _)| *n));
+            if let Some(frames) = frames {
+                record("frame", thread_cpu() - cpu);
+                if frames > 1 {
+                    record("wake drew twice", Duration::ZERO);
+                }
+            }
             if stall > FRAME {
                 record("missed frame", stall);
                 print_stall(stall, thread_cpu() - cpu, &SINCE_TICK.take());
             }
         }
     }
+}
+
+/// Counts each frame interval in which a watched view was notified, and draws the window then
+/// while it is covered and `WIFFLETREE_DRAW_HIDDEN` is set.
+pub(super) fn drive_frames<V: 'static>(window: &mut gpui::Window, cx: &mut gpui::Context<V>) {
+    if !*ENABLED {
+        return;
+    }
+    cx.spawn_in(window, async move |_, cx| {
+        loop {
+            cx.background_executor().timer(FRAME).await;
+            if !FRAME_WANTED.replace(false) {
+                continue;
+            }
+            record("frame requested", Duration::ZERO);
+            let drawn = cx.update(|window, cx| {
+                if *DRAW_HIDDEN && !window.is_visible() {
+                    record("frame drawn covered", Duration::ZERO);
+                    window.draw(cx).clear(cx);
+                }
+            });
+            if drawn.is_err() {
+                break;
+            }
+        }
+    })
+    .detach();
 }
 
 /// The main run loop's wakes, from a Core Foundation observer.
