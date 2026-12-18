@@ -1166,11 +1166,15 @@ impl Sidebar {
         let redraw = move |cx: &mut App| {
             let _ = sidebar.update(cx, |_, cx| cx.notify());
         };
+        let gap = px(1.);
         div()
             .flex()
             .flex_col()
-            .gap(px(1.))
-            .children(self.laid_out.draw(Lens::Outcome, rows, &self.tree_scroll))
+            .gap(gap)
+            .children(
+                self.laid_out
+                    .draw(Lens::Outcome, rows, gap, &self.tree_scroll),
+            )
             .on_children_prepainted(self.laid_out.record(&self.tree_scroll, redraw))
     }
 
