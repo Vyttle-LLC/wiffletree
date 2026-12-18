@@ -55,6 +55,7 @@ package(workspace-desktop)
     | test(=service::tests::what_a_compaction_leaves_running_stays_when_its_agent_was_not_stopped)
     | test(=service::tests::what_an_older_version_recorded_on_a_run_is_carried_into_the_record_once)
     | test(=runtime::model_tests::an_agents_process_does_its_disk_io_at_utility_priority)
+    | test(=provider::tests::the_processes_a_providers_tool_command_starts_run_at_utility_qos)
   ))
 | (binary_id(workspace-host::archive) & (
     test(=a_close_that_fails_after_stopping_processes_says_so_and_tells_the_agent)

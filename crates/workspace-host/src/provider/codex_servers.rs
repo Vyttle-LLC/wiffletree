@@ -18,7 +18,7 @@ pub(super) struct Listed {
 /// plugins'. A list that cannot be read is an error, since a turn would start with servers
 /// nothing turned off.
 pub(super) fn list(codex: &Path, cwd: &Path) -> Result<Vec<Listed>> {
-    let mut command = ProcessCommand::new(codex);
+    let mut command = low_priority(codex);
     command.args(["mcp", "list", "--json"]).current_dir(cwd);
     (crate::runtime::bounded_output(command, LIST_LIMIT, None).ok())
         .filter(|(status, ..)| status.success())

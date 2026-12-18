@@ -1215,6 +1215,8 @@ impl Service {
         let thread = std::thread::Builder::new()
             .name("wiffletree-host".into())
             .spawn(move || {
+                // It answers every request, the snapshot the app waits on included.
+                crate::runtime::serve_promptly();
                 let _end = end;
                 let setup = (|| -> Result<_> {
                     let mut host = Host::open(home)?;

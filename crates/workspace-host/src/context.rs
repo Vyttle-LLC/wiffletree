@@ -3,14 +3,14 @@
 //! Claude reports its own categories through `/context`. Codex reports only how full the window
 //! is, so its categories are estimated from the sizes of the items in its session record.
 use crate::provider::executable;
-use crate::runtime::LowPriority as _;
+use crate::runtime::low_priority;
 use anyhow::{Context as _, Result, bail, ensure};
 use serde_json::Value;
 use std::{
     fs,
     io::{BufRead, BufReader},
     path::{Path, PathBuf},
-    process::{Command, Stdio},
+    process::Stdio,
 };
 use workspace_core::OwnDescriptors as _;
 use workspace_core::{ContextCategory, ContextUsage, ModelProfile, Provider};
@@ -82,9 +82,8 @@ fn tokens(text: &str) -> Option<u64> {
 fn claude(probe: &Probe) -> Result<ContextUsage> {
     // The same static inputs as a turn, so the system prompt and tools are sized alike. The
     // workspace's own tool server needs a live turn's credentials and is left out.
-    let output = Command::new(executable(Provider::Claude)?)
+    let output = low_priority(executable(Provider::Claude)?)
         .own_descriptors_only()
-        .at_low_priority()
         .current_dir(probe.directory)
         .args(["-p", "/context", "--output-format", "json"])
         .args(["--resume", probe.provider_session])

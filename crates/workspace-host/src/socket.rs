@@ -115,6 +115,7 @@ pub fn listen(service: Service, data: &Path, options: Options) -> Result<Listene
                 (service.requests(), options.clone(), connections.clone());
             let replying = all_replies.clone();
             std::thread::spawn(move || {
+                crate::runtime::serve_promptly();
                 if let Err(error) = serve_connection(requests, &options, replying, stream) {
                     eprintln!("Host connection: {error:#}");
                 }
@@ -487,6 +488,8 @@ impl Session {
         let (replying, read_at) = (self.replying.clone(), self.read_at);
         replying.fetch_add(1, Ordering::Relaxed);
         std::thread::spawn(move || {
+            // It serializes the reply, the snapshot included, which the app waits on.
+            crate::runtime::serve_promptly();
             let _sending = sending;
             let (sent, permit) = match (asked, ask) {
                 (Some(asked), _) => (asked, None),

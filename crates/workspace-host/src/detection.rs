@@ -1,9 +1,9 @@
 //! Whether each provider's CLI is installed and signed in, and on which plan. Reads the CLIs'
 //! own status only: no inference, and no token contents leave this module.
-use crate::runtime::LowPriority as _;
+use crate::runtime::low_priority;
 use crate::*;
 use base64::Engine as _;
-use std::{process::Command as ProcessCommand, time::Duration};
+use std::time::Duration;
 
 const TIMEOUT: Duration = Duration::from_secs(10);
 
@@ -47,8 +47,8 @@ pub fn detect(provider: Provider) -> ProviderStatus {
 /// The command's stdout and stderr, or `None` when it cannot run or outlasts `TIMEOUT`, in
 /// which case it is killed.
 fn status_output(binary: &Path, args: &[&str]) -> Option<[String; 2]> {
-    let mut command = ProcessCommand::new(binary);
-    command.args(args).at_low_priority();
+    let mut command = low_priority(binary);
+    command.args(args);
     let (_, stdout, stderr) = runtime::bounded_output(command, TIMEOUT, None).ok()?;
     Some([stdout, stderr].map(|bytes| String::from_utf8_lossy(&bytes).into_owned()))
 }

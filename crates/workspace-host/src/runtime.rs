@@ -2,6 +2,7 @@
 use anyhow::{Context, Result, ensure};
 use serde_json::{Value, json};
 use std::{
+    ffi::OsStr,
     io::{BufRead, BufReader, Read, Write},
     os::unix::process::CommandExt,
     path::Path,
@@ -48,36 +49,56 @@ fn agent_build_settings(host_sets: impl Fn(&str) -> bool) -> Vec<(&'static str, 
         .collect()
 }
 
-pub(crate) trait LowPriority {
-    /// Runs the child, and so everything it starts, at `AGENT_NICENESS` with its disk I/O at
-    /// utility priority on macOS, with Cargo and nextest capped to half the cores and Cargo's
-    /// debug info kept to line tables unless the host's own environment already sets them, and
-    /// with builds sent through the build gate once the host installed it. A niceness, an I/O
-    /// policy and the environment are inherited across fork and exec, so they reach tool commands
-    /// that lead their own process group or session too.
-    fn at_low_priority(&mut self) -> &mut Self;
+/// A command that runs `program`, and so everything it starts, at `AGENT_NICENESS` with its disk
+/// I/O at utility priority and under the utility QoS clamp on macOS, with Cargo and nextest
+/// capped to half the cores and Cargo's debug info kept to line tables unless the host's own
+/// environment already sets them, and with builds sent through the build gate once the host
+/// installed it. A niceness, an I/O policy, a QoS clamp and the environment are inherited across
+/// fork and exec, so they reach tool commands that lead their own process group or session too.
+pub(crate) fn low_priority(program: impl AsRef<OsStr>) -> Command {
+    // macOS places threads on its performance or efficiency cores by QoS class, not niceness.
+    // The clamp keeps agents' threads at utility or below, so the scheduler prefers the
+    // efficiency cores for them and leaves the performance cores to the app and the host. Only
+    // a spawn attribute sets a clamp, so `taskpolicy` starts the program with one; it executes
+    // the program in its own place, keeping the process id.
+    #[cfg(target_os = "macos")]
+    let mut command = {
+        let mut command = Command::new("/usr/sbin/taskpolicy");
+        command.args(["-c", "utility"]).arg(program);
+        command
+    };
+    #[cfg(not(target_os = "macos"))]
+    let mut command = Command::new(program);
+    command.envs(agent_build_settings(|name| {
+        std::env::var_os(name).is_some()
+    }));
+    command.envs(
+        crate::build_gate::agent_env()
+            .iter()
+            .map(|(name, value)| (name, value)),
+    );
+    // SAFETY: `setpriority` and `setiopolicy_np` are single system calls, safe after fork.
+    // Their failures are ignored: the child then keeps the host's priority.
+    unsafe {
+        command.pre_exec(|| {
+            libc::setpriority(libc::PRIO_PROCESS as _, 0, AGENT_NICENESS);
+            // Agents' disk I/O yields to the host's writes, which the human's replies wait on.
+            #[cfg(target_os = "macos")]
+            setiopolicy_np(IOPOL_TYPE_DISK, IOPOL_SCOPE_PROCESS, IOPOL_UTILITY);
+            Ok(())
+        })
+    };
+    command
 }
-impl LowPriority for Command {
-    fn at_low_priority(&mut self) -> &mut Self {
-        self.envs(agent_build_settings(|name| {
-            std::env::var_os(name).is_some()
-        }));
-        self.envs(
-            crate::build_gate::agent_env()
-                .iter()
-                .map(|(name, value)| (name, value)),
-        );
-        // SAFETY: `setpriority` and `setiopolicy_np` are single system calls, safe after fork.
-        // Their failures are ignored: the child then keeps the host's priority.
-        unsafe {
-            self.pre_exec(|| {
-                libc::setpriority(libc::PRIO_PROCESS as _, 0, AGENT_NICENESS);
-                // Agents' disk I/O yields to the host's writes, which the human's replies wait on.
-                #[cfg(target_os = "macos")]
-                setiopolicy_np(IOPOL_TYPE_DISK, IOPOL_SCOPE_PROCESS, IOPOL_UTILITY);
-                Ok(())
-            })
-        }
+
+/// Raises the calling thread to user-initiated QoS on macOS, above agents' utility clamp, for a
+/// thread the app's replies wait on. A new thread starts at the default class whatever its
+/// creator's, so each such thread raises itself.
+pub(crate) fn serve_promptly() {
+    // SAFETY: sets only the calling thread's QoS. A failure leaves it at the default class.
+    #[cfg(target_os = "macos")]
+    unsafe {
+        libc::pthread_set_qos_class_self_np(libc::qos_class_t::QOS_CLASS_USER_INITIATED, 0);
     }
 }
 
@@ -549,9 +570,8 @@ fn with_codex<T>(
     read: impl FnOnce(&mut dyn FnMut(u64, &str, Value) -> Result<Value>) -> Result<T>,
 ) -> Result<T> {
     let mut child = Process(
-        Command::new(crate::provider::executable(Provider::Codex)?)
+        low_priority(crate::provider::executable(Provider::Codex)?)
             .own_descriptors_only()
-            .at_low_priority()
             .args(["app-server", "--listen", "stdio://"])
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
@@ -623,9 +643,8 @@ pub fn codex_quota() -> Result<workspace_core::QuotaReading> {
 
 pub fn claude_account(cwd: &Path) -> Result<Option<String>> {
     let mut child = Process(
-        Command::new(crate::provider::executable(Provider::Claude)?)
+        low_priority(crate::provider::executable(Provider::Claude)?)
             .own_descriptors_only()
-            .at_low_priority()
             .current_dir(cwd)
             .args(["auth", "status", "--json"])
             .stdin(Stdio::null())
@@ -707,9 +726,8 @@ fn codex_option(model: &Value) -> Result<ModelOption> {
 
 fn claude_models() -> Result<Vec<ModelOption>> {
     let mut child = Process(
-        Command::new(crate::provider::executable(Provider::Claude)?)
+        low_priority(crate::provider::executable(Provider::Claude)?)
             .own_descriptors_only()
-            .at_low_priority()
             .args([
                 "-p",
                 "--input-format",
@@ -845,9 +863,8 @@ mod model_tests {
     #[test]
     fn an_agents_process_does_its_disk_io_at_utility_priority() {
         let policy = "import ctypes; print(ctypes.CDLL(None).getiopolicy_np(0, 0))";
-        let output = Command::new("python3")
+        let output = low_priority("python3")
             .args(["-c", policy])
-            .at_low_priority()
             .output()
             .unwrap();
         assert!(output.status.success(), "{output:?}");
