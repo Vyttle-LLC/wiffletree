@@ -443,6 +443,7 @@ impl Workspace {
         view.watch_progress(window, cx);
         view.watch_usage(window, cx);
         render_counts::watch_stalls(cx);
+        render_counts::drive_frames(window, cx);
         view.count_notifies(cx);
         view.refresh(window, cx);
         view.refresh_quota(false, window, cx);

@@ -40,6 +40,37 @@ questions dismissed.
 - After, no path stalled for 50 ms. The main thread's CPU roughly halved, and the sidebar drew
   about 6 frames a second instead of 20–23.
 
+## Without the screen
+
+The runs above need the window on screen. The stall watch also counts:
+- each frame interval in which a watched view was notified, as a frame requested;
+- each wake that drew the window, as a frame, with the main thread's CPU during it.
+
+With `WIFFLETREE_DRAW_HIDDEN` set, the app draws a covered window itself, once in each interval
+that requested a frame, as the display link would for a visible one. It lays out and paints the
+frame but does not present it. `desktop_under_load.py --hide` sets it, hides the app, and only
+streams for 30 s, since a hidden window takes no clicks. The summary leaves out the first five
+seconds, when the window opens. Before and after ran alternately with the same harness:
+
+| Run | Load | Main thread | Frames requested/s | Frames drawn/s | Drawn by the app | Wakes that drew twice | CPU a frame: median, p95, max |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: | --- |
+| Before | 11 | 138 ms/s (14%) | 26.0 | 27.0 | 26.0 | 0 | 4.5, 5.8, 16.7 ms |
+| After | 9 | 94 ms/s (9%) | 21.8 | 22.8 | 21.8 | 0 | 3.7, 5.4, 10.7 ms |
+| Before | 9 | 168 ms/s (17%) | 31.6 | 34.6 | 31.6 | 0 | 4.3, 5.2, 11.4 ms |
+| After | 11 | 97 ms/s (10%) | 21.8 | 22.9 | 21.8 | 0 | 3.7, 5.2, 9.2 ms |
+
+Notifies a second, before and after: Sidebar 25–33 and 6; Workspace 27–33 and 6–7; Inspector
+25–32 and 6; Transcript 30–34 and 22, the step pace.
+
+- No wake drew the window twice, so there was at most one whole-window draw per frame interval.
+  Frames drawn run slightly above frames requested because views that are not watched, such as
+  the conversation header, notify too.
+- A frame costs 4–6 ms of CPU at p95 under this load, well under 16 ms, before and after. Each
+  run's first frame costs about 22 ms. What halved the main thread's work is the number of
+  frames that redraw the sidebar, not their cost.
+- macOS throttles a hidden app's timers, so stall wall times in these runs are not comparable;
+  the CPU figures are.
+
 ## What changed, and what mattered
 
 1. **Paced refreshes.** Each host event asked for a new snapshot, and each progress event for a

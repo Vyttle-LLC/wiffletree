@@ -61,7 +61,8 @@ The script:
    stall watch printed nothing, or when the read-back finds a click that did not land.
 
 Leave the window uncovered while it runs; macOS draws nothing for a covered one, which shows as
-renders far below notifies. `--from-shell` starts
+renders far below notifies. `--hide` measures without the screen instead: it hides the app, which then draws itself
+once each frame interval, and only streams (`workspace-size.md`, "Without the screen"). `--from-shell` starts
 the app as the script's child instead of through Launch Services, and `--binaries` points it at
 another build.
 

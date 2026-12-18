@@ -33,6 +33,8 @@ STALL = re.compile(r'^stall ([\d.]+)ms \(cpu ([\d.]+)ms\) ran: (.*)$')
 MAIN_CPU = re.compile(r'main cpu=(\d+)ms/s')
 NOTIFIES = re.compile(r'notifies/s (.*)$')
 VIEW_RATE = re.compile(r'(\w+)=([\d.]+)')
+FRAME_STAGE = re.compile(r'\| (frame|frame requested|frame drawn covered|wake drew twice)=([\d.]+)/s avg=([\d.]+)ms '
+                         r'p95=([\d.]+)ms max=([\d.]+)ms')
 
 # Window points in the 1280x800 layout.
 COMPOSER = (700, 718)
@@ -149,14 +151,21 @@ def summary(name, found, seconds):
 
 def rates(lines):
     """Prints the main thread's CPU a second, as a share of the thread, and each watched view's
-    renders and notifies a second, each the median over the run's seconds. Renders far below
-    notifies mean macOS stopped drawing the window because it was covered."""
+    renders and notifies a second, each the median over the run's seconds; then the frames
+    requested and drawn a second, the wakes that drew more than one frame, and the main
+    thread's CPU in each wake that drew a frame. The app draws a covered window itself, once
+    an interval as the display link would, so none of these depends on the screen."""
     def median(values):
         values = sorted(values)
         return values[len(values) // 2] if values else 0
 
-    cpu, renders, notifies = [], {}, {}
+    cpu, renders, notifies, frames = [], {}, {}, {}
+    # The first seconds open the window and draw it whole for the first time.
+    seconds = [at for at, line in enumerate(lines) if line.startswith('main thread over')]
+    lines = lines[seconds[5] + 1:] if len(seconds) > 5 else lines
     for line in lines:
+        for stage, rate, avg, p95, longest in FRAME_STAGE.findall(line):
+            frames.setdefault(stage, []).append((float(rate), float(avg), float(p95), float(longest)))
         if (match := MAIN_CPU.search(line)):
             cpu.append(float(match[1]))
         if line.startswith('renders/s'):
@@ -169,6 +178,14 @@ def rates(lines):
     for view in sorted(set(renders) | set(notifies)):
         print(f'  {view}: {median(renders.get(view, [])):.1f} renders/s, '
               f'{median(notifies.get(view, [])):.1f} notifies/s')
+    rate = lambda stage: median([second[0] for second in frames.get(stage, [])])
+    drawn = frames.get('frame', [])
+    print(f'frames: {rate("frame requested"):.1f} requested/s, {rate("frame"):.1f} drawn/s, '
+          f'{rate("frame drawn covered"):.1f} of them by the app while covered, '
+          f'{sum(second[0] for second in frames.get("wake drew twice", []))} wakes drew twice; '
+          f'CPU a frame: median {median([second[1] for second in drawn]):.1f} ms, '
+          f'p95 {median([second[2] for second in drawn]):.1f} ms, '
+          f'max {max((second[3] for second in drawn), default=0):.1f} ms')
 
 
 def app_bundle(folder, binaries):
@@ -214,6 +231,9 @@ def main():
     parser.add_argument('--open-projects', type=int, default=42,
                         help='quiet open projects beside the five busy ones; with the archived ones, a person-sized workspace')
     parser.add_argument('--archived-projects', type=int, default=137)
+    parser.add_argument('--hide', action='store_true',
+                        help='hide the app before the warm-up and only stream, so its frames are the ones it draws '
+                        'while covered and no screen is needed')
     parser.add_argument('--budget-ms', type=float, default=50, help='the longest stall allowed')
     args = parser.parse_args()
     folder = os.path.abspath(args.folder)
@@ -226,7 +246,7 @@ def main():
     automation = os.path.join(folder, 'ui.sock')
     log_path = os.path.join(folder, 'desktop.log')
     provider = os.path.join(ROOT, 'crates', 'workspace-host', 'examples', 'busy_provider.py')
-    env = {'WIFFLETREE_RENDER_COUNTS': '1', 'WORKSPACE_CLAUDE_BIN': provider}
+    env = {'WIFFLETREE_RENDER_COUNTS': '1', 'WIFFLETREE_DRAW_HIDDEN': '1', 'WORKSPACE_CLAUDE_BIN': provider}
     app_args = ['--data-dir', os.path.join(folder, 'home'), '--automation-socket', automation]
     busy = None
     try:
@@ -246,10 +266,14 @@ def main():
             time.sleep(0.2)
         window = Window(automation)
         window.step(do='resize', width=1280, height=800)
+        if args.hide:
+            hide(app)
         time.sleep(args.warm_up)
         print(f'busy cores: {0 if busy is None else os.cpu_count()}; load average {os.getloadavg()[0]:.0f}')
         longest = 0
-        for name, drive in phases(window):
+        # A hidden window takes no clicks, so it only streams, for longer.
+        driven = [('streaming', lambda: time.sleep(30))] if args.hide else phases(window)
+        for name, drive in driven:
             with open(log_path) as log:
                 log.seek(0, os.SEEK_END)
                 started = time.monotonic()
@@ -257,9 +281,11 @@ def main():
                 time.sleep(0.5)
                 found = stalls(log.readlines())
                 longest = max(longest, summary(name, found, time.monotonic() - started))
-            shot = window.step(do='capture')
-            with open(os.path.join(folder, f'{name}.png'), 'wb') as image:
-                image.write(base64.b64decode(shot['png']))
+            # A hidden window has no image to capture.
+            if not args.hide:
+                shot = window.step(do='capture')
+                with open(os.path.join(folder, f'{name}.png'), 'wb') as image:
+                    image.write(base64.b64decode(shot['png']))
     finally:
         stop_app(app)
         if busy is not None:
@@ -270,9 +296,17 @@ def main():
         sys.exit('The stall watch printed nothing: was WIFFLETREE_RENDER_COUNTS passed to the app?')
     rates(lines)
     print(f'\nlongest stall {longest:.1f} ms; budget {args.budget_ms:g} ms')
-    took_effect = clicks_took_effect(folder)
+    took_effect = args.hide or clicks_took_effect(folder)
     if longest > args.budget_ms or not took_effect:
         sys.exit(1)
+
+
+def hide(app):
+    """Hides the app as Command-H would, through System Events."""
+    found = subprocess.run(['pgrep', '-f', os.path.join(app, 'Contents', 'MacOS', 'workspace-desktop')],
+                           capture_output=True, text=True, check=True)
+    pid = found.stdout.split()[0]
+    run('osascript', '-e', f'tell application "System Events" to set visible of (first process whose unix id is {pid}) to false')
 
 
 def stop_app(app):
