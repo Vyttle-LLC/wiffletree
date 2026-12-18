@@ -264,11 +264,15 @@ impl Conversation {
         }
         // Words alone show in the transcript at once and leave the composer free for the next
         // message, however long the host takes to answer.
+        // A send held for its files' check leaves what was typed since, here or in the
+        // recipient's saved draft if the human moved to another conversation meanwhile.
         if attachments.is_empty() {
-            if selected {
+            if selected && self.input.read(cx).value().as_str() == body {
                 self.drafts.remove(&recipient);
                 self.input
                     .update(cx, |input, cx| input.set_value("", window, cx));
+            } else if !selected && self.drafts.get(&recipient) == Some(&body) {
+                self.drafts.remove(&recipient);
             }
             if let Some(session) = self.shared.session(&recipient) {
                 let message = Message {
@@ -1150,32 +1154,17 @@ mod tests {
         assert_eq!(minimized, BTreeSet::from(["p2".to_owned()]));
     }
 
-    /// While a busy host holds every request, Enter in the composer shows the message sending
-    /// and empties the composer in the frame of the key, before any reply, and a second
-    /// message goes as well; once the host answers, both show as it stored them, and words
-    /// typed since stay. A send from an older page shows on the newest. A message the host
-    /// refuses goes back to the composer and leaves no row, however soon the refusal lands.
-    #[gpui::test]
-    fn a_sent_message_shows_at_once_while_a_busy_host_holds_it_and_comes_back_if_refused(
-        cx: &mut gpui::TestAppContext,
+    /// A window showing `selected`'s conversation through `bridge`, its composer focused.
+    fn conversation_window<'a>(
+        cx: &'a mut gpui::TestAppContext,
+        bridge: crate::bridge::Bridge,
+        index: std::rc::Rc<crate::WorkspaceIndex>,
+        selected: &str,
+    ) -> (
+        gpui::Entity<super::Conversation>,
+        &'a mut gpui::VisualTestContext,
     ) {
         use gpui::{AppContext as _, Focusable as _};
-        use std::sync::atomic::Ordering;
-        // Paused, the coordinator keeps the message without starting a turn, so the test never
-        // runs a real provider.
-        let served = crate::bridge::tests::serve(|host| {
-            let project = host.create_project("Busy project").unwrap();
-            let coordinator = (host.sessions().unwrap().into_iter())
-                .find(|s| s.project_id == project.id)
-                .unwrap();
-            (host.set_status(&coordinator.id, workspace_core::Status::Paused)).unwrap();
-        });
-        let snapshot = (served.bridge)
-            .ask_now(workspace_core::ask::snapshot())
-            .unwrap();
-        let coordinator = snapshot.sessions[0].id.clone();
-        let (bridge, held) = served.busy();
-        held.store(true, Ordering::Relaxed);
         // The host's replies wake the app from its client's thread.
         cx.executor().allow_parking();
         let home = tempfile::tempdir().unwrap();
@@ -1196,11 +1185,8 @@ mod tests {
                 let mut conversation =
                     super::Conversation::new(bridge, inbox, contexts, window, cx);
                 let shared = crate::Shared {
-                    index: Some(std::rc::Rc::new(crate::WorkspaceIndex::new(
-                        snapshot,
-                        Default::default(),
-                    ))),
-                    selected: Some(coordinator.clone()),
+                    index: Some(index),
+                    selected: Some(selected.to_owned()),
                     ..Default::default()
                 };
                 conversation.share(shared, window, cx);
@@ -1215,6 +1201,103 @@ mod tests {
             window.focus(&composer, cx);
             window.draw(cx).clear(cx);
         });
+        (conversation, cx)
+    }
+
+    /// A send that waited for its dropped files' check goes as words alone once every file is
+    /// refused. Words typed while the files were checked stay in the composer, and if the human
+    /// moved to another conversation meanwhile, the send takes its own words out of the saved
+    /// draft, so Enter there does not send them again.
+    #[gpui::test]
+    fn a_send_held_for_its_files_takes_only_its_own_words(cx: &mut gpui::TestAppContext) {
+        use super::AttachesFiles as _;
+        use std::sync::atomic::Ordering;
+        let served = crate::bridge::tests::serve(|host| {
+            for name in ["First project", "Second project"] {
+                let project = host.create_project(name).unwrap();
+                let coordinator = (host.sessions().unwrap().into_iter())
+                    .find(|s| s.project_id == project.id)
+                    .unwrap();
+                (host.set_status(&coordinator.id, workspace_core::Status::Paused)).unwrap();
+            }
+        });
+        let snapshot = (served.bridge)
+            .ask_now(workspace_core::ask::snapshot())
+            .unwrap();
+        let (first, second) = (
+            snapshot.sessions[0].id.clone(),
+            snapshot.sessions[1].id.clone(),
+        );
+        let (bridge, held) = served.busy();
+        held.store(true, Ordering::Relaxed);
+        let index = std::rc::Rc::new(crate::WorkspaceIndex::new(snapshot, Default::default()));
+        let (conversation, cx) = conversation_window(cx, bridge, index.clone(), &first);
+        let typed = |cx: &mut gpui::VisualTestContext| {
+            cx.update(|_, cx| conversation.read(cx).input.read(cx).value().to_string())
+        };
+        let every_file_refused = |cx: &mut gpui::VisualTestContext| {
+            cx.update(|window, cx| {
+                conversation.update(cx, |conversation, cx| {
+                    let refused = vec!["logs.txt could not be read".to_owned()];
+                    let send = Some("Here are the logs.".to_owned());
+                    conversation.files_checked(first.clone(), refused, send, window, cx);
+                })
+            })
+        };
+
+        cx.simulate_input("Here are the logs. And one more line.");
+        every_file_refused(cx);
+        assert_eq!(typed(cx), "Here are the logs. And one more line.");
+
+        cx.update(|window, cx| {
+            let input = conversation.read(cx).input.clone();
+            input.update(cx, |input, cx| {
+                input.set_value("Here are the logs.", window, cx)
+            });
+            conversation.update(cx, |conversation, cx| {
+                let shared = crate::Shared {
+                    index: Some(index.clone()),
+                    selected: Some(second.clone()),
+                    ..Default::default()
+                };
+                conversation.share(shared, window, cx);
+            });
+        });
+        every_file_refused(cx);
+        let draft = cx.update(|_, cx| conversation.read(cx).drafts.get(&first).cloned());
+        assert_eq!(
+            draft, None,
+            "the first conversation's draft was the send's own words"
+        );
+    }
+
+    /// While a busy host holds every request, Enter in the composer shows the message sending
+    /// and empties the composer in the frame of the key, before any reply, and a second
+    /// message goes as well; once the host answers, both show as it stored them, and words
+    /// typed since stay. A send from an older page shows on the newest. A message the host
+    /// refuses goes back to the composer and leaves no row, however soon the refusal lands.
+    #[gpui::test]
+    fn a_sent_message_shows_at_once_while_a_busy_host_holds_it_and_comes_back_if_refused(
+        cx: &mut gpui::TestAppContext,
+    ) {
+        use std::sync::atomic::Ordering;
+        // Paused, the coordinator keeps the message without starting a turn, so the test never
+        // runs a real provider.
+        let served = crate::bridge::tests::serve(|host| {
+            let project = host.create_project("Busy project").unwrap();
+            let coordinator = (host.sessions().unwrap().into_iter())
+                .find(|s| s.project_id == project.id)
+                .unwrap();
+            (host.set_status(&coordinator.id, workspace_core::Status::Paused)).unwrap();
+        });
+        let snapshot = (served.bridge)
+            .ask_now(workspace_core::ask::snapshot())
+            .unwrap();
+        let coordinator = snapshot.sessions[0].id.clone();
+        let (bridge, held) = served.busy();
+        held.store(true, Ordering::Relaxed);
+        let index = std::rc::Rc::new(crate::WorkspaceIndex::new(snapshot, Default::default()));
+        let (conversation, cx) = conversation_window(cx, bridge, index, &coordinator);
         let typed = |cx: &mut gpui::VisualTestContext| {
             cx.update(|_, cx| conversation.read(cx).input.read(cx).value().to_string())
         };
