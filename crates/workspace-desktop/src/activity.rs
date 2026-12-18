@@ -14,8 +14,10 @@ use wording::{clock, counted, duration};
 /// Step fetches start no closer together than this, about 30 a second.
 pub(super) const STEP_PACE: Duration = Duration::from_millis(33);
 /// Snapshot and progress fetches, which redraw the sidebar and the conversation, start no closer
-/// together than this: with many agents working the host announces changes many times a second.
-pub(super) const REFRESH_PACE: Duration = Duration::from_millis(250);
+/// together than this, 20 a second: with many agents working the host announces changes many times
+/// a second, and the PRD batches display updates at about 20 to 30 a second and shows an agent's
+/// event within 100 ms.
+pub(super) const REFRESH_PACE: Duration = Duration::from_millis(50);
 /// The status line keeps a fixed height, so streaming never moves the transcript.
 const STATUS_HEIGHT: f32 = 36.;
 const STEP_ROW: f32 = 22.;

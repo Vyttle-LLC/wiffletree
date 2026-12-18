@@ -22,6 +22,9 @@ was on screen. The first before run's window was covered: it drew 1.7 frames a s
 
 ## Before and after
 
+These on-screen runs measured an earlier 250 ms refresh pace; the shipped 50 ms pace is measured
+under "Without the screen".
+
 | Run | Load | Main thread | Sidebar renders/s | Workspace renders/s | Stalls over 16 ms | Over 50 ms | Longest |
 | --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
 | Before | 20 | 177 ms/s (18%) | 23 | 35 | 2 | 1 | 1014 ms |
@@ -58,9 +61,15 @@ seconds, when the window opens. Before and after ran alternately with the same h
 | After | 9 | 94 ms/s (9%) | 21.8 | 22.8 | 21.8 | 0 | 3.7, 5.4, 10.7 ms |
 | Before | 9 | 168 ms/s (17%) | 31.6 | 34.6 | 31.6 | 0 | 4.3, 5.2, 11.4 ms |
 | After | 11 | 97 ms/s (10%) | 21.8 | 22.9 | 21.8 | 0 | 3.7, 5.2, 9.2 ms |
+| Before | 9 | 185 ms/s (18%) | 32.6 | 33.7 | 32.6 | 0 | 4.8, 7.8, 13.9 ms |
+| After, 50 ms pace | 10 | 127 ms/s (13%) | 27.0 | 29.9 | 27.0 | 0 | 3.4, 4.6, 8.7 ms |
 
-Notifies a second, before and after: Sidebar 25–33 and 6; Workspace 27–33 and 6–7; Inspector
-25–32 and 6; Transcript 30–34 and 22, the step pace.
+The first two after rows used a 250 ms refresh pace, the last one the shipped 50 ms. Two more
+50 ms runs, and a before run between them, were left out: other agents' builds held the load
+average at 13–27, and both builds drew only 2–5 frames a second.
+
+Notifies a second, before and after at 250 ms and at 50 ms: Sidebar 25–33, 6 and 20; Workspace
+27–33, 6–7 and 20; Inspector 25–32, 6 and 20; Transcript 30–40, 22 and 30, the step pace.
 
 - No wake drew the window twice, so there was at most one whole-window draw per frame interval.
   Frames drawn run slightly above frames requested because views that are not watched, such as
@@ -76,20 +85,23 @@ Notifies a second, before and after: Sidebar 25–33 and 6; Workspace 27–33 an
 1. **Paced refreshes.** Each host event asked for a new snapshot, and each progress event for a
    progress page, as soon as the last one was answered, about 15 of each a second with 40 agents
    working. Each one handed every view a new index, so the sidebar, conversation and inspector
-   redrew. Snapshot and progress requests now start at least 250 ms apart
+   redrew. Snapshot and progress requests now start at least 50 ms apart
    (`activity::REFRESH_PACE`), like the step fetches' 33 ms pace. The first one after a quiet spell
-   goes at once. This cut the sidebar's renders from 20–23 a second to 6 and the main thread's
-   CPU by about half. It also rebuilds `WorkspaceIndex` and the sidebar's derived lists four
-   times a second at most.
+   goes at once. 50 ms keeps the PRD's budgets: display updates batched at about 20 to 30 a
+   second, and an agent's event visible within 100 ms at p95, of which the pace adds at most
+   50 ms. A 250 ms pace cut the sidebar's renders to 6 a second and the main thread's CPU by
+   about half, but held a change back up to 250 ms. At 50 ms, the sidebar is notified 20 times a
+   second, and the main thread's CPU fell by about a third in the run above. `WorkspaceIndex` and
+   the sidebar's derived lists are rebuilt 20 times a second at most.
 2. **Rows out of sight drawn as blanks.** The sidebar laid out and painted every project's row on
    each of its frames. Now a row more than a view's height above or below the visible part of
    the Outcome tree is drawn as an empty block of the height it last took (`out_of_sight.rs`).
    In a headless test window, a frame after the sidebar was notified cost 10.1 ms with 47
    projects before and 5.0 ms after, and 5.1 ms with 150. That test was a debug build without text
    shaping, so read it for the trend, not the times. Rows are drawn whole when their count
-   changes, and a blank that comes into sight redraws at once.
+   changes, and a blank that comes into sight redraws as soon as that draw ends.
 3. **Not done: caching derived data across renders.** With the sidebar a cached view drawn only
-   when notified, and refreshes paced, its derived lists are already computed about once per
+   when notified, and refreshes paced, its derived lists are already computed once per
    snapshot. Caching them as well would save little.
 
 ## What remains
