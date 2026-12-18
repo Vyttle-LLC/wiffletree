@@ -3541,8 +3541,8 @@ mod row_tests {
             delta: gpui::ScrollDelta::Pixels(point(px(0.), px(-20_000.))),
             ..Default::default()
         });
-        tree.draw();
-        tree.draw();
+        // No forced draw: the window draws again only if the sidebar asked to once the blanks
+        // came into sight.
         assert!(tree.find("row", last).is_some(), "scrolled into sight");
         assert!(tree.find("row", first).is_none(), "now far above");
     }

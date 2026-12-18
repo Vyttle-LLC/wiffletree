@@ -1,7 +1,7 @@
 //! A long scrolled list drawn in proportion to what shows. A row more than a view's height out of
 //! sight is drawn as a blank of the height it last took, so laying out and painting the list costs
 //! the same however many rows it has. Every row is drawn whole when the rows' count changes, or
-//! when a blank comes into sight, which then redraws at once.
+//! when a blank comes into sight, which then redraws as soon as the current draw ends.
 use gpui::{AnyElement, App, Bounds, IntoElement, Pixels, ScrollHandle, Styled, Window, div};
 use std::{cell::RefCell, rc::Rc};
 
@@ -69,14 +69,15 @@ impl<K: Copy + PartialEq + 'static> LaidOut<K> {
     }
 
     /// Records where the rows were laid out, for a parent's `on_children_prepainted`, and calls
-    /// `redraw` when a blank is in sight.
+    /// `redraw` once the draw ends when a blank is in sight: a view notified while it is drawn
+    /// isn't drawn again.
     pub(crate) fn record(
         &self,
         scroll: &ScrollHandle,
-        redraw: impl Fn(&mut App) + 'static,
+        redraw: impl Fn(&mut App) + Clone + 'static,
     ) -> impl Fn(Vec<Bounds<Pixels>>, &mut Window, &mut App) + 'static {
         let (layout, scroll) = (self.0.clone(), scroll.clone());
-        move |rows, _, cx| {
+        move |rows, window, cx| {
             let mut layout = layout.borrow_mut();
             let view = scroll.bounds();
             let blank_in_sight = (rows.iter().zip(&layout.blank))
@@ -84,7 +85,8 @@ impl<K: Copy + PartialEq + 'static> LaidOut<K> {
             (layout.rows, layout.offset) = (rows, scroll.offset().y);
             drop(layout);
             if blank_in_sight {
-                redraw(cx);
+                let redraw = redraw.clone();
+                window.defer(cx, move |_, cx| redraw(cx));
             }
         }
     }
