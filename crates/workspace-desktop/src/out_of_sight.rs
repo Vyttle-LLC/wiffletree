@@ -1,5 +1,5 @@
 //! A long scrolled list drawn in proportion to what shows. A row more than a view's height out of
-//! sight is drawn as a blank of the height it last took, so laying out and painting the list costs
+//! sight is drawn as a blank of the height and top margin it last took, so laying out and painting the list costs
 //! the same however many rows it has. Every row is drawn whole when the rows' count changes, or
 //! when a blank comes into sight, which then redraws as soon as the current draw ends.
 use gpui::{AnyElement, App, Bounds, IntoElement, Pixels, ScrollHandle, Styled, Window, div};
@@ -43,11 +43,13 @@ impl<K> Default for LaidOut<K> {
 }
 
 impl<K: Copy + PartialEq + 'static> LaidOut<K> {
-    /// `rows` of `list`, which `scroll` scrolls, with those far out of sight as blanks.
+    /// `rows` of `list`, which `scroll` scrolls, with those far out of sight as blanks. `gap` is
+    /// the list's own space between rows; anything more above a row is its margin.
     pub(crate) fn draw(
         &self,
         list: K,
         rows: Vec<AnyElement>,
+        gap: Pixels,
         scroll: &ScrollHandle,
     ) -> Vec<AnyElement> {
         let mut layout = self.0.borrow_mut();
@@ -62,7 +64,14 @@ impl<K: Copy + PartialEq + 'static> LaidOut<K> {
         layout.list = Some(list);
         (rows.into_iter().enumerate())
             .map(|(at, row)| match layout.blank[at] {
-                true => div().h(layout.rows[at].size.height).into_any_element(),
+                true => {
+                    let row = layout.rows[at];
+                    let margin = match at.checked_sub(1) {
+                        Some(above) => row.top() - layout.rows[above].bottom() - gap,
+                        None => Pixels::ZERO,
+                    };
+                    div().mt(margin).h(row.size.height).into_any_element()
+                }
                 false => row,
             })
             .collect()
@@ -101,8 +110,65 @@ fn far_out_of_sight(row: Bounds<Pixels>, shift: Pixels, view: Bounds<Pixels>) ->
 
 #[cfg(test)]
 mod tests {
-    use super::far_out_of_sight;
-    use gpui::{Bounds, point, px, size};
+    use super::{LaidOut, far_out_of_sight};
+    use gpui::{
+        Bounds, Context, InteractiveElement, IntoElement, ParentElement, Render, ScrollHandle,
+        StatefulInteractiveElement, Styled, TestAppContext, Window, div, point, px, size,
+    };
+
+    /// Forty rows 20 high, every fifth with a top margin, in a list 100 high.
+    struct List {
+        laid_out: LaidOut<()>,
+        scroll: ScrollHandle,
+    }
+    impl Render for List {
+        fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+            let rows = (0..40)
+                .map(|n| {
+                    let margin = px(if n % 5 == 0 { 8. } else { 0. });
+                    div().mt(margin).h(px(20.)).into_any_element()
+                })
+                .collect();
+            let list = cx.weak_entity();
+            let redraw = move |cx: &mut gpui::App| {
+                let _ = list.update(cx, |_, cx| cx.notify());
+            };
+            div()
+                .id("list")
+                .h(px(100.))
+                .overflow_y_scroll()
+                .track_scroll(&self.scroll)
+                .child(
+                    div()
+                        .flex()
+                        .flex_col()
+                        .gap(px(1.))
+                        .children(self.laid_out.draw((), rows, px(1.), &self.scroll))
+                        .on_children_prepainted(self.laid_out.record(&self.scroll, redraw)),
+                )
+        }
+    }
+
+    #[gpui::test]
+    fn blanks_keep_the_rows_heights_and_top_margins(cx: &mut TestAppContext) {
+        let laid_out = LaidOut::default();
+        let (list, cx) = cx.add_window_view(|_, _| List {
+            laid_out: laid_out.clone(),
+            scroll: ScrollHandle::new(),
+        });
+        let extent = || {
+            let layout = laid_out.0.borrow();
+            let (first, last) = (layout.rows.first().unwrap(), layout.rows.last().unwrap());
+            last.bottom() - first.top()
+        };
+        cx.run_until_parked();
+        let whole = extent();
+
+        cx.update(|_, cx| list.update(cx, |_, cx| cx.notify()));
+        cx.run_until_parked();
+        assert!(laid_out.0.borrow().blank.iter().any(|blank| *blank));
+        assert_eq!(extent(), whole);
+    }
 
     fn at(top: f32, height: f32) -> Bounds<gpui::Pixels> {
         Bounds::new(point(px(0.), px(top)), size(px(200.), px(height)))

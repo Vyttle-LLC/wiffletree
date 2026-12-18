@@ -61,10 +61,10 @@ The script:
    stall watch printed nothing, or when the read-back finds a click that did not land.
 
 Leave the window uncovered while it runs; macOS draws nothing for a covered one, which shows as
-renders far below notifies. `--hide` measures without the screen instead: it hides the app, which then draws itself
-once each frame interval, and only streams (`workspace-size.md`, "Without the screen"). `--from-shell` starts
-the app as the script's child instead of through Launch Services, and `--binaries` points it at
-another build.
+renders far below notifies. `--hide` measures without the screen instead: it hides the app,
+which then draws itself once each frame interval, and only streams (`workspace-size.md`,
+"Without the screen"). `--from-shell` starts the app as the script's child instead of through
+Launch Services, and `--binaries` points it at another build.
 
 ## Results
 
@@ -82,9 +82,9 @@ Stalls over 16 ms on each path, with all twelve cores busy at niceness 0:
 | Switching sessions, 9 s | 0 | 0 | — |
 
 A second run gave no stall over 16 ms on any path. A third, with the store read-back, ran at a load
-average of 170 and stalled longest on the Inbox path, at 22.5 ms; its read-back passed. Across both runs, the
-longest stall in each second was 7–8 ms at the median and 15–18 ms at p95. The main thread used
-about 150 ms of CPU a second.
+average of 170 and stalled longest on the Inbox path, at 22.5 ms; its read-back passed. Across
+both runs, the longest stall in each second was 7–8 ms at the median and 15–18 ms at p95. The
+main thread used about 150 ms of CPU a second.
 
 Every stall over 16 ms was a frame that redraws the whole window, with the main thread on the CPU
 for nearly all of it, as in `18.7 ms (cpu 18.3 ms): Conversation, ConversationHeader, Inspector,
