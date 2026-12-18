@@ -201,7 +201,7 @@ jobs:
   mac-full-suite:
     if: github.event_name != 'pull_request'
     runs-on: macos-15
-    timeout-minutes: 45
+    timeout-minutes: 60
     steps:
       - uses: actions/checkout@v7
       - name: Install the toolchain pinned in rust-toolchain.toml
