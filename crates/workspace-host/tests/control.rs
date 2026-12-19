@@ -2200,13 +2200,14 @@ fn a_note_that_meets_a_locked_store_comes_once_the_lock_is_gone() {
         )
         .unwrap();
     phone.enrol(&studio);
+    // The lock is taken before the trigger goes, so the note never has a moment to be written.
     locked
-        .execute_batch("DROP TRIGGER no; BEGIN IMMEDIATE")
+        .execute_batch("BEGIN IMMEDIATE; DROP TRIGGER no")
         .unwrap();
     std::thread::sleep(Duration::from_secs(6));
     assert_eq!(noted(&studio, ControlChangeKind::KeyAllowed), 0);
     assert_eq!(phone.status().standing, ControlStanding::FaceId);
-    locked.execute_batch("ROLLBACK").unwrap();
+    locked.execute_batch("COMMIT").unwrap();
     until_within(Duration::from_secs(20), "the note", || {
         noted(&studio, ControlChangeKind::KeyAllowed) == 1
     });
