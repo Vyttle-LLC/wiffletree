@@ -241,6 +241,7 @@ fn reads_are_exactly_the_commands_that_change_nothing() {
         Command::SetModelSelection {
             selection: Box::default(),
             verification: None,
+            keep_council_row: false,
         },
         Command::ResolveAttention {
             id: text(),

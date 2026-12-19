@@ -164,6 +164,14 @@ fn unoffered_start(address: &str, device: &KeyPair) -> String {
     }
 }
 
+/// The `attention` event with `count`, as a client reads it.
+fn attention(count: usize) -> EventKind {
+    EventKind::Attention {
+        count,
+        method_questions: 0,
+    }
+}
+
 /// A WebSocket on the host's `/pair`, trusting any certificate.
 type RawSocket =
     tungstenite::WebSocket<rustls::StreamOwned<rustls::ClientConnection, std::net::TcpStream>>;
@@ -880,11 +888,7 @@ fn a_device_subscribed_to_attention_hears_only_the_count() {
             return event.kind;
         }
     };
-    assert_eq!(
-        next(&mut client),
-        EventKind::Attention { count: 1 },
-        "the count at once"
-    );
+    assert_eq!(next(&mut client), attention(1), "the count at once");
     // A rename changes state, which this subscriber does not hear about; answering the
     // question changes the count, which it does.
     let snapshot = client.call(Command::Snapshot).unwrap();
@@ -897,7 +901,7 @@ fn a_device_subscribed_to_attention_hears_only_the_count() {
         .unwrap();
     let question = snapshot["attention"][0]["id"].as_str().unwrap().to_owned();
     client.send(Command::DismissAttention { id: question });
-    assert_eq!(next(&mut client), EventKind::Attention { count: 0 });
+    assert_eq!(next(&mut client), attention(0));
     assert!(
         events
             .iter()
@@ -1026,7 +1030,7 @@ fn subscribing_again_changes_the_kinds_without_a_new_cursor_or_a_gap() {
             return serde_json::from_value::<Event>(event.clone()).unwrap().kind;
         }
     };
-    assert_eq!(next(&mut client), EventKind::Attention { count: 1 });
+    assert_eq!(next(&mut client), attention(1));
 
     let snapshot = client.call(Command::Snapshot).unwrap();
     let project = snapshot["projects"][0]["id"].as_str().unwrap().to_owned();
@@ -1038,7 +1042,7 @@ fn subscribing_again_changes_the_kinds_without_a_new_cursor_or_a_gap() {
     studio.host(rename("Narrowed")).unwrap();
     let question = snapshot["attention"][0]["id"].as_str().unwrap().to_owned();
     client.send(Command::DismissAttention { id: question });
-    assert_eq!(next(&mut client), EventKind::Attention { count: 0 });
+    assert_eq!(next(&mut client), attention(0));
 
     // Widened in place: answered with no cursor, and the next change arrives.
     assert_eq!(client.call(subscribe(None, None)), Ok(Value::Null));

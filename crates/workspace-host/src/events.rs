@@ -7,6 +7,21 @@ use std::{
 };
 use workspace_core::{Cursor, Event, EventKind};
 
+/// How many things need the human, and how many of them are questions about a method skill.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct AttentionCount {
+    pub count: usize,
+    pub method_questions: usize,
+}
+impl AttentionCount {
+    pub fn kind(self) -> EventKind {
+        EventKind::Attention {
+            count: self.count,
+            method_questions: self.method_questions,
+        }
+    }
+}
+
 /// How many of the latest events a subscription can resume after.
 pub const LOG_EVENTS: usize = 1024;
 /// How many events wait for one subscriber before it is sent `resync` instead.
@@ -20,7 +35,7 @@ pub(crate) struct Changes {
     pub progress: bool,
     pub usage: bool,
     /// The new count of things that need the human, when it changed.
-    pub attention: Option<usize>,
+    pub attention: Option<AttentionCount>,
     /// The kinds of the terminal notes just raised, when terminals changed.
     pub terminal: Option<Vec<workspace_core::TerminalChangeKind>>,
 }
@@ -42,7 +57,7 @@ impl Changes {
             kinds.push(EventKind::Usage);
         }
         if let Some(count) = self.attention {
-            kinds.push(EventKind::Attention { count });
+            kinds.push(count.kind());
         }
         if let Some(noted) = self.terminal {
             kinds.push(EventKind::Terminal { noted });
@@ -58,7 +73,7 @@ pub struct Subscription {
     pub missed: Vec<Event>,
     pub events: Receiver<Event>,
     /// The latest count of things that need the human, for a subscriber that has none yet.
-    pub attention: Option<usize>,
+    pub attention: Option<AttentionCount>,
 }
 
 /// The in-process form of a subscription: one bounded wake per kind, each coalescing any
@@ -106,7 +121,7 @@ struct Log {
     recent: VecDeque<Event>,
     queues: Vec<Queue>,
     pings: Vec<PingSenders>,
-    attention: Option<usize>,
+    attention: Option<AttentionCount>,
 }
 impl Default for EventLog {
     fn default() -> Self {
@@ -161,7 +176,7 @@ impl EventLog {
     }
     /// Records the count of things that need the human without sending an event, as the host
     /// learns it at start.
-    pub(crate) fn know_attention(&self, count: usize) {
+    pub(crate) fn know_attention(&self, count: AttentionCount) {
         self.log().attention = Some(count);
     }
     /// Subscribes after `after`: a cursor of this epoch still in the log gets every later

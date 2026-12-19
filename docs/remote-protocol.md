@@ -150,6 +150,8 @@ An accepted connection carries the host protocol of `docs/host-protocol.md`, one
 
 An approval's `card` (see `docs/host-protocol.md`) reaches every device that reads the snapshot, as its prompt does, and no device can change it. A view-only device draws it without its buttons, as the host takes no answer from one. Answering with the card's `revision` gives a device no more than answering did; it only refuses an approval of a card that changed. Nothing of a card is in an event or a notification.
 
+What a client lists in its `Hello` decides only what it is sent, never what it may do. An app that does not list `councils`, such as v0.27.0's on another Mac or an iPhone that does not read them yet, is sent no council, council member or method skill, and its saves keep the Council row ([What a client lists in `Hello`](host-protocol.md#what-a-client-lists-in-hello)).
+
 Each reply carries `host_ms`, the time from the host reading the request to writing the reply. A client measures each request's round trip; the network's delay is the round trip less `host_ms`. For example, a 240 ms round trip with `host_ms` 12 is 12 ms on the host and 228 ms of network delay.
 
 ## What a device may do

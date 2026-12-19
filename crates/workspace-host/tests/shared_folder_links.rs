@@ -45,7 +45,8 @@ impl Clients {
                 if let Some(level) = level {
                     studio.level(&device, level);
                 }
-                studio.connect(&device).unwrap()
+                // Apps of this release, which read councils.
+                studio.connect_listing(&device, &["councils"]).unwrap()
             });
         let clients = Self {
             studio,
