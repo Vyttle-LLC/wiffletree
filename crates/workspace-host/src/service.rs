@@ -177,6 +177,11 @@ fn recover_unfinished_turns(host: &mut Host) -> Result<()> {
     }
     Ok(())
 }
+/// `path` in a run's `detail`, or NULL when the detail is not JSON, so that one bad row cannot
+/// fail a query over many: SQLite raises "malformed JSON" for the whole statement.
+fn run_detail(path: &str) -> String {
+    format!("CASE WHEN json_valid(detail) THEN json_extract(detail,'{path}') END")
+}
 /// Says that an interrupted turn's provider process outlived its host until startup stopped it,
 /// so the worktree may hold more than the turn's recorded steps show.
 fn stopped_at_startup(stopped_at: Option<i64>) -> String {
@@ -190,14 +195,16 @@ fn stopped_at_startup(stopped_at: Option<i64>) -> String {
 /// Names the turn that took this message and stopped before finishing, so a retry can find its partial work.
 /// One that met unseen source tools stopped before the model acted, so it left none.
 fn interrupted_turn_note(host: &Host, message_id: &str) -> Result<String> {
+    // It reads every session's failed runs, so one run whose JSON is bad must not fail it.
     let run = host
         .db
         .query_row(
-            "SELECT id,started_at,json_extract(detail,'$.process_stopped_at') FROM provider_runs WHERE outcome IN ('failed','interrupted') AND instr(COALESCE(json_extract(detail,'$.result.error'),''),?2)!=1 AND EXISTS (SELECT 1 FROM json_each(messages) WHERE value=?1) ORDER BY started_at DESC LIMIT 1",
+            &format!("SELECT id,started_at,{} FROM provider_runs WHERE outcome IN ('failed','interrupted') AND instr(COALESCE({},''),?2)!=1 AND EXISTS (SELECT 1 FROM json_each(CASE WHEN json_valid(messages) THEN messages END) WHERE value=?1) ORDER BY started_at DESC LIMIT 1", run_detail("$.process_stopped_at"), run_detail("$.result.error")),
             [message_id, provider::NEW_SOURCE_TOOLS],
             |r| Ok((r.get::<_, String>(0)?, r.get::<_, i64>(1)?, r.get(2)?)),
         )
-        .optional()?;
+        .optional()
+        .context("The interrupted-turn note")?;
     Ok(run.map_or_else(String::new, |(id, started_at, stopped_at)| {
         let started = schedules::rfc3339(started_at);
         let stopped = stopped_at_startup(stopped_at);
@@ -217,10 +224,10 @@ fn resume_note(
 ) -> Result<String> {
     let mut lines = Vec::new();
     let interrupted = host.db.query_row(
-        &format!("SELECT id,started_at,json_extract(detail,'$.process_stopped_at') FROM provider_runs WHERE session_id=?1 AND started_at<?2 AND {IS_TURN_RUN} AND (outcome='interrupted' OR json_extract(detail,'$.result.error') IN (?3,?4)) AND started_at=(SELECT MAX(started_at) FROM provider_runs WHERE session_id=?1 AND started_at<?2 AND {IS_TURN_RUN})"),
+        &format!("SELECT id,started_at,{} FROM provider_runs WHERE session_id=?1 AND started_at<?2 AND {IS_TURN_RUN} AND (outcome='interrupted' OR {} IN (?3,?4)) AND started_at=(SELECT MAX(started_at) FROM provider_runs WHERE session_id=?1 AND started_at<?2 AND {IS_TURN_RUN})", run_detail("$.process_stopped_at"), run_detail("$.result.error")),
         params![session, started_at, QUIT_DURING_TURN, STOPPED_UNEXPECTEDLY],
         |r| Ok((r.get::<_, String>(0)?, r.get::<_, i64>(1)?, r.get(2)?)),
-    ).optional()?;
+    ).optional().context("The resume note's interrupted turn")?;
     if let Some((run, started, stopped_at)) = interrupted
         && !notes.iter().any(|note| note.contains(&run))
     {
@@ -230,7 +237,10 @@ fn resume_note(
             stopped_at_startup(stopped_at)
         ));
     }
-    for timer in host.active_schedules(Some(session))? {
+    for timer in host
+        .active_schedules(Some(session))
+        .context("The resume note's timers")?
+    {
         lines.push(format!(
             "- Timer {} \"{}\", {}, next fire {}.",
             timer.id,
@@ -242,7 +252,10 @@ fn resume_note(
                 .unwrap_or_default()
         ));
     }
-    for (timer, label, due, missed) in host.late_fires(session, started_at, delivered_at)? {
+    for (timer, label, due, missed) in host
+        .late_fires(session, started_at, delivered_at)
+        .context("The resume note's missed fires")?
+    {
         let more = if missed > 0 {
             format!(" and {missed} later slot(s)")
         } else {
@@ -267,10 +280,10 @@ fn resume_note(
 /// finished. The stopped input is not retried: the parent chose to stop it and sends what next.
 fn stopped_by_parent_note(host: &Host, session: &str) -> Result<String> {
     let run = host.db.query_row(
-        &format!("SELECT id,started_at,json_extract(detail,'$.stop_reason') FROM provider_runs WHERE session_id=?1 AND outcome='stopped_by_parent' AND started_at=(SELECT MAX(started_at) FROM provider_runs WHERE session_id=?1 AND {IS_TURN_RUN})"),
+        &format!("SELECT id,started_at,{} FROM provider_runs WHERE session_id=?1 AND outcome='stopped_by_parent' AND started_at=(SELECT MAX(started_at) FROM provider_runs WHERE session_id=?1 AND {IS_TURN_RUN})", run_detail("$.stop_reason")),
         [session],
         |r| Ok((r.get::<_, String>(0)?, r.get::<_, i64>(1)?, r.get::<_, String>(2)?)),
-    ).optional()?;
+    ).optional().context("The stopped-by-parent note")?;
     Ok(run.map_or_else(String::new, |(id, started_at, reason)| {
         format!(
             "\nYour parent stopped your previous turn {id} (started {}). Reason: {reason}\nIts input was not retried. Check the worktree for its partial work before you continue.",
@@ -5585,6 +5598,7 @@ impl Actor {
             && runtime.last_error.as_deref() == Some(reason);
         if !already {
             runtime.last_error = Some(reason.into());
+            runtime.start_failed_at = None;
             runtime.held = true;
             self.host.save_runtime(&runtime)?;
             self.host.set_status(&session.id, Status::Blocked)?;
@@ -5638,6 +5652,10 @@ impl Actor {
         )?;
         let mut runtime = self.host.session_runtime(&session.id)?;
         runtime.last_error = Some(format!("{error:#}"));
+        // A new time on each failure, so a Retry that fails again does not look ignored; held,
+        // so Skip drops the input rather than starting it again.
+        runtime.start_failed_at = Some(now());
+        runtime.held = true;
         self.host.save_runtime(&runtime)?;
         self.host.set_status(&session.id, Status::Disconnected)?;
         if session.role == Role::Keeper {
@@ -5715,34 +5733,60 @@ impl Actor {
     fn prompt(&self, session: &Session, input: &[Message]) -> Result<String> {
         let mut notes = Vec::new();
         for message in input {
-            let note = interrupted_turn_note(&self.host, &message.id)?;
+            let note = self.note_or_none(session, interrupted_turn_note(&self.host, &message.id));
             if !notes.contains(&note) {
                 notes.push(note);
             }
         }
-        notes.push(stopped_by_parent_note(&self.host, &session.id)?);
+        notes.push(self.note_or_none(session, stopped_by_parent_note(&self.host, &session.id)));
         let delivered_at = now();
         let resume = if self.resumed.contains(&session.id) {
             String::new()
         } else {
-            resume_note(
+            let note = resume_note(
                 &self.host,
                 &session.id,
                 self.started_at,
                 delivered_at,
                 &notes,
-            )?
+            );
+            self.note_or_none(session, note)
         };
         let input = input
             .iter()
-            .map(|m| Ok((m, self.host.fire_status(&m.id, delivered_at)?)))
-            .collect::<Result<Vec<_>>>()?;
+            .map(|m| {
+                let status = self.host.fire_status(&m.id, delivered_at);
+                (
+                    m,
+                    self.note_or_none(session, status.context("The timer status line")),
+                )
+            })
+            .collect::<Vec<_>>();
         Ok(turn_prompt(
             session,
             &(resume + &notes.concat()),
             &input,
             &open_questions_reminder(&self.host.open_questions(session)?),
         ))
+    }
+    /// A turn-start note that could not be built is logged and left out: no note may stop the
+    /// turn.
+    fn note_or_none<T: Default>(&self, session: &Session, note: Result<T>) -> T {
+        note.unwrap_or_else(|error| {
+            let error = format!("{error:#}");
+            eprintln!("Workspace turn note: {}: {error}", session.id);
+            let logged = Host::event(
+                &self.host.db,
+                &session.project_id,
+                Some(&session.id),
+                "turn_note_failed",
+                &error,
+            );
+            if let Err(e) = logged {
+                eprintln!("Workspace turn note: {e:#}");
+            }
+            T::default()
+        })
     }
     /// Starts a PR keeper sorting run, whose input is held in memory alone. A run that cannot
     /// start leaves its comments not sorted.
@@ -5913,6 +5957,7 @@ impl Actor {
         let started_at = now();
         let detail = json!({"profile":profile,"provider_session_id":runtime.provider_session_id,"skill_version":1,"selection":runtime.selection,"model_selection_revision":self.host.model_selection()?.revision});
         runtime.last_error = None;
+        runtime.start_failed_at = None;
         runtime.held = false;
         runtime.waiting = false;
         runtime.limit_retry = None;
@@ -6611,6 +6656,124 @@ echo '{"type":"result","subtype":"success","is_error":false,"result":"SECRET REP
         let (mut actor, _, _) = idle_actor(f.host);
         actor.start_sort(sort);
         assert!(!scratch_of(&ticket).exists(), "a sorting run's scratch");
+    }
+
+    #[test]
+    fn a_run_whose_json_is_bad_never_stops_a_turn_and_a_note_that_fails_is_logged_by_name() {
+        run_with_provider(
+            "service::tests::bad_run_json_with_the_fixture_provider",
+            &fixture_provider(),
+        );
+    }
+    #[test]
+    #[ignore = "run by a_run_whose_json_is_bad_never_stops_a_turn_and_a_note_that_fails_is_logged_by_name, with the fixture as its provider"]
+    fn bad_run_json_with_the_fixture_provider() {
+        assert!(
+            std::env::var_os("WORKSPACE_CLAUDE_BIN").is_some(),
+            "never a real provider"
+        );
+        let (_home, mut host, ticket, coordinator) = ticket_fixture();
+        let implementer = host
+            .assign_ticket(&ticket.id, Role::Implementer, Provider::Claude, "Do", None)
+            .unwrap();
+        let pinned = ModelProfile {
+            provider: Provider::Claude,
+            model: "custom".into(),
+            effort: "high".into(),
+        };
+        host.configure_session(&implementer.id, pinned).unwrap();
+        // Another session's failed run, which every interrupted-turn note reads, and the
+        // implementer's own last turn, stopped by its parent: neither holds JSON.
+        for (run, session, outcome) in [
+            ("other", &coordinator.id, "failed"),
+            ("own", &implementer.id, "stopped_by_parent"),
+        ] {
+            host.db
+                .execute(
+                    "INSERT INTO provider_runs(id,session_id,messages,started_at,finished_at,outcome,detail) VALUES (?1,?2,'not json',1,1,?3,'not json')",
+                    params![run, session, outcome],
+                )
+                .unwrap();
+        }
+        let (mut actor, _, _) = idle_actor(host);
+        let input = actor.host.messages(&implementer.id, None, 10).unwrap();
+
+        actor.start_turn(implementer.clone(), input).unwrap();
+
+        assert!(actor.active.contains_key(&implementer.id), "the turn ran");
+        // The stop's reason is unreadable, so its note is left out and named in the log.
+        let logged: Vec<String> = actor
+            .host
+            .db
+            .prepare("SELECT detail FROM activity WHERE session_id=?1 AND kind='turn_note_failed'")
+            .unwrap()
+            .query_map([&implementer.id], |r| r.get(0))
+            .unwrap()
+            .collect::<rusqlite::Result<_>>()
+            .unwrap();
+        assert_eq!(logged.len(), 1, "{logged:?}");
+        assert!(
+            logged[0].starts_with("The stopped-by-parent note: "),
+            "{logged:?}"
+        );
+    }
+
+    #[test]
+    fn a_retry_that_fails_again_shows_a_new_time_and_skip_drops_the_input() {
+        run_with_provider(
+            "service::tests::retry_and_skip_with_no_provider",
+            Path::new("/nonexistent/claude"),
+        );
+    }
+    #[test]
+    #[ignore = "run by a_retry_that_fails_again_shows_a_new_time_and_skip_drops_the_input, with no provider"]
+    fn retry_and_skip_with_no_provider() {
+        assert!(
+            std::env::var_os("WORKSPACE_CLAUDE_BIN").is_some(),
+            "never a real provider"
+        );
+        let home = tempfile::tempdir().unwrap();
+        let mut host = Host::open_set_up(home.path()).unwrap();
+        let project = host.create_project("Project").unwrap();
+        let coordinator = host.coordinator_of(&project.id).unwrap().unwrap();
+        let coordinator = host.session(&coordinator).unwrap();
+        host.set_live(&project.id, true).unwrap();
+        host.send("input", None, &coordinator.id, "Go").unwrap();
+        let (mut actor, _, _) = idle_actor(host);
+        let failed_at = |actor: &Actor| {
+            let runtime = actor.host.session_runtime(&coordinator.id).unwrap();
+            runtime.start_failed_at
+        };
+
+        actor.schedule().unwrap();
+        let first = failed_at(&actor).expect("the start failed");
+        std::thread::sleep(Duration::from_millis(5));
+        actor.host.reconcile_session(&coordinator.id, true).unwrap();
+        actor.schedule().unwrap();
+
+        let again = failed_at(&actor).expect("the retry failed too");
+        assert!(again > first, "the card shows the retry's own time");
+        let session = actor.host.session(&coordinator.id).unwrap();
+        assert_eq!(session.status, Status::Disconnected);
+        assert_eq!(
+            actor.host.message("input").unwrap().receipt,
+            Receipt::Queued
+        );
+
+        actor
+            .host
+            .reconcile_session(&coordinator.id, false)
+            .unwrap();
+        actor.schedule().unwrap();
+
+        assert_eq!(
+            actor.host.message("input").unwrap().receipt,
+            Receipt::Cancelled
+        );
+        let runtime = actor.host.session_runtime(&coordinator.id).unwrap();
+        assert_eq!((runtime.last_error, runtime.start_failed_at), (None, None));
+        let session = actor.host.session(&coordinator.id).unwrap();
+        assert_eq!(session.status, Status::Ready);
     }
 
     /// An actor with one active turn and no provider process behind it.

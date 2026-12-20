@@ -100,8 +100,8 @@ impl Host {
             "UPDATE messages SET receipt=?2 WHERE recipient=?1 AND receipt='held'",
             params![id, if retry { "queued" } else { "cancelled" }],
         )?;
-        // A held turn retains its input as queued; skipping drops it as it would held input,
-        // even if the hold's cause was fixed meanwhile.
+        // A held turn, or one that could not start, retains its input as queued; skipping drops
+        // it as it would held input, even if the hold's cause was fixed meanwhile.
         let mut runtime = self.session_runtime(id)?;
         if !retry && runtime.held {
             self.db.execute(
@@ -111,6 +111,7 @@ impl Host {
             runtime.held = false;
         }
         runtime.last_error = None;
+        runtime.start_failed_at = None;
         runtime.stopped_by = None;
         runtime.limit_retry = None;
         self.save_runtime(&runtime)?;

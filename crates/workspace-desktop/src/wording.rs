@@ -104,6 +104,12 @@ pub(super) fn limit_retry(provider: &str, resets_at: Option<i64>) -> String {
     format!("Waiting for {provider}'s usage limit to reset. Retries automatically {when}.")
 }
 
+/// When a turn last failed to start, to the second, so a Retry that fails again shows a new time.
+pub(super) fn start_failed(at: i64) -> String {
+    let when = local(at).map_or(String::new(), |at| at.format("%H:%M:%S").to_string());
+    format!("Could not start; last tried at {when}.")
+}
+
 /// "Today 08:00", "Yesterday 17:30" or "13 Oct 10:15".
 pub(super) fn when(at: DateTime<Local>, today: NaiveDate) -> String {
     match at.date_naive() {
