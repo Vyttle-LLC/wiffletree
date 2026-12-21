@@ -6815,6 +6815,8 @@ echo '{"type":"result","subtype":"success","is_error":false,"result":"SECRET REP
             panic!("the start failed once: {:?}", failed(&actor));
         };
         assert_eq!(receipt(&actor, "input"), Receipt::Held);
+        // Past the millisecond, so a time kept from the first failure cannot pass for a new one.
+        std::thread::sleep(Duration::from_millis(5));
         actor.host.reconcile_session(&coordinator.id, true).unwrap();
         actor.schedule().unwrap();
 
@@ -6822,7 +6824,7 @@ echo '{"type":"result","subtype":"success","is_error":false,"result":"SECRET REP
         let (Some(again), 2) = failed(&actor) else {
             panic!("the retry failed too: {:?}", failed(&actor));
         };
-        assert!(again >= first);
+        assert!(again > first, "the card shows the retry's own time");
         let session = actor.host.session(&coordinator.id).unwrap();
         assert_eq!(session.status, Status::Disconnected);
         assert_eq!(receipt(&actor, "input"), Receipt::Held);
