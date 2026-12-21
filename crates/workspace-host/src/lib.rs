@@ -1904,10 +1904,11 @@ impl Host {
         }
         Ok(attention)
     }
-    /// Unanswered inbox items across a project's sessions, oldest first.
+    /// Unanswered inbox items across a project's sessions, oldest first. An item whose data is
+    /// not JSON is left out rather than failing the whole project's list.
     pub fn open_attention(&self, project: &str) -> Result<Vec<Attention>> {
         self.list_data(
-            "SELECT data FROM attention WHERE project_id=?1 AND json_extract(data,'$.answer') IS NULL ORDER BY rowid",
+            "SELECT data FROM attention WHERE project_id=?1 AND CASE WHEN json_valid(data) THEN json_extract(data,'$.answer') IS NULL END ORDER BY rowid",
             [project],
         )
     }

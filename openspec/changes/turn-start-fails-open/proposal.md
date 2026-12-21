@@ -21,6 +21,7 @@ None.
 ## Impact
 
 - `crates/workspace-host/src/service.rs`: the note queries, `Actor::prompt`, `start_failed`.
+- `crates/workspace-host/src/lib.rs`: `open_attention` skips an inbox item whose data is not JSON.
 - `crates/workspace-host/src/service/scheduling.rs`: passes the failed start's input to `start_failed`.
 - `crates/workspace-host/src/live.rs`: `reconcile_session` keeps the failure count on Retry and clears it on Skip.
 - `crates/workspace-core/src/lib.rs`: `SessionRuntime::start_failed_at` and `failed_starts`.

@@ -5657,6 +5657,8 @@ impl Actor {
         // Counted with its time, so a Retry that fails again never looks ignored.
         runtime.start_failed_at = Some(now());
         runtime.failed_starts += 1;
+        // Its own input is held below; a hold left from before must not make Skip drop the rest.
+        runtime.held = false;
         self.host.save_runtime(&runtime)?;
         self.host.set_status(&session.id, Status::Disconnected)?;
         if session.role == Role::Keeper {
@@ -5767,11 +5769,14 @@ impl Actor {
                 )
             })
             .collect::<Vec<_>>();
+        let questions = self.host.open_questions(session);
+        let questions =
+            self.note_or_none(session, questions.context("The open-questions reminder"));
         Ok(turn_prompt(
             session,
             &(resume + &notes.concat()),
             &input,
-            &open_questions_reminder(&self.host.open_questions(session)?),
+            &open_questions_reminder(&questions),
         ))
     }
     /// A turn-start note that could not be built is logged and left out: no note may stop the
@@ -6721,6 +6726,60 @@ echo '{"type":"result","subtype":"success","is_error":false,"result":"SECRET REP
             logged[0].starts_with("The stopped-by-parent note: "),
             "{logged:?}"
         );
+    }
+
+    #[test]
+    fn skip_after_a_failed_start_keeps_later_input_even_after_an_earlier_hold() {
+        run_with_provider(
+            "service::tests::skip_after_an_earlier_hold_with_no_provider",
+            Path::new("/nonexistent/claude"),
+        );
+    }
+    #[test]
+    #[ignore = "run by skip_after_a_failed_start_keeps_later_input_even_after_an_earlier_hold, with no provider"]
+    fn skip_after_an_earlier_hold_with_no_provider() {
+        assert!(
+            std::env::var_os("WORKSPACE_CLAUDE_BIN").is_some(),
+            "never a real provider"
+        );
+        let home = tempfile::tempdir().unwrap();
+        let mut host = Host::open_set_up(home.path()).unwrap();
+        let project = host.create_project("Project").unwrap();
+        let coordinator = host.coordinator_of(&project.id).unwrap().unwrap();
+        host.set_live(&project.id, true).unwrap();
+        // An earlier model hold left the session marked held.
+        let mut runtime = host.session_runtime(&coordinator).unwrap();
+        runtime.held = true;
+        host.save_runtime(&runtime).unwrap();
+        host.send("input", None, &coordinator, "Go").unwrap();
+        let (mut actor, _, _) = idle_actor(host);
+
+        actor.schedule().unwrap();
+        actor
+            .host
+            .send("later", None, &coordinator, "Then")
+            .unwrap();
+        actor.host.reconcile_session(&coordinator, false).unwrap();
+
+        let receipt = |id: &str| actor.host.message(id).unwrap().receipt;
+        assert_eq!(receipt("input"), Receipt::Cancelled);
+        assert_eq!(receipt("later"), Receipt::Queued);
+    }
+
+    #[test]
+    fn an_inbox_item_whose_data_is_not_json_never_stops_a_turn() {
+        let (_home, actor, implementer, _, input) = implementer_taking_input();
+        actor
+            .host
+            .db
+            .execute(
+                "INSERT INTO attention(id,project_id,session_id,operation_id,data) VALUES ('bad',?1,?2,'bad','not json')",
+                params![implementer.project_id, implementer.id],
+            )
+            .unwrap();
+        let input = actor.host.message(&input).unwrap();
+
+        actor.prompt(&implementer, &[input]).unwrap();
     }
 
     #[test]
