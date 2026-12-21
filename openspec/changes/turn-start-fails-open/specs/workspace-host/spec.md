@@ -12,12 +12,12 @@ The notes a turn's prompt carries about its past (the interrupted turn its input
 - **THEN** the turn starts without the stopped-by-parent note, and the activity names "The stopped-by-parent note" and its error
 
 ### Requirement: A failed start says so again on each Retry
-A turn that could not start SHALL keep its input held and SHALL record on the session's runtime the time it failed, which the error card SHALL show to the second. Retry SHALL queue the input again; when that start fails too, the card SHALL show the new failure's time. Skip SHALL cancel the input the failed start would have taken, so it never starts again on its own. Retry, Skip, a hold and the next turn that starts SHALL clear the time with the error.
+A turn that could not start SHALL hold the input it would have taken, and only that input, and SHALL record on the session's runtime when it failed and how many starts in a row failed, which the error card SHALL show. Retry SHALL queue that input again; when that start fails too, the card SHALL show the new count and time, so it changes even within the same second. Skip SHALL cancel the held input alone, leaving messages queued beyond it or since. Skip, a hold and the next turn that starts SHALL clear the count and time.
 
 #### Scenario: Retry fails again
 - **WHEN** a coordinator's turn could not start, and the human presses Retry and the start fails again
-- **THEN** the session is disconnected again with its input queued, and the card shows a later time than before
+- **THEN** the session is disconnected again with its input held, and the card says it could not start 2 times, with the last time
 
 #### Scenario: Skip after a failed start
-- **WHEN** a turn could not start and the human presses Skip
-- **THEN** its input is cancelled, the error and its time are cleared, and no turn starts for it
+- **WHEN** a turn could not start, a message arrives for the session, and the human presses Skip
+- **THEN** the failed start's input is cancelled, the new message stays queued, and the error, count and time are cleared

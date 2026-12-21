@@ -449,8 +449,8 @@ impl Conversation {
                             .gap_1()
                             .child(first_line(error, 180))
                             .children(
-                                (runtime.and_then(|r| r.start_failed_at))
-                                    .map(|at| hint(wording::start_failed(at), p)),
+                                (runtime.and_then(|r| r.start_failed_at.zip(Some(r.failed_starts))))
+                                    .map(|(at, n)| hint(wording::start_failed(at, n), p)),
                             )
                             .children(limit_retry.map(|retry| {
                                 hint(

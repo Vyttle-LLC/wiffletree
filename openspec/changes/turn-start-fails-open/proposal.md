@@ -6,7 +6,7 @@ On v0.28.0 every turn start on the Mac failed with "Could not start: malformed J
 
 - The turn-start notes (the interrupted turn, the restart's resume note with its timers and missed fires, stopped by its parent, and a timer fire's status line) read a run's `detail` and `messages` only when they hold valid JSON, so one bad row cannot fail them.
 - A note that still fails is left out of the prompt, and the turn starts. The host log and the session's activity name the note and its error.
-- A turn that could not start holds its input and records when it failed. The error card shows that time, so a Retry that fails again shows a new time, and Skip drops the input instead of starting it again.
+- A turn that could not start holds the input it would have taken and records when it failed and how many starts in a row failed. The error card shows both, so a Retry that fails again always changes it, and Skip drops that input alone instead of starting it again.
 
 ## Capabilities
 
@@ -21,6 +21,7 @@ None.
 ## Impact
 
 - `crates/workspace-host/src/service.rs`: the note queries, `Actor::prompt`, `start_failed`.
-- `crates/workspace-host/src/live.rs`: `reconcile_session` clears the failure time.
-- `crates/workspace-core/src/lib.rs`: `SessionRuntime::start_failed_at`.
-- `crates/workspace-desktop/src/conversation.rs` and `wording.rs`: the error card's time.
+- `crates/workspace-host/src/service/scheduling.rs`: passes the failed start's input to `start_failed`.
+- `crates/workspace-host/src/live.rs`: `reconcile_session` keeps the failure count on Retry and clears it on Skip.
+- `crates/workspace-core/src/lib.rs`: `SessionRuntime::start_failed_at` and `failed_starts`.
+- `crates/workspace-desktop/src/conversation.rs` and `wording.rs`: the error card's count and time.

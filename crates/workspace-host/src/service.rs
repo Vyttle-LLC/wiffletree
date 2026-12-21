@@ -5598,7 +5598,7 @@ impl Actor {
             && runtime.last_error.as_deref() == Some(reason);
         if !already {
             runtime.last_error = Some(reason.into());
-            runtime.start_failed_at = None;
+            (runtime.start_failed_at, runtime.failed_starts) = (None, 0);
             runtime.held = true;
             self.host.save_runtime(&runtime)?;
             self.host.set_status(&session.id, Status::Blocked)?;
@@ -5637,11 +5637,13 @@ impl Actor {
         )?;
         Ok(())
     }
-    /// Records why a turn could not start and settles any run it opened.
+    /// Records why a turn could not start and settles any run it opened. The `input` it would
+    /// have taken is held, so Retry queues it again and Skip drops only it.
     fn start_failed(
         &mut self,
         session: &Session,
         message: &Message,
+        input: &[String],
         error: &anyhow::Error,
     ) -> Result<()> {
         // A turn that never launched must not look active to the worktree guard. A compaction's
@@ -5652,10 +5654,9 @@ impl Actor {
         )?;
         let mut runtime = self.host.session_runtime(&session.id)?;
         runtime.last_error = Some(format!("{error:#}"));
-        // A new time on each failure, so a Retry that fails again does not look ignored; held,
-        // so Skip drops the input rather than starting it again.
+        // Counted with its time, so a Retry that fails again never looks ignored.
         runtime.start_failed_at = Some(now());
-        runtime.held = true;
+        runtime.failed_starts += 1;
         self.host.save_runtime(&runtime)?;
         self.host.set_status(&session.id, Status::Disconnected)?;
         if session.role == Role::Keeper {
@@ -5683,6 +5684,10 @@ impl Actor {
                 [&session.id],
             )?;
         }
+        self.host.db.execute(
+            "UPDATE messages SET receipt='held' WHERE recipient=?1 AND receipt='queued' AND id IN (SELECT value FROM json_each(?2))",
+            params![session.id, json!(input).to_string()],
+        )?;
         self.host.append_output(
             session,
             &format!("start-error:{}", message.id),
@@ -5957,7 +5962,7 @@ impl Actor {
         let started_at = now();
         let detail = json!({"profile":profile,"provider_session_id":runtime.provider_session_id,"skill_version":1,"selection":runtime.selection,"model_selection_revision":self.host.model_selection()?.revision});
         runtime.last_error = None;
-        runtime.start_failed_at = None;
+        (runtime.start_failed_at, runtime.failed_starts) = (None, 0);
         runtime.held = false;
         runtime.waiting = false;
         runtime.limit_retry = None;
@@ -6740,38 +6745,50 @@ echo '{"type":"result","subtype":"success","is_error":false,"result":"SECRET REP
         host.set_live(&project.id, true).unwrap();
         host.send("input", None, &coordinator.id, "Go").unwrap();
         let (mut actor, _, _) = idle_actor(host);
-        let failed_at = |actor: &Actor| {
+        let failed = |actor: &Actor| {
             let runtime = actor.host.session_runtime(&coordinator.id).unwrap();
-            runtime.start_failed_at
+            (runtime.start_failed_at, runtime.failed_starts)
         };
+        let receipt = |actor: &Actor, id: &str| actor.host.message(id).unwrap().receipt;
 
         actor.schedule().unwrap();
-        let first = failed_at(&actor).expect("the start failed");
-        std::thread::sleep(Duration::from_millis(5));
+        let (Some(first), 1) = failed(&actor) else {
+            panic!("the start failed once: {:?}", failed(&actor));
+        };
+        assert_eq!(receipt(&actor, "input"), Receipt::Held);
         actor.host.reconcile_session(&coordinator.id, true).unwrap();
         actor.schedule().unwrap();
 
-        let again = failed_at(&actor).expect("the retry failed too");
-        assert!(again > first, "the card shows the retry's own time");
+        // Counted, so the card changes even within the same second.
+        let (Some(again), 2) = failed(&actor) else {
+            panic!("the retry failed too: {:?}", failed(&actor));
+        };
+        assert!(again >= first);
         let session = actor.host.session(&coordinator.id).unwrap();
         assert_eq!(session.status, Status::Disconnected);
-        assert_eq!(
-            actor.host.message("input").unwrap().receipt,
-            Receipt::Queued
-        );
+        assert_eq!(receipt(&actor, "input"), Receipt::Held);
 
+        // Skip drops only what the failed start took, not what arrived since.
+        actor
+            .host
+            .send("later", None, &coordinator.id, "Then")
+            .unwrap();
         actor
             .host
             .reconcile_session(&coordinator.id, false)
             .unwrap();
-        actor.schedule().unwrap();
 
-        assert_eq!(
-            actor.host.message("input").unwrap().receipt,
-            Receipt::Cancelled
-        );
+        assert_eq!(receipt(&actor, "input"), Receipt::Cancelled);
+        assert_eq!(receipt(&actor, "later"), Receipt::Queued);
         let runtime = actor.host.session_runtime(&coordinator.id).unwrap();
-        assert_eq!((runtime.last_error, runtime.start_failed_at), (None, None));
+        assert_eq!(
+            (
+                runtime.last_error,
+                runtime.start_failed_at,
+                runtime.failed_starts
+            ),
+            (None, None, 0)
+        );
         let session = actor.host.session(&coordinator.id).unwrap();
         assert_eq!(session.status, Status::Ready);
     }
@@ -9884,7 +9901,12 @@ echo '{"type":"result","subtype":"success","is_error":false,"result":"SECRET REP
         let assignment = actor.host.messages(&tester.id, None, 10).unwrap().remove(0);
 
         actor
-            .start_failed(&tester, &assignment, &anyhow::anyhow!("injected"))
+            .start_failed(
+                &tester,
+                &assignment,
+                std::slice::from_ref(&assignment.id),
+                &anyhow::anyhow!("injected"),
+            )
             .unwrap();
 
         assert!(!Path::new(&ticket.worktree).exists());
@@ -17096,7 +17118,10 @@ echo '{"type":"result","subtype":"success","is_error":false,"result":"SECRET REP
         let (mut actor, _, _) = idle_actor(host);
         let message = actor.host.messages(&agent.id, None, 1).unwrap().remove(0);
         let signed_out = anyhow::anyhow!("Claude is signed out");
-        actor.start_failed(&agent, &message, &signed_out).unwrap();
+        let input = std::slice::from_ref(&message.id);
+        actor
+            .start_failed(&agent, &message, input, &signed_out)
+            .unwrap();
         let mut record = actor.host.ticket(&ticket).unwrap().keeper.unwrap();
         let ended = record.tries.pop().unwrap().ended;
         assert!(

@@ -3954,15 +3954,17 @@ pub struct SessionRuntime {
     #[serde(default)]
     pub directory: Option<String>,
     pub last_error: Option<String>,
-    /// When its last turn failed to start, so a Retry that fails again shows a new time.
-    /// Cleared with `last_error` by Retry, Skip, a hold or the next turn.
+    /// When its last turn failed to start, and how many starts in a row failed, so a Retry that
+    /// fails again changes the error card. Kept across Retry; cleared by Skip, a hold or the
+    /// next turn.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub start_failed_at: Option<i64>,
+    #[serde(default)]
+    pub failed_starts: u32,
     /// How `profile` was chosen; `None` for sessions pinned before model selection.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub selection: Option<Selection>,
-    /// A turn was held (no model, or waiting for a reset) or could not start, and its queued
-    /// input is retained.
+    /// A turn was held (no model, or waiting for a reset) and its queued input is retained.
     /// Cleared when Skip cancels that input or a turn starts.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub held: bool,
