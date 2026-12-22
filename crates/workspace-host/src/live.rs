@@ -111,6 +111,10 @@ impl Host {
             runtime.held = false;
         }
         runtime.last_error = None;
+        // A Retry keeps the count of failed starts, so one that fails again shows the next.
+        if !retry {
+            (runtime.start_failed_at, runtime.failed_starts) = (None, 0);
+        }
         runtime.stopped_by = None;
         runtime.limit_retry = None;
         self.save_runtime(&runtime)?;

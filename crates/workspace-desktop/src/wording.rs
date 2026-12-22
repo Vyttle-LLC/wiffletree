@@ -104,6 +104,16 @@ pub(super) fn limit_retry(provider: &str, resets_at: Option<i64>) -> String {
     format!("Waiting for {provider}'s usage limit to reset. Retries automatically {when}.")
 }
 
+/// How many starts in a row failed and when the last did, so a Retry that fails again always
+/// changes the card: "Could not start at 13:25:30." or "Could not start 3 times, last at 13:25:30."
+pub(super) fn start_failed(at: i64, failures: u32) -> String {
+    let when = local(at).map_or(String::new(), |at| at.format("%H:%M:%S").to_string());
+    match failures {
+        0 | 1 => format!("Could not start at {when}."),
+        n => format!("Could not start {n} times, last at {when}."),
+    }
+}
+
 /// "Today 08:00", "Yesterday 17:30" or "13 Oct 10:15".
 pub(super) fn when(at: DateTime<Local>, today: NaiveDate) -> String {
     match at.date_naive() {
@@ -194,6 +204,17 @@ mod tests {
         assert_eq!(humanize(""), "");
         assert_eq!(effort_label("xhigh"), "Extra high");
         assert_eq!(effort_label("medium"), "Medium");
+    }
+
+    #[test]
+    fn a_start_that_fails_again_in_the_same_second_still_changes_the_card() {
+        let first = start_failed(1_797_791_130_100, 1);
+        let again = start_failed(1_797_791_130_105, 2);
+        assert!(first.starts_with("Could not start at "), "{first}");
+        assert!(
+            again.starts_with("Could not start 2 times, last at "),
+            "{again}"
+        );
     }
 
     #[test]

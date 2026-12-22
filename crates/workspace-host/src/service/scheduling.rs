@@ -196,8 +196,9 @@ impl Actor {
             if runtime.compaction.is_some() {
                 continue;
             }
+            let ids: Vec<String> = input.iter().map(|m| m.id.clone()).collect();
             if let Err(error) = self.start_turn(session.clone(), input) {
-                self.start_failed(&session, &message, &error)?;
+                self.start_failed(&session, &message, &ids, &error)?;
             }
         }
         Ok(())
@@ -400,8 +401,9 @@ impl Actor {
                 continue;
             }
             let first = input[0].clone();
+            let ids: Vec<String> = input.iter().map(|m| m.id.clone()).collect();
             if let Err(error) = self.start_turn(member.clone(), input) {
-                self.start_failed(&member, &first, &error)?;
+                self.start_failed(&member, &first, &ids, &error)?;
             }
         }
         Ok(())
