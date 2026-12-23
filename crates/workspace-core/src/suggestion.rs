@@ -100,8 +100,8 @@ struct Pair {
     first: Provider,
 }
 const OPUS_HIGH: (&str, &str) = ("opus", "high");
-const SOL_HIGH: (&str, &str) = ("gpt-6.1-sol", "high");
-const SOL_MEDIUM: (&str, &str) = ("gpt-6.1-sol", "medium");
+const SOL_HIGH: (&str, &str) = ("gpt-latest-sol", "high");
+const SOL_MEDIUM: (&str, &str) = ("gpt-latest-sol", "medium");
 impl Seed {
     fn lines(self) -> (Pair, Option<Pair>) {
         let pair = |claude, codex, first| Pair {

@@ -5846,6 +5846,13 @@ impl Actor {
             on_one_line(&session.name)
         );
         let profile = self.host.turn_profile(&session)?;
+        // A start on a family-latest Codex model reads the CLI's list again, off the host
+        // thread, so the next such start resolves against it.
+        if (runtime.profile.as_ref())
+            .is_some_and(|p| p.provider == Provider::Codex && followed_family(&p.model).is_some())
+        {
+            self.list_models(Provider::Codex);
+        }
         if runtime.profile.is_none() {
             runtime.selection = Some(Selection {
                 chosen_by: Chooser::Default,

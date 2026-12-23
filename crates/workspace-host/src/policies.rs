@@ -372,9 +372,10 @@ impl Host {
     /// The model a session's next turn uses: its pinned profile. Only an unpinned main
     /// coordinator, from before pins, takes its row's first choice on its own provider; any
     /// other agent was given a model when it was created, so a missing one is never replaced.
+    /// A Codex family-latest model is resolved to its family's newest ID; see `newest_of_family`.
     pub fn turn_profile(&self, session: &Session) -> Result<ModelProfile> {
         if let Some(profile) = self.session_runtime(&session.id)?.profile {
-            return Ok(profile);
+            return Ok(self.newest_of_family(profile));
         }
         ensure!(session.parent_id.is_none(), "{UNPINNED}");
         let selection = self.model_selection()?;
@@ -383,12 +384,74 @@ impl Host {
             (row.main.choices()).find(|profile| profile.provider == session.provider)
         })
         .cloned()
+        .map(|profile| self.newest_of_family(profile))
         .with_context(|| {
             format!(
                 "Choose a model for this agent; the Coordinator row names no {} model",
                 session.provider.label()
             )
         })
+    }
+    /// `profile`, with a Codex family-latest model replaced by its family's newest ID in the
+    /// CLI's latest list, which is remembered; else the ID the family last resolved to; else
+    /// the built-in one. It never fails, so an unreadable list never stops a start.
+    pub(crate) fn newest_of_family(&self, profile: ModelProfile) -> ModelProfile {
+        let Some(family) =
+            followed_family(&profile.model).filter(|_| profile.provider == Provider::Codex)
+        else {
+            return profile;
+        };
+        let listed = (self.listed_models.get(&Provider::Codex))
+            .and_then(|models| newest_in_family(family, models));
+        let model = match listed {
+            Some(newest) => {
+                let remembered = self.db.execute(
+                    "INSERT INTO codex_latest VALUES (?1,?2) ON CONFLICT(family) DO UPDATE SET model=excluded.model",
+                    params![family, newest.model],
+                );
+                if let Err(error) = remembered {
+                    eprintln!("Remembering the newest Codex {family} model: {error:#}");
+                }
+                newest.model.clone()
+            }
+            None => (self.db)
+                .query_row(
+                    "SELECT model FROM codex_latest WHERE family=?1",
+                    [family],
+                    |r| r.get(0),
+                )
+                .ok()
+                .unwrap_or_else(|| built_in_newest(family).to_owned()),
+        };
+        ModelProfile { model, ..profile }
+    }
+    /// Moves this Mac's saved Codex choices on an exact ID to their family's latest value,
+    /// once; a choice pinned afterwards stays pinned. Agents keep the models they were given.
+    pub(crate) fn migrate_codex_latest(&mut self) -> Result<()> {
+        if self.migrated("codex-latest")? {
+            return Ok(());
+        }
+        if let Some(mut selection) = self.saved_selection()? {
+            for row in &mut selection.jobs {
+                for line in std::iter::once(&mut row.main).chain(row.small.as_mut()) {
+                    let then = match &mut line.then {
+                        Then::Model(profile) => Some(profile),
+                        _ => None,
+                    };
+                    for profile in std::iter::once(&mut line.first).chain(then) {
+                        let family = codex_family(&profile.model);
+                        if let Some(family) = family.filter(|_| profile.provider == Provider::Codex)
+                        {
+                            profile.model = codex_latest(family);
+                        }
+                    }
+                }
+            }
+            self.save_selection_row(&selection)?;
+        }
+        self.db
+            .execute("INSERT INTO policy_migrations VALUES ('codex-latest')", [])?;
+        Ok(())
     }
     /// Why a session may not run here: it has no pinned model, or it was pinned while every
     /// choice of its job was spent and its provider still is.
@@ -805,6 +868,7 @@ pub(crate) mod legacy {
                             model: allowed.model.clone(),
                             label: allowed.model.clone(),
                             efforts: vec![allowed.effort.clone()],
+                            now: None,
                         }),
                     }
                 }
@@ -1041,5 +1105,105 @@ pub(crate) mod legacy {
             out.push_str(&line);
         }
         out
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn codex(model: &str, effort: &str) -> ModelProfile {
+        ModelProfile {
+            provider: Provider::Codex,
+            model: model.into(),
+            effort: effort.into(),
+        }
+    }
+    fn listed(models: &[&str]) -> Vec<ModelOption> {
+        (models.iter())
+            .map(|model| ModelOption {
+                provider: Provider::Codex,
+                model: (*model).into(),
+                label: (*model).into(),
+                efforts: vec![],
+                now: None,
+            })
+            .collect()
+    }
+
+    #[test]
+    fn a_family_latest_start_takes_the_listed_newest_else_the_last_resolved_else_the_built_in() {
+        let home = tempfile::tempdir().unwrap();
+        let mut host = Host::open_set_up(home.path()).unwrap();
+        let project = host.create_project("Latest").unwrap();
+        let coordinator = host.coordinator_of(&project.id).unwrap().unwrap();
+        let session = host.session(&coordinator).unwrap();
+        host.pin(
+            &session.id,
+            codex("gpt-latest-sol", "high"),
+            Chooser::Human,
+            "Chosen by you",
+        )
+        .unwrap();
+        let starts_on = |host: &Host| host.turn_profile(&session).unwrap();
+        // No list read and no earlier start: the built-in ID, and the start goes ahead.
+        assert_eq!(starts_on(&host), codex(built_in_newest("sol"), "high"));
+        host.listed_models.insert(
+            Provider::Codex,
+            listed(&["gpt-6.1-sol", "gpt-6.3-sol", "gpt-6.3-astra", "gpt-5.9-sol"]),
+        );
+        assert_eq!(starts_on(&host), codex("gpt-6.3-sol", "high"));
+        // The list could not be read again: the ID the family last resolved to.
+        host.listed_models.remove(&Provider::Codex);
+        assert_eq!(starts_on(&host), codex("gpt-6.3-sol", "high"));
+        // An exact ID never moves.
+        host.pin(
+            &session.id,
+            codex("gpt-6.1-sol", "low"),
+            Chooser::Human,
+            "Chosen by you",
+        )
+        .unwrap();
+        assert_eq!(starts_on(&host), codex("gpt-6.1-sol", "low"));
+    }
+
+    #[test]
+    fn the_upgrade_moves_exact_codex_choices_to_their_family_once_and_leaves_claude_aliases() {
+        let home = tempfile::tempdir().unwrap();
+        let mut host = Host::open_set_up(home.path()).unwrap();
+        let mut selection = host.model_selection().unwrap();
+        let row = selection.row_mut(&Job::Implementer).unwrap();
+        row.main.then = Then::Model(codex("gpt-6.1-sol", "high"));
+        row.small.as_mut().unwrap().then = Then::Model(codex("gpt-6-luna", "medium"));
+        let tester = selection.row_mut(&Job::Tester).unwrap();
+        tester.main.first = codex("gpt-6.1-sol", "medium");
+        tester.main.then = Then::Wait;
+        let coordinator = selection.row_mut(&Job::Coordinator).unwrap();
+        coordinator.main.then = Then::Model(codex("gpt-6.2", "high"));
+        host.save_selection_row(&selection).unwrap();
+        host.db
+            .execute("DELETE FROM policy_migrations WHERE id='codex-latest'", [])
+            .unwrap();
+        host.migrate_codex_latest().unwrap();
+        let upgraded = host.model_selection().unwrap();
+        let row = upgraded.row(&Job::Implementer).unwrap();
+        assert_eq!(row.main.first.model, "opus");
+        assert_eq!(row.main.then, Then::Model(codex("gpt-latest-sol", "high")));
+        let small = row.small.as_ref().unwrap();
+        assert_eq!(small.first.model, "sonnet");
+        assert_eq!(small.then, Then::Model(codex("gpt-latest-luna", "medium")));
+        let tester = upgraded.row(&Job::Tester).unwrap();
+        assert_eq!(tester.main.first, codex("gpt-latest-sol", "medium"));
+        // An ID with no family segment has no family to follow, so it stays as saved.
+        let coordinator = upgraded.row(&Job::Coordinator).unwrap();
+        assert_eq!(coordinator.main.then, Then::Model(codex("gpt-6.2", "high")));
+        // A choice pinned after the upgrade stays pinned.
+        let mut pinned = upgraded.clone();
+        pinned.row_mut(&Job::Tester).unwrap().main.first = codex("gpt-6.2-sol", "medium");
+        host.save_selection_row(&pinned).unwrap();
+        host.migrate_codex_latest().unwrap();
+        let kept = host.model_selection().unwrap();
+        let tester = kept.row(&Job::Tester).unwrap();
+        assert_eq!(tester.main.first, codex("gpt-6.2-sol", "medium"));
     }
 }

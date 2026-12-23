@@ -50,16 +50,16 @@ fn both_signed_in_is_the_approved_table() {
     assert_eq!(
         rows(&setup),
         [
-            "Coordinator: claude · opus · high → codex · gpt-6.1-sol · high",
-            "Implementer: claude · opus · medium → codex · gpt-6.1-sol · high | claude · sonnet · high → codex · gpt-6.1-sol · medium",
-            "Tester: claude · sonnet · high → codex · gpt-6.1-sol · medium",
-            "Tests: claude · sonnet · high → codex · gpt-6.1-sol · medium",
+            "Coordinator: claude · opus · high → codex · gpt-latest-sol · high",
+            "Implementer: claude · opus · medium → codex · gpt-latest-sol · high | claude · sonnet · high → codex · gpt-latest-sol · medium",
+            "Tester: claude · sonnet · high → codex · gpt-latest-sol · medium",
+            "Tests: claude · sonnet · high → codex · gpt-latest-sol · medium",
             // The provider lenses keep their second opinion: they wait rather than switch.
             "Correctness: claude · opus · high → wait",
-            "Regressions: codex · gpt-6.1-sol · high → wait",
-            "PR keeper: claude · sonnet · medium → codex · gpt-6.1-sol · medium",
-            "Council: claude · opus · high → codex · gpt-6.1-sol · high",
-            "Assistant: claude · sonnet · medium → codex · gpt-6.1-sol · medium",
+            "Regressions: codex · gpt-latest-sol · high → wait",
+            "PR keeper: claude · sonnet · medium → codex · gpt-latest-sol · medium",
+            "Council: claude · opus · high → codex · gpt-latest-sol · high",
+            "Assistant: claude · sonnet · medium → codex · gpt-latest-sol · medium",
         ]
     );
     assert_eq!(
@@ -155,6 +155,7 @@ fn a_model_the_catalog_does_not_list_becomes_the_closest_one() {
         model: model.into(),
         label: model.into(),
         efforts: efforts.iter().map(|e| (*e).into()).collect(),
+        now: None,
     };
     let catalog = [
         option(

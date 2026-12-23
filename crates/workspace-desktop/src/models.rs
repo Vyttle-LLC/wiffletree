@@ -3,7 +3,8 @@ use std::collections::BTreeSet;
 use workspace_core::{
     Chooser, Detection, Job, JobRow, Limits, Line, ModelOption, ModelProfile, ModelSelection,
     PROVIDERS, Pick, Provider, ProviderStatus, QuotaReading, Role, Selection, Setup, Space,
-    SpaceTable, Then, VerificationSettings, WorkspaceIndex, resolve, suggest, usual_efforts,
+    SpaceTable, Then, VerificationSettings, WorkspaceIndex, follows_newest, resolve, suggest,
+    usual_efforts,
 };
 
 pub(crate) fn choices(
@@ -23,6 +24,7 @@ pub(crate) fn choices(
                 model: (*saved).into(),
                 label: format!("Saved · {saved}"),
                 efforts: vec![],
+                now: None,
             });
         }
     }
@@ -59,6 +61,24 @@ pub(crate) fn model_label(catalog: &[ModelOption], provider: Provider, model: &s
         .iter()
         .find(|m| m.provider == provider && m.model == model)
         .map_or_else(|| model.to_owned(), |m| m.label.clone())
+}
+
+/// "now Opus 5.5", what a choice that follows the newest model runs today, when its CLI said.
+pub(crate) fn now_label(catalog: &[ModelOption], profile: &ModelProfile) -> Option<String> {
+    let option =
+        (catalog.iter()).find(|m| m.provider == profile.provider && m.model == profile.model)?;
+    option.now.as_ref().map(|now| format!("now {now}"))
+}
+
+/// A provider's dropdown `profiles` as the menu groups them: "Follows the newest" above
+/// "Pinned", each left out when empty.
+pub(crate) fn by_following(profiles: &[ModelProfile]) -> Vec<(&'static str, Vec<&ModelProfile>)> {
+    let (following, pinned): (Vec<_>, Vec<_>) =
+        (profiles.iter()).partition(|profile| follows_newest(profile.provider, &profile.model));
+    [("Follows the newest", following), ("Pinned", pinned)]
+        .into_iter()
+        .filter(|(_, profiles)| !profiles.is_empty())
+        .collect()
 }
 
 /// "Claude · Opus · latest · High", as pickers show a profile.
@@ -1156,7 +1176,7 @@ mod tests {
                 &both,
                 now
             ),
-            Some(profile(Provider::Codex, "gpt-6.1-sol", "high"))
+            Some(profile(Provider::Codex, "gpt-latest-sol", "high"))
         );
         // A reviewer is pre-filled from the first reviewer's row.
         assert_eq!(
@@ -1180,7 +1200,7 @@ mod tests {
                 &both,
                 now
             ),
-            Some(profile(Provider::Codex, "gpt-6.1-sol", "high"))
+            Some(profile(Provider::Codex, "gpt-latest-sol", "high"))
         );
         let groups = picker_groups(
             selection,
@@ -1197,7 +1217,7 @@ mod tests {
         for (model, effort) in [
             ("opus", "max"),
             ("sonnet", "low"),
-            ("gpt-6-astra", "minimal"),
+            ("gpt-latest-astra", "minimal"),
         ] {
             assert!(
                 others
@@ -1232,5 +1252,44 @@ mod tests {
         assert!(offered.contains(&legacy));
         assert!(offered.iter().all(|p| p.provider == Provider::Claude));
         assert!(offered.contains(&profile(Provider::Claude, "sonnet", "xhigh")));
+    }
+    #[test]
+    fn the_menu_offers_latest_choices_with_what_they_run_now_above_the_pinned_ones() {
+        let option = |model: &str, label: &str, now: Option<&str>| ModelOption {
+            provider: Provider::Claude,
+            model: model.into(),
+            label: label.into(),
+            efforts: vec!["high".into()],
+            now: now.map(Into::into),
+        };
+        let catalog = [
+            option("opus", "Opus · latest", Some("Opus 5.5")),
+            option("claude-opus-5-5", "Opus 5.5 · pinned", None),
+            option("fable", "Fable · latest", Some("Fable 5.2")),
+        ];
+        let offered = profile_choices(&catalog, &ModelSelection::default(), Provider::Claude);
+        let groups: Vec<(&str, Vec<String>)> = (by_following(&offered).into_iter())
+            .map(|(heading, profiles)| {
+                let labels = profiles.iter().map(|p| cell_label(&catalog, p)).collect();
+                (heading, labels)
+            })
+            .collect();
+        assert_eq!(
+            groups,
+            [
+                (
+                    "Follows the newest",
+                    vec![
+                        "Opus · latest · High".to_owned(),
+                        "Fable · latest · High".into()
+                    ]
+                ),
+                ("Pinned", vec!["Opus 5.5 · pinned · High".into()]),
+            ]
+        );
+        let opus = profile(Provider::Claude, "opus", "high");
+        assert_eq!(now_label(&catalog, &opus).as_deref(), Some("now Opus 5.5"));
+        let pinned = profile(Provider::Claude, "claude-opus-5-5", "high");
+        assert_eq!(now_label(&catalog, &pinned), None);
     }
 }
