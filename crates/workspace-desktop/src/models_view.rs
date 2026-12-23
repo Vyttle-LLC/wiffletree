@@ -801,13 +801,19 @@ impl ModelsPage {
                     );
                 }
                 for (provider, profiles) in &groups {
-                    menu = menu.label(provider.label());
-                    for profile in profiles {
-                        menu = menu.item(
-                            PopupMenuItem::new(models::cell_label(&catalog, profile))
-                                .checked(current.as_ref() == Some(profile))
-                                .on_click(set(Some(profile.clone()))),
-                        );
+                    for (heading, profiles) in models::by_following(profiles) {
+                        menu = menu.label(format!("{} · {heading}", provider.label()));
+                        for profile in profiles {
+                            let label = models::cell_label(&catalog, profile);
+                            let item = match models::now_label(&catalog, profile) {
+                                Some(now) => titled(label, now),
+                                None => PopupMenuItem::new(label),
+                            };
+                            menu = menu.item(
+                                item.checked(current.as_ref() == Some(profile))
+                                    .on_click(set(Some(profile.clone()))),
+                            );
+                        }
                     }
                 }
                 menu.scrollable(true).max_h(px(360.))
@@ -1815,13 +1821,14 @@ impl Render for ModelsPage {
 }
 
 /// A menu item with a title and a line under it.
-fn titled(title: &'static str, detail: String) -> PopupMenuItem {
+fn titled(title: impl Into<SharedString>, detail: String) -> PopupMenuItem {
+    let title = title.into();
     PopupMenuItem::element(move |_, cx| {
         let p = palette(cx.theme().is_dark());
         div()
             .flex()
             .flex_col()
-            .child(title)
+            .child(title.clone())
             .child(hint(detail.clone(), p))
     })
 }

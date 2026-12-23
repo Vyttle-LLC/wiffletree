@@ -591,6 +591,8 @@ impl Host {
         // After the table's migration, which saves the row this note joins.
         host.note_retired_space_model_lists()?;
         host.refresh_starter_guide()?;
+        // After the table's migrations, which may write the row it upgrades.
+        host.migrate_codex_latest()?;
         sync::remove_staging(&host.home)?;
         host.backfill_usage()?;
         host.backfill_blocked_on()?;

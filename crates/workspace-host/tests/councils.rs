@@ -206,7 +206,7 @@ fn a_council_starts_each_member_read_only_on_the_council_rows_choice_for_its_pro
         .collect();
     assert_eq!(
         profiles,
-        ["Opus · high", "Opus · high", "GPT 6.1 Sol · high"]
+        ["Opus · high", "Opus · high", "Sol · latest · high"]
     );
     assert_eq!(f.member(2).provider, Provider::Codex);
     assert_eq!(f.member(0).role, Role::CouncilMember);

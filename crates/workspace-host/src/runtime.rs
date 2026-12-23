@@ -10,7 +10,7 @@ use std::{
     sync::mpsc,
     time::{Duration, Instant},
 };
-use workspace_core::{ModelOption, OwnDescriptors as _, Provider, capitalized};
+use workspace_core::{ModelOption, OwnDescriptors as _, Provider, capitalized, with_codex_latest};
 
 struct Process(Child);
 impl Drop for Process {
@@ -688,7 +688,7 @@ fn codex_catalog() -> Result<Vec<ModelOption>> {
             }
             cursor = result["nextCursor"].clone();
             if cursor.is_null() {
-                return Ok(models);
+                return Ok(with_codex_latest(models));
             }
         }
         anyhow::bail!("Model catalog exceeds page bound")
@@ -721,6 +721,7 @@ fn codex_option(model: &Value) -> Result<ModelOption> {
             .iter()
             .filter_map(|effort| effort["reasoningEffort"].as_str().map(str::to_owned))
             .collect(),
+        now: None,
     })
 }
 
@@ -791,22 +792,39 @@ fn claude_options(data: &Value) -> Result<Vec<ModelOption>> {
                     .collect()
             })
             .unwrap_or_default();
-        models.push(ModelOption {
-            provider: Provider::Claude,
-            model: alias.into(),
-            label: if alias.starts_with("claude-") {
-                name.into()
-            } else {
-                format!("{name} · latest")
-            },
-            efforts,
-        });
-        if let Some(id) = item["resolvedModel"].as_str().filter(|id| *id != alias) {
+        let resolved = item["resolvedModel"].as_str().filter(|id| *id != alias);
+        let option = if alias.starts_with("claude-") {
+            ModelOption {
+                provider: Provider::Claude,
+                model: alias.into(),
+                label: name.into(),
+                efforts,
+                now: None,
+            }
+        } else {
+            // An alias names only its family; the version it runs today is said apart.
+            let family: Vec<&str> = (name.split(' '))
+                .filter(|word| !word.chars().all(|c| c.is_ascii_digit() || c == '.'))
+                .collect();
+            let family = family.join(" ");
+            ModelOption {
+                provider: Provider::Claude,
+                model: alias.into(),
+                label: format!("{family} · latest"),
+                efforts,
+                now: resolved
+                    .map(claude_version_label)
+                    .or_else(|| (name != family).then(|| name.to_owned())),
+            }
+        };
+        models.push(option);
+        if let Some(id) = resolved {
             models.push(ModelOption {
                 provider: Provider::Claude,
                 model: id.into(),
                 label: format!("{} · pinned", claude_version_label(id)),
                 efforts: models.last().unwrap().efforts.clone(),
+                now: None,
             });
         }
     }
@@ -1011,16 +1029,24 @@ mod model_tests {
     fn claude_catalog_exposes_pinned_versions_and_skips_automatic_routing() {
         let options = claude_options(&json!([
             {"value":"default", "resolvedModel":"claude-opus-5-5"},
-            {"value":"opus", "resolvedModel":"claude-opus-5-5", "displayName":"Opus",
+            {"value":"opus", "resolvedModel":"claude-opus-5-5", "displayName":"Opus 5.5",
              "description":"Opus 5.5 · Complex tasks", "supportedEffortLevels":["high","max"]},
+            {"value":"fable", "displayName":"Fable 5.2"},
             {"value":"opusplan"}
         ]))
         .unwrap();
         assert_eq!(
             options.iter().map(|m| m.model.as_str()).collect::<Vec<_>>(),
-            ["opus", "claude-opus-5-5"]
+            ["opus", "claude-opus-5-5", "fable"]
         );
+        // The alias names only its family and says apart what it runs now.
+        assert_eq!(options[0].label, "Opus · latest");
+        assert_eq!(options[0].now.as_deref(), Some("Opus 5.5"));
+        assert_eq!(options[2].label, "Fable · latest");
+        assert_eq!(options[2].now.as_deref(), Some("Fable 5.2"));
+        // The exact version stays offered, pinned.
         assert_eq!(options[1].label, "Opus 5.5 · pinned");
+        assert_eq!(options[1].now, None);
         assert_eq!(options[1].efforts, ["high", "max"]);
         assert!(claude_options(&json!({})).is_err());
         let fixed = claude_options(

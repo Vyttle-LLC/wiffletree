@@ -210,7 +210,7 @@ fn a_spent_first_choice_starts_the_next_and_a_running_agent_keeps_its_model() {
     .unwrap();
     assert_eq!(switched.provider, Provider::Codex);
     let runtime = host.session_runtime(&switched.id).unwrap();
-    assert_eq!(runtime.profile, Some(codex("gpt-6.1-sol", "high")));
+    assert_eq!(runtime.profile, Some(codex("gpt-latest-sol", "high")));
     assert_eq!(
         runtime.selection.unwrap().reason,
         "Started on Codex: Claude's weekly limit was at 96% (moves on at 95%). First choice was Opus · medium."
@@ -231,7 +231,7 @@ fn a_spent_first_choice_starts_the_next_and_a_running_agent_keeps_its_model() {
     .clone();
     assert_eq!(
         implementer["right_now"]["profile"],
-        json!(codex("gpt-6.1-sol", "high"))
+        json!(codex("gpt-latest-sol", "high"))
     );
     assert_eq!(
         implementer["main"]["first"],
@@ -310,14 +310,14 @@ fn a_requested_provider_starts_on_its_rows_choice_while_the_first_choice_is_free
     let worker = assign(&mut host, &coordinator, args.clone()).unwrap();
     assert_eq!(worker.provider, Provider::Codex);
     let runtime = host.session_runtime(&worker.id).unwrap();
-    assert_eq!(runtime.profile, Some(codex("gpt-6.1-sol", "high")));
+    assert_eq!(runtime.profile, Some(codex("gpt-latest-sol", "high")));
     assert!(!runtime.waiting);
     let selection = runtime.selection.unwrap();
     assert_eq!(selection.chosen_by, Chooser::Wiffletree);
     assert_eq!(selection.requested, Some(Provider::Codex));
     assert_eq!(
         selection.reason,
-        "the coordinator asked for Codex: “Second attempt for the bake-off”. Implementer row's Codex choice: GPT 6.1 Sol · high."
+        "the coordinator asked for Codex: “Second attempt for the bake-off”. Implementer row's Codex choice: Sol · latest · high."
     );
     assert_eq!(host.hold_reason(&worker).unwrap(), None);
 
@@ -326,17 +326,17 @@ fn a_requested_provider_starts_on_its_rows_choice_while_the_first_choice_is_free
     let retry = assign(&mut host, &coordinator, args).unwrap();
     assert_eq!(retry.id, worker.id);
     let runtime = host.session_runtime(&worker.id).unwrap();
-    assert_eq!(runtime.profile, Some(codex("gpt-6.1-sol", "high")));
+    assert_eq!(runtime.profile, Some(codex("gpt-latest-sol", "high")));
 
     // Small work takes the small-work line's choice on the provider.
     let mut small = ask_for(&ticket, "implementer", "Docs", "codex");
     small["small"] = json!(true);
     let docs = assign(&mut host, &coordinator, small).unwrap();
     let runtime = host.session_runtime(&docs.id).unwrap();
-    assert_eq!(runtime.profile, Some(codex("gpt-6.1-sol", "medium")));
+    assert_eq!(runtime.profile, Some(codex("gpt-latest-sol", "medium")));
     assert_eq!(
         runtime.selection.unwrap().reason,
-        "the coordinator asked for Codex: “Second attempt for the bake-off”. Implementer row's Codex choice: GPT 6.1 Sol · medium."
+        "the coordinator asked for Codex: “Second attempt for the bake-off”. Implementer row's Codex choice: Sol · latest · medium."
     );
 
     // Claude, the row's first choice, may be asked for by name too.
@@ -403,8 +403,8 @@ fn a_spent_requested_provider_waits_for_its_reset_even_on_a_skip_row() {
     host.set_model_selection(&selection).unwrap();
     spend(&host, Provider::Codex, 96.);
     for (role, focus, profile) in [
-        ("implementer", "Codex", codex("gpt-6.1-sol", "high")),
-        ("reviewer", "Regressions", codex("gpt-6.1-sol", "high")),
+        ("implementer", "Codex", codex("gpt-latest-sol", "high")),
+        ("reviewer", "Regressions", codex("gpt-latest-sol", "high")),
     ] {
         let worker = assign(
             &mut host,
@@ -423,7 +423,7 @@ fn a_spent_requested_provider_waits_for_its_reset_even_on_a_skip_row() {
             focus
         };
         let expected = format!(
-            "the coordinator asked for Codex: “Second attempt for the bake-off”. {row} row's Codex choice: GPT 6.1 Sol · high. Waits for Codex: its weekly limit is at 96% (moves on at 95%). Starts after the reset, "
+            "the coordinator asked for Codex: “Second attempt for the bake-off”. {row} row's Codex choice: Sol · latest · high. Waits for Codex: its weekly limit is at 96% (moves on at 95%). Starts after the reset, "
         );
         assert!(reason.starts_with(&expected), "{reason}");
         // The Blocked reason, which its parent is told once, names the requested provider.
@@ -494,7 +494,7 @@ fn an_ad_hoc_reviewer_uses_the_row_it_is_like_or_the_first_reviewers() {
     .unwrap();
     assert_eq!(
         host.session_runtime(&like.id).unwrap().profile,
-        Some(codex("gpt-6.1-sol", "high"))
+        Some(codex("gpt-latest-sol", "high"))
     );
     let first = assign(&mut host, &coordinator, review("Docs", None)).unwrap();
     assert_eq!(

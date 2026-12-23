@@ -204,13 +204,13 @@ fn current_big_small_policies_become_the_approved_table() {
     assert_eq!(
         rows(&selection),
         [
-            "Coordinator: claude · opus · high → codex · gpt-6.1-sol · high",
-            "Implementer: claude · opus · medium → codex · gpt-6.1-sol · high",
-            "Tester: claude · sonnet · high → codex · gpt-6.1-sol · medium",
-            "Tests: claude · sonnet · high → codex · gpt-6.1-sol · medium",
+            "Coordinator: claude · opus · high → codex · gpt-latest-sol · high",
+            "Implementer: claude · opus · medium → codex · gpt-latest-sol · high",
+            "Tester: claude · sonnet · high → codex · gpt-latest-sol · medium",
+            "Tests: claude · sonnet · high → codex · gpt-latest-sol · medium",
             "Correctness: claude · opus · high → wait",
-            "Regressions: codex · gpt-6.1-sol · high → wait",
-            "Assistant: claude · sonnet · medium → codex · gpt-6.1-sol · medium",
+            "Regressions: codex · gpt-latest-sol · high → wait",
+            "Assistant: claude · sonnet · medium → codex · gpt-latest-sol · medium",
         ]
     );
     let implementer = selection.row(&Job::Implementer).unwrap();
@@ -260,7 +260,7 @@ fn legacy_codex_store_takes_the_opus_migration_then_the_catalogs_models() {
     let tester = selection.row(&Job::Tester).unwrap();
     assert_eq!(
         tester.main.then,
-        Then::Model(codex("gpt-6.1-sol", "medium"))
+        Then::Model(codex("gpt-latest-sol", "medium"))
     );
 }
 
@@ -388,9 +388,9 @@ fn a_verifier_saved_with_a_provider_becomes_that_providers_waiting_lens() {
         };
         selection.row(&job).unwrap().main.clone()
     };
-    assert_eq!(row("Codex").first, codex("gpt-6.1-sol", "high"));
+    assert_eq!(row("Codex").first, codex("gpt-latest-sol", "high"));
     assert_eq!(row("Codex").then, Then::Wait, "it waits for Codex");
-    assert_eq!(row("Style").first, codex("gpt-6.1-sol", "medium"));
+    assert_eq!(row("Style").first, codex("gpt-latest-sol", "medium"));
     assert_eq!(row("Style").then, Then::Model(claude("sonnet", "medium")));
     assert_eq!(row("Tests").first, claude("sonnet", "high"));
     // The saved list itself is kept; only the size and provider are no longer read.
@@ -427,7 +427,7 @@ fn a_saved_keeper_model_becomes_the_keeper_rows_first_choice() {
         .main
         .clone();
     assert_eq!(keeper.first, claude("sonnet", "low"));
-    assert_eq!(keeper.then, Then::Model(codex("gpt-6.1-sol", "medium")));
+    assert_eq!(keeper.then, Then::Model(codex("gpt-latest-sol", "medium")));
     let notes = host.model_selection().unwrap().notes;
     assert!(
         notes
@@ -461,7 +461,7 @@ fn signed_in_clis_and_their_catalogs_seed_the_table_and_every_old_setting_is_not
     assert_eq!(coordinator.main.first, claude("opus", "high"));
     assert_eq!(
         coordinator.main.then,
-        Then::Model(codex("gpt-6.1-sol", "high"))
+        Then::Model(codex("gpt-latest-sol", "high"))
     );
     assert_eq!(selection.guide, "Mine.\n");
     // A retired PR keeper model moves to the closest one the CLI lists, and the note keeps it.
@@ -555,11 +555,12 @@ fn unpinned_sessions_keep_the_model_they_would_have_used() {
     let selection = host.session_runtime(&ids[0]).unwrap().selection.unwrap();
     assert_eq!(selection.chosen_by, Chooser::Default);
     assert_eq!(selection.reason, "Kept the model it used before");
-    // The mismatched session runs on the Coordinator row's choice on its own provider.
+    // The mismatched session runs on the Coordinator row's choice on its own provider, which
+    // follows Sol: with no list read, the built-in ID.
     let mismatch = host.session(&ids[1]).unwrap();
     assert_eq!(
         host.turn_profile(&mismatch).unwrap(),
-        codex("gpt-6.1-sol", "high")
+        codex(built_in_newest("sol"), "high")
     );
     // Pinned after the migration: untouched by reopening.
     host.configure_session(&ids[3], claude("sonnet", "medium"))

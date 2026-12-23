@@ -459,6 +459,7 @@ mod tests {
             model: model.into(),
             label: label.into(),
             efforts: vec!["high".into()],
+            now: None,
         };
         vec![
             option(Provider::Claude, "opus", "Opus · latest"),

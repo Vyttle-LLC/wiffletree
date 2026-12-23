@@ -1151,6 +1151,7 @@ pub(crate) mod tests {
                 model: model.into(),
                 label: model.into(),
                 efforts: vec!["low".into(), "high".into()],
+                now: None,
             })
             .into()
     }
